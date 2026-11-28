@@ -1,0 +1,185 @@
+import { items, View, Notice, uncertain, type Data, type Bridge } from "./ui";
+import type { Key } from "./i18n";
+/** What a waiting calendar change will do, said before it is confirmed. */
+const PROPOSALS: Record<string, Key> = {
+  create: "Add this event", update: "Change this event", delete: "Delete this event", rsvp: "Answer this invitation",
+};
+/** Which event snapshots a confirmation must show: the old one, the new one, or both. */
+const NEEDS: Record<string, ("before" | "proposed")[]> = { create: ["proposed"], update: ["before", "proposed"], delete: ["before"], rsvp: ["before"] };
+const OPERATIONS: Record<string, Key> = {
+  create: "created", update: "updated", delete: "deleted", rsvp: "updated",
+  matter: "Matter updated", undo_matter: "Matter restored",
+  restore_delete: "restored", restore_update: "restored", undo_create: "undone",
+};
+/** What a change set is, in words. A set is either `{set_id, label?, at?}` or a bare id from an older server. */
+const kind = (id: string): Key => id.startsWith("moves") ? "Mail moves" : id.startsWith("cal") ? "Calendar change" : id.startsWith("draft") ? "Draft" : "Change";
+/** Recent change sets, one change set, or one item waiting for confirmation. */
+export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
+  const show = async (v: View, args: Data): Promise<void> => changes(root, await v.call("changes", args), bridge);
+  const v = new View(root, bridge, data), t = v.t;
+  const minutes = (epoch: number) => Math.max(0, Math.ceil((epoch * 1000 - Date.now()) / 60000));
+
+  if (data.sets) {
+    const waiting = items(data.pending), sets = items(data.sets) as (string | Data)[];
+    v.heading(sets.length || waiting.length ? t("Recent changes") : t("No recent changes"));
+    for (const p of waiting) {
+      const row = v.add(root, "article", "", "row");
+      const main = v.add(row, "div", "", "grow");
+      v.add(main, "span", t("Waiting for your confirmation"), "subject");
+      if (p.expires_at) v.add(main, "p", t("Expires in {0} min", minutes(p.expires_at)), "meta");
+      v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary");
+    }
+    for (const set of v.full ? sets : sets.slice(0, 4)) {
+      const id = typeof set === "string" ? set : set.set_id, row = v.add(root, "article", "", "row");
+      const main = v.add(row, "div", "", "grow");
+      v.add(main, "span", (typeof set !== "string" && set.label) || t(kind(id)), "subject");
+      if (typeof set !== "string" && set.at) v.add(main, "p", v.when(set.at), "meta");
+      if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }));
+    }
+    if (v.full) {
+      v.more(root, data.pending, t("More"), "pending", () => changes(root, data, bridge));
+      v.more(root, data.sets, t("More"), "sets", () => changes(root, data, bridge));
+    }
+    if (!v.full && sets.length) v.expand(v.actions(), () => changes(root, data, bridge));
+    return;
+  }
+
+  if (data.state) return item(v, data, () => show(v, { set_id: data.set_id }));
+  const redraw = () => changes(root, data, bridge);
+
+  v.heading(t("Changes"));
+  if (data.memory_pending) v.say(t("Answer saved. The next sync will record your decision."));
+  if (data.undo_note) {
+    v.say(data.undo_note, true);
+    if (data.details && data.undo_note.endsWith("…")) {
+      v.button(root, t("Show all"), async () => {
+        const detail = await v.call(data.details.tool, data.details.args);
+        changes(root, { ...data, undo_note: detail.undo_note ?? detail.value, details: undefined }, bridge);
+      });
+    }
+  } else if (data.incomplete) v.say(t("Some of this did not finish. Check the changes before trying again."), true);
+  for (const p of items(data.pending)) {
+    const row = v.add(root, "article", "", "row");
+    v.add(v.add(row, "div", "", "grow"), "span", t("Waiting for your confirmation"), "subject");
+    v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary");
+  }
+  for (const m of items(data.changes)) {
+    const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
+    v.add(main, "span", m.label ?? m.subject ?? t("Mail moves"), "subject");
+    v.add(main, "p", `${m.from} → ${m.to}`, "meta");
+    v.state(row, m.undone_by ? "undone" : m.state);
+  }
+  v.more(root, data.changes, t("More"), "changes", redraw);
+  for (const c of items(data.calendar)) {
+    const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
+    v.add(main, "span", c.subject || t("Calendar change"), "subject");
+    v.add(main, "p", [t(OPERATIONS[c.operation] ?? "updated"), c.calendar].filter(Boolean).join(" · "), "meta");
+    v.state(row, c.state);
+  }
+  v.more(root, data.calendar, t("More"), "calendar", redraw);
+  // A proposal too large for its page arrives as a shell first and whole later; the whole row replaces the shell.
+  const rows = new Map<string, Data>();
+  for (const it of items(data.items)) rows.set(it.pending_id ?? Math.random().toString(36), it);
+  for (const it of rows.values()) {
+    const section = v.add(root, "section");
+    changes(section, { ...it, card_tokens: it.card_tokens ?? data.card_tokens }, bridge);
+  }
+  v.more(root, data.items, t("More"), "items", redraw);
+  if (!data.set_id) return;
+  const bar = v.actions(), undoable =
+    items(data.changes).some((m: Data) => m.state === "executed" && !m.undone_by && !m.reverses) ||
+    items(data.calendar).some((c: Data) => c.undo_available) ||
+    items(data.items).some((i: Data) => i.state === "saved");
+  if (undoable)
+    v.button(bar, t("Undo all"), async () => {
+      const r = await v.call("act", { action: "undo", set_id: data.set_id });
+      if (r.undo_note || items(r.calendar).some(c => c.operation === "undo_matter"))
+        return changes(root, r, bridge);
+      await show(v, { set_id: data.set_id });
+      if (r.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
+      v.failure(r);
+    });
+  v.button(bar, t("Refresh"), () => show(v, { set_id: data.set_id }));
+}
+
+/** One draft, outgoing mail or calendar change: what it is, its state, and the confirmation when it waits for one. */
+function item(v: View, data: Data, refresh: () => Promise<void>): void {
+  const t = v.t, root = v.root, head = v.heading(data.subject || t(data.kind === "event" ? "Calendar change" : "Draft"));
+  v.state(head, data.state);
+  const event = data.kind === "event", needs = event ? NEEDS[data.operation] ?? ["before", "proposed"] : [];
+  const todo = (data.proposed ?? data.before)?.component === "todo";
+  if (event && PROPOSALS[data.operation]) v.add(root, "p", t(todo ? "Change this to-do" : PROPOSALS[data.operation]), "subject");
+  const invited = (data.proposed ?? data.before)?.attendees?.length ?? 0;
+  if (event && invited) v.add(root, "p", t("Invitations go to {0} people.", invited), "meta");
+  if (data.result?.error) v.say(String(data.result.error), true);
+  if (data.kind === "event") {
+    for (const [label, e] of [[t("Before"), data.before], [t("Proposed"), data.proposed]] as const) {
+      if (!e) continue;
+      v.add(root, "h3", label);
+      const dl = v.add(root, "dl");
+      const pair = (k: string, val?: string) => { if (val) { v.add(dl, "dt", k); v.add(dl, "dd", val); } };
+      pair(e.title, todo
+        ? [e.due ? t("Due {0}", e.due.value) : "", t(e.status === "COMPLETED" ? "completed" : "not completed")].filter(Boolean).join(" · ")
+        : [e.start?.value, e.end?.value].filter(Boolean).join(" → "));
+      pair(t("Calendar"), e.calendar);
+      pair(t("Where"), e.location);
+      pair(t("Attendees"), (e.attendees ?? []).map((a: Data) => a.address.replace(/^mailto:/i, "")).join(", "));
+      pair(t("Repeats"), e.recurrence);
+      if (e.description) v.add(root, "p", e.description, v.full ? "prose" : "clamp");
+    }
+  } else {
+    if (data.to) v.add(root, "p", `${t("To")}: ${data.to}`, "meta");
+    v.add(root, "p", data.body ?? "", v.full ? "prose" : "clamp");
+  }
+  if (uncertain(data.state))
+    v.say(t("The outcome is uncertain. Check the mailbox or calendar; do not repeat it."), true);
+  if (data.state === "saved")
+    v.button(v.actions(), t("Undo"), async () => {
+      await v.call("act", { action: "undo", set_id: data.set_id });
+      await refresh();
+    });
+  if (data.state !== "pending") return;
+  // Nothing irreversible is confirmed from a part of it: the complete To, Subject, body and event details first.
+  const missing = needs.filter((k) => !data[k]);
+  if (data.next || data.body_next || missing.length) {
+    v.add(root, "p", t("Part of this is not shown yet. Load all of it before confirming."), "meta");
+    v.button(v.actions(), t("Show all"), async () => {
+      let full: Data = { ...data };
+      if (data.next) {
+        const r = await v.call(data.next.tool, data.next.args);
+        full = { ...full, ...(r.view === "text" ? {} : r), next: undefined };
+      }
+      if (data.body_next) {
+        const r = await v.call(data.body_next.tool, data.body_next.args);
+        if (r.view !== "text") throw new Notice(t("The full text could not be loaded. Ask in the conversation instead."));
+        full = { ...full, body: r.value, body_next: undefined };
+      }
+      if (needs.some((k) => !full[k])) throw new Notice(t("The full text could not be loaded. Ask in the conversation instead."));
+      item(new View(root, v.bridge, full), full, refresh);
+    }, "primary");
+    return;
+  }
+  if (!v.full) return void v.expand(v.actions(), () => item(new View(root, v.bridge, data), data, refresh));
+  v.add(root, "p", [t("This cannot be undone."), data.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((data.expires_at * 1000 - Date.now()) / 60000))) : ""].filter(Boolean).join(" "), "meta");
+  const token = data.card_token ?? data.card_tokens?.[data.pending_id];
+  if (!token || !data.confirmation_available) return void v.add(root, "p", t("Confirmation is not available here."), "meta");
+  const apply = async (action: string, body?: string) => {
+    const r = await v.call("apply", { pending_id: data.pending_id, card_token: token, action, ...(body === undefined ? {} : { body }) });
+    await refresh();
+    v.failure(r);
+  };
+  const bar = v.actions();
+  v.button(bar, t(data.kind === "event" ? "Confirm" : "Send"), () => apply("confirm"), "primary");
+  v.button(bar, t("Discard"), () => apply("discard"));
+  // A quick correction only, and only of the whole text: a clipped preview must never be saved as the message.
+  if (v.full && data.editable !== false && data.kind !== "event" && !data.truncated && !data.body_next)
+    v.button(bar, t("Edit"), () => {
+      bar.replaceChildren();
+      const box = document.createElement("textarea");
+      box.value = data.body ?? "";
+      box.setAttribute("aria-label", t("Edit"));
+      bar.before(box);
+      v.button(bar, t("Save"), () => apply("edit", box.value), "primary");
+      v.button(bar, t("Cancel"), refresh);
+    }, "apart");
+}

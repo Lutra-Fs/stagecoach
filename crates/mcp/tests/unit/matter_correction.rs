@@ -1,0 +1,222 @@
+use super::*;
+use serde_json::json;
+use stagecoach_calendula::testing::FakeCalendar;
+use stagecoach_matters::live::{Session, DELETED};
+use stagecoach_mover::{testing::FakeMail, MemStore};
+use stagecoach_types::{
+    calendar::{Calendar, CalendarBackend},
+    matter::Answer,
+    Kind, Message, Verdict, VerdictBody,
+};
+
+fn calendar() -> FakeCalendar {
+    FakeCalendar::new(
+        ["action", "waiting", "personal"]
+            .map(|list| Calendar {
+                id: list.into(),
+                name: list.into(),
+                components: None,
+                timezone: None,
+            })
+            .to_vec(),
+        vec![],
+    )
+}
+fn mail(n: u8, parent: Option<u8>, kind: Kind) -> (Message, Verdict) {
+    let m:Message=serde_json::from_value(json!({"envelope":{"key":n.to_string(),"at":{"id":n.to_string(),"folder":"Inbox"},"from_name":"A","from_addr":"a@example.test","subject":"Ask","date":"2026-11-20","seen":true,"flagged":false,"has_attachment":false},"in_reply_to":parent.map(|n|n.to_string()).into_iter().collect::<Vec<_>>(),"body_text":"","attachments":[]})).unwrap();
+    let v = Verdict {
+        key: m.envelope.key.clone(),
+        body: VerdictBody::Judged {
+            kind,
+            next_step: format!("Step {n}"),
+            deadline: None,
+            folder: None,
+            content_class: "action".into(),
+            suggest_delete: false,
+            attachment_unread: false,
+        },
+        model: "fixture".into(),
+        policy: "fixture".into(),
+        score: None,
+        at: 0,
+    };
+    (m, v)
+}
+fn sync(b: &dyn CalendarBackend, s: &dyn Store, set: &str) {
+    let mut report = stagecoach_sync::run::Report {
+        matter_set: Some(set.into()),
+        ..Default::default()
+    };
+    stagecoach_sync::matters::apply(
+        b,
+        s,
+        &FakeMail::default(),
+        "action",
+        "waiting",
+        "UTC",
+        &[],
+        &Default::default(),
+        false,
+        &mut report,
+    )
+    .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+fn undo(core: &Core, set: &str) -> Value {
+    core.act(ActInput::Undo { set_id: set.into() }, &Ctx::new("owner"))
+        .unwrap()
+}
+fn core(b: FakeCalendar, s: MemStore) -> Core {
+    Core::new(FakeMail::default(), s, vec![])
+        .with_calendar(Box::new(b), "UTC".into())
+        .with_todo_lists(Some("action".into()), Some("waiting".into()), None)
+}
+#[test]
+fn public_transfer_correction_refuses_phone_move_or_edit_before_writing() {
+    for moved in [false, true] {
+        let b = calendar();
+        let s = MemStore::new();
+        for (set, (m, v)) in [
+            ("before", mail(1, None, Kind::Waiting)),
+            ("transfer", mail(2, Some(1), Kind::UserAction)),
+        ] {
+            s.publish_matter_mail(&m, &v, set).unwrap();
+            sync(&b, &s, set);
+        }
+        let mut events = b.events.borrow_mut();
+        let active = events.iter_mut().find(|e| e.calendar == "action").unwrap();
+        if moved {
+            active.calendar = "personal".into();
+        } else {
+            active.revision = Some("phone".into());
+            active.title = "Phone edit".into();
+        }
+        let expected = events.clone();
+        drop(events);
+        let core = core(b, s);
+        assert_eq!(undo(&core, "transfer")["incomplete"], true);
+        let b = core.calendar.as_ref().unwrap().lock().unwrap();
+        for list in ["waiting", "action", "personal"] {
+            assert_eq!(
+                b.todos(list).unwrap().todos,
+                expected
+                    .iter()
+                    .filter(|e| e.calendar == list)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(
+            core.state
+                .lock()
+                .unwrap()
+                .1
+                .calendar_changes()
+                .unwrap()
+                .len(),
+            5
+        );
+    }
+}
+#[test]
+fn public_restore_correction_keeps_deletion_question_until_owner_restores_again() {
+    let b = calendar();
+    let s = MemStore::new();
+    let (first, v) = mail(1, None, Kind::UserAction);
+    s.publish_matter_mail(&first, &v, "initial").unwrap();
+    sync(&b, &s, "initial");
+    let missing = b.events.borrow_mut().pop().unwrap().uid;
+    let mut run = Session::open(&b, &s, "action", "waiting", "restore", false).unwrap();
+    let original = s.matters().unwrap().pop().unwrap();
+    run.answer(
+        &original.matter.uid,
+        &original.question.unwrap().id,
+        Answer::Restore,
+    )
+    .unwrap();
+    drop(run);
+    let restored = b.todos("action").unwrap().todos[0].uid.clone();
+    let core = core(b, s);
+    assert_eq!(undo(&core, "restore")["incomplete"], false);
+    let b = core.calendar.as_ref().unwrap().lock().unwrap();
+    let guard = core.state.lock().unwrap();
+    let s = &*guard.1;
+    sync(&**b, s, "after-undo");
+    let (reply, v) = mail(2, Some(1), Kind::UserAction);
+    s.publish_matter_mail(&reply, &v, "reply").unwrap();
+    sync(&**b, s, "reply");
+    let r = s.matters().unwrap().pop().unwrap();
+    assert_eq!(r.todo_uid(), missing);
+    assert_eq!(r.question.as_ref().unwrap().text, DELETED);
+    assert!(s.matter_deliveries().unwrap().is_empty());
+    assert_eq!(s.matter_inputs().unwrap().len(), 1);
+    let copies = b.todos("action").unwrap().todos;
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].uid, restored);
+    assert_ne!(restored, missing);
+    assert_eq!(copies[0].status.as_deref(), Some("CANCELLED"));
+    Session::open(&**b, s, "action", "waiting", "again", false)
+        .unwrap()
+        .answer(&r.matter.uid, &r.question.unwrap().id, Answer::Restore)
+        .unwrap();
+    sync(&**b, s, "retry");
+    let copies = b.todos("action").unwrap().todos;
+    assert_eq!(copies.len(), 2);
+    assert_eq!(
+        copies
+            .iter()
+            .filter(|e| e.status.as_deref() != Some("CANCELLED"))
+            .count(),
+        1
+    );
+    assert!(b.todos("waiting").unwrap().todos.is_empty());
+    let r = s.matters().unwrap().pop().unwrap();
+    assert_ne!(r.todo_uid(), restored);
+    assert!(r.matter.mails.iter().any(|m| m.key == reply.envelope.key));
+}
+
+#[test]
+fn public_adoption_transfer_undo_keeps_the_parent_for_the_next_reply() {
+    let b = calendar();
+    let s = MemStore::new();
+    let parent = "stagecoach-mail-1";
+    let event = serde_json::from_value(json!({"id":"","uid":parent,"recurring":false,"sequence":0,"component":"todo","calendar":"waiting","title":"Original","attendees":[],"busy":false})).unwrap();
+    use stagecoach_calendula::writes::{execute_in_set, Write};
+    execute_in_set(&b, &s, Write::Create(event), false, Some("card")).unwrap();
+    let (m, v) = mail(2, Some(1), Kind::UserAction);
+    s.publish_matter_mail(&m, &v, "adopt").unwrap();
+    sync(&b, &s, "adopt");
+    assert_eq!(s.matters().unwrap()[0].calendar, "action");
+    let core = core(b, s);
+    assert_eq!(undo(&core, "adopt")["incomplete"], false);
+    let b = core.calendar.as_ref().unwrap().lock().unwrap();
+    let guard = core.state.lock().unwrap();
+    let s = &*guard.1;
+    let active = || {
+        b.calendars()
+            .unwrap()
+            .iter()
+            .flat_map(|c| b.todos(&c.id).unwrap().todos)
+            .filter(|e| !matches!(e.status.as_deref(), Some("CANCELLED" | "COMPLETED")))
+            .map(|e| (e.calendar, e.uid))
+            .collect::<Vec<_>>()
+    };
+    let returned = active();
+    assert_eq!(returned.len(), 1);
+    assert_eq!(returned[0].0, "waiting");
+    assert_ne!(returned[0].1, parent);
+    let (next, v) = mail(3, Some(1), Kind::UserAction);
+    s.publish_matter_mail(&next, &v, "next").unwrap();
+    sync(&**b, s, "next");
+    let copies = active();
+    assert_eq!(copies.len(), 1);
+    let record = s.matters().unwrap().pop().unwrap();
+    assert_eq!(record.matter.uid, parent);
+    assert_eq!(
+        (&copies[0].0[..], &copies[0].1[..]),
+        ("action", record.todo_uid())
+    );
+    assert_eq!(record.matter.mails.len(), 1);
+    assert_eq!(record.matter.mails[0].key, next.envelope.key);
+    assert!(!record.matter.keys.iter().any(|k| k.value == "2"));
+}

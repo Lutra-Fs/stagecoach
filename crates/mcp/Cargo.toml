@@ -1,0 +1,42 @@
+[package]
+name = "stagecoach-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stagecoach-matters = { path="../matters" }
+stagecoach-sync = { path = "../sync" }
+stagecoach-calendula = { path = "../calendula" }
+chrono = "0.4"
+stagecoach-types = { path = "../types" }
+stagecoach-mover = { path = "../mover" }
+stagecoach-sandbox = { path = "../sandbox" }
+rmcp = { version = "3.10", features = ["server", "transport-streamable-http-server", "elicitation"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+jsonwebtoken = { version = "10", features = ["rust_crypto"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+url = "2"
+thiserror = "2"
+
+rand = "0.8"
+sha2 = "0.10"
+
+[dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+rmcp = { version = "3.10", features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
+tempfile = "3"
+stagecoach-calendula = { path = "../calendula", features = ["testing"] }
+tokio = { version = "1", features = ["test-util"] }
+stagecoach-mover = { path = "../mover", features = ["testing"] }
+rsa = { version = "0.9", features = ["pem"] }
+rand = "0.8"
+base64 = "0.22"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+p256 = { version = "0.13", features = ["pem", "pkcs8"] }
+stagecoach-himalaya = { path = "../himalaya" }

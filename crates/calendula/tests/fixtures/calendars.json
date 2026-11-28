@@ -1,0 +1,11 @@
+{
+  "calendars": [
+    {
+      "id": "fixture-calendar",
+      "name": "Test calendar",
+      "description": null,
+      "color": null,
+      "default": false
+    }
+  ]
+}

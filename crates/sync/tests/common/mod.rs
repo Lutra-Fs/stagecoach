@@ -1,0 +1,515 @@
+#![allow(dead_code)]
+use stagecoach_mover::{testing::FakeMail, MemStore};
+use stagecoach_sync::run::{sync, Config, Deps, Report};
+use stagecoach_types::anyhow_free::{Result, StoreError};
+use stagecoach_types::*;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+
+pub fn envelope(id: usize) -> Envelope {
+    Envelope {
+        key: MailKey(id.to_string()),
+        at: Location {
+            folder: INBOX.into(),
+            id: id.to_string(),
+        },
+        from_name: String::new(),
+        from_addr: "sender@example.test".into(),
+        subject: id.to_string(),
+        date: "2026-11-15T00:00:00Z".into(),
+        seen: true,
+        flagged: false,
+        has_attachment: false,
+    }
+}
+pub fn good() -> VerdictBody {
+    VerdictBody::Judged {
+        kind: Kind::Reference,
+        folder: None,
+        content_class: "merchant_promotion".into(),
+        suggest_delete: false,
+        next_step: String::new(),
+        deadline: None,
+        attachment_unread: false,
+    }
+}
+pub fn stored(id: usize, body: VerdictBody) -> Verdict {
+    Verdict {
+        score: None,
+        key: envelope(id).key,
+        body,
+        model: "fake".into(),
+        policy: "p1".into(),
+        at: 0,
+    }
+}
+#[derive(Default)]
+pub struct Mem {
+    pub inner: MemStore,
+    pub writes: Cell<usize>,
+    pub fail: Cell<bool>,
+    pub fail_write: Cell<bool>,
+    pub fail_corrections: Cell<bool>,
+    pub fail_hands: Cell<bool>,
+    pub write_lock: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub require_write_lock: Cell<bool>,
+    pub correction_calls: RefCell<Vec<usize>>,
+}
+impl Store for Mem {
+    fn changes(
+        &self,
+        set_id: Option<&str>,
+        subject: &str,
+    ) -> stagecoach_types::anyhow_free::Result<Vec<stagecoach_types::ChangeRecord>> {
+        self.inner.changes(set_id, subject)
+    }
+
+    fn finish_outbox(
+        &self,
+        id: &str,
+        expected: &str,
+        state: &str,
+        backend_id: Option<&str>,
+        result: Option<&str>,
+    ) -> stagecoach_types::anyhow_free::Result<()> {
+        self.inner
+            .finish_outbox(id, expected, state, backend_id, result)
+    }
+
+    fn claim_outbox(
+        &self,
+        id: &str,
+        subject: &str,
+        token_hash: &[u8],
+        now: i64,
+        state: &str,
+    ) -> stagecoach_types::anyhow_free::Result<bool> {
+        self.inner.claim_outbox(id, subject, token_hash, now, state)
+    }
+
+    fn list_outbox(
+        &self,
+        set_id: Option<&str>,
+        subject: &str,
+    ) -> stagecoach_types::anyhow_free::Result<Vec<stagecoach_types::OutboxRecord>> {
+        self.inner.list_outbox(set_id, subject)
+    }
+
+    fn outbox(
+        &self,
+        id: &str,
+    ) -> stagecoach_types::anyhow_free::Result<Option<stagecoach_types::OutboxRecord>> {
+        self.inner.outbox(id)
+    }
+
+    fn insert_outbox(
+        &self,
+        record: &stagecoach_types::OutboxRecord,
+    ) -> stagecoach_types::anyhow_free::Result<()> {
+        self.inner.insert_outbox(record)
+    }
+
+    fn begin_calendar(
+        &self,
+        change: &stagecoach_types::calendar::CalendarChange,
+    ) -> stagecoach_types::anyhow_free::Result<i64> {
+        self.inner.begin_calendar(change)
+    }
+
+    fn finish_calendar(
+        &self,
+        change: &stagecoach_types::calendar::CalendarChange,
+    ) -> stagecoach_types::anyhow_free::Result<()> {
+        self.inner.finish_calendar(change)
+    }
+
+    fn calendar_change(
+        &self,
+        id: i64,
+    ) -> stagecoach_types::anyhow_free::Result<Option<stagecoach_types::calendar::CalendarChange>>
+    {
+        self.inner.calendar_change(id)
+    }
+
+    fn calendar_changes(
+        &self,
+    ) -> stagecoach_types::anyhow_free::Result<Vec<stagecoach_types::calendar::CalendarChange>>
+    {
+        self.inner.calendar_changes()
+    }
+
+    fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.inner.get_setting(key)
+    }
+    fn put_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.inner.put_setting(key, value)
+    }
+
+    fn verdict(&self, key: &MailKey) -> Result<Option<Verdict>> {
+        if self.fail.get() {
+            return Err(StoreError("fake read failure".into()));
+        }
+        self.inner.verdict(key)
+    }
+    fn put_verdict(&self, v: &Verdict) -> Result<()> {
+        if self.require_write_lock.get() {
+            assert!(self.write_lock.load(std::sync::atomic::Ordering::SeqCst));
+        }
+        if self.fail_write.get() {
+            return Err(StoreError("write failed".into()));
+        }
+        self.writes.set(self.writes.get() + 1);
+        self.inner.put_verdict(v)
+    }
+    fn unjudgeable(&self) -> Result<Vec<Verdict>> {
+        self.inner.unjudgeable()
+    }
+    fn is_hands_off(&self, key: &MailKey) -> Result<bool> {
+        if self.fail_hands.get() {
+            return Err(StoreError("hands-off lookup failed".into()));
+        }
+        self.inner.is_hands_off(key)
+    }
+    fn set_hands_off(&self, key: &MailKey, at: i64) -> Result<()> {
+        self.inner.set_hands_off(key, at)
+    }
+    fn recent_corrections(&self, k: usize) -> Result<Vec<Correction>> {
+        if self.fail_corrections.get() {
+            return Err(StoreError("corrections lookup failed".into()));
+        }
+        self.correction_calls.borrow_mut().push(k);
+        self.inner.recent_corrections(k)
+    }
+    fn begin_move(
+        &self,
+        key: &MailKey,
+        from: &str,
+        to: &str,
+        via: &str,
+        at: i64,
+        reverses: Option<i64>,
+        set_id: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<i64> {
+        self.inner
+            .begin_move(key, from, to, via, at, reverses, set_id, label)
+    }
+    fn finish_move(&self, id: i64, state: MoveState) -> Result<()> {
+        self.inner.finish_move(id, state)
+    }
+    fn open_intents(&self) -> Result<Vec<MoveRecord>> {
+        self.inner.open_intents()
+    }
+    fn get_move(&self, id: i64) -> Result<Option<MoveRecord>> {
+        self.inner.get_move(id)
+    }
+    fn last_move(&self, key: &MailKey) -> Result<Option<MoveRecord>> {
+        self.inner.last_move(key)
+    }
+    fn record_rejected(
+        &self,
+        key: &MailKey,
+        from: &str,
+        to: &str,
+        via: &str,
+        at: i64,
+        set_id: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<i64> {
+        self.inner
+            .record_rejected(key, from, to, via, at, set_id, label)
+    }
+    fn recent_moves(&self, n: usize) -> Result<Vec<MoveRecord>> {
+        self.inner.recent_moves(n)
+    }
+    fn lock(&self) -> Result<Box<dyn Send>> {
+        use std::sync::atomic::Ordering;
+        struct Guard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        // Model a bounded lock acquisition failure without sleeps or threads.
+        if self.write_lock.swap(true, Ordering::SeqCst) {
+            return Err(StoreError("shared write lock busy; retry sync".into()));
+        }
+        Ok(Box::new((
+            Guard(self.write_lock.clone()),
+            self.inner.lock()?,
+        )))
+    }
+}
+pub struct Mail {
+    pub inner: FakeMail,
+    pub duplicate_census: Cell<bool>,
+    pub list_failure: Cell<bool>,
+    pub read_service: Cell<bool>,
+    pub read_missing: Cell<bool>,
+    pub unread_attachment: Cell<bool>,
+    pub relocate: Cell<bool>,
+    pub unflag_after_list: Cell<bool>,
+    pub wrong_identity: Cell<bool>,
+    pub reads: RefCell<Vec<Location>>,
+    pub moves: Moves,
+}
+impl Mail {
+    pub fn update(&self, id: usize, change: impl FnOnce(&mut Envelope)) {
+        let at = self.inner.find(INBOX, &envelope(id).key).unwrap().unwrap();
+        let mut message = self.inner.remove(&at).unwrap();
+        change(&mut message.envelope);
+        self.inner.insert(message);
+    }
+}
+impl MailBackend for Mail {
+    fn save_draft(&self, mail: &MailComposition) -> std::result::Result<SavedDraft, BackendError> {
+        self.inner.save_draft(mail)
+    }
+
+    fn delete_draft(&self, draft: &SavedDraft) -> std::result::Result<(), BackendError> {
+        self.inner.delete_draft(draft)
+    }
+
+    fn send(&self, mail: &MailComposition) -> std::result::Result<(), BackendError> {
+        self.inner.send(mail)
+    }
+
+    fn search(
+        &self,
+        folder: &str,
+        query: &str,
+        limit: usize,
+    ) -> std::result::Result<Vec<Envelope>, BackendError> {
+        self.inner.search(folder, query, limit)
+    }
+
+    fn list(&self, folder: &str, limit: usize) -> std::result::Result<Vec<Envelope>, BackendError> {
+        assert_eq!(folder, INBOX);
+        if self.list_failure.get() {
+            return Err(BackendError::Service("list down".into()));
+        }
+        let mut census = self.inner.list(folder, limit)?;
+        if self.duplicate_census.get() {
+            census.extend(census.first().cloned());
+        }
+        if self.relocate.replace(false) {
+            for mail in &census {
+                self.update(mail.key.0.parse().unwrap(), |e| {
+                    e.at.id = format!("new-{}", e.at.id)
+                });
+            }
+        }
+        if self.unflag_after_list.replace(false) {
+            for mail in &census {
+                self.update(mail.key.0.parse().unwrap(), |e| e.flagged = false);
+            }
+        }
+        Ok(census)
+    }
+    fn read(&self, at: &Location) -> std::result::Result<Message, BackendError> {
+        self.reads.borrow_mut().push(at.clone());
+        if self.read_service.get() {
+            return Err(BackendError::Service("read down".into()));
+        }
+        if self.read_missing.get() {
+            return Err(BackendError::NotFound("gone".into()));
+        }
+        Ok(Message {
+            envelope: if self.wrong_identity.get() {
+                envelope(999)
+            } else {
+                self.inner.read(at)?.envelope
+            },
+            list_id: None,
+            in_reply_to: Vec::new(),
+            references: Vec::new(),
+            body_text: "body".into(),
+            attachments: if self.unread_attachment.get() {
+                vec![Attachment {
+                    filename: "file".into(),
+                    content_type: "application/pdf".into(),
+                    text: None,
+                }]
+            } else {
+                vec![]
+            },
+        })
+    }
+    fn find(
+        &self,
+        folder: &str,
+        key: &MailKey,
+    ) -> std::result::Result<Option<Location>, BackendError> {
+        self.inner.find(folder, key)
+    }
+    fn move_mail(&self, at: &Location, to: &str) -> std::result::Result<(), BackendError> {
+        self.moves.calls.borrow_mut().push((
+            self.inner.read(at)?.envelope.key,
+            at.folder.clone(),
+            to.into(),
+        ));
+        if self.moves.fail.get() {
+            return Err(BackendError::Other("scripted move refused".into()));
+        }
+        self.inner.move_mail(at, to)
+    }
+    fn folders(&self) -> std::result::Result<Vec<String>, BackendError> {
+        self.inner.folders()
+    }
+}
+#[derive(Default)]
+pub struct Classifier {
+    pub calls: RefCell<Vec<MailKey>>,
+    pub poison: RefCell<HashSet<MailKey>>,
+    pub service: Cell<bool>,
+    pub policy: RefCell<String>,
+    pub model: RefCell<String>,
+    pub service_after: Cell<Option<usize>>,
+}
+impl Judge for Classifier {
+    fn judge(&self, m: &Message, _: &[Correction]) -> std::result::Result<VerdictBody, JudgeError> {
+        self.calls.borrow_mut().push(m.envelope.key.clone());
+        if self.service.get()
+            || self
+                .service_after
+                .get()
+                .is_some_and(|n| self.calls.borrow().len() > n)
+        {
+            Err(JudgeError::Service("classifier down".into()))
+        } else if self.poison.borrow().contains(&m.envelope.key) {
+            Err(JudgeError::Mail("invalid twice".into()))
+        } else {
+            Ok(good())
+        }
+    }
+    fn model(&self) -> String {
+        self.model.borrow().clone()
+    }
+    fn policy_hash(&self) -> String {
+        self.policy.borrow().clone()
+    }
+}
+pub struct SecondOpinion(pub Cell<Score>);
+impl Scorer for SecondOpinion {
+    fn score(&self, _: &Message) -> Score {
+        self.0.get()
+    }
+}
+#[derive(Default)]
+pub struct Alerts(pub RefCell<Vec<(String, String)>>);
+impl Notify for Alerts {
+    fn notify(&self, title: &str, body: &str) {
+        self.0.borrow_mut().push((title.into(), body.into()));
+    }
+}
+#[derive(Default)]
+pub struct Moves {
+    pub calls: RefCell<Vec<(MailKey, String, String)>>,
+    pub fail: Cell<bool>,
+}
+pub struct Fixture {
+    pub mail: Mail,
+    pub store: Mem,
+    pub judge: Classifier,
+    pub scorer: SecondOpinion,
+    pub notify: Alerts,
+    pub cfg: Config,
+}
+impl Fixture {
+    pub fn new(n: usize) -> Self {
+        Self {
+            mail: Mail {
+                inner: FakeMail::new((0..n).map(|id| Message {
+                    envelope: envelope(id),
+                    list_id: None,
+                    in_reply_to: Vec::new(),
+                    references: Vec::new(),
+                    body_text: "body".into(),
+                    attachments: vec![],
+                })),
+                duplicate_census: Cell::new(false),
+                list_failure: Cell::new(false),
+                read_service: Cell::new(false),
+                read_missing: Cell::new(false),
+                unread_attachment: Cell::new(false),
+                relocate: Cell::new(false),
+                unflag_after_list: Cell::new(false),
+                wrong_identity: Cell::new(false),
+                reads: RefCell::new(vec![]),
+                moves: Moves::default(),
+            },
+            store: Mem::default(),
+            judge: Classifier {
+                policy: RefCell::new("p1".into()),
+                model: RefCell::new("fake".into()),
+                ..Default::default()
+            },
+            scorer: SecondOpinion(Cell::new(Score::Ok(0.1))),
+            notify: Alerts::default(),
+            cfg: Config {
+                now: 1794700800,
+                ..Config::default()
+            },
+        }
+    }
+    pub fn run(&self, dry: bool) -> Report {
+        sync(
+            Deps {
+                mail: &self.mail,
+                store: &self.store,
+                judge: &self.judge,
+                scorer: &self.scorer,
+                notify: &self.notify,
+                mover: stagecoach_mover::Mover::new(
+                    &self.mail,
+                    &self.store,
+                    self.cfg.auto_move.folders.iter().cloned(),
+                ),
+            },
+            &self.cfg,
+            dry,
+        )
+    }
+}
+
+pub struct ScriptMail<'a> {
+    pub mail: &'a Mail,
+    pub before_find: &'a dyn Fn(&str, &MailKey),
+    pub before_move: &'a dyn Fn(),
+}
+impl MailBackend for ScriptMail<'_> {
+    fn save_draft(&self, m: &MailComposition) -> std::result::Result<SavedDraft, BackendError> {
+        self.mail.save_draft(m)
+    }
+    fn delete_draft(&self, d: &SavedDraft) -> std::result::Result<(), BackendError> {
+        self.mail.delete_draft(d)
+    }
+    fn send(&self, m: &MailComposition) -> std::result::Result<(), BackendError> {
+        self.mail.send(m)
+    }
+    fn search(
+        &self,
+        f: &str,
+        q: &str,
+        n: usize,
+    ) -> std::result::Result<Vec<Envelope>, BackendError> {
+        self.mail.search(f, q, n)
+    }
+    fn list(&self, f: &str, n: usize) -> std::result::Result<Vec<Envelope>, BackendError> {
+        self.mail.list(f, n)
+    }
+    fn read(&self, at: &Location) -> std::result::Result<Message, BackendError> {
+        self.mail.read(at)
+    }
+    fn find(&self, f: &str, k: &MailKey) -> std::result::Result<Option<Location>, BackendError> {
+        (self.before_find)(f, k);
+        self.mail.find(f, k)
+    }
+    fn move_mail(&self, at: &Location, to: &str) -> std::result::Result<(), BackendError> {
+        (self.before_move)();
+        self.mail.move_mail(at, to)
+    }
+    fn folders(&self) -> std::result::Result<Vec<String>, BackendError> {
+        self.mail.folders()
+    }
+}

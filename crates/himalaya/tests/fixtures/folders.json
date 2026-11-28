@@ -1,0 +1,26 @@
+{
+  "mailboxes": [
+    {
+      "id": "Inbox",
+      "name": "Inbox",
+      "total": null,
+      "unread": null,
+      "role": null
+    },
+    {
+      "id": "Archive",
+      "name": "Archive",
+      "total": null,
+      "unread": null,
+      "role": null
+    },
+    {
+      "id": "Garden",
+      "name": "Garden",
+      "total": null,
+      "unread": null,
+      "role": null
+    }
+  ],
+  "errors": []
+}

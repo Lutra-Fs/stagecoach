@@ -1,0 +1,1193 @@
+mod support;
+use serde_json::{json, Value};
+use stagecoach_mcp::{core::Core, output, run};
+use stagecoach_mover::{testing::FakeMail, MemStore};
+use std::sync::Arc;
+use support::*;
+
+#[test]
+fn clip_obeys_json_budget_and_utf8() {
+    for text in ["é".repeat(100), "\"\n".repeat(100), "界".repeat(100)] {
+        let clipped = output::clip(&text, 30);
+        assert!(clipped.ends_with('…'));
+        assert!(serde_json::to_string(&clipped).unwrap().len() <= 30);
+    }
+}
+
+/// Every truncated result carries a ready-to-use `next` in both channels.
+#[test]
+fn every_truncated_result_names_a_valid_next_call() {
+    let mut m = message(1);
+    m.envelope.subject = "x".repeat(60_000);
+    m.body_text = "b".repeat(20_000);
+    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    for (tool, args) in [
+        ("status", json!({})),
+        ("search", json!({"folder":"Inbox","query":""})),
+        ("read", json!({"folder":"Inbox","key":"1@fixture"})),
+        ("query", json!({"source":"return 'x'.repeat(60000);"})),
+    ] {
+        let value = call(&c, tool, args.clone(), &ctx()).unwrap();
+        assert_eq!(
+            value["truncated"], true,
+            "known clipped fixture was not marked: {tool}"
+        );
+        let next = value["next"].as_object().expect("next call");
+        let name = next["tool"].as_str().unwrap();
+        // The advertised call must be valid under the target tool's own input schema.
+        let target = stagecoach_mcp::registry::registry()
+            .into_iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("unknown continuation tool {name}"));
+        let next_args = next["args"].clone();
+        if next_args.get("_page").is_some() {
+            assert_eq!(target.effect, stagecoach_mcp::registry::Effect::Read);
+        } else {
+            jsonschema_check(&target.input_schema, &next_args);
+        }
+        let f = stagecoach_mcp::registry::registry()
+            .into_iter()
+            .find(|f| f.name == tool)
+            .unwrap();
+        let raw = (f.handler)(&c, args.clone(), &ctx()).unwrap();
+        let outcome = f.outcome(&args, raw).unwrap();
+        let text = outcome.content(tool);
+        assert!(
+            text.contains(&format!("{}(", name)) || text.contains("clipped"),
+            "{tool} content lacks the next call: {text}"
+        );
+    }
+}
+
+fn jsonschema_check(schema: &Value, args: &Value) {
+    // Minimal structural validation: object args whose properties the schema knows.
+    let Some(props) = schema["properties"].as_object() else {
+        return;
+    };
+    let required = schema["required"].as_array();
+    if let Some(map) = args.as_object() {
+        for key in map.keys() {
+            assert!(
+                props.contains_key(key),
+                "unknown property {key} in continuation"
+            );
+        }
+        for key in required.into_iter().flatten() {
+            assert!(
+                map.contains_key(key.as_str().unwrap()),
+                "required property missing: {key}"
+            );
+        }
+    } else if required.is_some() {
+        panic!("continuation args must be an object");
+    }
+}
+
+/// The 18 KB key: the row is deferred whole, both rows stay reachable, the cursor advances.
+#[test]
+fn long_identity_row_is_deferred_whole_and_neighbours_are_shown() {
+    let mut huge = message(0);
+    huge.envelope.key.0 = "!".repeat(18_000);
+    let c = Arc::new(Core::new(
+        FakeMail::new(std::iter::once(huge).chain((1..20).map(message))),
+        MemStore::new(),
+        vec![],
+    ));
+    let first = call(&c, "status", json!({}), &ctx()).unwrap();
+    assert!(first.to_string().len() < 18_000);
+    let group = &first["groups"]["unsure"];
+    assert_eq!(group["total"], 20);
+    // No row is silently dropped: the oversized one continues, the rest are shown.
+    assert!(group["truncated"] == true);
+    let shown: Vec<&str> = group["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    assert!(
+        shown.contains(&"1@fixture"),
+        "ordinary row hidden: {shown:?}"
+    );
+    let next = first["next"].as_object().unwrap();
+    let page = call(
+        &c,
+        next["tool"].as_str().unwrap(),
+        next["args"].clone(),
+        &ctx(),
+    )
+    .unwrap();
+    // The deferred row arrives whole: its full key is usable for `read`.
+    assert_eq!(page["value"]["key"], "!".repeat(18_000));
+}
+
+#[test]
+fn status_group_pages_always_advance_even_with_one_huge_row() {
+    let mut huge = message(0);
+    huge.envelope.key.0 = "!".repeat(3_000);
+    let mut other = message(1);
+    other.envelope.subject = "s".repeat(200);
+    let c = Arc::new(Core::new(
+        FakeMail::new([huge, other]),
+        MemStore::new(),
+        vec![],
+    ));
+    let first = call(&c, "status", json!({}), &ctx()).unwrap();
+    // Progress: at least one row is shown even though one row exceeds its share.
+    let items = first["groups"]["unsure"]["items"].as_array().unwrap();
+    assert!(!items.is_empty(), "no progress: {first}");
+    // The remaining rows are reachable through the cursor or the continuation.
+    let mut seen: Vec<String> = items
+        .iter()
+        .map(|r| r["key"].as_str().unwrap().into())
+        .collect();
+    let mut page = first;
+    let mut steps = 0;
+    while let Some(next) = page.get("next").cloned() {
+        page = call(
+            &c,
+            next["tool"].as_str().unwrap(),
+            next["args"].clone(),
+            &ctx(),
+        )
+        .unwrap();
+        if let Some(rows) = page["groups"]["unsure"]["items"].as_array() {
+            for r in rows {
+                seen.push(r["key"].as_str().unwrap().into());
+            }
+        }
+        if let Some(key) = page["value"]["key"].as_str() {
+            seen.push(key.into());
+        }
+        steps += 1;
+        assert!(steps < 30, "continuation did not terminate");
+    }
+    assert!(
+        seen.iter().any(|k| k == &"!".repeat(3_000)),
+        "huge row lost"
+    );
+    assert!(seen.iter().any(|k| k == "1@fixture"), "ordinary row lost");
+}
+
+#[test]
+fn sixty_kilobyte_subject_in_search_and_read_is_clipped_with_recovery() {
+    let mut m = message(1);
+    m.envelope.subject = "x".repeat(60_000);
+    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let row = call(&c, "search", json!({"folder":"Inbox","query":""}), &ctx()).unwrap();
+    let subject = row["items"][0]["subject"].as_str().unwrap();
+    assert!(subject.ends_with('…') && subject.len() < 1_000);
+    let next = &row["items"][0]["next"];
+    assert_eq!(
+        next["tool"], "read",
+        "clipped subject must name its recovery call"
+    );
+    let whole = call(&c, "read", next["args"].clone(), &ctx()).unwrap();
+    // `read` also clips a 60 KB subject for display; the whole text is recovered through its
+    // own continuation (query), because writes never take subjects from display text.
+    let headers = &whole["untrusted_mail"]["headers"];
+    assert!(headers["subject"].as_str().unwrap().ends_with('…'));
+    let read_next = whole["next"]
+        .as_object()
+        .expect("read names a recovery call");
+    assert_eq!(read_next["tool"], "query");
+    let recovered = call(&c, "query", read_next["args"].clone(), &ctx()).unwrap();
+    // The query return value is one value; the fragments after the first page re-deliver it
+    // whole, so count the x run from the fragments (the first page is a prefix of them).
+    let mut text = String::new();
+    let mut page = recovered;
+    let mut steps = 0;
+    while let Some(next) = page.get("next").cloned() {
+        page = call(
+            &c,
+            next["tool"].as_str().unwrap(),
+            next["args"].clone(),
+            &ctx(),
+        )
+        .unwrap();
+        text.push_str(page["value"].as_str().unwrap_or_default());
+        steps += 1;
+        assert!(steps < 40);
+    }
+    // The source returns the whole header fields; only the subject carries the x run.
+    assert_eq!(
+        text.matches('x').count(),
+        60_000,
+        "recovered: {}",
+        &text[..text.len().min(200)]
+    );
+}
+
+#[test]
+fn read_body_continues_with_byte_parts() {
+    let mut m = message(1);
+    m.body_text = "b".repeat(20_000);
+    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let ctx = ctx();
+    let mut page = call(
+        &c,
+        "read",
+        json!({"key":"1@fixture","folder":"Inbox"}),
+        &ctx,
+    )
+    .unwrap();
+    let mut body = page["untrusted_mail"]["body_text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut steps = 0;
+    while let Some(next) = page.get("next").cloned() {
+        assert_eq!(next["tool"], "read");
+        let part = next["args"]["part"].as_str().unwrap().to_owned();
+        page = call(&c, "read", next["args"].clone(), &ctx).unwrap();
+        let from = part.parse::<usize>().unwrap();
+        // Every non-final part shows the same number of original bytes plus the ellipsis.
+        let shown = (20_000usize.saturating_sub(from)).min(5_994);
+        let expected = format!(
+            "{}{}",
+            "b".repeat(shown),
+            if from + shown < 20_000 { "…" } else { "" }
+        );
+        assert_eq!(
+            page["untrusted_mail"]["body_text"].as_str().unwrap(),
+            expected,
+            "part cursor must be a byte offset into the whole body"
+        );
+        body.push_str(
+            page["untrusted_mail"]["body_text"]
+                .as_str()
+                .unwrap()
+                .trim_end_matches('…'),
+        );
+        steps += 1;
+        assert!(steps < 10);
+    }
+    // The reassembled body keeps every original byte (the ellipsis was only display).
+    assert_eq!(body.chars().filter(|c| *c == 'b').count(), 20_000);
+    assert!(
+        body.chars().all(|c| c == 'b' || c == '…'),
+        "unexpected bytes: {}",
+        &body[..80]
+    );
+}
+
+/// A week of long Teams descriptions: every event stays visible with a recovery call.
+#[test]
+fn teams_week_shows_every_event_with_a_description_recovery_call() {
+    let b = calendar();
+    for i in 0..15 {
+        let mut e = event();
+        e.id = format!("event-{i}");
+        e.uid = format!("uid-{i}");
+        e.description = Some("Teams meeting instructions ".repeat(250));
+        b.events.borrow_mut().push(e);
+    }
+    b.events.borrow_mut()[0].description = Some("x".repeat(60_000));
+    let c = Arc::new(
+        Core::new(FakeMail::default(), MemStore::new(), vec![])
+            .with_calendar(Box::new(b), "UTC".into()),
+    );
+    let v = call(
+        &c,
+        "agenda",
+        json!({"date":"2026-11-15","view":"week"}),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(v["events"]["items"].as_array().unwrap().len(), 15);
+    assert!(v.to_string().len() < 24_000);
+    let first = &v["events"]["items"][0];
+    assert!(first["description"].as_str().unwrap().ends_with('…'));
+    let next = first["next"]
+        .as_object()
+        .expect("description recovery call");
+    assert_eq!(next["tool"], "query");
+    // Following it recovers the whole description through `calendar.get`.
+    let recovered = call(&c, "query", next["args"].clone(), &ctx()).unwrap();
+    let text = serde_json::to_string(&recovered["result"]).unwrap();
+    assert!(
+        text.contains(&"x".repeat(100)),
+        "description not recovered: {text}"
+    );
+}
+
+/// Code mode never bounds inner calls: a 60,000-character event yields just its title.
+#[test]
+fn code_mode_read_of_large_event_returns_only_the_title() {
+    let b = calendar();
+    let mut e = event();
+    e.id = "event-0".into();
+    e.uid = "uid-0".into();
+    e.description = Some("x".repeat(60_000));
+    b.events.borrow_mut().push(e);
+    let c = Arc::new(
+        Core::new(FakeMail::default(), MemStore::new(), vec![])
+            .with_calendar(Box::new(b), "UTC".into()),
+    );
+    let r = run::execute(
+        c,
+        "const r=await calendar.get({calendar:'personal',id:'event-0'}); if(r.object.events[0].description.length!==60000) throw Error('clipped'); return r.object.events[0].title;",
+        &ctx(),
+        true,
+    );
+    assert!(r.error.is_none(), "{}", serde_json::to_value(&r).unwrap());
+    assert_eq!(r.result.unwrap(), "Event");
+}
+
+#[test]
+fn reply_ignores_display_headers_and_fetches_full_subject_and_sender() {
+    let mut m = message(1);
+    m.envelope.subject = "x".repeat(200);
+    let mail = Arc::new(FakeMail::new([m]));
+    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec![]);
+    c.draft(
+        json!({"reply_key":"1@fixture","reply_folder":"Inbox","to":"wrong@example.test","subject":"clipped…","body":"Hello"}),
+        &ctx(),
+    )
+    .unwrap();
+    let saved = mail.saved();
+    assert_eq!(saved[0].subject, format!("Re: {}", "x".repeat(200)));
+    assert_eq!(saved[0].to, "sender@example.test");
+}
+
+/// A clipped preview can never become write data: editing fetches the authoritative body first.
+#[test]
+fn pending_body_edit_uses_authoritative_text_not_the_clipped_preview() {
+    let mut m = message(1);
+    m.envelope.subject = "x".repeat(200);
+    let mail = Arc::new(FakeMail::new([m]));
+    let c = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let draft = call(
+        &c,
+        "draft",
+        json!({"reply_key":"1@fixture","reply_folder":"Inbox","body":"B".repeat(10_000)}),
+        &ctx(),
+    )
+    .unwrap();
+    let item = &draft["items"]["items"][0];
+    // The displayed body is a clipped fragment…
+    let shown = item["body"].as_str().unwrap();
+    assert!(shown.ends_with('…') && shown.len() < 10_000, "{shown}");
+    // …and the card is told to fetch the full text before enabling Save. The authoritative
+    // text arrives in parts; reassembling them yields the exact original body.
+    let next = item["body_next"].as_object().expect("body_next");
+    let mut full = String::new();
+    let mut page = call(
+        &c,
+        next["tool"].as_str().unwrap(),
+        next["args"].clone(),
+        &ctx(),
+    )
+    .unwrap();
+    full.push_str(page["value"].as_str().unwrap_or_default());
+    let mut steps = 0;
+    while let Some(next) = page.get("next").cloned() {
+        page = call(
+            &c,
+            next["tool"].as_str().unwrap(),
+            next["args"].clone(),
+            &ctx(),
+        )
+        .unwrap();
+        full.push_str(page["value"].as_str().unwrap_or_default());
+        steps += 1;
+        assert!(steps < 10);
+    }
+    assert_eq!(full, "B".repeat(10_000));
+    assert_eq!(mail.saved().len(), 1);
+}
+
+#[test]
+fn historical_rejection_is_not_a_failed_read() {
+    let f = stagecoach_mcp::registry::registry()
+        .into_iter()
+        .find(|f| f.name == "changes")
+        .unwrap();
+    let core = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let mut item = core.send(draft(), &ctx()).unwrap();
+    item["state"] = json!("rejected");
+    item["result"] = json!({"error":"conflict"});
+    let outcome = f.outcome(&json!({}), json!({"set_id":"history","changes":[],"calendar":[],"items":[item],"incomplete":true,"undo_instructions":"Inspect"})).unwrap();
+    assert!(outcome.ok);
+    let v: Value = serde_json::to_value(outcome).unwrap();
+    assert_eq!(v["items"]["items"][0]["result"]["error"], "conflict");
+}
+
+#[test]
+fn stale_moves_are_typed_noops_and_do_not_abort_the_batch() {
+    use stagecoach_types::Store;
+    let mut archived = message(1);
+    archived.envelope.at.folder = "Archive".into();
+    let mut flagged = message(2);
+    flagged.envelope.flagged = true;
+    let store = MemStore::new();
+    store.set_hands_off(&message(3).envelope.key, 1).unwrap();
+    let c = Arc::new(Core::new(
+        FakeMail::new([archived, flagged, message(3), message(4)]),
+        store,
+        vec![],
+    ));
+    let context = ctx();
+    let args = json!({"action":"archive","folder":"Inbox","keys":["1@fixture","gone@fixture","2@fixture","3@fixture","4@fixture"]});
+    let f = stagecoach_mcp::registry::registry()
+        .into_iter()
+        .find(|f| f.name == "act")
+        .unwrap();
+    let raw = (f.handler)(&c, args.clone(), &context).unwrap();
+    let output = f.outcome(&args, raw).unwrap();
+    assert!(!output.ok);
+    assert!(output.content("act").contains("flagged"));
+    let v = serde_json::to_value(output).unwrap();
+    for (key, state) in [
+        ("1@fixture", "done"),
+        ("gone@fixture", "skipped"),
+        ("2@fixture", "refused"),
+        ("3@fixture", "done"),
+        ("4@fixture", "done"),
+    ] {
+        let row = v["changes"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == key)
+            .unwrap();
+        assert_eq!(row["outcome"], state);
+    }
+    let history = call(&c, "changes", json!({"set_id":context.set_id}), &context).unwrap();
+    assert_eq!(history["ok"], true);
+    assert!(history["changes"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r.get("reason").is_none()));
+}
+
+#[test]
+fn only_gone_or_already_moved_items_are_successful_calls() {
+    let mut archived = message(1);
+    archived.envelope.at.folder = "Archive".into();
+    let c = Arc::new(Core::new(
+        FakeMail::new([archived]),
+        MemStore::new(),
+        vec![],
+    ));
+    let v = call(
+        &c,
+        "act",
+        json!({"action":"archive","folder":"Inbox","keys":["1@fixture","gone@fixture"]}),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(v["ok"], true);
+}
+
+#[test]
+fn large_query_arguments_never_enter_continuation_wire_output() {
+    let c = Arc::new(Core::new(FakeMail::default(), MemStore::new(), vec![]));
+    let context = ctx();
+    let args = json!({"source":format!("/*{}*/return 'x'.repeat(100000);","c".repeat(60000))});
+    let f = stagecoach_mcp::registry::registry()
+        .into_iter()
+        .find(|f| f.name == "query")
+        .unwrap();
+    let raw = (f.handler)(&c, args.clone(), &context).unwrap();
+    let scope = c.output_scope(&context.subject);
+    let output = f.outcome_scoped(&args, raw, &scope).unwrap();
+    assert!(output.wire_bytes("query") <= 24_000);
+    let next = output.page.next.clone().unwrap();
+    assert!(next.args.to_string().len() < 150);
+    assert!(output::resolve("query", &next.args, &c.output_scope("another owner")).is_err());
+    let other = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    assert!(output::resolve("query", &next.args, &other.output_scope(&context.subject)).is_err());
+    // The full return value is recoverable from the fragments: they re-deliver the whole value
+    // in order (the first page is a prefix of them, not an additional piece).
+    let mut whole = String::new();
+    let mut page = serde_json::to_value(output).unwrap();
+    let mut steps = 0;
+    while let Some(next) = page.get("next").cloned() {
+        page = call(
+            &c,
+            next["tool"].as_str().unwrap(),
+            next["args"].clone(),
+            &context,
+        )
+        .unwrap();
+        assert!(page.to_string().len() < 24_000);
+        whole.push_str(page["value"].as_str().unwrap_or_default());
+        steps += 1;
+        assert!(steps < 40);
+    }
+    let parsed: Value = serde_json::from_str(&whole).unwrap();
+    assert_eq!(parsed, json!("x".repeat(100_000)));
+}
+
+#[test]
+fn clipped_search_fields_do_not_hide_the_next_backend_page() {
+    let messages = (0..25).map(|i| {
+        let mut m = message(i);
+        m.envelope.subject = "s".repeat(200);
+        m
+    });
+    let c = Arc::new(Core::new(FakeMail::new(messages), MemStore::new(), vec![]));
+    let context = ctx();
+    let mut page = call(&c, "search", json!({"folder":"Inbox","query":""}), &context).unwrap();
+    let mut rows = page["items"].as_array().unwrap().len();
+    let mut steps = 0;
+    while let Some(next) = page.get("next").cloned() {
+        page = call(
+            &c,
+            next["tool"].as_str().unwrap(),
+            next["args"].clone(),
+            &context,
+        )
+        .unwrap();
+        rows += page["items"].as_array().map_or(0, Vec::len);
+        steps += 1;
+        assert!(steps < 40);
+    }
+    assert_eq!(rows, 25);
+}
+
+#[test]
+fn many_pending_confirmations_are_paged_not_failed() {
+    use stagecoach_types::Store;
+    // The store returns at most 20 recent sets/pending rows; the edge must page even those
+    // without ever failing for size.
+    let mail = FakeMail::default();
+    let store = MemStore::new();
+    let owner = ctx();
+    for n in 0..20 {
+        let mut row = stagecoach_types::OutboxRecord {
+            id: format!("pending-{n:03}"),
+            set_id: format!("set-{n:03}"),
+            subject: owner.subject.clone(),
+            kind: "send".into(),
+            state: "pending".into(),
+            payload: String::new(),
+            backend_id: None,
+            token_hash: None,
+            expires: chrono::Utc::now().timestamp() + 900,
+            result: None,
+            at: 0,
+        };
+        row.payload = serde_json::to_string(&serde_json::json!({
+            "action":{"Mail":{"to":"person@example.test","subject":"Hello","body":"Exact body","reply_key":null,"reply_folder":null}},
+            "token":"t"})).unwrap();
+        store.insert_outbox(&row).unwrap();
+    }
+    let c = Arc::new(Core::new(Mail(Arc::new(mail)), store, vec![]));
+    let v = call(&c, "changes", json!({}), &owner).unwrap();
+    assert_eq!(v["ok"], true, "large list must page, not fail");
+    assert!(v.to_string().len() < 24_000);
+    let total = v["pending"]["total"].as_u64().unwrap();
+    let shown = v["pending"]["items"].as_array().unwrap().len() as u64;
+    assert!(shown > 0);
+    if shown < total {
+        // The rest are reachable through the continuation.
+        let next = v["next"].as_object().unwrap();
+        let page = call(
+            &c,
+            next["tool"].as_str().unwrap(),
+            next["args"].clone(),
+            &owner,
+        )
+        .unwrap();
+        assert!(page["value"].as_object().is_some() || page["value"].is_string());
+    }
+}
+
+/// Attachment names are display text: clipped in the row, never treated as oversized identities.
+#[test]
+fn attachment_names_are_display_text() {
+    let mut m = message(1);
+    let names = vec!["x".repeat(60_000), "normal.txt".into()];
+    m.attachments = names
+        .iter()
+        .map(|filename| {
+            serde_json::from_value(
+                json!({"filename":filename,"content_type":"text/plain","text":null}),
+            )
+            .unwrap()
+        })
+        .collect();
+    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let first = call(
+        &c,
+        "read",
+        json!({"key":"1@fixture","folder":"Inbox"}),
+        &ctx(),
+    )
+    .unwrap();
+    let shown = first["untrusted_mail"]["attachment_names"]
+        .as_array()
+        .unwrap();
+    assert_eq!(shown.len(), 2, "both attachments stay represented");
+    assert_eq!(shown[1], "normal.txt");
+    // Clipping is reported, with a way to list the names exactly.
+    let f = stagecoach_mcp::registry::registry()
+        .into_iter()
+        .find(|f| f.name == "read")
+        .unwrap();
+    let outcome = f
+        .outcome(
+            &json!({"key":"1@fixture","folder":"Inbox"}),
+            (f.handler)(&c, json!({"key":"1@fixture","folder":"Inbox"}), &ctx()).unwrap(),
+        )
+        .unwrap();
+    assert!(outcome
+        .content("read")
+        .contains("attachment name is clipped"));
+}
+
+// Check the serialized server shape, including duplicate keys (Value would silently erase them).
+fn wire(tool: &str, args: Value, raw: Value) -> output::Outcome {
+    let f = stagecoach_mcp::registry::registry()
+        .into_iter()
+        .find(|f| f.name == tool)
+        .unwrap();
+    let out = f.outcome(&args, raw).unwrap();
+    struct Unique;
+    impl<'de> serde::de::Visitor<'de> for Unique {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("unique root keys")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut keys = std::collections::BTreeSet::new();
+            while let Some((key, _)) = map.next_entry::<String, Value>()? {
+                assert!(keys.insert(key.clone()), "duplicate root field {key}");
+            }
+            Ok(())
+        }
+    }
+    let serialized = serde_json::to_string(&out).unwrap();
+    serde::Deserializer::deserialize_map(
+        &mut serde_json::Deserializer::from_str(&serialized),
+        Unique,
+    )
+    .unwrap();
+    assert!(out.wire_bytes(tool) <= 24_000);
+    out
+}
+
+#[test]
+fn deferred_search_rows_precede_the_opaque_backend_cursor() {
+    let rows: Vec<_> = (0..100)
+        .map(|n| {
+            let mut m = message(n);
+            m.envelope.subject = "s".repeat(150);
+            m.envelope
+        })
+        .collect();
+    let out = wire(
+        "search",
+        json!({"folder":"Inbox","query":""}),
+        json!({"envelopes": rows,"cursor":"backend-token"}),
+    );
+    let v = serde_json::to_value(&out).unwrap();
+    let mut keys: Vec<_> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap().to_owned())
+        .collect();
+    let mut next = out.page.next;
+    while let Some(n) = next {
+        if n.args.get("_page").is_none() {
+            assert_eq!(n.args["cursor"], "backend-token");
+            break;
+        }
+        let Some(output::Resolution::Output(p)) = output::resolve(&n.tool, &n.args, "").unwrap()
+        else {
+            panic!()
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        keys.push(v["value"]["key"].as_str().unwrap().into());
+        next = p.page.next;
+        assert!(keys.len() <= 100);
+    }
+    assert_eq!(
+        keys,
+        (0..100).map(|n| format!("{n}@fixture")).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn read_parts_preserve_escape_heavy_and_boundary_bodies() {
+    for body in ["x".repeat(5999), "\"\\\n界…".repeat(3000)] {
+        let mut m = message(1);
+        m.body_text = body.clone();
+        let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+        let mut args = json!({"key":"1@fixture","folder":"Inbox"});
+        let mut full = String::new();
+        loop {
+            let raw = c
+                .read(serde_json::from_value(args.clone()).unwrap())
+                .unwrap();
+            let p = wire("read", args.clone(), raw);
+            let v = serde_json::to_value(&p).unwrap();
+            let text = v["untrusted_mail"]["body_text"].as_str().unwrap();
+            let next = p.page.next;
+            full.push_str(if next.is_some() {
+                text.strip_suffix('…').unwrap_or(text)
+            } else {
+                text
+            });
+            match next {
+                Some(n) => {
+                    args = n.args;
+                    assert!(full.len() <= body.len());
+                }
+                None => break,
+            }
+        }
+        assert_eq!(full, body);
+    }
+}
+
+#[test]
+fn code_metadata_survives_wire_fallback_and_fragments_are_repeatable() {
+    let result = json!("\"\\\n".repeat(30000));
+    let out = wire(
+        "run",
+        json!({}),
+        json!({"set_id":"writes-before-error","error":{"kind":"Exception","message":"script failed"},"result":result,"incomplete":true}),
+    );
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(v["set_id"], "writes-before-error");
+    assert_eq!(v["error"]["kind"], "Exception");
+    assert_eq!(v["error"]["message"], "script failed");
+    assert!(!out.ok);
+    let first = out.page.next.clone().unwrap();
+    let mut next = Some(first.clone());
+    let mut whole = String::new();
+    while let Some(n) = next {
+        let Some(output::Resolution::Output(p)) = output::resolve(&n.tool, &n.args, "").unwrap()
+        else {
+            panic!()
+        };
+        let Some(output::Resolution::Output(retry)) =
+            output::resolve(&n.tool, &n.args, "").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            serde_json::to_value(retry).unwrap()
+        );
+        assert!(p.wire_bytes(&n.tool) <= 24000);
+        let v = serde_json::to_value(&p).unwrap();
+        whole.push_str(v["value"].as_str().unwrap());
+        next = p.page.next;
+        assert!(whole.len() < 1_000_000);
+    }
+    assert_eq!(serde_json::from_str::<Value>(&whole).unwrap(), result);
+    assert!(output::resolve(&first.tool, &first.args, "")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn agenda_capabilities_and_all_clipped_fields_have_recovery() {
+    let b = calendar();
+    let mut e = event();
+    e.description = Some("d".repeat(500));
+    b.events.borrow_mut().push(e);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let args = json!({"date":"2026-11-15"});
+    let out = wire(
+        "agenda",
+        args.clone(),
+        c.calendar("agenda", args, &ctx()).unwrap(),
+    );
+    let v = serde_json::to_value(out).unwrap();
+    assert_eq!(v["configured"], true);
+    assert_eq!(v["week_available"], true);
+    assert_eq!(v["truncated"], true);
+    assert_eq!(v["events"]["items"][0]["next"]["tool"], "query");
+}
+
+#[test]
+fn serialized_pending_events_keep_complete_proposals_and_operation() {
+    let mut before = event();
+    before.description = Some("old".into());
+    let mut proposed = before.clone();
+    proposed.description = Some("new".repeat(100));
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let mut raw = c.send(draft(), &ctx()).unwrap();
+    raw["kind"] = json!("event");
+    raw["operation"] = json!("update");
+    raw["before"] = serde_json::to_value(&before).unwrap();
+    raw["proposed"] = serde_json::to_value(&proposed).unwrap();
+    let out = wire("apply", json!({}), raw);
+    let v = serde_json::to_value(out).unwrap();
+    let row = &v["items"]["items"][0];
+    assert_eq!(row["operation"], "update");
+    assert_eq!(row["before"], serde_json::to_value(before).unwrap());
+    assert_eq!(row["proposed"], serde_json::to_value(proposed).unwrap());
+}
+
+#[test]
+fn authoritative_pending_body_is_reassembled_under_the_wire_budget() {
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let mut raw = c.send(draft(), &ctx()).unwrap();
+    let body = "\"\n界".repeat(12000);
+    raw["body"] = json!(body);
+    raw["editable"] = json!(true);
+    let out = wire("apply", json!({}), raw);
+    let v = serde_json::to_value(out).unwrap();
+    let mut next = Some(v["items"]["items"][0]["body_next"].clone());
+    let mut full = String::new();
+    while let Some(n) = next {
+        let Some(output::Resolution::Output(p)) =
+            output::resolve("changes", &n["args"], "").unwrap()
+        else {
+            panic!()
+        };
+        assert!(p.wire_bytes("changes") <= 24000);
+        let v = serde_json::to_value(p).unwrap();
+        full.push_str(v["value"].as_str().unwrap());
+        next = v.get("next").cloned();
+        assert!(full.len() <= body.len());
+    }
+    assert_eq!(full, body);
+}
+
+#[test]
+fn draft_wire_keeps_saved_and_uncertain_outcomes_and_rejects_unknown_states() {
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let raw = c.draft(draft(), &ctx()).unwrap();
+    for state in ["saved", "saving"] {
+        let mut raw = raw.clone();
+        raw["state"] = json!(state);
+        raw["incomplete"] = json!(state == "saving");
+        let out = wire("draft", json!({}), raw.clone());
+        let v = serde_json::to_value(out).unwrap();
+        assert_eq!(v["items"]["items"][0]["state"], state);
+        assert_eq!(v["items"]["items"][0]["pending_id"], raw["pending_id"]);
+        assert_eq!(v["set_id"], raw["set_id"]);
+    }
+    let mut invalid = raw;
+    invalid["state"] = json!("exectued");
+    assert!(output::render("draft", &json!({}), invalid, true).is_err());
+}
+
+#[test]
+fn long_error_metadata_is_bounded_and_has_its_own_recovery() {
+    let message = "\"".repeat(60000);
+    let out = wire(
+        "run",
+        json!({}),
+        json!({"set_id":"write-set","result":42,"error":{"kind":"Exception","message":message},"incomplete":true}),
+    );
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(v["set_id"], "write-set");
+    assert_eq!(v["result"], 42);
+    assert_eq!(v["truncated"], true);
+    let mut next = Some(v["error"]["next"].clone());
+    let mut full = String::new();
+    while let Some(n) = next {
+        let Some(output::Resolution::Output(p)) = output::resolve("query", &n["args"], "").unwrap()
+        else {
+            panic!()
+        };
+        assert!(p.wire_bytes("query") <= 24000);
+        let v = serde_json::to_value(p).unwrap();
+        full.push_str(v["value"].as_str().unwrap());
+        next = v.get("next").cloned();
+    }
+    assert_eq!(
+        serde_json::from_str::<Value>(&full).unwrap()["message"],
+        message
+    );
+}
+
+#[test]
+fn clipped_sender_is_reported_by_search_and_status_without_long_subjects() {
+    let mut m = message(1);
+    m.envelope.from_name = "n".repeat(500);
+    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    for (tool, args) in [
+        ("status", json!({})),
+        ("search", json!({"folder":"Inbox","query":""})),
+    ] {
+        let v = call(&c, tool, args, &ctx()).unwrap();
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["next"]["tool"], "read");
+    }
+}
+
+#[test]
+fn oversized_identity_in_a_read_cursor_cannot_make_a_continuation_loop() {
+    let mut m = message(1);
+    m.envelope.key.0 = "k".repeat(18000);
+    m.body_text = "b".repeat(20000);
+    let key = m.envelope.key.0.clone();
+    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let f = stagecoach_mcp::registry::registry()
+        .into_iter()
+        .find(|f| f.name == "read")
+        .unwrap();
+    let args = json!({"key":key,"folder":"Inbox"});
+    let mut p = f
+        .outcome(&args, (f.handler)(&c, args.clone(), &ctx()).unwrap())
+        .unwrap();
+    let mut steps = 0;
+    loop {
+        assert!(p.wire_bytes("read") <= 24000);
+        let Some(n) = p.page.next else {
+            break;
+        };
+        p = match output::resolve(&n.tool, &n.args, "").unwrap().unwrap() {
+            output::Resolution::Output(p) => p,
+            output::Resolution::Arguments(args) => f
+                .outcome(&args, (f.handler)(&c, args.clone(), &ctx()).unwrap())
+                .unwrap(),
+        };
+        steps += 1;
+        assert!(steps < 30);
+    }
+}
+
+/// The reversal link survives the wire: archive a message, undo the set, and the undo rows
+/// carry `reverses`, so the Undo batch card can pair them with their originals (finding 3).
+#[test]
+fn undo_rows_keep_the_reversal_link_over_the_wire() {
+    let c = Arc::new(Core::new(
+        FakeMail::new([message(1)]),
+        MemStore::new(),
+        vec!["Inbox".into(), "Archive".into()],
+    ));
+    let context = ctx();
+    let archived = call(
+        &c,
+        "act",
+        json!({"action":"archive","folder":"Inbox","keys":["1@fixture"]}),
+        &context,
+    )
+    .unwrap();
+    let original = &archived["changes"]["items"][0];
+    assert!(
+        original.get("reverses").is_none(),
+        "an archive is not a reversal"
+    );
+    let undone = call(
+        &c,
+        "act",
+        json!({"action":"undo","set_id":context.set_id}),
+        &context,
+    )
+    .unwrap();
+    let reversals: Vec<_> = undone["changes"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["reverses"].is_number() && r["state"] == "executed")
+        .collect();
+    assert_eq!(
+        reversals.len(),
+        1,
+        "the archive was reversed once: {undone}"
+    );
+    assert_eq!(
+        reversals[0]["reverses"], original["id"],
+        "the reversal must name the move it reverses, or the card cannot pair them"
+    );
+    assert_eq!(reversals[0]["key"], original["key"]);
+    assert_eq!(reversals[0]["to"], original["from"], "undo moves it back");
+}
+
+/// An oversized pending proposal keeps its actionable shell: ids, kind, state and headers stay
+/// on the page, with only the long display field deferred (finding 4, server half).
+#[test]
+fn oversized_pending_proposal_keeps_its_actionable_shell() {
+    let c = Arc::new(Core::new(
+        Mail(Arc::new(FakeMail::default())),
+        MemStore::new(),
+        vec![],
+    ));
+    let x = ctx();
+    let mut pending = c
+        .send(
+            json!({"to":"a@example.test","subject":"invitation","body":"x".repeat(60_000)}),
+            &x,
+        )
+        .unwrap();
+    pending["kind"] = json!("event");
+    pending["operation"] = json!("update");
+    let mut before = serde_json::to_value(event()).unwrap();
+    before["description"] = json!("short".to_owned());
+    let mut proposed = before.clone();
+    proposed["description"] = json!("x".repeat(60_000));
+    pending["before"] = before.clone();
+    pending["proposed"] = proposed.clone();
+    let f = stagecoach_mcp::registry::registry()
+        .into_iter()
+        .find(|f| f.name == "changes")
+        .unwrap();
+    let scope = c.output_scope(&x.subject);
+    let first = serde_json::to_value(
+        f.outcome_scoped(
+            &json!({"set_id":x.set_id,"pending_id":pending["pending_id"]}),
+            json!({"set_id":x.set_id,"changes":[],"calendar":[],"items":[pending],"incomplete":false,"undo_instructions":"Inspect"}),
+            &scope,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    // The shell is actionable: the card sees exactly which pending row this is and can confirm.
+    let rows = first["items"]["items"].as_array().unwrap();
+    assert!(
+        !rows.is_empty(),
+        "no pending shell on the first page: {first}"
+    );
+    let row = &rows[0];
+    assert_eq!(row["kind"], "event");
+    assert_eq!(row["state"], "pending");
+    assert_eq!(row["confirmation_available"], true);
+    assert!(row["pending_id"].is_string() && row["set_id"].is_string());
+    assert!(row["subject"].as_str().is_some_and(|s| !s.is_empty()));
+    // The long field is the only thing deferred. The continuation re-delivers the complete
+    // row — in bounded fragments when the proposal exceeds even the continuation page.
+    assert!(
+        first["truncated"] == true,
+        "the long proposal must say so: {first}"
+    );
+    let next = first["next"]
+        .as_object()
+        .expect("continuation for the deferred proposal");
+    let mut page = call(&c, next["tool"].as_str().unwrap(), next["args"].clone(), &x).unwrap();
+    let row = match page["view"].as_str() {
+        Some("row") => page["value"].clone(),
+        _ => {
+            // The fragments re-deliver the complete row; the chain may then continue into the
+            // row's body recovery, so stop as soon as the reassembled text parses as one row.
+            let mut text = String::new();
+            let mut parsed: Option<Value> = None;
+            let mut steps = 0;
+            while parsed.is_none() {
+                let Some(n) = page.get("next").and_then(Value::as_object).cloned() else {
+                    break;
+                };
+                if n["args"].get("_page").is_none() {
+                    break;
+                }
+                page = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
+                if page["view"] == "row" {
+                    parsed = Some(page["value"].clone());
+                    break;
+                }
+                if let Some(piece) = page["value"].as_str() {
+                    text.push_str(piece);
+                }
+                if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                    if value["view"] == "row" {
+                        parsed = Some(value["value"].clone());
+                    }
+                }
+                steps += 1;
+                assert!(steps < 30, "the deferred proposal never terminated");
+            }
+            let parsed: Value = parsed.unwrap_or_else(|| {
+                panic!(
+                    "the fragments are not one complete row: {:?}",
+                    &text[..text.len().min(160)]
+                )
+            });
+            parsed
+        }
+    };
+    assert_eq!(row["kind"], "event");
+    assert!(
+        row["before"].is_object() && row["proposed"].is_object(),
+        "the deferred row keeps the complete proposal events"
+    );
+    assert_eq!(
+        row["proposed"]["description"].as_str().map(str::len),
+        Some(60_000)
+    );
+    // The authoritative body is recoverable from the row's own continuation.
+    let body_next = row["body_next"]
+        .as_object()
+        .expect("body_next on the deferred row");
+    let mut part = call(
+        &c,
+        body_next["tool"].as_str().unwrap(),
+        body_next["args"].clone(),
+        &x,
+    )
+    .unwrap();
+    let mut body = part["value"].as_str().unwrap_or_default().to_owned();
+    let mut steps = 0;
+    while let Some(n) = part.get("next").and_then(Value::as_object).cloned() {
+        part = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
+        body.push_str(part["value"].as_str().unwrap_or_default());
+        steps += 1;
+        assert!(steps < 20, "the body continuation never terminated");
+    }
+    assert_eq!(body, "x".repeat(60_000));
+}
+
+/// A deferred row keeps its clipping and recovery metadata through paging: the last deferred
+/// row still reports `truncated` and a next call for its clipped field (finding 5).
+#[test]
+fn the_last_deferred_row_keeps_clipping_and_recovery_metadata() {
+    // ~1000-byte keys push rows past the item budget; a long subject on every message makes
+    // each deferred row's display field clip, including the last one delivered.
+    let messages: Vec<_> = (0..20)
+        .map(|i| {
+            let mut m = message(i);
+            m.envelope.key.0 = format!("{i:03}") + &"k".repeat(1000);
+            m.envelope.subject = "s".repeat(500);
+            m
+        })
+        .collect();
+    let c = Arc::new(Core::new(
+        FakeMail::new(messages),
+        MemStore::new(),
+        vec!["Inbox".into(), "Archive".into()],
+    ));
+    let x = ctx();
+    let keys: Vec<String> = (0..20)
+        .map(|i| format!("{i:03}") + &"k".repeat(1000))
+        .collect();
+    let moved = call(
+        &c,
+        "act",
+        json!({"action":"move","folder":"Inbox","to":"Archive","keys":keys}),
+        &x,
+    )
+    .unwrap();
+    assert!(moved["truncated"] == true, "this set must page: {moved}");
+    let mut next = moved["next"].as_object().cloned();
+    let mut last: Option<Value> = None;
+    let mut steps = 0;
+    while let Some(n) = next {
+        let page = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
+        next = page.get("next").and_then(Value::as_object).cloned();
+        // The chain ends with the last deferred row; a trailing details fragment is that row's
+        // recovery text, not another row.
+        if page["view"] == "row" {
+            last = Some(page);
+        }
+        steps += 1;
+        assert!(steps < 40);
+    }
+    let last = last.expect("a deferred chain with a last row");
+    let row = &last["value"];
+    // The final deferred row still reports truncation of its own display field…
+    assert!(
+        last["truncated"] == true,
+        "the last deferred row lost its clipping flag: {last}"
+    );
+    // …and names how to read the whole field.
+    let recovery = last["next"]
+        .as_object()
+        .expect("recovery call on the last deferred row");
+    assert!(
+        recovery["tool"].is_string(),
+        "the last deferred row must still name its recovery call"
+    );
+    assert!(row["key"].is_string(), "the row itself is present: {row}");
+}

@@ -1,0 +1,21 @@
+[package]
+name = "stagecoach-matters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stagecoach-types.workspace = true
+stagecoach-mover = { path = "../mover" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+stagecoach-calendula = { path = "../calendula" }
+rand = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+stagecoach-calendula = { path = "../calendula", features = ["testing"] }
+stagecoach-mover = { path = "../mover", features = ["testing"] }
+tempfile = "3"

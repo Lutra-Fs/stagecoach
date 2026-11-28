@@ -1,0 +1,640 @@
+mod support;
+use serde_json::json;
+use stagecoach_mcp::{
+    core::Core,
+    registry::{ActInput, ChangesInput},
+    run,
+};
+use stagecoach_mover::{testing::FakeMail, MemStore, SqliteStore};
+use stagecoach_types::{calendar::*, Store};
+use std::sync::Arc;
+use support::*;
+#[test]
+fn own_events_conditional_writes_snapshot_and_unified_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let c = Arc::new(
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::open(&path).unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(calendar()), "UTC".into()),
+    );
+    let x = ctx();
+    let out = c
+        .calendar("calendar.create", json!({"event":event()}), &x)
+        .unwrap();
+    let e = out["mutation"]["event"].clone();
+    assert!(!out.to_string().contains("BEGIN:VCALENDAR"));
+    let store = SqliteStore::open(&path).unwrap();
+    let saved = store.calendar_changes().unwrap();
+    assert_eq!(saved[0].set_id.as_deref(), Some(x.set_id.as_str()));
+    assert!(saved[0]
+        .proposed
+        .as_ref()
+        .unwrap()
+        .source
+        .contains("BEGIN:VCALENDAR"));
+    let mut edited = e.clone();
+    edited["title"] = json!("Edited");
+    let y = ctx();
+    assert!(c
+        .calendar(
+            "calendar.update",
+            json!({"event":edited,"expected_revision":"\"wrong\""}),
+            &y
+        )
+        .is_err());
+    let changed = c
+        .calendar(
+            "calendar.update",
+            json!({"event":edited,"expected_revision":e["revision"]}),
+            &y,
+        )
+        .unwrap();
+    assert_eq!(changed["mutation"]["event"]["title"], "Edited");
+    let undo = c.act(ActInput::Undo { set_id: y.set_id }, &ctx()).unwrap();
+    assert_eq!(undo["incomplete"], false);
+    let current = c
+        .calendar(
+            "calendar.get",
+            json!({"calendar":"personal","id":e["id"]}),
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(current["object"]["events"][0]["title"], "Event");
+    assert_eq!(
+        c.changes(
+            ChangesInput {
+                pending_id: None,
+                set_id: Some(x.set_id)
+            },
+            &ctx()
+        )
+        .unwrap()["calendar"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+#[test]
+fn attendee_writes_in_run_are_pending_until_apply_then_not_undoable() {
+    let c = Arc::new(
+        Core::new(FakeMail::default(), MemStore::new(), vec![])
+            .with_calendar(Box::new(calendar()), "UTC".into()),
+    );
+    let mut e = event();
+    e.attendees.push(Attendee {
+        address: "mailto:guest@example.test".into(),
+        status: None,
+    });
+    let x = ctx();
+    let r = run::execute(
+        c.clone(),
+        &format!("return await calendar.create({});", json!({"event":e})),
+        &x,
+        false,
+    );
+    assert!(r.error.is_none());
+    let p = r.result.unwrap();
+    assert_eq!(p["state"], "pending");
+    let id = p["pending_id"].as_str().unwrap();
+    let token = c.confirmation_preview("owner", id).unwrap().1;
+    assert_eq!(
+        c.apply(
+            json!({"pending_id":id,"card_token":token,"action":"confirm"}),
+            &x
+        )
+        .unwrap()["state"],
+        "confirmed"
+    );
+    let shown = c
+        .changes(
+            ChangesInput {
+                pending_id: None,
+                set_id: Some(x.set_id),
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(shown["calendar"][0]["undo_available"], false);
+    assert!(!shown.to_string().contains("BEGIN:VCALENDAR"));
+}
+#[test]
+fn queued_calendar_write_blocks_further_mutation() {
+    let b = calendar();
+    *b.next_mutation.borrow_mut() = Some(Ok(CalendarMutation::Queued {
+        object_id: "queued".into(),
+    }));
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let x = ctx();
+    let v = c
+        .calendar("calendar.create", json!({"event":event()}), &x)
+        .unwrap();
+    assert_eq!(v["incomplete"], true);
+    assert!(c
+        .calendar("calendar.create", json!({"event":event()}), &ctx())
+        .is_err());
+}
+#[test]
+fn recurrence_is_refused_and_agenda_budget_is_enforced() {
+    let mut e = event();
+    e.recurring = true;
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(calendar()), "UTC".into());
+    assert!(c
+        .calendar("calendar.create", json!({"event":e}), &ctx())
+        .is_err());
+    let mut e = event();
+    e.description = Some("x".repeat(60000));
+    let b = calendar();
+    b.events.borrow_mut().push(e);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date":"2026-11-15"}), &ctx())
+        .unwrap();
+    let output =
+        stagecoach_mcp::output::render("agenda", &json!({"date":"2026-11-15"}), raw, true).unwrap();
+    assert!(output.page.truncated);
+}
+#[test]
+fn calendar_crash_keeps_private_snapshot_and_blocks_replay_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let b = calendar();
+    b.panic_after_write.set(true);
+    let x = ctx();
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::open(&path).unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.calendar(
+            "calendar.create",
+            json!({"event":event()}),
+            &x
+        )))
+        .is_err()
+    );
+    drop(c);
+    let store = SqliteStore::open(&path).unwrap();
+    let rows = store.calendar_changes().unwrap();
+    assert!(rows[0].mutation.is_none());
+    assert!(rows[0].proposed.is_some());
+    assert_eq!(rows[0].set_id.as_deref(), Some(x.set_id.as_str()));
+    let c = Core::new(FakeMail::default(), store, vec![])
+        .with_calendar(Box::new(calendar()), "UTC".into());
+    assert!(c
+        .calendar("calendar.create", json!({"event":event()}), &ctx())
+        .is_err());
+}
+#[test]
+fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(calendar()), "UTC".into());
+    let created = c
+        .calendar("calendar.create", json!({"event":event()}), &ctx())
+        .unwrap();
+    let original = created["mutation"]["event"].clone();
+    let mut invitation = original.clone();
+    invitation["attendees"] = json!([{"address":"mailto:guest@example.test","status":null}]);
+    let x = ctx();
+    let pending = c
+        .calendar(
+            "calendar.update",
+            json!({"event":invitation,"expected_revision":original["revision"]}),
+            &x,
+        )
+        .unwrap();
+    assert_eq!(pending["state"], "pending");
+    let id = pending["pending_id"].as_str().unwrap();
+    let token = c.confirmation_preview("owner", id).unwrap().1;
+    let mut later = original.clone();
+    later["title"] = json!("Later edit");
+    c.calendar(
+        "calendar.update",
+        json!({"event":later,"expected_revision":original["revision"]}),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(
+        c.apply(
+            json!({"pending_id":id,"card_token":token,"action":"confirm"}),
+            &x
+        )
+        .unwrap()["state"],
+        "rejected"
+    );
+    let mut guest = event();
+    guest.uid = "guest-event".into();
+    guest.attendees.push(Attendee {
+        address: "mailto:g@example.test".into(),
+        status: None,
+    });
+    let x = ctx();
+    let p = c
+        .calendar("calendar.create", json!({"event":guest}), &x)
+        .unwrap();
+    let id = p["pending_id"].as_str().unwrap();
+    let token = c.confirmation_preview("owner", id).unwrap().1;
+    let result = c
+        .apply(
+            json!({"pending_id":id,"card_token":token,"action":"confirm"}),
+            &x,
+        )
+        .unwrap();
+    let event = &result["result"]["mutation"]["event"];
+    let p = c
+        .calendar(
+            "calendar.delete",
+            json!({"calendar":"personal","id":event["id"],"expected_revision":event["revision"]}),
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(p["state"], "pending");
+    assert_eq!(p["before"]["attendees"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn dependent_calendar_updates_and_create_undo_as_one_set() {
+    for created_in_set in [false, true] {
+        let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+            .with_calendar(Box::new(calendar()), "UTC".into());
+        let x = ctx();
+        let initial = if created_in_set { x.clone() } else { ctx() };
+        let mut e = c
+            .calendar("calendar.create", json!({"event":event()}), &initial)
+            .unwrap()["mutation"]["event"]
+            .clone();
+        let id = e["id"].clone();
+        for title in ["First edit", "Second edit"] {
+            e["title"] = json!(title);
+            e = c
+                .calendar(
+                    "calendar.update",
+                    json!({"event":e,"expected_revision":e["revision"]}),
+                    &x,
+                )
+                .unwrap()["mutation"]["event"]
+                .clone();
+        }
+        let r = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
+        assert_eq!(r["incomplete"], false, "{r}");
+        let result = c.calendar(
+            "calendar.get",
+            json!({"calendar":"personal","id":id}),
+            &ctx(),
+        );
+        if created_in_set {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap()["object"]["events"][0]["title"], "Event");
+        }
+    }
+}
+#[test]
+fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(calendar()), "UTC".into());
+    let x = ctx();
+    let mut e = c
+        .calendar("calendar.create", json!({"event":event()}), &x)
+        .unwrap()["mutation"]["event"]
+        .clone();
+    e["title"] = json!("Set edit");
+    e = c
+        .calendar(
+            "calendar.update",
+            json!({"event":e,"expected_revision":e["revision"]}),
+            &x,
+        )
+        .unwrap()["mutation"]["event"]
+        .clone();
+    e["title"] = json!("Unrelated edit");
+    let id = e["id"].clone();
+    c.calendar(
+        "calendar.update",
+        json!({"event":e,"expected_revision":e["revision"]}),
+        &ctx(),
+    )
+    .unwrap();
+    assert_eq!(
+        c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap()["incomplete"],
+        true
+    );
+    assert_eq!(
+        c.calendar(
+            "calendar.get",
+            json!({"calendar":"personal","id":id}),
+            &ctx()
+        )
+        .unwrap()["object"]["events"][0]["title"],
+        "Unrelated edit"
+    );
+}
+#[test]
+fn event_constructed_using_help_contract_keeps_title_and_description() {
+    let c = Arc::new(
+        Core::new(FakeMail::default(), MemStore::new(), vec![])
+            .with_calendar(Box::new(calendar()), "UTC".into()),
+    );
+    let mut e = event();
+    e.title = "Published title".into();
+    e.description = Some("Published description".into());
+    let script=format!("const h=await help('calendar.create'); if(!h.input.$defs.Event.properties.title || !h.input.$defs.Event.properties.description) throw Error('missing fields'); return await calendar.create({});",json!({"event":e}));
+    let r = run::execute(c, &script, &ctx(), false);
+    assert!(r.error.is_none());
+    let result = r.result.unwrap();
+    assert_eq!(result["mutation"]["event"]["title"], "Published title");
+    assert_eq!(
+        result["mutation"]["event"]["description"],
+        "Published description"
+    );
+}
+#[test]
+fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
+    use stagecoach_calendula::writes::{execute_in_set, Write};
+    for unrelated in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = SqliteStore::open(&path).unwrap();
+        let b = calendar();
+        let created = execute_in_set(
+            &b,
+            &store,
+            Write::Create(event()),
+            false,
+            Some("original-set"),
+        )
+        .unwrap();
+        let mut e = match created.mutation.unwrap() {
+            CalendarMutation::Applied { event: Some(e), .. } => e,
+            _ => panic!(),
+        };
+        let revision = e.revision.clone().unwrap();
+        e.title = "Updated".into();
+        let update = execute_in_set(
+            &b,
+            &store,
+            Write::Update { event: e, revision },
+            false,
+            Some("original-set"),
+        )
+        .unwrap();
+        let reversed = execute_in_set(
+            &b,
+            &store,
+            Write::Undo(update.id),
+            false,
+            Some("first-undo-attempt"),
+        )
+        .unwrap();
+        if unrelated {
+            let mut e = match reversed.mutation.unwrap() {
+                CalendarMutation::Applied { event: Some(e), .. } => e,
+                _ => panic!(),
+            };
+            let revision = e.revision.clone().unwrap();
+            e.title = "Unrelated".into();
+            execute_in_set(
+                &b,
+                &store,
+                Write::Update { event: e, revision },
+                false,
+                Some("different-set"),
+            )
+            .unwrap();
+        }
+        drop(store);
+        let c = Core::new(
+            FakeMail::default(),
+            SqliteStore::open(&path).unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(b), "UTC".into());
+        let r = c
+            .act(
+                ActInput::Undo {
+                    set_id: "original-set".into(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(r["incomplete"], unrelated);
+        let events=c.calendar("calendar.events",json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}),&ctx()).unwrap();
+        assert_eq!(
+            events["events"].as_array().unwrap().len(),
+            usize::from(unrelated)
+        );
+        if unrelated {
+            assert_eq!(events["events"][0]["title"], "Unrelated");
+        }
+    }
+}
+
+#[test]
+fn oversized_calendar_results_and_sets_remain_reviewable_and_undoable() {
+    for (count, length) in [(1, 60_000), (2, 30_000), (20, 3_000)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let c = Arc::new(
+            Core::new(
+                FakeMail::default(),
+                SqliteStore::open(&path).unwrap(),
+                vec![],
+            )
+            .with_calendar(Box::new(calendar()), "UTC".into()),
+        );
+        let x = ctx();
+        let source = format!(
+            "for (let n=0; n<{count}; n++) {{ const e={}; e.uid='large-'+n; e.title='界'.repeat({length}<60000?3000:1); e.description='x'.repeat({length}); const r=await calendar.create({{event:e}}); if(r.mutation.state!=='applied'||!r.undo_available) throw Error('missing outcome'); }} return 'created';",
+            serde_json::to_string(&event()).unwrap());
+        let result = run::execute(c.clone(), &source, &x, false);
+        assert!(
+            result.error.is_none(),
+            "{:?}",
+            result.error.as_ref().map(|e| &e.message)
+        );
+        assert!(!result.incomplete);
+        let store = SqliteStore::open(&path).unwrap();
+        let stored = store.calendar_changes().unwrap();
+        assert_eq!(stored.len(), count);
+        for row in &stored {
+            assert_eq!(
+                row.proposed
+                    .as_ref()
+                    .unwrap()
+                    .event
+                    .description
+                    .as_ref()
+                    .unwrap()
+                    .len(),
+                length
+            );
+            assert!(row
+                .proposed
+                .as_ref()
+                .unwrap()
+                .source
+                .replace("\r\n ", "")
+                .replace("\r\n\t", "")
+                .contains(&"x".repeat(length)));
+            assert!(row.undo.is_some());
+            assert!(matches!(
+                row.mutation,
+                Some(CalendarMutation::Applied { .. })
+            ));
+        }
+        let shown = c
+            .changes(
+                ChangesInput {
+                    set_id: Some(x.set_id.clone()),
+                    pending_id: None,
+                },
+                &ctx(),
+            )
+            .unwrap();
+        let shown = serde_json::to_value(
+            stagecoach_mcp::output::render("changes", &json!({"set_id":x.set_id}), shown, true)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(shown.to_string().len() < 24_000);
+        // Calendar history is a typed page: shown rows plus a continuation for the rest.
+        let mut seen = shown["calendar"]["items"].as_array().unwrap().len();
+        assert_eq!(shown["calendar"]["total"], count);
+        assert_eq!(shown["calendar"]["items"][0]["state"], "executed");
+        let mut next = shown.get("next").cloned();
+        let mut pages = 0;
+        while let Some(call) = next {
+            let Some(stagecoach_mcp::output::Resolution::Output(page)) =
+                stagecoach_mcp::output::resolve("changes", &call["args"], "").unwrap()
+            else {
+                panic!("expected a response snapshot");
+            };
+            assert!(stagecoach_mcp::output::Outcome::wire_bytes(&page, "changes") <= 24_000);
+            let page = serde_json::to_value(page).unwrap();
+            if let Some(rows) = page["value"]
+                .as_object()
+                .and_then(|v| v.get("calendar"))
+                .and_then(|c| c["items"].as_array())
+                .or_else(|| page["calendar"]["items"].as_array())
+            {
+                seen += rows.len();
+            }
+            next = page.get("next").cloned();
+            pages += 1;
+            assert!(pages < 200);
+        }
+        assert_eq!(seen, count, "every calendar record stays reachable");
+        assert_eq!(shown["incomplete"], false);
+        let undo = c
+            .act(
+                ActInput::Undo {
+                    set_id: x.set_id.clone(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(undo["incomplete"], false);
+        let undo = serde_json::to_value(
+            stagecoach_mcp::output::render("act", &json!({}), undo, true).unwrap(),
+        )
+        .unwrap();
+        assert!(undo.to_string().len() < 24_000);
+        let remaining = c.calendar("calendar.events", json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}), &ctx()).unwrap();
+        assert_eq!(remaining["events"], json!([]));
+        let reviewed = c
+            .changes(
+                ChangesInput {
+                    set_id: Some(x.set_id),
+                    pending_id: None,
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert!(reviewed["calendar"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["undone_by"].is_number()));
+    }
+}
+
+#[test]
+fn calendar_identity_is_not_limited_by_the_presentation_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::open(&path).unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(calendar()), "UTC".into());
+    let mut e = event();
+    e.uid = "x".repeat(300);
+    let result = c
+        .calendar("calendar.create", json!({"event":e}), &ctx())
+        .unwrap();
+    assert_eq!(result["mutation"]["event"]["uid"], "x".repeat(300));
+    assert_eq!(
+        SqliteStore::open(&path)
+            .unwrap()
+            .calendar_changes()
+            .unwrap()
+            .len(),
+        1
+    );
+    let events = c.calendar("calendar.events", json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}), &ctx()).unwrap();
+    assert_eq!(events["events"][0]["uid"], "x".repeat(300));
+}
+
+#[test]
+fn aggregate_calendar_history_compacts_event_details_without_losing_records() {
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(calendar()), "UTC".into());
+    let x = ctx();
+    for n in 0..60 {
+        let mut e = event();
+        e.uid = format!("history-{n}");
+        e.description = Some("x".repeat(200));
+        let result = c
+            .calendar("calendar.create", json!({"event":e}), &x)
+            .unwrap();
+        assert!(result["mutation"]["event"].is_object());
+    }
+    let shown = c
+        .changes(
+            ChangesInput {
+                set_id: Some(x.set_id),
+                pending_id: None,
+            },
+            &ctx(),
+        )
+        .unwrap();
+    let shown = serde_json::to_value(
+        stagecoach_mcp::output::render("changes", &json!({}), shown, true).unwrap(),
+    )
+    .unwrap();
+    assert!(shown.to_string().len() < 24_000);
+    let records = shown["calendar"]["items"].as_array().unwrap();
+    assert!(!records.is_empty());
+    assert!(records.len() <= 60);
+    if records.len() < 60 {
+        assert_eq!(shown["calendar"]["total"], 60);
+        assert!(
+            shown["next"].is_object(),
+            "a page must continue, not drop records"
+        );
+    }
+    for row in records {
+        assert_eq!(row["state"], "executed");
+        assert!(row["object_id"].is_string() || row["subject"].is_string());
+        assert_eq!(row["undo_available"], true);
+    }
+}

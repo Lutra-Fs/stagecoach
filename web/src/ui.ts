@@ -1,0 +1,187 @@
+import { translator, type Key, type T } from "./i18n";
+export type Data = Record<string, any>;
+export interface Bridge {
+  callServerTool(p: { name: string; arguments: Data }): Promise<any>;
+  updateModelContext(p: { content: { type: "text"; text: string }[] }): Promise<any>;
+  sendMessage(p: { role: "user"; content: { type: "text"; text: string }[] }): Promise<any>;
+  getHostContext(): any;
+  requestDisplayMode(p: { mode: "inline" | "fullscreen" }): Promise<any>;
+}
+/** Something the person should read as-is (already translated). Anything else thrown is a transport failure. */
+/** A list on the wire is a page `{items, next}`; `next` is a ready-to-use call `{tool, args}`. */
+export const items = (page: any): Data[] => [...(Array.isArray(page) ? page : page?.items ?? [])];
+export class Notice extends Error {}
+const bytes = (s: string) => new TextEncoder().encode(s).length;
+/**
+ * The one continuation rule. A `fragment` is part of a text that did not fit: follow `next` until all `total` bytes
+ * have arrived, then the text is either a whole view (JSON) or plain text such as a mail body. A `row` is one list
+ * item delivered after its page. Anything else is already whole. `next` left on the result continues the list.
+ */
+export async function whole(bridge: Bridge, data: Data): Promise<Data> {
+  if (data.view === "row") return { ...data.value, card_tokens: data.card_tokens, list_next: data.next };
+  if (data.view !== "fragment") return data;
+  let text = data.value ?? "", page = data, guard = 0;
+  while (page.next && (page.total === undefined || bytes(text) < page.total)) {
+    if (++guard > 400) throw Error("Continuation does not end");
+    page = toolData(await bridge.callServerTool({ name: page.next.tool, arguments: page.next.args }));
+    if (page.view !== "fragment") throw Error("Continuation changed shape");
+    text += page.value ?? "";
+  }
+  const after = page.total !== undefined && bytes(text) >= page.total ? page.next : undefined;
+  try {
+    const view = JSON.parse(text);
+    if (view && typeof view === "object" && !Array.isArray(view))
+      return { ...view, card_tokens: data.card_tokens ?? page.card_tokens, tool_error: data.tool_error, list_next: after };
+  } catch { /* plain text */ }
+  return { view: "text", value: text, list_next: after };
+}
+/** The next items of one paged list: follow its `next` call and take what came back for that list. */
+export async function more(bridge: Bridge, next: Data, field?: string): Promise<{ rows: Data[]; next?: Data }> {
+  const r = await whole(bridge, toolData(await bridge.callServerTool({ name: next.tool, arguments: next.args })));
+  if (r.tool_error && !r.view) throw new Notice(typeof r.tool_error === "string" ? r.tool_error : "");
+  if (r.list_next !== undefined || !(field ? r[field] : r.items)) return { rows: [r], next: r.list_next };
+  const part = field ? r[field] : r;
+  return { rows: items(part), next: part.next };
+}
+export function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+export const text = (s: string) => [{ type: "text" as const, text: s }];
+/** A tool result as the views use it: the typed outcome, the card-only tokens, and the server's own error text. */
+export function toolData(result: Data): Data {
+  const data = result?.structuredContent;
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw Error("Missing tool outcome");
+  const said = (result.content ?? []).filter((c: Data) => c.type === "text").map((c: Data) => c.text).join("\n");
+  return { ...data, card_tokens: result._meta?.card_tokens, tool_error: result.isError ? said || true : undefined };
+}
+// Every typed state the server reports, mapped once to a label and a tone.
+const states: Record<string, [Key, "ok" | "wait" | "warn" | "off"]> = {
+  executed: ["done", "ok"], confirmed: ["sent", "ok"], saved: ["saved", "ok"], applied: ["done", "ok"],
+  pending: ["waiting for you", "wait"], intent: ["in progress", "wait"],
+  sending: ["uncertain", "warn"], saving: ["uncertain", "warn"], deleting: ["uncertain", "warn"],
+  unverified: ["uncertain", "warn"],
+  rejected: ["not done", "off"], discarded: ["discarded", "off"], deleted: ["discarded", "off"],
+  expired: ["expired", "off"], undone: ["undone", "off"],
+};
+export const uncertain = (state: string) => states[state]?.[1] === "warn";
+
+/** One view of one tool result: where it renders, how it talks to the host, and the only way it shows messages. */
+export class View {
+  t: T;
+  locale: string;
+  /** Room to work: full screen or side panel, or the person opened the card in place on a host without them. */
+  full: boolean;
+  /** An older card than another one of the same kind: a record, not a control. */
+  get stale() { return this.root.closest("[data-stale]") !== null; }
+  private busy = false;
+  constructor(public root: HTMLElement, public bridge: Bridge, public data: Data) {
+    const host = bridge.getHostContext() ?? {};
+    this.locale = host.locale ?? "en";
+    this.t = translator(this.locale);
+    this.full = host.displayMode === "fullscreen" || root.dataset.open === "1";
+    root.replaceChildren();
+    root.classList.toggle("full", this.full);
+    if (data.tool_error) this.say(typeof data.tool_error === "string" ? data.tool_error : this.failed(), true);
+  }
+  failed() {
+    return this.t("The request did not go through. Try again; if it keeps failing, ask in the conversation.");
+  }
+  /** The card's single message line; each call replaces the last, whichever redraw of the view makes it. */
+  say(message = "", warn = false) {
+    let line = this.root.querySelector<HTMLElement>(":scope > .notice");
+    if (!line) {
+      if (!message) return;
+      line = el("p", "", "notice");
+      line.setAttribute("role", "status");
+      this.root.prepend(line);
+    }
+    line.textContent = message;
+    line.className = warn ? "notice warning" : "notice";
+  }
+  add<K extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: K, textContent = "", cls = "") {
+    const node = el(tag, textContent, cls);
+    parent.append(node);
+    return node;
+  }
+  heading(textContent: string, detail = "") {
+    const h = this.add(this.root, "h2", textContent);
+    if (detail) h.append(el("span", detail, "count"));
+    return h;
+  }
+  state(parent: HTMLElement, state: string) {
+    const [label, tone] = states[state] ?? ["uncertain", "warn"];
+    return this.add(parent, "span", this.t(label), `state ${tone}`);
+  }
+  actions(parent: HTMLElement = this.root) {
+    return this.add(parent, "div", "", "actions");
+  }
+  /** A button that runs one request at a time for the whole card and reports the outcome in the message line. */
+  button(parent: HTMLElement, label: string, work: () => Promise<void> | void, cls = "") {
+    const button = this.add(parent, "button", label, cls);
+    button.type = "button";
+    button.onclick = async () => {
+      if (this.busy || this.stale || button.disabled) return;
+      this.busy = true;
+      this.root.setAttribute("aria-busy", "true");
+      this.say();
+      try {
+        await work();
+      } catch (error) {
+        this.say(error instanceof Notice ? error.message : this.failed(), true);
+      } finally {
+        this.busy = false;
+        this.root.removeAttribute("aria-busy");
+      }
+    };
+    return button;
+  }
+  /**
+   * A tool call as the views use it: continuations already followed. A typed outcome comes back even when the server
+   * marks the call as an error (a batch that did not finish still names what moved and how to undo it); the view
+   * renders it, and `tool_error` carries the server's words. Only a failure with no outcome throws.
+   */
+  async call(name: string, args: Data): Promise<Data> {
+    const data = await whole(this.bridge, toolData(await this.bridge.callServerTool({ name, arguments: args })));
+    if (data.tool_error && !data.view) throw new Notice(typeof data.tool_error === "string" ? data.tool_error : this.failed());
+    return data;
+  }
+  /** Say the server's error words for a typed outcome that is also an error, after the view has rendered it. */
+  failure(data: Data) {
+    if (data.tool_error && !data.incomplete) throw new Notice(typeof data.tool_error === "string" ? data.tool_error : this.failed());
+  }
+  /** A "More" button under a paged list: appends what the list's `next` call returns, then redraws. */
+  more(parent: HTMLElement, page: Data | undefined, label: string, field: string | undefined, redraw: () => void) {
+    if (!page?.next) return;
+    this.button(parent, label, async () => {
+      const r = await more(this.bridge, page.next, field);
+      page.items = [...(page.items ?? []), ...r.rows];
+      page.next = r.next;
+      redraw();
+    }, "more");
+  }
+  /** The inline card's way into the working view. */
+  expand(parent: HTMLElement, render: () => void) {
+    const host = this.bridge.getHostContext() ?? {};
+    return this.button(parent, this.t("Open"), async () => {
+      if (host.availableDisplayModes?.includes("fullscreen")) {
+        const r = await this.bridge.requestDisplayMode({ mode: "fullscreen" });
+        if (r?.mode === "fullscreen") return; // the host re-renders through its context change
+      }
+      this.root.dataset.open = "1";
+      render();
+    }, "primary");
+  }
+  when(value: string | number, withTime = true) {
+    const d = new Date(typeof value === "number" ? value * 1000 : value);
+    if (Number.isNaN(+d)) return String(value);
+    const now = new Date(), same = d.toDateString() === now.toDateString();
+    const dateOnly = typeof value === "string" && value.length <= 10;
+    if (same && withTime && !dateOnly) return d.toLocaleTimeString(this.locale, { hour: "2-digit", minute: "2-digit", hour12: false });
+    return d.toLocaleDateString(this.locale, {
+      month: "short", day: "numeric", ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+    });
+  }
+}

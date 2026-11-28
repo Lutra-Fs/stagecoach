@@ -1,0 +1,31 @@
+{
+  "calendars": [
+    {
+      "id": "fixture-calendar",
+      "displayName": "Test calendar",
+      "description": null,
+      "color": null,
+      "components": ["VEVENT"],
+      "ctag": null,
+      "syncToken": null
+    },
+    {
+      "id": "fixture-tasks",
+      "displayName": "Tasks",
+      "description": null,
+      "color": null,
+      "components": ["VTODO"],
+      "ctag": null,
+      "syncToken": null
+    },
+    {
+      "id": "fixture-both",
+      "displayName": "Both",
+      "description": null,
+      "color": null,
+      "components": [],
+      "ctag": null,
+      "syncToken": null
+    }
+  ]
+}

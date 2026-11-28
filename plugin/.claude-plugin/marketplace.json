@@ -1,0 +1,6 @@
+{
+  "name": "stagecoach",
+  "description": "Install the Stagecoach mail and calendar plugin.",
+  "owner": {"name": "Stagecoach"},
+  "plugins": [{"name": "stagecoach", "source": "./"}]
+}

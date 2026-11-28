@@ -1,0 +1,61 @@
+{
+  "envelopes": [
+    {
+      "id": "101",
+      "messageId": "garden-0@example.org",
+      "flags": [
+        {
+          "iana": "seen",
+          "raw": "\\Seen"
+        }
+      ],
+      "hasAttachment": false,
+      "from": [
+        {
+          "name": "Alex Gardener",
+          "email": "alex@example.org"
+        }
+      ],
+      "to": [
+        {
+          "name": "Sam Reader",
+          "email": "sam@example.net"
+        }
+      ],
+      "date": "2026-11-15T09:00:00+00:00",
+      "size": 100,
+      "subject": "Invented garden update 0",
+      "inReplyTo": []
+    },
+    {
+      "id": "100",
+      "messageId": "garden-1@example.org",
+      "flags": [
+        {
+          "iana": "flagged",
+          "raw": "\\Flagged"
+        }
+      ],
+      "hasAttachment": false,
+      "from": [
+        {
+          "name": "Alex Gardener",
+          "email": "alex@example.org"
+        }
+      ],
+      "to": [
+        {
+          "name": "Sam Reader",
+          "email": "sam@example.net"
+        }
+      ],
+      "date": "2026-11-14T09:00:00+00:00",
+      "size": 100,
+      "subject": "Invented garden update 1",
+      "inReplyTo": []
+    }
+  ],
+  "errors": [],
+  "nextPage": null,
+  "total": 2
+}

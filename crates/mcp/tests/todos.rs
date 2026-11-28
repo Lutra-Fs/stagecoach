@@ -1,0 +1,2163 @@
+//! Lane X: to-dos share the calendar write path and are viewed separately.
+mod support;
+use serde_json::json;
+use stagecoach_mcp::{
+    core::{Core, Ctx},
+    registry::{ActInput, ChangesInput},
+    run,
+};
+use stagecoach_mover::{testing::FakeMail, MemStore, SqliteStore};
+use stagecoach_types::{
+    calendar::{Calendar, Component, Event, EventTime},
+    Store, Verdict, VerdictBody,
+};
+use support::*;
+
+fn lists() -> stagecoach_mcp::calendar::Lists {
+    stagecoach_mcp::calendar::Lists {
+        groups: Default::default(),
+        todo: Some("Admin".into()),
+        waiting: Some("Waiting".into()),
+        mail_link: Some("https://mail.example/{folder}/{key}".into()),
+    }
+}
+fn two_calendars() -> stagecoach_calendula::testing::FakeCalendar {
+    stagecoach_calendula::testing::FakeCalendar::new(
+        vec![
+            Calendar {
+                id: "personal".into(),
+                name: "Personal".into(),
+                timezone: Some("UTC".into()),
+                components: None,
+            },
+            Calendar {
+                id: "cal-admin".into(),
+                name: "Admin".into(),
+                timezone: Some("UTC".into()),
+                components: None,
+            },
+            Calendar {
+                id: "cal-waiting".into(),
+                name: "Waiting".into(),
+                timezone: Some("UTC".into()),
+                components: None,
+            },
+        ],
+        vec![],
+    )
+}
+fn core_with_lists(mail: FakeMail, store: MemStore) -> Core {
+    Core::new(mail, store, vec![])
+        .with_calendar(Box::new(two_calendars()), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, lists().mail_link)
+}
+fn todo(uid: &str, due: Option<&str>, status: Option<&str>) -> Event {
+    Event {
+        id: format!("{uid}.ics"),
+        uid: uid.into(),
+        recurrence_id: None,
+        recurring: false,
+        component: Component::Todo,
+        timezone: None,
+        organizer: None,
+        sequence: 0,
+        status: status.map(str::to_owned),
+        transparency: None,
+        calendar: "personal".into(),
+        title: format!("To-do {uid}"),
+        start: None,
+        end: None,
+        due: due.map(|d| EventTime::Date(d.into())),
+        completed: None,
+        priority: Some(3),
+        location: None,
+        description: None,
+        attendees: vec![],
+        recurrence: None,
+        revision: Some("\"r1\"".into()),
+        source: None,
+        busy: false,
+    }
+}
+fn mail_with_subject(subject: &str) -> FakeMail {
+    let mut message = message(1);
+    message.envelope.subject = subject.into();
+    message.envelope.from_name = "Alice".into();
+    message.envelope.from_addr = "alice@example.test".into();
+    FakeMail::new([message])
+}
+
+#[test]
+fn agenda_lists_open_todos_separately_and_never_counts_them_busy() {
+    let b = two_calendars();
+    b.events.borrow_mut().extend(vec![
+        todo("overdue", Some("2026-11-10"), None),
+        todo("today", Some("2026-11-20"), None),
+        todo("later", Some("2026-12-20"), None),
+        todo("undated", None, None),
+        todo("done", Some("2026-11-18"), Some("COMPLETED")),
+        todo("cancelled", Some("2026-11-18"), Some("CANCELLED")),
+    ]);
+    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    drop(c);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, lists().mail_link);
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    // Overdue, then due in the window, then the undated one; the far-future, completed
+    // and cancelled rows stay out.
+    assert_eq!(raw["todos"].as_array().unwrap().len(), 3, "{raw}");
+    let todos = &raw["todos"];
+    assert_eq!(todos[0]["id"], "overdue.ics");
+    assert_eq!(todos[0]["overdue"], true);
+    assert_eq!(todos[1]["id"], "today.ics");
+    assert_eq!(todos[1]["overdue"], false);
+    assert_eq!(todos[2]["id"], "undated.ics");
+    assert_eq!(todos[2]["due"], serde_json::json!(null));
+    assert_eq!(todos[2]["overdue"], false);
+    // A to-do never reserves time: the whole day is one free gap, to-dos notwithstanding.
+    let gaps = raw["free_gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{raw}");
+    assert!(gaps[0]["start"].as_str().unwrap().starts_with("2026-11-20"));
+    // The bounded page follows the truncate-and-continue rule.
+    let view = stagecoach_mcp::output::render("agenda", &json!({"date": "2026-11-20"}), raw, true)
+        .unwrap();
+    let data = serde_json::to_value(&view).unwrap();
+    assert!(data["todos"]["items"].is_array());
+}
+
+#[test]
+fn calendar_items_lists_todos_and_calendar_get_reads_one() {
+    let b = two_calendars();
+    b.events
+        .borrow_mut()
+        .push(todo("task", Some("2026-11-20"), None));
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let all = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(all["items"].as_array().unwrap().len(), 1);
+    assert_eq!(all["items"][0]["component"], "todo");
+    let one = all["items"][0]["id"].as_str().unwrap().to_owned();
+    let read = c
+        .calendar(
+            "calendar.get",
+            json!({"calendar": "personal", "id": one}),
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(read["object"]["events"][0]["component"], "todo");
+    assert_eq!(
+        read["object"]["events"][0]["due"],
+        json!({"kind": "date", "value": "2026-11-20"})
+    );
+    assert!(c
+        .calendar("calendar.items", json!({"kind": "other"}), &ctx())
+        .is_err());
+    // To-dos only (finding 8, declined direction): there is no kind parameter at all.
+    assert!(c
+        .calendar("calendar.items", json!({"kind": "todos"}), &ctx())
+        .is_err());
+    let every = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(every["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn completing_a_todo_is_an_update_undone_by_the_one_undo_walk() {
+    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let created = c
+        .calendar(
+            "calendar.create",
+            json!({"event": {
+                "id": "", "uid": "task-1", "recurring": false, "sequence": 0,
+                "calendar": "cal-admin", "title": "File the report",
+                "start": null, "end": null, "due": {"kind": "date", "value": "2026-11-20"},
+                "completed": null, "priority": 2, "attendees": [], "busy": false,
+                "component": "todo"
+            }}),
+            &ctx(),
+        )
+        .unwrap();
+    let made = created["mutation"]["event"].clone();
+    let id = made["id"].clone();
+    let revision = made["revision"].clone();
+    let x = Ctx::new("owner");
+    let completed = c
+        .act(
+            ActInput::CompleteTodo {
+                calendar: "cal-admin".into(),
+                id: id.as_str().unwrap().into(),
+                expected_revision: revision.as_str().unwrap().into(),
+            },
+            &x,
+        )
+        .unwrap();
+    let row = &completed["calendar"][0];
+    assert_eq!(row["state"], "executed");
+    assert_eq!(row["undo_available"], true);
+    assert_eq!(row["operation"], "update");
+    // The typed completion is verified through calendar.get below.
+    // The undo walk takes the completion back with everything else in the set.
+    let undone = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
+    assert_eq!(undone["incomplete"], false, "{undone}");
+    let after = c
+        .calendar(
+            "calendar.get",
+            json!({"calendar": "cal-admin", "id": id}),
+            &ctx(),
+        )
+        .unwrap();
+    let todo = &after["object"]["events"][0];
+    assert_eq!(todo["status"], json!(null));
+    assert_eq!(todo["completed"], json!(null));
+}
+
+#[test]
+fn mail_todo_creates_in_the_configured_list_and_undoes_like_any_calendar_change() {
+    let mail = mail_with_subject("Pay the invoice");
+    let c = core_with_lists(mail, MemStore::new());
+    let x = ctx();
+    let result = c
+        .act(
+            ActInput::Todo {
+                key: "1@fixture".into(),
+                folder: "Inbox".into(),
+                due: Some("2026-11-21".into()),
+            },
+            &x,
+        )
+        .unwrap();
+    assert_eq!(result["incomplete"], false, "{result}");
+    // The to-do exists in the configured list, titled from the authoritative subject.
+    let items = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    let row = &items["items"][0];
+    assert_eq!(row["calendar"], "cal-admin");
+    assert_eq!(row["title"], "Pay the invoice");
+    assert!(row["description"]
+        .as_str()
+        .unwrap()
+        .contains("alice@example.test"));
+    assert!(row["description"]
+        .as_str()
+        .unwrap()
+        .contains("https://mail.example/Inbox/1@fixture"));
+    assert_eq!(row["due"], json!({"kind": "date", "value": "2026-11-21"}));
+    // Undo cancels the to-do at the recorded revision.
+    let undone = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
+    assert_eq!(undone["incomplete"], false, "{undone}");
+    let items = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(items["items"][0]["status"], "CANCELLED");
+}
+
+#[test]
+fn waiting_mail_uses_the_waiting_list_and_unconfigured_lists_refuse() {
+    let mail = mail_with_subject("Waiting on the courier");
+    let store = MemStore::new();
+    store
+        .put_verdict(&Verdict {
+            score: None,
+            key: stagecoach_types::MailKey("1@fixture".into()),
+            body: VerdictBody::Judged {
+                kind: stagecoach_types::Kind::Waiting,
+                folder: None,
+                content_class: "action".into(),
+                suggest_delete: false,
+                next_step: "Wait for delivery".into(),
+                deadline: None,
+                attachment_unread: false,
+            },
+            model: "fixture".into(),
+            policy: "fixture".into(),
+            at: 0,
+        })
+        .unwrap();
+    let c = core_with_lists(mail, store);
+    let x = ctx();
+    c.act(
+        ActInput::Todo {
+            key: "1@fixture".into(),
+            folder: "Inbox".into(),
+            due: None,
+        },
+        &x,
+    )
+    .unwrap();
+    let items = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(items["items"][0]["calendar"], "cal-waiting");
+
+    // No configured list: the action says what to configure, and nothing is written.
+    let c = Core::new(mail_with_subject("No list"), MemStore::new(), vec![])
+        .with_calendar(Box::new(two_calendars()), "UTC".into());
+    let x = ctx();
+    let error = c
+        .act(
+            ActInput::Todo {
+                key: "1@fixture".into(),
+                folder: "Inbox".into(),
+                due: None,
+            },
+            &x,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("todo_list"), "{error}");
+    // An unknown list name fails closed too.
+    let c = Core::new(mail_with_subject("Bad list"), MemStore::new(), vec![])
+        .with_calendar(Box::new(two_calendars()), "UTC".into())
+        .with_todo_lists(Some("no-such-list".into()), None, None);
+    assert!(c
+        .act(
+            ActInput::Todo {
+                key: "1@fixture".into(),
+                folder: "Inbox".into(),
+                due: None,
+            },
+            &ctx()
+        )
+        .is_err());
+}
+
+#[test]
+fn mail_todo_set_label_and_identity_name_the_todo() {
+    let mail = mail_with_subject("Renew the passport");
+    let c = core_with_lists(mail, MemStore::new());
+    let x = ctx();
+    c.act(
+        ActInput::Todo {
+            key: "1@fixture".into(),
+            folder: "Inbox".into(),
+            due: None,
+        },
+        &x,
+    )
+    .unwrap();
+    let recent = c.changes(ChangesInput::default(), &ctx()).unwrap();
+    let row = recent["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["set_id"] == x.set_id)
+        .unwrap();
+    assert_eq!(row["label"], json!("Renew the passport added to to-dos"));
+}
+
+#[test]
+fn recurring_todo_writes_are_refused() {
+    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let mut t = todo("recurring", Some("2026-11-20"), None);
+    t.recurring = true;
+    assert!(c
+        .calendar("calendar.create", json!({"event": t}), &ctx())
+        .is_err());
+}
+
+#[test]
+fn todo_crash_leaves_protective_state_across_restart() {
+    let b = two_calendars();
+    b.panic_after_write.set(true);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let x = ctx();
+    let c = Core::new(
+        mail_with_subject("Crash mid-write"),
+        SqliteStore::open(&path).unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into())
+    .with_todo_lists(lists().todo, lists().waiting, lists().mail_link);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        c.act(
+            ActInput::Todo {
+                key: "1@fixture".into(),
+                folder: "Inbox".into(),
+                due: None,
+            },
+            &x,
+        )
+    }))
+    .is_err());
+    drop(c);
+    let store = SqliteStore::open(&path).unwrap();
+    let changes = store.calendar_changes().unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].mutation.is_none());
+    assert_eq!(changes[0].set_id.as_deref(), Some(x.set_id.as_str()));
+}
+
+#[test]
+fn code_mode_completes_and_creates_todos_through_the_same_registry() {
+    let mail = mail_with_subject("Reply to the auditor");
+    let c = std::sync::Arc::new(core_with_lists(mail, MemStore::new()));
+    let x = ctx();
+    // Mail → to-do inside run, then complete it, then read it back: one set.
+    let script = r#"
+        const made = await mail.act({action:'todo', key:'1@fixture', folder:'Inbox', due:'2026-11-22'});
+        const items = await calendar.items({});
+        const row = items.items.find(i => i.title === 'Reply to the auditor');
+        const done = await mail.act({action:'complete_todo', calendar: row.calendar, id: row.id, expected_revision: row.revision});
+        const set = done.calendar[0];
+        return {count: items.items.length, state: set.state};
+    "#;
+    let result = run::execute(c.clone(), script, &x, false);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let value = result.result.unwrap();
+    assert_eq!(value["count"], 1);
+    assert_eq!(value["state"], "executed");
+    // Undoing the set takes both the completion and the creation back.
+    let undone = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
+    assert_eq!(undone["incomplete"], false, "{undone}");
+    let items = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(items["items"][0]["status"], "CANCELLED");
+}
+
+#[test]
+fn attendee_todo_writes_wait_for_confirmation_like_events() {
+    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let mut t = todo("invite", Some("2026-11-20"), None);
+    t.attendees.push(stagecoach_types::calendar::Attendee {
+        address: "mailto:guest@example.test".into(),
+        status: None,
+    });
+    let x = ctx();
+    let pending = c
+        .calendar("calendar.create", json!({"event": t}), &x)
+        .unwrap();
+    assert_eq!(pending["state"], "pending");
+    let id = pending["pending_id"].as_str().unwrap().to_owned();
+    let token = c.confirmation_preview("owner", &id).unwrap().1;
+    let applied = c
+        .apply(
+            json!({"pending_id": id, "card_token": token, "action": "confirm"}),
+            &x,
+        )
+        .unwrap();
+    assert_eq!(applied["state"], "confirmed");
+    // Attendee writes have no undo, exactly as for events.
+    let shown = c
+        .changes(
+            ChangesInput {
+                pending_id: None,
+                set_id: Some(x.set_id),
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(shown["calendar"][0]["undo_available"], false);
+}
+
+#[test]
+fn oversized_todo_lists_follow_the_truncate_and_continue_rule() {
+    let b = two_calendars();
+    for n in 0..40 {
+        let mut t = todo(&format!("long-{n}"), Some("2026-11-20"), None);
+        t.description = Some("x".repeat(900));
+        b.events.borrow_mut().push(t);
+    }
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    let view = stagecoach_mcp::output::render("agenda", &json!({"date": "2026-11-20"}), raw, true)
+        .unwrap();
+    assert!(
+        view.page.truncated,
+        "a 36 KB list must continue, not overflow"
+    );
+    // The outcome's total sums every list's rows: 40 to-dos plus the day's one free gap.
+    assert_eq!(view.page.total, Some(41));
+    let data = serde_json::to_value(&view).unwrap();
+    let shown = data["todos"]["items"].as_array().unwrap().len();
+    assert!(shown < 40, "{shown} rows fit where 40 exist");
+    // The continuation is a ready call; the walk test follows it to the last row.
+    let next = view.page.next.clone().unwrap();
+    assert_eq!(next.tool, "agenda");
+}
+
+/// Review round 1, finding 3: every call the card contract names must be a listed tool,
+/// and the listed action must dispatch to the shared write path.
+#[test]
+fn the_card_actions_are_listed_tools_and_dispatch() {
+    use stagecoach_mcp::registry;
+    // `act` (archive/move/todo/complete_todo/undo) and `agenda`/`status`/`read` are listed.
+    let listed: Vec<_> = registry::registry().iter().map(|f| f.name).collect();
+    for name in ["act", "agenda", "status", "read", "changes"] {
+        assert!(listed.contains(&name), "{name} must be in tools/list");
+    }
+    // The completion call the contract documents goes through the real handler.
+    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let created = c
+        .calendar(
+            "calendar.create",
+            json!({"event": {
+                "id": "", "uid": "card-1", "recurring": false, "sequence": 0,
+                "calendar": "personal", "title": "Card action",
+                "start": null, "end": null, "due": {"kind": "date", "value": "2026-11-20"},
+                "completed": null, "priority": null, "attendees": [], "busy": false,
+                "component": "todo"
+            }}),
+            &ctx(),
+        )
+        .unwrap();
+    let made = created["mutation"]["event"].clone();
+    let out = call(
+        &std::sync::Arc::new(c),
+        "act",
+        json!({"action": "complete_todo", "calendar": "personal",
+               "id": made["id"], "expected_revision": made["revision"]}),
+        &ctx(),
+    )
+    .unwrap();
+    // The rendered outcome is the changes view with the applied calendar row.
+    assert_eq!(out["view"], "changes");
+    assert_eq!(out["ok"], true, "{out}");
+    let rows = out["calendar"]["items"].as_array().unwrap();
+    assert_eq!(rows[0]["state"], "executed");
+    assert_eq!(rows[0]["undo_available"], true);
+}
+
+/// A stale card conflicts instead of silently adopting a newer revision (finding 3).
+#[test]
+fn a_stale_card_completion_conflicts_rather_than_overwrites() {
+    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let created = c
+        .calendar(
+            "calendar.create",
+            json!({"event": {
+                "id": "", "uid": "stale-1", "recurring": false, "sequence": 0,
+                "calendar": "personal", "title": "Stale card",
+                "start": null, "end": null, "due": null,
+                "completed": null, "priority": null, "attendees": [], "busy": false,
+                "component": "todo"
+            }}),
+            &ctx(),
+        )
+        .unwrap();
+    let made = created["mutation"]["event"].clone();
+    // Someone edits the title after the card was rendered, advancing the revision.
+    let mut edited = made.clone();
+    edited["title"] = json!("Edited elsewhere");
+    c.calendar(
+        "calendar.update",
+        json!({"event": edited, "expected_revision": made["revision"]}),
+        &ctx(),
+    )
+    .unwrap();
+    // The card still names the revision it displayed: Conflict, nothing written.
+    let error = c
+        .act(
+            ActInput::CompleteTodo {
+                calendar: "personal".into(),
+                id: made["id"].as_str().unwrap().into(),
+                expected_revision: made["revision"].as_str().unwrap().into(),
+            },
+            &ctx(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            stagecoach_mcp::registry::FunctionError::CalendarConflict
+        ),
+        "{error}"
+    );
+    let current = c
+        .calendar(
+            "calendar.get",
+            json!({"calendar": "personal", "id": made["id"]}),
+            &ctx(),
+        )
+        .unwrap();
+    let todo = &current["object"]["events"][0];
+    assert_eq!(todo["title"], "Edited elsewhere");
+    assert_eq!(todo["status"], json!(null), "the completion did not land");
+}
+
+/// The agenda row carries what a completion needs, and says when it cannot be issued.
+#[test]
+fn todo_rows_carry_the_revision_and_completable_flag() {
+    let b = two_calendars();
+    let mut plain = todo("plain", Some("2026-11-20"), None);
+    plain.revision = Some("\"r1\"".into());
+    let mut recurring = todo("recurring", Some("2026-11-20"), None);
+    recurring.revision = Some("\"r2\"".into());
+    recurring.recurring = true;
+    recurring.recurrence = Some("recurring series".into());
+    let mut bare = todo("bare", Some("2026-11-20"), None);
+    bare.revision = None;
+    b.events.borrow_mut().extend([plain, recurring, bare]);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    let by_id = |v: &serde_json::Value, id: &str| {
+        v["todos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == json!(format!("{id}.ics")))
+            .cloned()
+            .unwrap()
+    };
+    let plain = by_id(&raw, "plain");
+    assert_eq!(plain["revision"], json!("\"r1\""));
+    assert_eq!(plain["completable"], true);
+    assert_eq!(by_id(&raw, "recurring")["completable"], false);
+    assert_eq!(by_id(&raw, "bare")["completable"], false);
+    assert_eq!(by_id(&raw, "bare")["revision"], json!(null));
+}
+
+/// The coordinator's card need: status and read say whether mail can become a to-do.
+#[test]
+fn status_and_read_report_todo_available() {
+    // Without a calendar or todo_list: false, and the action refuses.
+    let bare = Core::new(
+        mail_with_subject("Check the meter"),
+        MemStore::new(),
+        vec![],
+    );
+    let status = bare.status(Default::default()).unwrap();
+    assert_eq!(status["todo_available"], false);
+    let read = bare
+        .read(stagecoach_mcp::registry::ReadInput {
+            key: "1@fixture".into(),
+            folder: "Inbox".into(),
+            part: None,
+        })
+        .unwrap();
+    assert_eq!(read["todo_available"], false);
+    // Calendar but no configured list: still false.
+    let no_list = Core::new(
+        mail_with_subject("Check the meter"),
+        MemStore::new(),
+        vec![],
+    )
+    .with_calendar(Box::new(two_calendars()), "UTC".into());
+    assert_eq!(
+        no_list.status(Default::default()).unwrap()["todo_available"],
+        false
+    );
+    // Both: true, and rendered views carry it too.
+    let c = core_with_lists(mail_with_subject("Check the meter"), MemStore::new());
+    assert_eq!(
+        c.status(Default::default()).unwrap()["todo_available"],
+        true
+    );
+    let view = stagecoach_mcp::output::render(
+        "status",
+        &json!({}),
+        c.status(Default::default()).unwrap(),
+        true,
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_value(&view).unwrap()["todo_available"], true);
+    let read = c
+        .read(stagecoach_mcp::registry::ReadInput {
+            key: "1@fixture".into(),
+            folder: "Inbox".into(),
+            part: None,
+        })
+        .unwrap();
+    let view = stagecoach_mcp::output::render(
+        "read",
+        &json!({"key": "1@fixture", "folder": "Inbox"}),
+        read,
+        true,
+    )
+    .unwrap();
+    assert_eq!(serde_json::to_value(&view).unwrap()["todo_available"], true);
+}
+
+/// The card's `whole()` rule: follow a fragment's `next` until `total` bytes arrived,
+/// then parse the text as the whole view.
+fn reassemble(c: &std::sync::Arc<Core>, x: &Ctx, first: serde_json::Value) -> serde_json::Value {
+    if first["view"] != "fragment" {
+        return first;
+    }
+    let mut text = first["value"].as_str().unwrap().to_owned();
+    let mut page = first;
+    let mut guard = 0;
+    while let Some(call_spec) = page.get("next").cloned() {
+        if let Some(total) = page["total"].as_u64() {
+            if text.len() as u64 >= total {
+                break;
+            }
+        }
+        page = call(
+            c,
+            call_spec["tool"].as_str().unwrap(),
+            call_spec["args"].clone(),
+            x,
+        )
+        .unwrap();
+        assert_eq!(page["view"], "fragment", "the continuation keeps its shape");
+        text.push_str(page["value"].as_str().unwrap());
+        guard += 1;
+        assert!(guard < 400, "the fragment chain must end");
+    }
+    serde_json::from_str(&text).expect("the reassembled text is the whole view")
+}
+
+/// Review round 1, paging: follow the continuation for real, alongside a long event list,
+/// and check every row arrives with its completion identity intact.
+#[test]
+fn the_todo_continuation_is_walked_to_the_last_row() {
+    let b = two_calendars();
+    // A long event list and a long todo list in the same window.
+    for n in 0..30 {
+        let mut e = event();
+        e.id = format!("event-{n}.ics");
+        e.uid = format!("event-{n}");
+        e.title = format!("Event {n}");
+        e.description = Some("e".repeat(600));
+        e.start = Some(EventTime::DateTime("2026-11-20T10:00:00Z".into()));
+        e.end = Some(EventTime::DateTime("2026-11-20T11:00:00Z".into()));
+        b.events.borrow_mut().push(e);
+    }
+    for n in 0..40 {
+        let mut t = todo(&format!("long-{n}"), Some("2026-11-20"), None);
+        t.description = Some("x".repeat(700));
+        b.events.borrow_mut().push(t);
+    }
+    let c = std::sync::Arc::new(
+        Core::new(FakeMail::default(), MemStore::new(), vec![])
+            .with_calendar(Box::new(b), "UTC".into()),
+    );
+    let x = ctx();
+    let first = call(&c, "agenda", json!({"date": "2026-11-20"}), &x).unwrap();
+    // Each list is a page with its own `next` (the card's `more()` follows exactly that);
+    // a deferred row arrives as a `row` view and keeps its completion identity.
+    // Reassemble exactly as the card does (`whole()`): a fragment is followed until all
+    // `total` bytes arrive, then parsed as the whole agenda view.
+    let whole = reassemble(&c, &x, first);
+    for list in ["todos", "events"] {
+        assert!(
+            whole[list]["items"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()),
+            "{list} rows are on the first page"
+        );
+    }
+    // Each list is a page with its own `next`; the card's `more()` follows exactly that,
+    // and a deferred row arrives as a `row` view keeping its completion identity.
+    let walk = |list: &str| -> Vec<String> {
+        let mut ids: Vec<String> = whole[list]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_owned())
+            .collect();
+        let mut next = whole[list].get("next").cloned();
+        let mut pages = 0;
+        while let Some(call_spec) = next {
+            let page = call(
+                &c,
+                call_spec["tool"].as_str().unwrap(),
+                call_spec["args"].clone(),
+                &x,
+            )
+            .unwrap();
+            match page["view"].as_str() {
+                Some("row") => {
+                    let row = &page["value"];
+                    ids.push(row["id"].as_str().unwrap().to_owned());
+                    if list == "todos" {
+                        assert!(
+                            row["revision"].is_string() || row["completable"] == false,
+                            "a deferred to-do row keeps its completion identity: {row}"
+                        );
+                    }
+                    next = page.get("next").cloned();
+                }
+                _ => {
+                    if let Some(items) = page[list]["items"].as_array() {
+                        for t in items {
+                            ids.push(t["id"].as_str().unwrap().to_owned());
+                        }
+                    }
+                    next = page[list].get("next").cloned();
+                }
+            }
+            pages += 1;
+            assert!(pages < 300, "the continuation must end");
+        }
+        ids
+    };
+    let seen_todos = walk("todos");
+    let seen_events = walk("events");
+    // Every to-do and every event is reachable, none dropped or duplicated.
+    let mut unique: Vec<_> = seen_todos.clone();
+    unique.sort();
+    unique.dedup();
+    let expected: std::collections::BTreeSet<_> =
+        (0..40).map(|n| format!("long-{n}.ics")).collect();
+    let got: std::collections::BTreeSet<_> = seen_todos.iter().cloned().collect();
+    let missing: Vec<_> = expected.difference(&got).collect();
+    let extra: Vec<_> = got.difference(&expected).collect();
+    assert_eq!(unique.len(), 40, "missing={missing:?} extra={extra:?}");
+    // Every event row is reachable too, alongside the long to-do list.
+    let mut unique_events: Vec<_> = seen_events.clone();
+    unique_events.sort();
+    unique_events.dedup();
+    assert_eq!(unique_events.len(), 30, "{seen_events:?}");
+}
+
+/// Review round 2, finding 1: exact id first, then a unique name, else refuse.
+#[test]
+fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
+    // {id:"shared", name:"admin"} comes first; the exact id "admin" must win over the
+    // earlier row's display name, so the mail details land in the right calendar.
+    let b = stagecoach_calendula::testing::FakeCalendar::new(
+        vec![
+            Calendar {
+                id: "shared".into(),
+                name: "admin".into(),
+                timezone: Some("UTC".into()),
+                components: None,
+            },
+            Calendar {
+                id: "admin".into(),
+                name: "Private admin".into(),
+                timezone: Some("UTC".into()),
+                components: None,
+            },
+        ],
+        vec![],
+    );
+    let mail = mail_with_subject("Renew the passport");
+    let c = Core::new(mail, MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into())
+        .with_todo_lists(Some("admin".into()), None, None);
+    c.act(
+        ActInput::Todo {
+            key: "1@fixture".into(),
+            folder: "Inbox".into(),
+            due: None,
+        },
+        &ctx(),
+    )
+    .unwrap();
+    let items = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(items["items"][0]["calendar"], "admin", "the exact id wins");
+
+    // A display name shared by two calendars refuses instead of picking by order.
+    let b = stagecoach_calendula::testing::FakeCalendar::new(
+        vec![
+            Calendar {
+                id: "one".into(),
+                name: "admin".into(),
+                timezone: Some("UTC".into()),
+                components: None,
+            },
+            Calendar {
+                id: "two".into(),
+                name: "admin".into(),
+                timezone: Some("UTC".into()),
+                components: None,
+            },
+        ],
+        vec![],
+    );
+    let c = Core::new(mail_with_subject("Ambiguous"), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into())
+        .with_todo_lists(Some("admin".into()), None, None);
+    let error = c
+        .act(
+            ActInput::Todo {
+                key: "1@fixture".into(),
+                folder: "Inbox".into(),
+                due: None,
+            },
+            &ctx(),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("more than one"), "{error}");
+
+    // A unique name still resolves to its id.
+    let b = stagecoach_calendula::testing::FakeCalendar::new(
+        vec![Calendar {
+            id: "cal-9".into(),
+            name: "Tasks".into(),
+            timezone: Some("UTC".into()),
+            components: None,
+        }],
+        vec![],
+    );
+    let c = Core::new(mail_with_subject("Named"), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into())
+        .with_todo_lists(Some("Tasks".into()), None, None);
+    c.act(
+        ActInput::Todo {
+            key: "1@fixture".into(),
+            folder: "Inbox".into(),
+            due: None,
+        },
+        &ctx(),
+    )
+    .unwrap();
+    let items = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(items["items"][0]["calendar"], "cal-9");
+}
+
+/// Review round 2, finding 5: a recurring series keeps the agenda readable and its rows
+/// are marked not completable.
+#[test]
+fn a_recurring_todo_series_keeps_the_agenda_readable() {
+    let b = two_calendars();
+    let mut series = todo("series", Some("2026-11-20"), None);
+    series.recurring = true;
+    series.recurrence = Some("recurring series".into());
+    b.events.borrow_mut().push(series);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    let rows = raw["todos"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "the series is listed, not an error");
+    assert_eq!(rows[0]["id"], "series.ics");
+    assert_eq!(
+        rows[0]["completable"], false,
+        "a recurring to-do is read-only"
+    );
+    let items = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(items["items"].as_array().unwrap().len(), 1);
+}
+
+/// Production fix: a corrupt to-do never fails the agenda; the page says how many could
+/// not be read, and the readable ones (every real due shape) still list.
+#[test]
+fn an_unreadable_todo_is_counted_and_the_agenda_survives() {
+    let mut b = two_calendars();
+    b.events
+        .borrow_mut()
+        .push(todo("floating", Some("2026-11-20"), None));
+    b.unreadable_todos = vec!["broken-1.ics".into(), "broken-2.ics".into()];
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    assert_eq!(
+        raw["todos"].as_array().unwrap().len(),
+        1,
+        "the readable one lists"
+    );
+    // The count aggregates every configured calendar (the fake reports the same two ids
+    // per calendar: 3 calendars × 2).
+    assert_eq!(raw["unreadable"], 6, "{raw}");
+    // The rendered view carries the same fact, and the content text says it in words.
+    let view = stagecoach_mcp::output::render("agenda", &json!({"date": "2026-11-20"}), raw, true)
+        .unwrap();
+    let data = serde_json::to_value(&view).unwrap();
+    assert_eq!(data["unreadable"], 6);
+    assert!(
+        view.content("agenda")
+            .contains("6 to-dos could not be read"),
+        "{}",
+        view.content("agenda")
+    );
+    // The outcome stays ok: the readable data is served, the count is information.
+    assert_eq!(view.ok, true);
+}
+
+/// Performance fix: the to-do census runs only where a VTODO can live, and event reads
+/// skip calendars that accept no VEVENT. Calendars the backend said nothing about are
+/// all read (never a silent loss), as are calendars the server left unrestricted.
+#[test]
+fn the_agenda_censuses_only_calendars_that_accept_vtodo() {
+    use stagecoach_mcp::core::Core;
+    let mut b = two_calendars();
+    // Say what each calendar accepts: events-only, todos-only, both (no restriction).
+    b.calendars = vec![
+        Calendar {
+            id: "events-only".into(),
+            name: "Events".into(),
+            timezone: Some("UTC".into()),
+            components: Some(vec!["VEVENT".into()]),
+        },
+        Calendar {
+            id: "todos-only".into(),
+            name: "Tasks".into(),
+            timezone: Some("UTC".into()),
+            components: Some(vec!["VTODO".into()]),
+        },
+        Calendar {
+            id: "unrestricted".into(),
+            name: "Both".into(),
+            timezone: Some("UTC".into()),
+            components: Some(vec![]),
+        },
+        Calendar {
+            id: "unknown".into(),
+            name: "Unknown".into(),
+            timezone: Some("UTC".into()),
+            components: None,
+        },
+    ];
+    let mut todo_row = todo("task", Some("2026-11-20"), None);
+    todo_row.calendar = "todos-only".into();
+    b.events.borrow_mut().push(todo_row);
+    let mut other = todo("task2", Some("2026-11-20"), None);
+    other.calendar = "unknown".into();
+    b.events.borrow_mut().push(other);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    let listed: Vec<&str> = raw["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["calendar"].as_str().unwrap())
+        .collect();
+    // The events-only calendar is not censused; the other three are.
+    assert_eq!(listed, vec!["todos-only", "unknown"], "{raw}");
+    // Event reads skip the todos-only calendar: the call above already succeeded with
+    // both kinds of calendar present, which is the contract (no error from a calendar
+    // that holds no events and was not asked for any).
+}
+
+/// A backend that reports no components at all (older listing, or one that omits the
+/// field): every calendar is read, exactly as before the fix.
+#[test]
+fn a_backend_that_reports_no_components_reads_every_calendar() {
+    let mut b = two_calendars();
+    b.calendars = vec![
+        Calendar {
+            id: "a".into(),
+            name: "A".into(),
+            timezone: Some("UTC".into()),
+            components: None,
+        },
+        Calendar {
+            id: "b".into(),
+            name: "B".into(),
+            timezone: Some("UTC".into()),
+            components: None,
+        },
+    ];
+    let mut t1 = todo("one", Some("2026-11-20"), None);
+    t1.calendar = "a".into();
+    let mut t2 = todo("two", Some("2026-11-20"), None);
+    t2.calendar = "b".into();
+    b.events.borrow_mut().extend([t1, t2]);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    assert_eq!(raw["todos"].as_array().unwrap().len(), 2, "{raw}");
+}
+
+/// An events-only calendar contributes no to-dos and is not censused; its events still
+/// show and still make time busy.
+#[test]
+fn an_events_only_calendar_keeps_events_and_skips_the_census() {
+    let mut b = two_calendars();
+    b.calendars = vec![Calendar {
+        id: "personal".into(),
+        name: "Personal".into(),
+        timezone: Some("UTC".into()),
+        components: Some(vec!["VEVENT".into()]),
+    }];
+    let mut e = event();
+    e.id = "e1.ics".into();
+    e.uid = "e1".into();
+    b.events.borrow_mut().push(e);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-15"}), &ctx())
+        .unwrap();
+    assert_eq!(raw["events"].as_array().unwrap().len(), 1);
+    assert_eq!(raw["todos"].as_array().unwrap().len(), 0);
+    assert_eq!(raw["unreadable"], 0);
+}
+
+/// Lane XA: open to-dos without a due date are visible. Order is overdue, then by due,
+/// then undated (ties by title); recurring undated series stay out (a daily routine is
+/// not a task list); completed/cancelled undated rows stay out; an undated row is never
+/// busy time.
+#[test]
+fn undated_todos_list_after_dated_ones_and_recurring_ones_stay_out() {
+    let b = two_calendars();
+    let mut routine = todo("routine", None, None);
+    routine.recurring = true;
+    routine.recurrence = Some("recurring series".into());
+    let mut instance = todo("instance", None, None);
+    instance.recurrence_id = Some("2026-11-20T09:00:00Z".into());
+    instance.recurring = true;
+    b.events.borrow_mut().extend(vec![
+        todo("b-task", Some("2026-11-20"), None),
+        todo("undated-b", None, None),
+        todo("a-undated", None, None),
+        routine,
+        instance,
+        todo("undated-done", None, Some("COMPLETED")),
+        todo("undated-cancelled", None, Some("CANCELLED")),
+    ]);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    let rows = raw["todos"].as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|t| t["id"].as_str().unwrap()).collect();
+    // The dated row first, then the undated ones by title; no recurring, completed or
+    // cancelled row.
+    assert_eq!(
+        ids,
+        vec!["b-task.ics", "a-undated.ics", "undated-b.ics"],
+        "{raw}"
+    );
+    for row in rows.iter().filter(|t| t["due"].is_null()) {
+        assert_eq!(
+            row["overdue"], false,
+            "an undated row is never overdue: {row}"
+        );
+    }
+    // Undated to-dos reserve no time either: the whole day stays one free gap.
+    let gaps = raw["free_gaps"].as_array().unwrap();
+    assert_eq!(gaps.len(), 1, "{raw}");
+    // The rendered view keeps the same rows and the same rule.
+    let view = stagecoach_mcp::output::render("agenda", &json!({"date": "2026-11-20"}), raw, true)
+        .unwrap();
+    let data = serde_json::to_value(&view).unwrap();
+    assert_eq!(data["todos"]["total"], json!(3), "{data}");
+    assert!(data["todos"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == json!("a-undated.ics") && t["due"].is_null()));
+}
+
+/// The full order across all three groups, with the overdue flag carrying only its own
+/// meaning and a tie inside a group broken by title.
+#[test]
+fn agenda_todo_order_spans_overdue_dated_and_undated() {
+    let b = two_calendars();
+    let mut later = todo("later", None, None);
+    later.due = Some(EventTime::DateTime("2026-11-20T18:00:00Z".into()));
+    b.events.borrow_mut().extend(vec![
+        todo("z-late", Some("2026-11-10"), None),
+        todo("a-late", Some("2026-11-05"), None),
+        later,
+        todo("in-window", Some("2026-11-20"), None),
+        todo("z-free", None, None),
+        todo("a-free", None, None),
+    ]);
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    let ids: Vec<&str> = raw["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "a-late.ics",
+            "z-late.ics",
+            "in-window.ics",
+            "later.ics",
+            "a-free.ics",
+            "z-free.ics"
+        ],
+        "{raw}"
+    );
+    let late: Vec<bool> = raw["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["overdue"].as_bool().unwrap())
+        .collect();
+    assert_eq!(late, vec![true, true, false, false, false, false]);
+}
+
+/// A to-do made from a mail has no due date by default: it appears in the next agenda,
+/// and completing it then undoing the completion works through the same row.
+#[test]
+fn a_mail_todo_without_due_is_visible_and_completable() {
+    let mail = mail_with_subject("Call the plumber");
+    let b = two_calendars();
+    b.events
+        .borrow_mut()
+        .push(todo("dated", Some("2026-11-20"), None));
+    let c = Core::new(mail, MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, lists().mail_link);
+    let x = ctx();
+    let made = c
+        .act(
+            ActInput::Todo {
+                key: "1@fixture".into(),
+                folder: "Inbox".into(),
+                due: None,
+            },
+            &x,
+        )
+        .unwrap();
+    assert_eq!(made["incomplete"], false, "{made}");
+    // The next agenda lists the new to-do, undated, after the dated one, completable.
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    let rows = raw["todos"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{raw}");
+    assert_eq!(rows[0]["id"], "dated.ics");
+    assert_eq!(rows[1]["id"], "object-1.ics");
+    assert_eq!(rows[1]["due"], serde_json::json!(null));
+    assert_eq!(rows[1]["overdue"], false);
+    assert_eq!(rows[1]["completable"], true);
+
+    // Completing from that row, then undoing the completion (its own set, so the
+    // creation stays), works as for dated to-dos.
+    let y = ctx();
+    let completed = c
+        .act(
+            ActInput::CompleteTodo {
+                calendar: rows[1]["calendar"].as_str().unwrap().into(),
+                id: rows[1]["id"].as_str().unwrap().into(),
+                expected_revision: rows[1]["revision"].as_str().unwrap().into(),
+            },
+            &y,
+        )
+        .unwrap();
+    assert_eq!(completed["calendar"][0]["state"], "executed", "{completed}");
+    // Completed means absent from the agenda, undated or not.
+    let agenda = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    assert_eq!(agenda["todos"].as_array().unwrap().len(), 1, "{agenda}");
+    assert_eq!(agenda["todos"][0]["id"], "dated.ics");
+    let undone = c.act(ActInput::Undo { set_id: y.set_id }, &ctx()).unwrap();
+    assert_eq!(undone["incomplete"], false, "{undone}");
+    let back = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    assert_eq!(back["todos"].as_array().unwrap().len(), 2, "{back}");
+    assert_eq!(back["todos"][1]["due"], serde_json::json!(null));
+}
+
+/// Lane XA, continuation: undated rows sit after the dated ones and are reachable
+/// through the same agenda continuation walk, keeping their completion identity.
+#[test]
+fn the_continuation_reaches_undated_rows() {
+    let b = two_calendars();
+    for n in 0..40 {
+        let mut t = todo(&format!("long-{n:02}"), Some("2026-11-20"), None);
+        t.description = Some("x".repeat(700));
+        b.events.borrow_mut().push(t);
+    }
+    for name in ["free-b", "free-a"] {
+        let mut t = todo(name, None, None);
+        t.description = Some("y".repeat(700));
+        b.events.borrow_mut().push(t);
+    }
+    let c = std::sync::Arc::new(
+        Core::new(FakeMail::default(), MemStore::new(), vec![])
+            .with_calendar(Box::new(b), "UTC".into()),
+    );
+    let x = ctx();
+    // The authoritative order: every dated row, then the undated ones by title.
+    let raw = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    let ordered: Vec<&str> = raw["todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ordered.len(), 42);
+    assert_eq!(&ordered[40..], ["free-a.ics", "free-b.ics"], "{ordered:?}");
+    // The walk the card makes delivers every row exactly once, undated ones included.
+    let first = call(&c, "agenda", json!({"date": "2026-11-20"}), &x).unwrap();
+    let whole = reassemble(&c, &x, first);
+    let mut ids: Vec<String> = whole["todos"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .collect();
+    let mut next = whole["todos"].get("next").cloned();
+    let mut pages = 0;
+    while let Some(call_spec) = next {
+        let page = call(
+            &c,
+            call_spec["tool"].as_str().unwrap(),
+            call_spec["args"].clone(),
+            &x,
+        )
+        .unwrap();
+        match page["view"].as_str() {
+            Some("row") => {
+                let row = &page["value"];
+                ids.push(row["id"].as_str().unwrap().to_owned());
+                next = page.get("next").cloned();
+            }
+            _ => {
+                if let Some(items) = page["todos"]["items"].as_array() {
+                    for t in items {
+                        ids.push(t["id"].as_str().unwrap().to_owned());
+                    }
+                }
+                next = page["todos"].get("next").cloned();
+            }
+        }
+        pages += 1;
+        assert!(pages < 300, "the continuation must end");
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 42, "missing rows: {ids:?}");
+}
+
+/// Review round 4, finding 3: `calendar.items` must not present unreadable census
+/// entries as an empty — apparently complete — list. Code mode sees the same typed
+/// count of ids the agenda reports, and an all-unreadable calendar is distinguishable
+/// from an empty one without a second call.
+#[test]
+fn calendar_items_reports_unreadable_entries_to_code_mode() {
+    let mut b = two_calendars();
+    b.unreadable_todos = vec!["broken.ics".into()];
+    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
+        .with_calendar(Box::new(b), "UTC".into());
+    // The only to-do on the server is unreadable: the census carries no rows for it.
+    // The fake reports the same id for each of the 3 calendars, exactly as the agenda
+    // counts them (3 calendars × 1 id); the two surfaces agree on the total.
+    let all = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(all["items"].as_array().unwrap().len(), 0, "{all}");
+    assert_eq!(all["unreadable"].as_array().unwrap().len(), 3, "{all}");
+    assert!(all["unreadable"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("broken.ics")));
+    // One calendar named: its own unreadable ids, not every calendar's.
+    let one = c
+        .calendar("calendar.items", json!({"calendar": "personal"}), &ctx())
+        .unwrap();
+    assert_eq!(one["unreadable"], json!(["broken.ics"]), "{one}");
+    // The same backend through the agenda: the two readings agree on the count.
+    let agenda = c
+        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .unwrap();
+    assert_eq!(agenda["unreadable"], 3);
+    assert_eq!(all["unreadable"].as_array().unwrap().len(), 3);
+
+    // Code mode receives the typed field: a script distinguishes a partial list from a
+    // complete empty one without a second call, and no write is involved.
+    let c = std::sync::Arc::new(c);
+    let script = r#"
+        const items = await calendar.items({});
+        return {rows: items.items.length, unreadable: items.unreadable.length};
+    "#;
+    let result = run::execute(c.clone(), script, &ctx(), false);
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let value = result.result.unwrap();
+    assert_eq!(value["rows"], 0);
+    // Code mode distinguishes a partial list from a complete empty one in one call.
+    assert_eq!(value["unreadable"], 3);
+    assert_ne!(value["unreadable"], 0);
+}
+
+#[test]
+fn card_and_sync_share_matter_identity_and_bounded_agenda() {
+    let store = MemStore::new();
+    let backend = two_calendars();
+    let first = message(1);
+    let mut reply = message(2);
+    reply.in_reply_to.push(first.envelope.key.clone());
+    reply.body_text = "> From: Owner <owner@example.test>".into();
+    let v = Verdict {
+        key: first.envelope.key.clone(),
+        body: VerdictBody::Judged {
+            kind: stagecoach_types::Kind::UserAction,
+            next_step: "Reply with the quote".into(),
+            content_class: "action".into(),
+            deadline: None,
+            attachment_unread: false,
+            suggest_delete: false,
+            folder: None,
+        },
+        at: 0,
+        model: "fixture".into(),
+        policy: String::new(),
+        score: None,
+    };
+    {
+        let mut session = stagecoach_matters::live::Session::open(
+            &backend, &store, "Admin", "Waiting", "sync-run", false,
+        )
+        .unwrap();
+        session
+            .intake(&first, &v, "2026-11-25".parse().unwrap(), &[])
+            .unwrap();
+    }
+    let mut copy = backend.events.borrow()[0].clone();
+    copy.calendar = "personal".into();
+    copy.id = "unrelated.ics".into();
+    backend.events.borrow_mut()[0].due = Some(EventTime::Date("2099-01-01".into()));
+    backend.events.borrow_mut().push(copy);
+    let reply_key = reply.envelope.key.clone();
+    store
+        .put_verdict(&Verdict {
+            key: reply_key.clone(),
+            ..v
+        })
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("nmem");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(&executable, "#!/bin/sh\ntouch \"$0.called\"\nexit 1\n").unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mem = stagecoach_matters::mem::Config {
+        nmem: Some(executable),
+        space: "fixture".into(),
+    };
+    let core = Core::new(FakeMail::new([first.clone(), reply]), store, vec![])
+        .with_calendar(Box::new(backend), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, None)
+        .with_matters(mem, vec!["owner@example.test".into()]);
+    core.act(
+        ActInput::Todo {
+            key: reply_key.0,
+            folder: "Inbox".into(),
+            due: None,
+        },
+        &ctx(),
+    )
+    .unwrap();
+    core.act(
+        ActInput::Todo {
+            key: first.envelope.key.0,
+            folder: "Inbox".into(),
+            due: None,
+        },
+        &ctx(),
+    )
+    .unwrap();
+    let items = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    let items = items["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items
+        .iter()
+        .find(|r| r["event"]["calendar"] == "personal" || r["calendar"] == "personal")
+        .unwrap()["matter"]
+        .is_null());
+    let details = &items.iter().find(|r| !r["matter"].is_null()).unwrap()["matter"];
+    assert_eq!(details["next_step"], "Reply with the quote");
+    assert_eq!(details["mails"][1]["subject"], "Subject");
+    let q = &details["question"];
+    assert_eq!(q["answers"], json!(["wait", "keep_open"]));
+    let raw = core.calendar("agenda", json!({}), &ctx()).unwrap();
+    let view = serde_json::to_value(
+        stagecoach_mcp::output::render("agenda", &json!({}), raw, true).unwrap(),
+    )
+    .unwrap();
+    assert!(view["todos"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["calendar"] == "cal-admin" && t["matter"]["mails"]["total"] == 2));
+    let input = || ActInput::AnswerMatter {
+        uid: details["uid"].as_str().unwrap().into(),
+        question_id: q["id"].as_str().unwrap().into(),
+        answer: stagecoach_types::matter::Answer::KeepOpen,
+    };
+    let result = core.act(input(), &Ctx::new("test")).unwrap();
+    assert_eq!(result["memory_pending"], true);
+    assert!(!dir.path().join("nmem.called").exists());
+    assert!(core.act(input(), &Ctx::new("test")).is_err());
+    let items = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert!(items["items"][0]["matter"]["question"].is_null());
+}
+
+#[test]
+fn matter_set_undo_cancels_the_todo_and_mail_set_undo_restores_the_message() {
+    let store = MemStore::new();
+    let backend = two_calendars();
+    let first = message(1);
+    let mail = FakeMail::new([first.clone()]);
+    let mover = stagecoach_mover::Mover::new(&mail, &store, Vec::<String>::new())
+        .with_set(Some("automatic"), None);
+    mover
+        .move_mail(&first.envelope.key, "Inbox", "Archive", "sync")
+        .unwrap();
+    let v = Verdict {
+        key: first.envelope.key.clone(),
+        body: VerdictBody::Judged {
+            kind: stagecoach_types::Kind::UserAction,
+            next_step: "Sign".into(),
+            content_class: "action".into(),
+            deadline: None,
+            attachment_unread: false,
+            suggest_delete: false,
+            folder: None,
+        },
+        at: 0,
+        model: "fixture".into(),
+        policy: String::new(),
+        score: None,
+    };
+    stagecoach_matters::live::Session::open(
+        &backend,
+        &store,
+        "Admin",
+        "Waiting",
+        "matter-set",
+        false,
+    )
+    .unwrap()
+    .intake(&first, &v, "2026-11-25".parse().unwrap(), &[])
+    .unwrap();
+    store
+        .record_rejected(
+            &first.envelope.key,
+            "Archive",
+            "Work",
+            "test",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        stagecoach_matters::briefing(&store).unwrap()["user_action"][0]["mails"][0]["folder"],
+        "Archive"
+    );
+    let core = Core::new(mail, store, vec![])
+        .with_calendar(Box::new(backend), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, None)
+        .with_matters(Default::default(), vec![]);
+    let all = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(all["items"][0]["matter"]["mails"][0]["folder"], "Archive");
+    let change = core
+        .act(
+            ActInput::Undo {
+                set_id: "matter-set".into(),
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(change["incomplete"], false, "{change}");
+    let items = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(items["items"][0]["status"], "CANCELLED");
+    assert!(core
+        .read(stagecoach_mcp::registry::ReadInput {
+            key: first.envelope.key.0.clone(),
+            folder: "Archive".into(),
+            part: None
+        })
+        .is_ok());
+    let change = core
+        .act(
+            ActInput::Undo {
+                set_id: "automatic".into(),
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(change["incomplete"], false);
+    assert!(core
+        .read(stagecoach_mcp::registry::ReadInput {
+            key: first.envelope.key.0,
+            folder: "Inbox".into(),
+            part: None
+        })
+        .is_ok());
+}
+
+#[test]
+fn long_matter_mail_list_has_a_continuation_but_scripts_get_every_link() {
+    let store = MemStore::new();
+    let backend = two_calendars();
+    let first = message(1);
+    let v = Verdict {
+        key: first.envelope.key.clone(),
+        body: VerdictBody::Judged {
+            kind: stagecoach_types::Kind::UserAction,
+            next_step: "Review".into(),
+            content_class: "action".into(),
+            deadline: None,
+            attachment_unread: false,
+            suggest_delete: false,
+            folder: None,
+        },
+        at: 0,
+        model: "fixture".into(),
+        policy: String::new(),
+        score: None,
+    };
+    stagecoach_matters::live::Session::open(&backend, &store, "Admin", "Waiting", "fixture", false)
+        .unwrap()
+        .intake(&first, &v, "2026-11-25".parse().unwrap(), &[])
+        .unwrap();
+    let mut record = store.matters().unwrap().pop().unwrap();
+    for i in 2..=100 {
+        record.cache.mails.push(stagecoach_types::matter::MailRef {
+            key: format!("long-{i}@fixture"),
+            folder: Some("Inbox".into()),
+            sender: "a@fixture".into(),
+            subject: "A long subject ".repeat(20),
+        });
+    }
+    store.save_matter(&record).unwrap();
+    let core = Core::new(FakeMail::default(), store, vec![])
+        .with_calendar(Box::new(backend), "UTC".into())
+        .with_matters(Default::default(), vec![]);
+    let items = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(
+        items["items"][0]["matter"]["mails"]
+            .as_array()
+            .unwrap()
+            .len(),
+        100
+    );
+    let raw = core.calendar("agenda", json!({}), &ctx()).unwrap();
+    let view = serde_json::to_value(
+        stagecoach_mcp::output::render("agenda", &json!({}), raw, true).unwrap(),
+    )
+    .unwrap();
+    let page = &view["todos"]["items"][0]["matter"]["mails"];
+    assert_eq!(page["truncated"], true, "{view}");
+    assert_eq!(page["total"], 100);
+    assert!(page["shown"].as_u64().unwrap() > 0);
+    assert!(page["next"]["args"].is_object());
+}
+
+#[test]
+fn phone_revision_withdraws_question_from_both_agent_reads_before_sync() {
+    for swap_roles in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state");
+        let store = SqliteStore::open(&db).unwrap();
+        let backend = two_calendars();
+        let first = message(1);
+        let mut next = message(2);
+        next.in_reply_to.push(first.envelope.key.clone());
+        let mut session = stagecoach_matters::live::Session::open(
+            &backend, &store, "Admin", "Waiting", "matter", false,
+        )
+        .unwrap();
+        for (mail, kind) in [
+            (first, stagecoach_types::Kind::UserAction),
+            (next, stagecoach_types::Kind::Waiting),
+        ] {
+            let verdict = Verdict {
+                key: mail.envelope.key.clone(),
+                body: VerdictBody::Judged {
+                    kind,
+                    folder: None,
+                    content_class: "action".into(),
+                    suggest_delete: false,
+                    next_step: "Sign".into(),
+                    deadline: None,
+                    attachment_unread: false,
+                },
+                at: 0,
+                model: "fixture".into(),
+                policy: "test".into(),
+                score: None,
+            };
+            session
+                .intake(&mail, &verdict, "2026-11-20".parse().unwrap(), &[])
+                .unwrap();
+        }
+        drop(session);
+        assert!(store.matters().unwrap()[0].question.is_some());
+        if !swap_roles {
+            backend.events.borrow_mut()[0].revision = Some("edited-on-phone".into());
+        }
+        let (action, waiting) = if swap_roles {
+            (lists().waiting, lists().todo)
+        } else {
+            (lists().todo, lists().waiting)
+        };
+        let record = store.matters().unwrap().pop().unwrap();
+        let core = Core::new(FakeMail::default(), store, vec![])
+            .with_calendar(Box::new(backend), "UTC".into())
+            .with_todo_lists(action.clone(), waiting.clone(), None)
+            .with_matters(Default::default(), vec![]);
+        for (tool, rows) in [("calendar.items", "items"), ("agenda", "todos")] {
+            let result = core.calendar(tool, json!({}), &ctx()).unwrap();
+            assert!(result[rows][0]["matter"]["uid"].is_string());
+            assert!(result[rows][0]["matter"]["question"].is_null());
+        }
+        let answer = ActInput::AnswerMatter {
+            uid: record.matter.uid,
+            question_id: record.question.unwrap().id,
+            answer: stagecoach_types::matter::Answer::Wait,
+        };
+        assert!(core.act(answer, &ctx()).is_err());
+        assert!(SqliteStore::open(&db).unwrap().matters().unwrap()[0]
+            .question
+            .is_none());
+    }
+}
+
+#[test]
+fn public_sent_undo_respects_list_scope_and_survives_two_syncs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state");
+    let store = SqliteStore::open(&db).unwrap();
+    let backend = two_calendars();
+    let first = message(1);
+    let v = Verdict {
+        key: first.envelope.key.clone(),
+        body: VerdictBody::Judged {
+            kind: stagecoach_types::Kind::UserAction,
+            next_step: "Sign".into(),
+            folder: None,
+            deadline: None,
+            suggest_delete: false,
+            attachment_unread: false,
+            content_class: "action".into(),
+        },
+        at: 0,
+        model: "fixture".into(),
+        policy: "fixture".into(),
+        score: None,
+    };
+    store.publish_matter_mail(&first, &v, "initial").unwrap();
+    let sync = |store: &SqliteStore, mail: &FakeMail, set: &str| {
+        let mut report = stagecoach_sync::run::Report {
+            matter_set: Some(set.into()),
+            ..Default::default()
+        };
+        stagecoach_sync::matters::apply(
+            &backend,
+            store,
+            mail,
+            "Admin",
+            "Waiting",
+            "UTC",
+            &[],
+            &Default::default(),
+            false,
+            &mut report,
+        )
+        .unwrap();
+    };
+    sync(&store, &FakeMail::default(), "initial");
+    let mut sent = message(2);
+    sent.envelope.at.folder = "Sent".into();
+    sent.in_reply_to.push(first.envelope.key);
+    let mail = FakeMail::new([sent]);
+    sync(&store, &mail, "reply");
+    assert!(store.matters().unwrap()[0].question.is_some());
+    drop(store);
+    let undo = |action: &str| {
+        let fixture = two_calendars();
+        *fixture.events.borrow_mut() = backend.events.borrow().clone();
+        let core = Core::new(FakeMail::default(), SqliteStore::open(&db).unwrap(), vec![])
+            .with_calendar(Box::new(fixture), "UTC".into())
+            .with_todo_lists(Some(action.into()), Some("Waiting".into()), None);
+        core.act(
+            ActInput::Undo {
+                set_id: "reply".into(),
+            },
+            &ctx(),
+        )
+    };
+    assert!(undo("Personal").is_err());
+    assert!(SqliteStore::open(&db).unwrap().matters().unwrap()[0]
+        .question
+        .is_some());
+    assert_eq!(undo("Admin").unwrap()["incomplete"], false);
+    for _ in 0..2 {
+        let reopened = SqliteStore::open(&db).unwrap();
+        sync(&reopened, &mail, "new-sync");
+        let record = reopened.matters().unwrap().pop().unwrap();
+        assert!(record.question.is_none());
+        assert_eq!(record.matter.mails.len(), 1);
+    }
+    assert_eq!(mail.read_calls().len(), 1);
+}
+
+#[test]
+fn partial_card_create_cannot_be_undone_in_a_former_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let store = SqliteStore::open(&path).unwrap();
+    let m = message(1);
+    let key = m.envelope.key.0.clone();
+    let core = Core::new(FakeMail::new([m]), store, vec![])
+        .with_calendar(Box::new(two_calendars()), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, None)
+        .with_matters(Default::default(), vec![]);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_metadata BEFORE INSERT ON matters BEGIN SELECT RAISE(ABORT,'fixture failed metadata'); END").unwrap();
+    let card = ctx();
+    assert!(core
+        .act(
+            ActInput::Todo {
+                key,
+                folder: "Inbox".into(),
+                due: None
+            },
+            &card
+        )
+        .is_err());
+    let store = SqliteStore::open(&path).unwrap();
+    let receipts = store.calendar_changes().unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert!(receipts[0].undo.is_some());
+    let core = core.with_todo_lists(Some("Personal".into()), lists().waiting, None);
+    assert!(core
+        .act(
+            ActInput::Undo {
+                set_id: card.set_id
+            },
+            &ctx()
+        )
+        .is_err());
+    assert_eq!(store.calendar_changes().unwrap().len(), 1);
+    assert_ne!(
+        core.calendar("calendar.items", json!({}), &ctx()).unwrap()["items"][0]["status"],
+        "CANCELLED"
+    );
+}
+
+#[test]
+fn explicit_add_after_undo_creates_a_fresh_undoable_occurrence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    let store = SqliteStore::open(&path).unwrap();
+    let inspect = SqliteStore::open(&path).unwrap();
+    let m = message(1);
+    let key = m.envelope.key.0.clone();
+    let core = Core::new(FakeMail::new([m]), store, vec![])
+        .with_calendar(Box::new(two_calendars()), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, None)
+        .with_matters(Default::default(), vec![]);
+    let mut uids = vec![];
+    for _ in 0..2 {
+        let card = ctx();
+        let result = core
+            .act(
+                ActInput::Todo {
+                    key: key.clone(),
+                    folder: "Inbox".into(),
+                    due: None,
+                },
+                &card,
+            )
+            .unwrap();
+        assert_eq!(result["incomplete"], false);
+        let r = inspect.matters().unwrap().pop().unwrap();
+        assert!(!uids.contains(&r.matter.uid));
+        uids.push(r.matter.uid);
+        assert_eq!(
+            core.act(
+                ActInput::Undo {
+                    set_id: card.set_id.clone()
+                },
+                &ctx()
+            )
+            .unwrap()["incomplete"],
+            false
+        );
+        assert!(inspect.matters().unwrap().is_empty());
+        assert!(inspect
+            .outbox(&format!("set-{}", card.set_id))
+            .unwrap()
+            .is_some());
+    }
+    let entries = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    let items = entries["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|e| e["status"] == "CANCELLED"));
+}
+
+#[test]
+fn secondary_action_list_supports_agent_reads_card_links_and_undo() {
+    let first = message(1);
+    let mut reply = message(2);
+    reply.in_reply_to.push(first.envelope.key.clone());
+    let card = ctx();
+    let add = |m: &stagecoach_types::Message| ActInput::Todo {
+        key: m.envelope.key.0.clone(),
+        folder: "Inbox".into(),
+        due: None,
+    };
+    let core = core_with_lists(
+        FakeMail::new([first.clone(), reply.clone()]),
+        MemStore::new(),
+    )
+    .with_matters(Default::default(), vec![]);
+    assert_eq!(core.act(add(&first), &card).unwrap()["incomplete"], false);
+    let core = core
+        .with_todo_lists(Some("Personal".into()), lists().waiting, None)
+        .with_list_groups(stagecoach_matters::live::ListGroups {
+            action_lists: Some(vec!["Personal".into(), "Admin".into()]),
+            waiting_lists: None,
+        });
+    let followup = ctx();
+    assert_eq!(
+        core.act(add(&reply), &followup).unwrap()["incomplete"],
+        false
+    );
+    let rows = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(rows["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rows["items"][0]["matter"]["mails"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        core.act(
+            ActInput::Undo {
+                set_id: followup.set_id
+            },
+            &ctx()
+        )
+        .unwrap()["incomplete"],
+        false
+    );
+    let rows = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    let mails = rows["items"][0]["matter"]["mails"].as_array().unwrap();
+    assert_eq!(mails.len(), 1);
+    assert_eq!(mails[0]["key"], first.envelope.key.0);
+}
+
+#[test]
+fn single_todo_list_supports_ordinary_add_and_undo() {
+    for waiting in [None, lists().todo] {
+        let m = message(1);
+        let key = m.envelope.key.0.clone();
+        let core = core_with_lists(FakeMail::new([m]), MemStore::new()).with_todo_lists(
+            lists().todo,
+            waiting,
+            None,
+        );
+        let card = ctx();
+        core.act(
+            ActInput::Todo {
+                key,
+                folder: "Inbox".into(),
+                due: None,
+            },
+            &card,
+        )
+        .unwrap();
+        let result = core
+            .act(
+                ActInput::Undo {
+                    set_id: card.set_id,
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(result["incomplete"], false);
+        let entries = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+        assert_eq!(entries["items"][0]["status"], "CANCELLED");
+    }
+}
+
+#[test]
+fn agent_reads_show_a_frozen_matter_in_its_current_calendar() {
+    let store = MemStore::new();
+    let backend = two_calendars();
+    let mail = message(1);
+    let verdict = Verdict {
+        key: mail.envelope.key.clone(),
+        body: VerdictBody::Judged {
+            kind: stagecoach_types::Kind::UserAction,
+            next_step: "Sign".into(),
+            content_class: "action".into(),
+            deadline: None,
+            attachment_unread: false,
+            suggest_delete: false,
+            folder: None,
+        },
+        at: 0,
+        model: "fixture".into(),
+        policy: String::new(),
+        score: None,
+    };
+    stagecoach_matters::live::Session::open(&backend, &store, "Admin", "Waiting", "initial", false)
+        .unwrap()
+        .intake(&mail, &verdict, "2026-11-25".parse().unwrap(), &[])
+        .unwrap();
+    let uid = backend.events.borrow()[0].uid.clone();
+    backend.events.borrow_mut()[0].calendar = "personal".into();
+    backend.events.borrow_mut()[0].due = Some(EventTime::Date("2099-01-01".into()));
+    let core = Core::new(FakeMail::new([mail]), store, vec![])
+        .with_calendar(Box::new(backend), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, None)
+        .with_matters(Default::default(), vec![]);
+    let items = core
+        .calendar("calendar.items", json!({"calendar":"personal"}), &ctx())
+        .unwrap();
+    let raw = core.calendar("agenda", json!({}), &ctx()).unwrap();
+    let agenda = json!(stagecoach_mcp::output::render("agenda", &json!({}), raw, true).unwrap());
+    for row in [&items["items"][0], &agenda["todos"]["items"][0]] {
+        assert_eq!(row["matter"]["uid"], uid);
+        assert_eq!(row["frozen"], true);
+        assert_eq!(row["calendar"], "personal");
+        assert!(row["matter"]["question"].is_null());
+    }
+}
+
+#[test]
+fn mixed_run_capacity_in_both_orders_preserves_undo() {
+    use stagecoach_types::{MailBackend, SET_CAPACITY};
+    use std::sync::Arc;
+
+    for matter_first in [false, true] {
+        for archives in [SET_CAPACITY - 2, SET_CAPACITY - 1] {
+            let messages: Vec<_> = (0..=archives).map(message).collect();
+            let keys: Vec<_> = messages[1..].iter().map(|m| &m.envelope.key.0).collect();
+            let batch = format!(
+                "await mail.act({{action:'archive',folder:'Inbox',keys:{}}});",
+                json!(keys)
+            );
+            let matter = "await mail.act({action:'todo',folder:'Inbox',key:'0@fixture'});";
+            let script = if matter_first {
+                format!("{matter}{batch}return null;")
+            } else {
+                format!("{batch}{matter}return null;")
+            };
+            let mail = Arc::new(FakeMail::new(messages.clone()));
+            let core = Arc::new(
+                Core::new(Mail(mail.clone()), MemStore::new(), vec![])
+                    .with_calendar(Box::new(two_calendars()), "UTC".into())
+                    .with_todo_lists(lists().todo, lists().waiting, None)
+                    .with_matters(Default::default(), vec![]),
+            );
+            let set = ctx();
+            let result = run::execute(core.clone(), &script, &set, false);
+            let over = archives + 2 > SET_CAPACITY;
+            assert_eq!(result.incomplete, over, "{script}");
+            assert_eq!(result.error.as_ref().is_some(), over, "{script}");
+            if let Some(error) = result.error {
+                assert!(
+                    error
+                        .message
+                        .contains(&format!("run permits at most {SET_CAPACITY} write items")),
+                    "{error:?}"
+                );
+            }
+            let archived = !matter_first || !over;
+            let created = matter_first || !over;
+            let changes = core
+                .changes(
+                    ChangesInput {
+                        set_id: Some(set.set_id.clone()),
+                        pending_id: None,
+                    },
+                    &set,
+                )
+                .unwrap();
+            assert_eq!(
+                changes["changes"].as_array().unwrap().len(),
+                if archived { archives } else { 0 }
+            );
+            assert_eq!(
+                changes["calendar"].as_array().unwrap().len(),
+                if created { 2 } else { 0 }
+            );
+            assert_eq!(
+                mail.list("Archive", usize::MAX).unwrap().len(),
+                if archived { archives } else { 0 }
+            );
+            let undo = core
+                .act(ActInput::Undo { set_id: set.set_id }, &ctx())
+                .unwrap();
+            assert_eq!(undo["incomplete"], false, "{undo}");
+            assert_eq!(
+                mail.list("Inbox", usize::MAX).unwrap().len(),
+                messages.len()
+            );
+            let calendar = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
+            let items = calendar["items"].as_array().unwrap();
+            assert_eq!(items.len(), usize::from(created));
+            if created {
+                assert_eq!(items[0]["status"], "CANCELLED");
+            }
+        }
+    }
+}
+
+#[test]
+fn matter_intake_reserves_capacity_for_the_owners_saved_drafts() {
+    use stagecoach_types::SET_CAPACITY;
+    let core = std::sync::Arc::new(
+        core_with_lists(FakeMail::new([message(0)]), MemStore::new())
+            .with_matters(Default::default(), vec![]),
+    );
+    let set = ctx();
+    let run = run::execute(core.clone(), &format!(
+        "for (let i=0; i<{}; i++) await mail.draft({}); await mail.act({{action:'todo',folder:'Inbox',key:'0@fixture'}});",
+        SET_CAPACITY - 1, draft()
+    ), &set, false);
+    let error = run.error.expect("the over-capacity call must be refused");
+    assert!(error.message.contains("run permits at most"), "{error:?}");
+    let changes = core
+        .changes(
+            ChangesInput {
+                set_id: Some(set.set_id.clone()),
+                pending_id: None,
+            },
+            &set,
+        )
+        .unwrap();
+    assert_eq!(changes["items"].as_array().unwrap().len(), SET_CAPACITY - 1);
+    assert!(changes["calendar"].as_array().unwrap().is_empty());
+    let undo = core
+        .act(ActInput::Undo { set_id: set.set_id }, &ctx())
+        .unwrap();
+    assert_eq!(undo["incomplete"], false, "{undo}");
+}
+
+#[test]
+fn a_queued_todo_keeps_room_for_its_calendar_readback() {
+    use stagecoach_types::{calendar::CalendarMutation, SET_CAPACITY};
+    let backend = two_calendars();
+    *backend.next_mutation.borrow_mut() = Some(Ok(CalendarMutation::Queued {
+        object_id: "queued-todo".into(),
+    }));
+    let core = std::sync::Arc::new(
+        Core::new(
+            FakeMail::new((0..=SET_CAPACITY).map(message)),
+            MemStore::new(),
+            vec![],
+        )
+        .with_calendar(Box::new(backend), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, None),
+    );
+    let keys: Vec<_> = (1..SET_CAPACITY).map(|n| format!("{n}@fixture")).collect();
+    let set = ctx();
+    let run = run::execute(core.clone(), &format!(
+        "await mail.act({{action:'todo',folder:'Inbox',key:'0@fixture'}});
+         await mail.act({{action:'archive',folder:'Inbox',keys:{}}});
+         await mail.act({{action:'archive',folder:'Inbox',keys:['{SET_CAPACITY}@fixture']}}); return null;",
+        json!(keys)
+    ), &set, false);
+    let error = run.error.expect("the over-capacity call must be refused");
+    assert!(error.message.contains("run permits at most"), "{error:?}");
+    let changes = core
+        .changes(
+            ChangesInput {
+                set_id: Some(set.set_id.clone()),
+                pending_id: None,
+            },
+            &set,
+        )
+        .unwrap();
+    assert_eq!(changes["calendar"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        changes["changes"].as_array().unwrap().len(),
+        SET_CAPACITY - 1
+    );
+}

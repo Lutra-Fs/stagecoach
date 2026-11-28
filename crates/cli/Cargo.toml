@@ -1,0 +1,30 @@
+[package]
+name = "stagecoach-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stagecoach"
+path = "src/main.rs"
+
+[dependencies]
+stagecoach-matters = { path="../matters" }
+stagecoach-calendula = { path = "../calendula" }
+stagecoach-types.workspace = true
+stagecoach-judge = { path = "../judge" }
+stagecoach-notify = { path = "../notify" }
+stagecoach-mover = { path = "../mover" }
+stagecoach-himalaya = { path = "../himalaya" }
+stagecoach-sync = { path = "../sync" }
+stagecoach-mcp = { path = "../mcp" }
+tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"
+url = "2"
+
+[dev-dependencies]
+stagecoach-calendula = { path="../calendula", features=["testing"] }
+stagecoach-mover = { path = "../mover", features = ["testing"] }
+tempfile = "3"

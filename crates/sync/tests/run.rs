@@ -1,0 +1,1043 @@
+mod common;
+use common::*;
+use stagecoach_types::*;
+
+#[test]
+fn service_outage_marks_nothing_and_leaves_notification_to_run_summary() {
+    let f = Fixture::new(8);
+    f.judge.service.set(true);
+    let r = f.run(false);
+    assert_eq!(f.judge.calls.borrow().len(), 1);
+    assert_eq!(r.judged, 0);
+    assert_eq!(r.unjudgeable, 0);
+    assert_eq!(f.store.writes.get(), 0);
+    assert!(r.service_failure.is_some());
+    assert_eq!(r.exit_code(), 1);
+    assert!(f.notify.0.borrow().is_empty());
+    assert!(f.mail.moves.calls.borrow().is_empty());
+}
+#[test]
+fn poison_mail_does_not_block_good_mail_and_waits_for_retry() {
+    let mut f = Fixture::new(4);
+    f.judge.poison.borrow_mut().insert(envelope(1).key);
+    let r = f.run(false);
+    assert_eq!(
+        (r.judged, r.unjudgeable, r.executed, r.exit_code()),
+        (3, 1, 3, 0)
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(1).key).unwrap().unwrap().body,
+        VerdictBody::Unjudgeable {
+            error: "invalid twice".into(),
+            fail_count: 1,
+            retry_after: f.cfg.now + 86400
+        }
+    );
+    f.judge.calls.borrow_mut().clear();
+    f.cfg.now += 86399;
+    assert_eq!(f.run(false).attempts, 0);
+    assert!(f.judge.calls.borrow().is_empty());
+    f.cfg.now += 1;
+    assert_eq!(f.run(false).unjudgeable, 1);
+    assert_eq!(f.judge.calls.borrow().as_slice(), &[envelope(1).key]);
+}
+#[test]
+fn backoff_doubles_and_caps_at_sixteen_days() {
+    let mut f = Fixture::new(1);
+    f.judge.poison.borrow_mut().insert(envelope(0).key);
+    for count in 1..9 {
+        assert_eq!(f.run(false).exit_code(), 1);
+        let v = f.store.verdict(&envelope(0).key).unwrap().unwrap();
+        if let VerdictBody::Unjudgeable {
+            fail_count,
+            retry_after,
+            ..
+        } = v.body
+        {
+            assert_eq!(fail_count, count);
+            assert_eq!(
+                retry_after - f.cfg.now,
+                86400 * (1_i64 << (count - 1).min(4))
+            );
+            f.cfg.now = retry_after;
+        } else {
+            panic!("expected failure");
+        }
+    }
+}
+#[test]
+fn changed_policy_retries_immediately_and_resets_backoff() {
+    let f = Fixture::new(1);
+    f.store
+        .put_verdict(&stored(
+            0,
+            VerdictBody::Unjudgeable {
+                error: "old".into(),
+                fail_count: 9,
+                retry_after: i64::MAX,
+            },
+        ))
+        .unwrap();
+    *f.judge.policy.borrow_mut() = "p2".into();
+    f.judge.poison.borrow_mut().insert(envelope(0).key);
+    assert_eq!(f.run(false).attempts, 1);
+    let v = f.store.verdict(&envelope(0).key).unwrap().unwrap();
+    assert_eq!(v.policy, "p2");
+    assert!(matches!(
+        v.body,
+        VerdictBody::Unjudgeable { fail_count: 1, .. }
+    ));
+}
+#[test]
+fn stale_success_is_reclassified() {
+    let f = Fixture::new(1);
+    f.store.put_verdict(&stored(0, good())).unwrap();
+    *f.judge.policy.borrow_mut() = "p2".into();
+    assert_eq!(f.run(false).judged, 1);
+}
+#[test]
+fn dry_run_plans_new_verdicts_without_any_writes() {
+    let f = Fixture::new(3);
+    let r = f.run(true);
+    assert_eq!(
+        (r.seen, r.judged, r.planned_moves, r.executed),
+        (3, 3, 3, 0)
+    );
+    assert_eq!(r.plan.len(), 3);
+    assert!((0..3).all(|id| f.store.verdict(&envelope(id).key).unwrap().is_none()));
+    assert_eq!(f.store.writes.get(), 0);
+    assert!(f.mail.moves.calls.borrow().is_empty());
+    assert!(f.notify.0.borrow().is_empty());
+    assert_eq!(r.exit_code(), 0);
+}
+#[test]
+fn dry_run_reports_failure_without_notification() {
+    let f = Fixture::new(1);
+    f.judge.service.set(true);
+    let r = f.run(true);
+    assert_eq!(r.alerts.len(), 1);
+    assert!(f.notify.0.borrow().is_empty());
+    assert_eq!(f.store.writes.get(), 0);
+}
+#[test]
+fn failed_or_unverified_move_is_nonzero_and_alerted() {
+    let f = Fixture::new(2);
+    f.mail.moves.fail.set(true);
+    let r = f.run(false);
+    assert_eq!(
+        (r.planned_moves, r.executed, r.failed, r.exit_code()),
+        (2, 0, 2, 1)
+    );
+    assert_eq!(r.alerts.len(), 1);
+}
+#[test]
+fn successful_moves_receive_durable_key_and_folders() {
+    let f = Fixture::new(1);
+    let mut v = good();
+    if let VerdictBody::Judged { folder, .. } = &mut v {
+        *folder = Some("Finance".into());
+    }
+    f.store.put_verdict(&stored(0, v)).unwrap();
+    let mut f = f;
+    f.cfg.auto_move.folders.push("Finance".into());
+    assert_eq!(f.run(false).executed, 1);
+    assert_eq!(
+        f.mail.moves.calls.borrow().as_slice(),
+        &[(envelope(0).key, INBOX.into(), "Finance".into())]
+    );
+}
+#[test]
+fn cached_verdicts_avoid_rejudging() {
+    let f = Fixture::new(2);
+    assert_eq!(f.run(false).judged, 2);
+    assert_eq!(f.run(false).judged, 0);
+    assert_eq!(f.judge.calls.borrow().len(), 2);
+}
+#[test]
+fn ratio_alert_requires_four_attempts_and_strict_threshold() {
+    for (total, bad, alerts) in [(3, 3, 0), (4, 2, 0), (4, 3, 1)] {
+        let f = Fixture::new(total);
+        f.judge
+            .poison
+            .borrow_mut()
+            .extend((0..bad).map(|i| envelope(i).key));
+        let r = f.run(false);
+        assert_eq!(r.alerts.len(), alerts, "total={total}, bad={bad}");
+    }
+}
+#[test]
+fn oldest_unjudged_alert_includes_deferred_poison_mail() {
+    let mut f = Fixture::new(1);
+    f.mail.update(0, |e| e.date = "1970-01-01T00:00:00Z".into());
+    f.cfg.now = 48 * 3600;
+    f.cfg.batch_cap = 0;
+    assert!(f.run(false).alerts.is_empty());
+    f.cfg.now += 1;
+    f.store
+        .put_verdict(&stored(
+            0,
+            VerdictBody::Unjudgeable {
+                error: "bad".into(),
+                fail_count: 1,
+                retry_after: i64::MAX,
+            },
+        ))
+        .unwrap();
+    assert_eq!(f.run(false).alerts.len(), 1);
+}
+#[test]
+fn successfully_judged_old_mail_does_not_raise_backlog_alert() {
+    let f = Fixture::new(1);
+    f.mail.update(0, |e| e.date = "1970-01-01T00:00:00Z".into());
+    assert!(f.run(false).alerts.is_empty());
+}
+#[test]
+fn backend_and_store_failures_are_loud_without_poison_verdicts() {
+    for fault in 0..4 {
+        let f = Fixture::new(2);
+        match fault {
+            0 => f.mail.list_failure.set(true),
+            1 => f.mail.read_service.set(true),
+            2 => f.mail.read_missing.set(true),
+            _ => f.store.fail.set(true),
+        }
+        let r = f.run(false);
+        assert_eq!(r.exit_code(), 1);
+        assert_eq!(f.store.writes.get(), 0);
+        assert!(f.mail.moves.calls.borrow().is_empty());
+    }
+}
+#[test]
+fn unread_attachments_stay_even_if_classifier_omits_warning() {
+    let f = Fixture::new(1);
+    f.mail.unread_attachment.set(true);
+    let r = f.run(false);
+    assert_eq!(r.judged, 1);
+    assert_eq!(
+        r.plan[0].decision,
+        Decision::Stay {
+            reason: StayReason::AttachmentUnread
+        }
+    );
+    assert_eq!(r.executed, 0);
+}
+#[test]
+fn flagged_and_hands_off_mail_never_move() {
+    let f = Fixture::new(2);
+    f.mail.update(0, |e| e.flagged = true);
+    f.store.set_hands_off(&envelope(1).key, f.cfg.now).unwrap();
+    let r = f.run(false);
+    assert_eq!(r.executed, 0);
+    assert_eq!(
+        r.plan
+            .iter()
+            .find(|p| p.key == envelope(0).key)
+            .unwrap()
+            .decision,
+        Decision::Stay {
+            reason: StayReason::Flagged
+        }
+    );
+    assert_eq!(
+        r.plan
+            .iter()
+            .find(|p| p.key == envelope(1).key)
+            .unwrap()
+            .decision,
+        Decision::HandsOff
+    );
+}
+#[test]
+fn enabled_scorer_failing_or_high_cannot_authorize_moves() {
+    for score in [Score::Failing, Score::Ok(0.3), Score::Ok(0.7)] {
+        let f = Fixture::new(1);
+        f.scorer.0.set(score);
+        assert_eq!(f.run(false).executed, 0);
+    }
+}
+#[test]
+fn corrections_are_requested_with_fixed_bound() {
+    let f = Fixture::new(1);
+    f.run(false);
+    assert_eq!(f.store.correction_calls.borrow().as_slice(), &[20]);
+}
+#[test]
+fn duplicate_keys_are_only_processed_once() {
+    let f = Fixture::new(1);
+    f.mail.duplicate_census.set(true);
+    let r = f.run(false);
+    assert_eq!((r.seen, r.judged, r.executed), (1, 1, 1));
+}
+#[test]
+fn zero_cap_and_empty_inbox_are_successful() {
+    let mut f = Fixture::new(1);
+    f.cfg.batch_cap = 0;
+    let r = f.run(false);
+    assert_eq!((r.judged, r.executed, r.exit_code()), (0, 0, 0));
+    assert_eq!(Fixture::new(0).run(false).exit_code(), 0);
+}
+#[test]
+fn invalid_configuration_cannot_move() {
+    let mut f = Fixture::new(1);
+    f.cfg.auto_move.score_low = f32::NAN;
+    assert_eq!(f.run(false).exit_code(), 1);
+    assert!(f.mail.moves.calls.borrow().is_empty());
+}
+
+#[test]
+fn model_only_change_retries_immediately_and_resets_backoff() {
+    let f = Fixture::new(1);
+    f.store
+        .put_verdict(&stored(
+            0,
+            VerdictBody::Unjudgeable {
+                error: "old".into(),
+                fail_count: 9,
+                retry_after: i64::MAX,
+            },
+        ))
+        .unwrap();
+    *f.judge.model.borrow_mut() = "new-model".into();
+    f.judge.poison.borrow_mut().insert(envelope(0).key);
+    assert_eq!(f.run(false).attempts, 1);
+    let v = f.store.verdict(&envelope(0).key).unwrap().unwrap();
+    assert_eq!(v.model, "new-model");
+    assert!(
+        matches!(v.body, VerdictBody::Unjudgeable { fail_count: 1, retry_after, .. } if retry_after == f.cfg.now + 86400)
+    );
+}
+
+#[test]
+fn stale_census_location_rejects_without_searching_or_reading_twice() {
+    for cached in [false, true] {
+        let f = Fixture::new(1);
+        if cached {
+            f.store.put_verdict(&stored(0, good())).unwrap();
+        }
+        f.mail.relocate.set(true);
+        let r = f.run(false);
+        assert_eq!(r.executed, 0);
+        assert_eq!(r.exit_code(), 1);
+        assert_eq!(f.mail.reads.borrow().len(), 1);
+        assert_eq!(f.mail.reads.borrow()[0].id, "0");
+    }
+}
+
+#[test]
+fn identity_mismatch_cannot_judge_cache_score_or_move() {
+    struct NeverScore;
+    impl Scorer for NeverScore {
+        fn score(&self, _: &Message) -> Score {
+            panic!("mismatched mail reached scorer")
+        }
+    }
+    for cached in [false, true] {
+        let f = Fixture::new(1);
+        if cached {
+            f.store.put_verdict(&stored(0, good())).unwrap();
+        }
+        let writes_before = f.store.writes.get();
+        f.mail.relocate.set(true);
+        f.mail.wrong_identity.set(true);
+        let r = stagecoach_sync::run::sync(
+            stagecoach_sync::run::Deps {
+                mail: &f.mail,
+                store: &f.store,
+                judge: &f.judge,
+                scorer: &NeverScore,
+                notify: &f.notify,
+                mover: stagecoach_mover::Mover::new(&f.mail, &f.store, ["Work"]),
+            },
+            &f.cfg,
+            false,
+        );
+        assert_eq!(r.exit_code(), 1);
+        assert_eq!(r.executed, 0);
+        assert_eq!(f.store.writes.get(), writes_before);
+        assert!(f.judge.calls.borrow().is_empty());
+        assert!(f.mail.moves.calls.borrow().is_empty());
+    }
+}
+
+#[test]
+fn disabled_scorer_preserves_class_scope_for_new_and_cached_mail() {
+    for cached in [false, true] {
+        for allowed in [false, true] {
+            let mut f = Fixture::new(1);
+            if cached {
+                f.store.put_verdict(&stored(0, good())).unwrap();
+            }
+            if !allowed {
+                f.cfg.auto_move.classes.clear();
+            }
+            f.scorer.0.set(Score::Disabled);
+            f.cfg.scorer_enabled = false;
+            let r = f.run(false);
+            assert_eq!(r.executed, usize::from(allowed));
+        }
+    }
+}
+
+#[test]
+fn cached_missing_score_retries_and_checks_unread_attachments() {
+    for score in [
+        Score::Disabled,
+        Score::Failing,
+        Score::Ok(0.1),
+        Score::Ok(0.9),
+    ] {
+        for unread in [false, true] {
+            let mut f = Fixture::new(1);
+            f.cfg.scorer_enabled = score != Score::Disabled;
+            f.store.put_verdict(&stored(0, good())).unwrap();
+            f.scorer.0.set(score);
+            f.mail.unread_attachment.set(unread);
+            let r = f.run(false);
+            assert_eq!(
+                r.executed,
+                usize::from(!unread && matches!(score, Score::Disabled | Score::Ok(0.1)))
+            );
+            if unread && score != Score::Disabled {
+                assert_eq!(
+                    r.plan[0].decision,
+                    Decision::Stay {
+                        reason: StayReason::AttachmentUnread
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn service_failure_after_success_preserves_only_successful_verdict() {
+    let f = Fixture::new(3);
+    f.judge.service_after.set(Some(1));
+    let r = f.run(false);
+    assert_eq!(r.judged, 1);
+    assert_eq!(r.attempts, 2);
+    assert_eq!(f.store.writes.get(), 1);
+    assert_eq!(
+        (0..3)
+            .filter(|id| f.store.verdict(&envelope(*id).key).unwrap().is_some())
+            .count(),
+        1
+    );
+    assert_eq!(r.executed, 0);
+    assert_eq!(r.exit_code(), 1);
+    assert!(r.alerts.is_empty());
+}
+
+#[test]
+fn store_write_corrections_and_hands_off_failures_prevent_execution() {
+    for fault in 0..3 {
+        let f = Fixture::new(1);
+        match fault {
+            0 => f.store.fail_write.set(true),
+            1 => f.store.fail_corrections.set(true),
+            _ => f.store.fail_hands.set(true),
+        }
+        let r = f.run(false);
+        assert_eq!(r.exit_code(), 1);
+        assert_eq!(r.executed, 0);
+        assert!(f.mail.moves.calls.borrow().is_empty());
+        assert_eq!(r.alerts.len(), 1);
+    }
+}
+
+#[test]
+fn clearing_census_flag_before_classification_does_not_skip_enabled_scorer() {
+    use stagecoach_sync::run::{sync, Deps};
+    use std::cell::Cell;
+    struct CountingScorer {
+        score: Score,
+        calls: Cell<usize>,
+    }
+    impl Scorer for CountingScorer {
+        fn score(&self, message: &Message) -> Score {
+            assert!(!message.envelope.flagged);
+            self.calls.set(self.calls.get() + 1);
+            self.score
+        }
+    }
+    for score in [Score::Failing, Score::Ok(0.9), Score::Disabled] {
+        let mut f = Fixture::new(1);
+        f.cfg.scorer_enabled = score != Score::Disabled;
+        f.mail.update(0, |e| e.flagged = true);
+        f.mail.unflag_after_list.set(true);
+        let scorer = CountingScorer {
+            score,
+            calls: Cell::new(0),
+        };
+        let r = sync(
+            Deps {
+                mail: &f.mail,
+                store: &f.store,
+                judge: &f.judge,
+                scorer: &scorer,
+                notify: &f.notify,
+                mover: stagecoach_mover::Mover::new(&f.mail, &f.store, ["Work"]),
+            },
+            &f.cfg,
+            false,
+        );
+        assert_eq!(r.judged, 1);
+        assert_eq!(scorer.calls.get(), usize::from(score != Score::Disabled));
+        let expected_moves = usize::from(score == Score::Disabled);
+        assert_eq!(r.planned_moves, expected_moves);
+        assert_eq!(r.executed, expected_moves);
+        assert_eq!(f.mail.moves.calls.borrow().len(), expected_moves);
+        match score {
+            Score::Failing => assert_eq!(
+                r.plan[0].decision,
+                Decision::Stay {
+                    reason: StayReason::Unsure
+                }
+            ),
+            Score::Ok(_) => assert_eq!(
+                r.plan[0].decision,
+                Decision::Stay {
+                    reason: StayReason::MaybeTodo
+                }
+            ),
+            Score::Disabled => {
+                assert_eq!(r.plan[0].decision, Decision::Move { to: ARCHIVE.into() })
+            }
+        }
+    }
+}
+
+#[test]
+fn delayed_classification_cannot_overwrite_a_newer_verdict() {
+    use stagecoach_sync::run::{sync, Deps};
+
+    struct InterleavedJudge<'a> {
+        store: &'a Mem,
+        replacement: Verdict,
+        mail_failure: bool,
+    }
+    impl Judge for InterleavedJudge<'_> {
+        fn judge(&self, _: &Message, _: &[Correction]) -> Result<VerdictBody, JudgeError> {
+            // Another run publishes after selection, before this result returns.
+            let _guard = self.store.lock().unwrap();
+            self.store.put_verdict(&self.replacement).unwrap();
+            if self.mail_failure {
+                Err(JudgeError::Mail("invalid twice".into()))
+            } else {
+                Ok(good())
+            }
+        }
+        fn model(&self) -> String {
+            "fake".into()
+        }
+        fn policy_hash(&self) -> String {
+            "p1".into()
+        }
+    }
+
+    for existing in [false, true] {
+        for mail_failure in [false, true] {
+            let f = Fixture::new(1);
+            if existing {
+                f.store
+                    .put_verdict(&stored(
+                        0,
+                        VerdictBody::Unjudgeable {
+                            error: "old".into(),
+                            fail_count: 1,
+                            retry_after: 0,
+                        },
+                    ))
+                    .unwrap();
+            }
+            f.store.require_write_lock.set(true);
+            let mut replacement = stored(0, good());
+            if let VerdictBody::Judged { kind, .. } = &mut replacement.body {
+                *kind = Kind::UserAction;
+            }
+            let judge = InterleavedJudge {
+                store: &f.store,
+                replacement: replacement.clone(),
+                mail_failure,
+            };
+            let writes = f.store.writes.get();
+            let r = sync(
+                Deps {
+                    mail: &f.mail,
+                    store: &f.store,
+                    judge: &judge,
+                    scorer: &f.scorer,
+                    notify: &f.notify,
+                    mover: stagecoach_mover::Mover::new(&f.mail, &f.store, ["Work"]),
+                },
+                &f.cfg,
+                false,
+            );
+            assert_eq!(r.exit_code(), 1);
+            assert!(r.errors[0].contains("verdict changed while classifying"));
+            assert_eq!(
+                f.store.verdict(&envelope(0).key).unwrap(),
+                Some(replacement)
+            );
+            assert_eq!(f.store.writes.get(), writes + 1);
+            assert!(r.plan.is_empty());
+            assert!(f.mail.moves.calls.borrow().is_empty());
+            assert!(f.store.lock().is_ok(), "publication guard must be released");
+        }
+    }
+}
+
+#[test]
+fn judged_messages_are_read_once_even_when_executed() {
+    let f = Fixture::new(4);
+    let r = f.run(false);
+    assert_eq!(r.executed, 4);
+    assert_eq!(f.mail.reads.borrow().len(), 4);
+    assert_eq!(r.timings.read.count, 4);
+    assert_eq!(r.timings.judge.count, 4);
+    assert_eq!(r.timings.score.count, 4);
+    assert_eq!(r.timings.act.count, 1);
+}
+
+#[test]
+fn failed_read_is_not_retried_in_planning_and_unjudged_mail_is_not_read() {
+    let mut f = Fixture::new(100);
+    f.cfg.batch_cap = 2;
+    f.mail.read_missing.set(true);
+    let r = f.run(true);
+    assert_eq!(f.mail.reads.borrow().len(), 2);
+    assert_eq!(r.timings.read.count, 2);
+    assert_eq!(r.timings.score.count, 0);
+    assert_eq!(r.timings.judge.count, 0);
+}
+
+#[test]
+fn cached_out_of_scope_mail_needs_no_body_or_score() {
+    let mut f = Fixture::new(30);
+    f.cfg.auto_move.classes.clear();
+    for id in 0..30 {
+        f.store.put_verdict(&stored(id, good())).unwrap();
+    }
+    let r = f.run(true);
+    assert_eq!(r.judged, 0);
+    assert!(f.mail.reads.borrow().is_empty());
+    assert_eq!(r.timings.score.count, 0);
+    assert!(r.plan.iter().all(|p| p.decision
+        == Decision::Stay {
+            reason: StayReason::Unsure
+        }));
+}
+
+#[test]
+fn service_failure_keeps_successful_judgment_available_for_review() {
+    let f = Fixture::new(3);
+    f.judge.service_after.set(Some(1));
+    let r = f.run(true);
+    assert_eq!(r.judged, 1);
+    assert_eq!(r.plan.iter().filter(|p| p.verdict.is_some()).count(), 1);
+    assert_eq!(r.timings.judge.count, 2);
+    assert!(r.timings.total_ms >= r.timings.judge.total_ms);
+}
+
+#[test]
+fn missing_scores_use_remaining_batch_slots_newest_first_and_persist() {
+    let mut f = Fixture::new(8);
+    f.cfg.batch_cap = 3;
+    f.scorer.0.set(Score::Ok(0.9));
+    for id in 0..7 {
+        f.store.put_verdict(&stored(id, good())).unwrap();
+    }
+    let r = f.run(false);
+    assert_eq!(
+        (r.judged, r.timings.read.count, r.timings.score.count),
+        (1, 3, 3)
+    );
+    assert_eq!(
+        f.mail
+            .reads
+            .borrow()
+            .iter()
+            .map(|at| at.id.as_str())
+            .collect::<Vec<_>>(),
+        ["7", "6", "5"]
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(6).key).unwrap().unwrap().score,
+        Some(0.9)
+    );
+    f.mail.reads.borrow_mut().clear();
+    let r = f.run(false);
+    assert_eq!(
+        (r.judged, r.timings.read.count, r.timings.score.count),
+        (0, 3, 3)
+    );
+    assert_eq!(
+        f.mail
+            .reads
+            .borrow()
+            .iter()
+            .map(|at| at.id.as_str())
+            .collect::<Vec<_>>(),
+        ["4", "3", "2"]
+    );
+}
+
+#[test]
+fn judge_time_scores_are_reused_and_failed_scores_retry_only_with_budget() {
+    let mut f = Fixture::new(2);
+    f.cfg.batch_cap = 2;
+    f.scorer.0.set(Score::Ok(0.9));
+    let first = f.run(false);
+    assert_eq!((first.judged, first.timings.score.count), (2, 2));
+    f.scorer.0.set(Score::Failing);
+    let second = f.run(false);
+    assert_eq!(
+        (
+            second.judged,
+            second.timings.read.count,
+            second.timings.score.count
+        ),
+        (0, 0, 0)
+    );
+    assert!(second.plan.iter().all(|p| p.decision
+        == Decision::Stay {
+            reason: StayReason::MaybeTodo
+        }));
+    let mut missing = stored(0, good());
+    missing.score = None;
+    f.store.put_verdict(&missing).unwrap();
+    let failed = f.run(false);
+    assert_eq!((failed.judged, failed.timings.score.count), (0, 1));
+    assert_eq!(
+        f.store.verdict(&envelope(0).key).unwrap().unwrap().score,
+        None
+    );
+    f.cfg.batch_cap = 0;
+    let deferred = f.run(false);
+    assert_eq!(
+        (deferred.timings.read.count, deferred.timings.score.count),
+        (0, 0)
+    );
+    assert_eq!(
+        deferred
+            .plan
+            .iter()
+            .find(|p| p.key == envelope(0).key)
+            .unwrap()
+            .decision,
+        Decision::Stay {
+            reason: StayReason::Unsure
+        }
+    );
+    f.cfg.batch_cap = 1;
+    f.scorer.0.set(Score::Ok(0.9));
+    let retried = f.run(true);
+    assert_eq!(retried.timings.score.count, 1);
+    assert_eq!(
+        f.store.verdict(&envelope(0).key).unwrap().unwrap().score,
+        None
+    );
+}
+
+#[test]
+fn cached_low_score_plans_without_reading_and_checks_attachments_only_at_execution() {
+    for unread in [false, true] {
+        let mut f = Fixture::new(1);
+        f.cfg.batch_cap = 0;
+        f.scorer.0.set(Score::Failing);
+        f.mail.unread_attachment.set(unread);
+        let mut verdict = stored(0, good());
+        verdict.score = Some(0.1);
+        f.store.put_verdict(&verdict).unwrap();
+        let preview = f.run(true);
+        assert_eq!(
+            (
+                preview.planned_moves,
+                preview.timings.read.count,
+                preview.timings.score.count
+            ),
+            (1, 0, 0)
+        );
+        let actual = f.run(false);
+        assert_eq!(
+            (
+                actual.executed,
+                actual.timings.read.count,
+                actual.timings.score.count
+            ),
+            (usize::from(!unread), 1, 0)
+        );
+    }
+}
+
+#[test]
+fn disabling_scorer_skips_even_stored_high_score() {
+    let mut f = Fixture::new(1);
+    f.cfg.batch_cap = 0;
+    f.cfg.scorer_enabled = false;
+    let mut verdict = stored(0, good());
+    verdict.score = Some(0.9);
+    f.store.put_verdict(&verdict).unwrap();
+    let report = f.run(true);
+    assert_eq!(
+        (
+            report.planned_moves,
+            report.timings.read.count,
+            report.timings.score.count
+        ),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn score_retry_budget_skips_hands_off_mail_even_across_failed_runs() {
+    let mut f = Fixture::new(2);
+    f.cfg.batch_cap = 1;
+    for id in 0..2 {
+        f.store.put_verdict(&stored(id, good())).unwrap();
+    }
+    f.store.set_hands_off(&envelope(1).key, f.cfg.now).unwrap();
+    for score in [Score::Failing, Score::Failing, Score::Ok(0.1)] {
+        f.scorer.0.set(score);
+        let report = f.run(false);
+        assert_eq!(report.judged, 0);
+        assert_eq!(
+            (report.timings.read.count, report.timings.score.count),
+            (1, 1)
+        );
+        assert_eq!(
+            report
+                .plan
+                .iter()
+                .find(|p| p.key == envelope(1).key)
+                .unwrap()
+                .decision,
+            Decision::HandsOff
+        );
+        assert_eq!(report.executed, usize::from(matches!(score, Score::Ok(_))));
+        assert_eq!(
+            f.store.verdict(&envelope(1).key).unwrap().unwrap().score,
+            None
+        );
+    }
+}
+
+#[test]
+fn score_retry_protection_lookup_failure_prevents_body_and_service_io() {
+    let f = Fixture::new(1);
+    f.store.put_verdict(&stored(0, good())).unwrap();
+    f.store.fail_hands.set(true);
+    let report = f.run(false);
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(
+        (
+            report.timings.read.count,
+            report.timings.score.count,
+            report.executed
+        ),
+        (0, 0, 0)
+    );
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.contains("hands-off lookup failed")));
+}
+
+#[test]
+fn interrupted_judging_retains_truthful_decisions_and_move_counts() {
+    for dry_run in [false, true] {
+        for protection in 0..3 {
+            let f = Fixture::new(3);
+            // Newest mail is selected first; the following judgment fails.
+            if protection == 1 {
+                f.mail.update(2, |e| e.flagged = true);
+            } else if protection == 2 {
+                f.store.set_hands_off(&envelope(2).key, f.cfg.now).unwrap();
+            }
+            f.judge.service_after.set(Some(1));
+            let report = f.run(dry_run);
+            assert!(report.service_failure.is_some());
+            assert_eq!(report.exit_code(), 1);
+            assert_eq!((report.judged, report.plan.len()), (1, 1));
+            let row = &report.plan[0];
+            assert_eq!(row.key, envelope(2).key);
+            assert_eq!(row.verdict, Some(good()));
+            assert_eq!(row.score, Some(Score::Ok(0.1)));
+            assert_eq!(
+                row.decision,
+                match protection {
+                    0 => Decision::Move { to: ARCHIVE.into() },
+                    1 => Decision::Stay {
+                        reason: StayReason::Flagged
+                    },
+                    _ => Decision::HandsOff,
+                }
+            );
+            assert_eq!(report.planned_moves, usize::from(protection == 0));
+            assert_eq!(report.executed, 0);
+            assert!(f.mail.moves.calls.borrow().is_empty());
+            assert_eq!(
+                f.store.verdict(&envelope(2).key).unwrap().is_some(),
+                !dry_run
+            );
+        }
+    }
+}
+
+#[test]
+fn automatic_moves_revalidate_protections_under_mover_lock() {
+    use stagecoach_sync::run::{sync, Deps};
+    use std::cell::Cell;
+    for change in 0..7 {
+        let f = Fixture::new(1);
+        let mut v = stored(0, good());
+        if let VerdictBody::Judged { kind, .. } = &mut v.body {
+            *kind = Kind::OptionalReading;
+        }
+        v.score = Some(0.1);
+        f.store.put_verdict(&v).unwrap();
+        let changed = Cell::new(false);
+        let hook = |_: &str, key: &MailKey| {
+            assert!(f.store.write_lock.load(std::sync::atomic::Ordering::SeqCst));
+            if changed.replace(true) {
+                return;
+            }
+            match change {
+                0 => f.store.set_hands_off(key, f.cfg.now).unwrap(),
+                1 => f.mail.update(0, |e| e.seen = false),
+                2 => f.mail.update(0, |e| e.flagged = true),
+                3 => f.mail.update(0, |e| e.key = MailKey("replacement".into())),
+                4 => f.store.fail_hands.set(true),
+                5 => {
+                    let mut v = stored(0, good());
+                    if let VerdictBody::Judged { kind, .. } = &mut v.body {
+                        *kind = Kind::UserAction;
+                    }
+                    f.store.put_verdict(&v).unwrap();
+                }
+                _ => (),
+            }
+        };
+        let mail = ScriptMail {
+            mail: &f.mail,
+            before_find: &hook,
+            before_move: &|| {},
+        };
+        let mover = stagecoach_mover::Mover::new(&mail, &f.store, ["Work"]);
+        let r = sync(
+            Deps {
+                mail: &mail,
+                store: &f.store,
+                judge: &f.judge,
+                scorer: &f.scorer,
+                notify: &f.notify,
+                mover,
+            },
+            &f.cfg,
+            false,
+        );
+        assert_eq!(r.planned_moves, 1);
+        assert_eq!(
+            r.executed,
+            usize::from(change == 6),
+            "change {change}: {:?}",
+            r.errors
+        );
+        assert_eq!(r.failed, usize::from(change != 6));
+        assert!(!f.store.write_lock.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn move_service_failure_stops_remaining_moves_and_keeps_verdicts() {
+    let f = Fixture::new(3);
+    f.mail
+        .inner
+        .script(stagecoach_mover::testing::MoveFault::Noop);
+    f.mail
+        .inner
+        .script(stagecoach_mover::testing::MoveFault::ServiceAfter);
+    let r = f.run(false);
+    assert!(r.service_failure.is_some());
+    assert_eq!(r.judged, 3);
+    assert_eq!(f.store.writes.get(), 3);
+    assert_eq!(f.mail.moves.calls.borrow().len(), 2);
+    assert_eq!(f.store.open_intents().unwrap().len(), 1);
+    assert_eq!(r.exit_code(), 1);
+}
+
+#[test]
+fn competing_judgment_cannot_publish_during_authorized_move() {
+    use stagecoach_sync::run::{sync, Deps};
+    let f = Fixture::new(1);
+    f.store.require_write_lock.set(true);
+    let hook = || {
+        let before = f.store.verdict(&envelope(0).key).unwrap();
+        let writes = f.store.writes.get();
+        *f.judge.policy.borrow_mut() = "competing-policy".into();
+        let competing = f.run(false);
+        assert_eq!(competing.exit_code(), 1);
+        assert!(competing.errors[0].contains("shared write lock busy"));
+        assert_eq!(f.store.writes.get(), writes);
+        assert_eq!(f.store.verdict(&envelope(0).key).unwrap(), before);
+    };
+    let mail = ScriptMail {
+        mail: &f.mail,
+        before_find: &|_, _| {},
+        before_move: &hook,
+    };
+    let mover = stagecoach_mover::Mover::new(&mail, &f.store, ["Work"]);
+    let r = sync(
+        Deps {
+            mail: &mail,
+            store: &f.store,
+            judge: &f.judge,
+            scorer: &f.scorer,
+            notify: &f.notify,
+            mover,
+        },
+        &f.cfg,
+        false,
+    );
+    assert_eq!((r.executed, r.exit_code()), (1, 0));
+    assert!(f.store.lock().is_ok());
+}
+
+#[test]
+fn permanent_rejections_do_not_starve_later_moves_across_runs() {
+    let f = Fixture::new(23);
+    let order = f.mail.inner.list(INBOX, usize::MAX).unwrap();
+    for envelope in &order[..20] {
+        let mut duplicate = f.mail.inner.read(&envelope.at).unwrap();
+        duplicate.envelope.at.folder = ARCHIVE.into();
+        f.mail.inner.insert(duplicate);
+    }
+    // Leave one new eligible tail message for each of three runs.
+    for envelope in &order[21..] {
+        let mut message = f.mail.inner.read(&envelope.at).unwrap();
+        message.envelope.flagged = true;
+        f.mail.inner.insert(message);
+    }
+    for index in 20..23 {
+        let mut message = f.mail.inner.read(&order[index].at).unwrap();
+        message.envelope.flagged = false;
+        f.mail.inner.insert(message);
+        let report = f.run(false);
+        assert_eq!(
+            (report.executed, report.failed, report.deferred_moves),
+            (1, 20, 0)
+        );
+        assert!(f
+            .mail
+            .inner
+            .find(INBOX, &order[index].key)
+            .unwrap()
+            .is_none());
+        assert!(f
+            .mail
+            .inner
+            .find(ARCHIVE, &order[index].key)
+            .unwrap()
+            .is_some());
+    }
+}

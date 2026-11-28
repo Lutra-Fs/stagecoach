@@ -1,0 +1,126 @@
+# Copy beside your policy/key files, then pass --config PATH.
+# Relative file paths are resolved beside this file; ~ is not expanded.
+# All writers must share this persistent database and its sibling lock file.
+# Back up move/undo records, calendar snapshots, drafts, pending claims and change sets together.
+# Fresh version-1 schema only; older schemas are refused, never migrated.
+# To start with a fresh database, stop writers, back up existing state and choose a fresh path.
+database = "stagecoach.sqlite3"
+batch_cap = 100
+
+# Automatic sync requires BOTH this switch and a configured [classifier].
+# Explicit authenticated MCP actions and CLI undo remain available when false.
+# Start with sync --dry-run, review the plan, then explicitly enable writes.
+allow_writes = false
+
+# Additional business folders; Inbox, Archive and Trash are built-in roles.
+folders = ["Finance"]
+
+[himalaya]
+# Pinned 2.2.1 + master, rev d70fb8d11cf9d7d66b1cda8f2e8bb5270acd0da2.
+# CARGO_BUILD_JOBS=2 cargo install --locked --git https://github.com/pimalaya/himalaya --rev d70fb8d11cf9d7d66b1cda8f2e8bb5270acd0da2 --root /opt/stagecoach/tools
+# This source-build path is also the default. Overrides may use PATH or config-relative paths.
+binary = "/opt/stagecoach/tools/bin/himalaya"
+# account = "personal"
+timeout_seconds = 90
+
+[classifier]
+# API prefix: /chat/completions is appended. Include /v1 if your provider needs it.
+base_url = "https://gateway.example/v1"
+model = "your-model"
+# Plain key only. Must be an owned regular file, mode 0600 (no symlinks).
+key_file = "classifier.key"
+policy_file = "skill/policy.md"
+# Up to 20 owner-override examples are derived from move history and prior verdicts.
+# The removed correction_limit option must be omitted from older configurations too.
+# reasoning_effort = "low"
+timeout_seconds = 60
+body_chars = 8000
+# Optional: the mailbox owner's addresses (case-insensitive). A sent or self-copied
+# mail in the Inbox is judged as the owner's own words. Empty by default.
+# Part of the policy hash; compared locally; the list is never sent to the model, errors or logs.
+# owner_addresses = ["owner@example.test"]
+
+# Optional Jev second opinion. Omit the entire section to disable it.
+# When configured, failed scoring keeps affected mail in Inbox and raises an alert.
+# [scorer]
+# base_url = "https://scorer.example"
+# key_file = "scorer.key"
+# model = "jev-latest"
+# timeout_seconds = 10
+# body_chars = 8000
+
+[auto_move]
+# This scope applies even when scoring is disabled. No permanent deletions.
+folders = ["Finance"]
+classes = ["merchant_promotion"]
+require_seen = true
+score_low = 0.3
+score_high = 0.7
+
+[notify]
+backend = "stderr"
+state_file = "notify-state.json"
+# Exact-title delivery attempts are limited to once per window, across runs.
+window_seconds = 21600
+# HTTP/command timeout, clamped to 1–30 seconds.
+timeout_seconds = 5
+# Alternatives (replace backend above and add that backend's fields):
+# backend = "command"
+# program = "/path/to/notifier" # Receives title and body as literal arguments; no shell.
+# backend = "webhook"
+# url = "https://example.test/notify" # POST {"title": ..., "body": ...}
+# backend = "discord_local"
+# base = "http://127.0.0.1:8080"
+# channel_id = "123"
+
+# Optional authenticated MCP server. Uncomment the entire section for `serve`.
+# Uses this same database/folder configuration; no classifier is required to serve.
+# Code mode has a 1-second JS budget excluding host callbacks and a 120-second wall limit.
+# Callbacks use backend I/O timeouts; the wall limit cannot preempt a running callback.
+# Drafts, pending confirmations and calendar undo also live in database; back it up.
+# Pending mail/calendar actions expire after 15 minutes and require the creating subject.
+# Interrupted sends and draft saves/deletions require inspection; never replay them automatically.
+# Aggregate undo reverses mail moves before saved drafts; calendar undo is a separate action.
+# Supply an existing owner-authenticating OAuth server: Stagecoach does not issue tokens.
+# Use a TLS proxy preserving Host. Public URLs must be HTTPS (loopback HTTP is allowed).
+# [mcp]
+# listen = "127.0.0.1:8080" # A specific interface; wildcard binds are refused.
+# public_base_url = "https://mail.example" # Origin only, no path prefix.
+# issuer = "https://auth.example"
+# jwks_url = "https://auth.example/.well-known/jwks.json"
+# resource = "https://mail.example/mcp" # Required JWT audience.
+# allowed_hosts = ["mail.example"] # Exact authorities, including port if present.
+# allowed_subjects = ["owner-sub-from-your-issuer"] # Required nonempty list; exact, case-sensitive JWT sub.
+
+# Optional calendar reads and conditional writes for MCP. Configure CalDAV separately.
+# Pinned 0.2.0 + master, rev 69ff1e5b1c6a5ed0f60fa805c7c4ab6e84a95f0b.
+# CARGO_BUILD_JOBS=2 cargo install --locked --git https://github.com/pimalaya/calendula --rev 69ff1e5b1c6a5ed0f60fa805c7c4ab6e84a95f0b --root /opt/stagecoach/tools
+# This adapter explicitly selects CalDAV; other Calendula backends are not supported.
+# Omit this section to show "Calendar not configured".
+# Own-event writes are reversible. Current/proposed attendees require a pending human
+# confirmation outside run. Recurrence writes are refused; uncertain outcomes require inspection.
+# Writes require whole-second times; all-day events must use the timezone below.
+# Text line endings normalize to LF in previews and saved events.
+# [calendar]
+# binary = "/opt/stagecoach/tools/bin/calendula" # Also the default.
+# account = "personal"
+# timezone = "Australia/Sydney" # Required IANA zone for all calendars' all-day dates.
+# timeout_seconds = 60
+# To-dos share the calendar write path: one item type (VEVENT or VTODO), same conditional
+# writes, undo and change sets; the agenda shows them in their own list, never busy.
+# Turning mail into a to-do is act({action:'todo',key,folder,due?}).
+# todo_list = "todo" # Calendar name for mail to-dos; omit to disable the action.
+# waiting_list = "waiting" # Optional separate list; defaults to todo_list.
+# mail_link = "https://mail.example/message/{key}?folder={folder}" # {key} and {folder}; omit for no link.
+
+[matters]
+# Each group defaults to its [calendar] destination. Include that destination when adding lists.
+# action_lists = ["todo", "projects"]
+# waiting_lists = ["waiting"]
+# Requires two distinct lists in [calendar].
+enabled = false
+
+[mem]
+# Set both to record matter outcomes and decisions in this space.
+# nmem = "nmem"
+# space = "personal"

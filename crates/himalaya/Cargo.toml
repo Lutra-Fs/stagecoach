@@ -1,0 +1,12 @@
+[package]
+name = "stagecoach-himalaya"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stagecoach-types.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+libc = "0.2"
+html2text = "0.14"

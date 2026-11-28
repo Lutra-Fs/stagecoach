@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "stagecoach",
+  "version": "0.0.1",
+  "description": "Triage mail and manage calendar matters with Stagecoach.",
+  "author": {
+    "name": "Stagecoach"
+  },
+  "license": "AGPL-3.0-or-later"
+}

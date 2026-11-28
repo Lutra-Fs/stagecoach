@@ -1,0 +1,502 @@
+import { test, beforeEach } from "node:test";
+import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
+import { readFileSync } from "node:fs";
+import { renderCard } from "../src/render";
+import { theme } from "../src/theme";
+import { translator, keys } from "../src/i18n";
+import * as f from "../src/fixtures";
+import type { Bridge, Data } from "../src/ui";
+
+let root: HTMLElement, calls: Data[], host: Data, answer: (p: Data) => Data, bridge: Bridge;
+beforeEach(() => {
+  const dom = new JSDOM("<!doctype html><html><head></head><body><main></main></body></html>");
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document });
+  root = document.querySelector("main")!;
+  calls = [];
+  host = { locale: "en", displayMode: "fullscreen", availableDisplayModes: ["inline", "fullscreen"] };
+  answer = () => ({ structuredContent: { sets: f.page([]), pending: f.page([]) } });
+  bridge = {
+    getHostContext: () => host,
+    callServerTool: async (p) => { calls.push(p); return answer(p); },
+    updateModelContext: async (p) => void calls.push({ context: JSON.parse(p.content[0].text) }),
+    sendMessage: async (p) => { calls.push({ message: p.content[0].text }); return {}; },
+    requestDisplayMode: async (p) => { calls.push({ display: p.mode }); return { mode: host.grant ?? p.mode }; },
+  };
+});
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const show = (data: Data) => renderCard(root, structuredClone(data), bridge);
+const buttons = () => [...root.querySelectorAll("button")];
+const button = (label: string) => buttons().find((b) => b.textContent === label)!;
+async function click(label: string) {
+  assert.ok(button(label), `no button "${label}" in: ${buttons().map((b) => b.textContent).join(" | ")}`);
+  button(label).click();
+  await tick();
+}
+async function pick(...indexes: number[]) {
+  const boxes = [...root.querySelectorAll<HTMLInputElement>("input[type=checkbox]")];
+  for (const i of indexes) { boxes[i].checked = true; boxes[i].dispatchEvent(new window.Event("change")); }
+  await tick();
+}
+const inline = () => { host.displayMode = "inline"; };
+const all = { mail: f.mailFixture, read: f.readFixture, moves: f.moveFixture, recent: f.recentFixture, pending: f.pendingFixture, uncertain: f.uncertainFixture, agenda: f.agendaFixture, week: f.weekFixture, todos: f.todoFixture };
+
+test("the inline card is a summary: no inner scrolling, no menu, at most two actions, a way to open", () => {
+  inline();
+  for (const [name, data] of Object.entries(all)) {
+    show(data);
+    assert.ok(buttons().length <= 2, `${name}: ${buttons().length} actions`);
+    assert.equal(root.querySelectorAll("select, textarea, input, pre").length, 0, name);
+  }
+  show(f.mailFixture);
+  assert.match(root.textContent!, /Needs you14/);
+  assert.equal(root.querySelectorAll(".row").length, 4);
+  assert.ok(button("Open"));
+});
+
+test("Open asks the host for full screen and falls back to opening in place", async () => {
+  inline();
+  show(f.mailFixture);
+  await click("Open");
+  assert.deepEqual(calls, [{ display: "fullscreen" }]);
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 0, "the host re-renders after granting");
+  host.grant = "inline";
+  await click("Open");
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
+  root.removeAttribute("data-open");
+  host.availableDisplayModes = ["inline"];
+  calls = [];
+  show(f.mailFixture);
+  await click("Open");
+  assert.deepEqual(calls, []);
+  assert.ok(button("Archive"));
+});
+
+test("nothing on screen is an internal identifier or a raw state name", () => {
+  for (const mode of ["inline", "fullscreen"]) {
+    host.displayMode = mode;
+    for (const [name, data] of Object.entries(all)) {
+      show(data);
+      const seen = root.textContent!;
+      for (const raw of ["msg-", "moves:", "cal:", "draft-", "draft:", "pending-", "executed", "unverified", "event-", "cursor-", "test-card-token", "undefined", "null", "[object"])
+        assert.ok(!seen.includes(raw), `${name}/${mode} shows ${raw}`);
+    }
+  }
+});
+
+test("every string has a Chinese translation and views render in it", () => {
+  const zh = translator("zh-CN"), en = translator("en");
+  for (const k of keys) assert.notEqual(zh(k), en(k), k);
+  assert.equal(zh("{0} moved to {1}", 3, "Archive"), "3 封已移到 Archive");
+  host.locale = "zh-CN";
+  const fixed = /[A-Za-z]{4,}/g; // fixture content is English; chrome must not be
+  const chrome = (data: Data) => { show(data); return [...root.querySelectorAll("button:not(.link):not(.chip), h3, .state, .hint, .notice")].map((n) => n.textContent!).join(" "); };
+  for (const [name, data] of Object.entries({ ...all, read: undefined, moves: f.moveFixture })) {
+    if (!data) continue;
+    const text = chrome(data).replace(/Archive|INBOX/g, "");
+    if (name === "week" || name === "agenda") continue; // day headings come from Intl
+    assert.equal(text.match(fixed), null, `${name}: ${text}`);
+  }
+});
+
+test("actions that cannot work are disabled and say why; selection reaches the model as ids and subjects", async () => {
+  show(f.mailFixture);
+  assert.ok(button("Archive").disabled && button("Reply").disabled && button("Work").disabled);
+  assert.match(root.textContent!, /Select mail first\./);
+  await pick(0, 1);
+  assert.ok(!button("Archive").disabled && button("Reply").disabled);
+  assert.match(root.textContent!, /Select one mail to reply\./);
+  const context = calls.at(-1)!.context.selected_mail;
+  assert.deepEqual(context.map((c: Data) => c.subject), ["A quick decision on Friday", "Lease renewal: signature needed by 30 November"]);
+  assert.deepEqual(Object.keys(context[0]), ["id", "folder", "subject"]);
+});
+
+test("archive removes the rows, reports once, and undo reloads the list from the server", async () => {
+  show(f.mailFixture);
+  await pick(0, 1);
+  answer = (p) => ({ structuredContent: { set_id: "moves:7", incomplete: false, changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:7" }))) } });
+  await click("Archive");
+  const act = calls.find((c) => c.name === "act")!;
+  assert.deepEqual(act.arguments, { action: "archive", keys: ["<msg-1@example.test>", "<msg-2@example.test>"], folder: "INBOX" });
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 6);
+  assert.match(root.textContent!, /2 moved to Archive/);
+  answer = (p) => ({ structuredContent: p.name === "status" ? f.mailFixture : { incomplete: false, changes: f.page([]) } });
+  await click("Undo");
+  assert.deepEqual(calls.slice(-2).map((c) => [c.name, c.arguments]), [["act", { action: "undo", set_id: "moves:7" }], ["status", {}]]);
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
+});
+
+test("a folder is chosen from visible buttons; a skipped or unfinished move is said in words", async () => {
+  show(f.mailFixture);
+  await pick(2);
+  answer = (p) => ({ structuredContent: { set_id: "s", incomplete: false, changes: f.page([{ key: p.arguments.keys[0], state: "rejected", from: "INBOX", to: "Work" }]) } });
+  await click("Work");
+  assert.equal(calls.find((c) => c.name === "act")!.arguments.to, "Work");
+  assert.match(root.querySelector(".notice")!.textContent!, /1 skipped/);
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
+  answer = () => ({ isError: true, content: [{ type: "text", text: "The folder is read-only." }], structuredContent: {} });
+  await click("Work");
+  assert.equal(root.querySelector(".notice")!.textContent, "The folder is read-only.");
+  answer = () => { throw Error("network"); };
+  await click("Work");
+  assert.match(root.querySelector(".notice")!.textContent!, /did not go through/);
+  assert.equal(root.querySelectorAll(".notice").length, 1, "one message line, replaced each time");
+});
+
+test("opening a mail replaces the list; reply is a readable request to the model, not a form", async () => {
+  show(f.mailFixture);
+  answer = () => ({ structuredContent: f.readFixture });
+  await click("A quick decision on Friday");
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 0);
+  assert.match(root.textContent!, /Could you confirm[\s\S]*agenda\.pdf/);
+  assert.equal(root.querySelectorAll("textarea").length, 0);
+  await click("Reply");
+  assert.equal(calls.at(-1)!.message, "Draft a reply to “A quick decision on Friday” from Alex Chen.");
+  assert.equal(calls.filter((c) => c.context).at(-1)!.context.selected_mail[0].id, "<msg-1@example.test>");
+  assert.match(root.textContent!, /Asked in the conversation/);
+  await click("Back");
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
+});
+
+test("more rows of one group are appended and that group's cursor advances", async () => {
+  show(f.mailFixture);
+  answer = () => ({ structuredContent: { view: "status", groups: { unsure: f.page([{ ...f.envelope, key: "k9", subject: "Ninth", reason: "" }]) } } });
+  await click("More · unsure");
+  assert.deepEqual(calls[0], { name: "status", arguments: { cursor: "unsure:2" } });
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 9);
+  assert.equal(button("More · unsure"), undefined);
+});
+
+test("a pending send shows the whole message and confirms with the card token; edit never saves clipped text", async () => {
+  show(f.pendingFixture);
+  assert.match(root.textContent!, /To: Alex Chen[\s\S]*Friday at 10:00 works[\s\S]*This cannot be undone\. Expires in 14 min/);
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "confirmed" } });
+  await click("Send");
+  assert.deepEqual(calls[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
+  assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "draft-1" } });
+  assert.match(root.textContent!, /sent/);
+  assert.equal(button("Send"), undefined);
+  show(f.pendingFixture);
+  await click("Edit");
+  const box = root.querySelector("textarea")!;
+  assert.equal(box.value, f.pendingFixture.body);
+  box.value = "Shorter.";
+  calls = [];
+  await click("Save");
+  assert.equal(calls[0].arguments.body, "Shorter.");
+  show({ ...f.pendingFixture, body_next: { tool: "changes", args: { pending_id: "pending-1", part: "6000" } } });
+  assert.equal(button("Edit"), undefined);
+  show({ ...f.pendingFixture, card_token: undefined });
+  assert.equal(button("Send"), undefined);
+  assert.match(root.textContent!, /Confirmation is not available here/);
+});
+
+test("an uncertain outcome warns and offers nothing to repeat", () => {
+  show(f.uncertainFixture);
+  assert.match(root.querySelector(".notice")!.textContent!, /uncertain/);
+  assert.equal(buttons().length, 0);
+});
+
+test("recent changes and a change set read as what happened, with one undo for the set", async () => {
+  show(f.recentFixture);
+  assert.match(root.textContent!, /Waiting for your confirmation[\s\S]*3 mails archived[\s\S]*Draft/);
+  answer = () => ({ structuredContent: f.moveFixture });
+  await buttons().filter((b) => b.textContent === "Review")[1].click();
+  await tick();
+  assert.deepEqual(calls[0], { name: "changes", arguments: { set_id: "moves:01JD5Q" } });
+  assert.match(root.textContent!, /INBOX → Archive[\s\S]*uncertain[\s\S]*created · Work/);
+  await click("Undo all");
+  assert.deepEqual(calls[1], { name: "act", arguments: { action: "undo", set_id: "moves:01JD5Q" } });
+});
+
+test("the week is grouped by day in the calendar's zone, with end times, all-day events and calendar names", async () => {
+  show(f.agendaFixture);
+  assert.match(root.textContent!, /Monday, November 16/);
+  assert.match(root.textContent!, /All dayRates due/);
+  assert.match(root.textContent!, /10:00–11:00Project catch-upMeeting room 2 · Work · from mail/);
+  assert.match(root.textContent!, /11:00 · Free until 15:30/);
+  assert.equal(button("Day").getAttribute("aria-pressed"), "true");
+  answer = () => ({ structuredContent: f.weekFixture });
+  await click("Week");
+  assert.deepEqual(calls[0], { name: "agenda", arguments: { date: "2026-11-16", view: "week" } });
+  assert.deepEqual([...root.querySelectorAll("h3")].map((h) => h.textContent), ["Monday, November 16", "Tuesday, November 17", "Thursday, November 19", "Friday, November 20"]);
+  show({ configured: false });
+  assert.match(root.textContent!, /Calendar not configured/);
+});
+
+test("an older card is a record: it stops acting and stops telling the model", async () => {
+  show(f.mailFixture);
+  root.dataset.stale = "1";
+  await pick(0);
+  assert.equal(calls.length, 0);
+  button("Archive").disabled = false;
+  await click("Archive");
+  assert.equal(calls.length, 0);
+});
+
+test("remote text is never parsed as markup", () => {
+  const evil = "<img src=x onerror=alert(1)>";
+  show({ ...f.mailFixture, groups: { todos: f.page([{ ...f.envelope, subject: evil, from_name: evil, reason: evil }]) } });
+  show({ untrusted_mail: { headers: { ...f.envelope, subject: evil }, body_text: evil, attachment_names: [evil] } });
+  show({ ...f.pendingFixture, subject: evil, body: evil, to: evil });
+  assert.equal(root.querySelectorAll("img").length, 0);
+});
+
+test("host styling: variables, fallbacks and safe-area insets are applied", () => {
+  theme({ theme: "dark", locale: "zh-CN", safeAreaInsets: { top: 0, right: 0, bottom: 34, left: 0 }, styles: { variables: { "--color-text-primary": "#fafafa", bad: "x" } } });
+  const s = document.documentElement.style;
+  assert.equal(s.getPropertyValue("--safe-bottom"), "34px");
+  assert.equal(s.getPropertyValue("--color-text-primary"), "#fafafa");
+  assert.equal(s.getPropertyValue("--fallback-surface"), JSON.parse(readFileSync(new URL("./dark.json", import.meta.url), "utf8")).surface);
+  assert.equal(document.documentElement.lang, "zh-CN");
+  const css = readFileSync(new URL("../src/style.css", import.meta.url), "utf8");
+  assert.equal(css.replace(/var\(--fallback-[a-z]+, #[0-9a-f]+\)/g, "").match(/#[0-9a-f]{3,8}\b/gi), null, "colours only as fallbacks");
+  assert.ok(!/<select|overflow:\s*(auto|scroll)/.test(css));
+});
+
+// ---- integration review (2026-11-17): the card against the shapes the server really sends
+const frag = (value: string, total: number, next?: Data) => ({ structuredContent: { view: "fragment", value, shown: value.length, total, truncated: !!next, ...(next ? { next } : {}) } });
+
+test("a clipped pending send cannot be sent until the whole body is loaded", async () => {
+  const body = "Hi Alex,\n\n" + "x".repeat(50) + "\n\nThe part that matters.";
+  answer = (p) => p.arguments._page === "b:0" ? frag(body.slice(0, 30), body.length, { tool: "changes", args: { _page: "b:30" } })
+    : frag(body.slice(30), body.length);
+  show({ view: "changes", ...f.pendingFixture, body: body.slice(0, 20) + "…", body_next: { tool: "changes", args: { _page: "b:0" } } });
+  assert.equal(button("Send"), undefined);
+  assert.match(root.textContent!, /Load all of it before confirming/);
+  await click("Show all");
+  assert.equal(calls.length, 2);
+  assert.ok(root.textContent!.includes("The part that matters."));
+  await click("Send");
+  assert.deepEqual(calls.at(-2), { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
+});
+
+test("an event confirmation says what it will do and needs the snapshots that operation changes", async () => {
+  const ev = { id: "e1", uid: "u1", calendar: "Work", title: "Review with Alex", start: { kind: "date_time", value: "2026-11-20T00:00:00Z" },
+    end: { kind: "date_time", value: "2026-11-20T01:00:00Z" }, location: "Room 2", attendees: [{ address: "mailto:alex@example.test", status: null }] };
+  const pending = { ...f.pendingFixture, kind: "event", operation: "delete", subject: "Review with Alex", to: "", body: "" };
+  show({ view: "changes", ...pending });
+  assert.equal(button("Confirm"), undefined, "the shell has no snapshot: nothing to confirm yet");
+  show({ view: "changes", ...pending, before: ev });
+  assert.match(root.textContent!, /Delete this event/);
+  assert.match(root.textContent!, /Invitations go to 1 people/);
+  assert.match(root.textContent!, /Room 2/);
+  assert.ok(root.textContent!.includes("alex@example.test") && !root.textContent!.includes("mailto:"));
+  assert.ok(button("Confirm"));
+});
+
+test("an unfinished archive still removes what moved and offers undo for it", async () => {
+  show({ ...f.mailFixture, view: "status" });
+  await pick(0, 1);
+  answer = (p) => ({ isError: true, content: [{ type: "text", text: "1 of 2 not verified" }], structuredContent: { view: "changes", set_id: "moves:8", incomplete: true,
+    changes: f.page([{ key: p.arguments.keys[0], from: "INBOX", to: "Archive", state: "executed", set_id: "moves:8" },
+      { key: p.arguments.keys[1], from: "INBOX", to: "Archive", state: "unverified", set_id: "moves:8" }]), calendar: f.page([]), items: f.page([]) } });
+  await click("Archive");
+  assert.ok(!root.textContent!.includes("A quick decision on Friday"), "the executed row left the list");
+  assert.ok(root.textContent!.includes("Lease renewal"), "the unverified row stays");
+  assert.ok(button("Undo"));
+  assert.match(root.textContent!, /did not finish/);
+});
+
+test("a result that arrived in parts is shown whole; a rejected calendar change reads as not done", async () => {
+  const view = JSON.stringify({ view: "changes", set_id: "cal:1", incomplete: false, changes: f.page([]), items: f.page([]),
+    calendar: f.page([{ set_id: "cal:1", operation: "update", subject: "Dentist", state: "rejected", calendar: "Personal", undo_available: false, incomplete: false, undo_instructions: "" }]) });
+  answer = () => frag(view.slice(10), view.length);
+  await show({ view: "fragment", value: view.slice(0, 10), shown: 10, total: view.length, truncated: true, next: { tool: "changes", args: { _page: "v:10" } } });
+  assert.match(root.textContent!, /Dentist/);
+  assert.match(root.textContent!, /not done/);
+  assert.doesNotMatch(root.textContent!, /Nothing needs you/);
+});
+
+test("later events of a long agenda are one click away", async () => {
+  const extra = { id: "event-9", calendar: "Personal", title: "Late swim", start: "2026-11-16T08:00:00Z", end: "2026-11-16T09:00:00Z", attendees: [], busy: true };
+  answer = () => ({ structuredContent: { view: "row", value: extra, shown: 1, total: 4, truncated: false } });
+  show({ ...f.agendaFixture, events: { ...f.agendaFixture.events, next: { tool: "agenda", args: { _page: "r:3" } } } });
+  assert.doesNotMatch(root.textContent!, /Late swim/);
+  await click("More");
+  assert.match(root.textContent!, /Late swim/);
+  assert.equal(button("More"), undefined);
+});
+
+/** Lane Z: the server composes set labels (`{set_id, label, at}` rows) and stamps results with
+ * `seq`; the card shows the words and the time, never the id, and an older card is read-only. */
+test("recent sets are said in words with their time, and no set id reaches the screen", () => {
+  show(f.recentFixture);
+  assert.match(root.textContent!, /3 mails archived/);
+  assert.match(root.textContent!, /Review with Alex added/);
+  assert.match(root.textContent!, /Nov 1\d/);
+  assert.doesNotMatch(root.textContent!, /moves:01JD5Q|cal:01JD4A|draft:01JD3Z/);
+});
+
+test("to-dos are their own list: overdue first, done and undone in place, recurring ones read-only", async () => {
+  show(f.todoFixture);
+  const text = root.textContent!;
+  assert.ok(text.indexOf("To-do list") > text.indexOf("Rates due"), "to-dos come after the day's events");
+  assert.match(text, /Pay the invoiceOverdue since/);
+  assert.equal(root.querySelectorAll(".row").length, 6);
+  assert.equal(buttons().filter((b) => b.textContent === "Done").length, 2, "the recurring to-do has no Done");
+  answer = () => ({ structuredContent: { set_id: "cal-9", incomplete: false, calendar: f.page([{ set_id: "cal-9", state: "executed", operation: "update" }]) } });
+  await click("Done");
+  assert.deepEqual(calls[0], { name: "act", arguments: { action: "complete_todo", calendar: "todo", id: "todo-1.ics", expected_revision: '"r1"' } });
+  assert.match(root.textContent!, /Pay the invoice.*done/);
+  // Undo writes a new revision: the next Done must use the one read after it.
+  const fresh = structuredClone(f.todoFixture);
+  fresh.todos.items[0].revision = '"r9"';
+  answer = (p) => ({ structuredContent: p.name === "agenda" ? fresh : { set_id: "cal-9", incomplete: false } });
+  await click("Undo");
+  await tick();
+  assert.deepEqual(calls[1], { name: "act", arguments: { action: "undo", set_id: "cal-9" } });
+  assert.deepEqual(calls[2], { name: "agenda", arguments: { date: "2026-11-16", view: "day" } });
+  assert.equal(buttons().filter((b) => b.textContent === "Done").length, 2);
+  await click("Done");
+  assert.equal(calls[3].arguments.expected_revision, '"r9"');
+});
+
+test("after an undo whose re-read fails, the to-do is not offered with its old revision", async () => {
+  show(f.todoFixture);
+  answer = () => ({ structuredContent: { view: "changes", set_id: "cal-9", incomplete: false, calendar: f.page([{ set_id: "cal-9", state: "executed" }]) } });
+  await click("Done");
+  answer = (p) => (p.name === "agenda" ? { isError: true, content: [{ type: "text", text: "calendar unavailable" }], structuredContent: {} } : { structuredContent: { incomplete: false } });
+  await click("Undo");
+  await tick();
+  assert.match(root.textContent!, /calendar unavailable/);
+  assert.equal(buttons().filter((b) => b.textContent === "Done").length, 1, "only the other to-do");
+});
+
+test("completing a to-do that needs confirmation shows the confirmation, never done", async () => {
+  for (const state of ["pending", "unverified"]) {
+    show(f.todoFixture);
+    const waiting = {
+      state, kind: "event", operation: "update", subject: "Pay the invoice", set_id: "cal-5", pending_id: "p5", confirmation_available: true, incomplete: false,
+      before: { component: "todo", title: "Pay the invoice", calendar: "todo", status: "NEEDS-ACTION", attendees: [{ address: "mailto:a@example.test" }] },
+      proposed: { component: "todo", title: "Pay the invoice", calendar: "todo", status: "COMPLETED", attendees: [{ address: "mailto:a@example.test" }] },
+    };
+    answer = () => ({
+      structuredContent: { view: "changes", set_id: "cal-5", incomplete: false, calendar: f.page([]), changes: f.page([]), items: f.page([waiting]) },
+      _meta: { card_tokens: { p5: "token" } },
+    });
+    await click("Done");
+    assert.equal(button("Undo"), undefined, state);
+    assert.doesNotMatch(root.textContent!, /To-do list/, state);
+    assert.match(root.textContent!, /Change this to-do[\s\S]*not completed[\s\S]*completed/);
+    assert.equal(Boolean(button("Confirm")), state === "pending", state);
+  }
+});
+
+test("a deadline is a day in the calendar's zone, whatever zone the browser is in", () => {
+  const data = structuredClone(f.todoFixture);
+  data.todos.items[0].due = "2026-11-09T13:00:00+00:00"; // Sydney midnight of 10 November
+  show(data);
+  assert.match(root.textContent!, /Overdue since Nov 10(?! \d)/);
+  assert.match(root.textContent!, /Due Nov 16 17:00/);
+});
+
+test("the inline agenda counts to-dos and overdue ones without listing them", () => {
+  inline();
+  show(f.todoFixture);
+  assert.match(root.textContent!, /3 to-dos · 1 overdue/);
+  show({ ...f.todoFixture, unreadable: 2 });
+  assert.match(root.textContent!, /2 to-dos could not be read/);
+  assert.equal(root.querySelectorAll(".row").length, 3);
+});
+
+test("a mail becomes a to-do only where the server can do it, and the to-do can be undone", async () => {
+  show(f.mailFixture);
+  assert.equal(button("Add to to-dos"), undefined);
+  show({ ...f.mailFixture, todo_available: true });
+  await pick(0);
+  answer = () => ({ structuredContent: { set_id: "cal-7", incomplete: false, calendar: f.page([{ set_id: "cal-7", state: "executed", operation: "create" }]) } });
+  await click("Add to to-dos");
+  const first = calls.find((c) => c.name === "act")!;
+  assert.equal(first.arguments.action, "todo");
+  assert.ok(first.arguments.key && first.arguments.folder);
+  assert.match(root.textContent!, /Added to to-dos/);
+  answer = () => ({ structuredContent: { set_id: "cal-7", incomplete: false } });
+  await click("Undo");
+  assert.deepEqual(calls.filter((c) => c.name === "act")[1].arguments, { action: "undo", set_id: "cal-7" });
+  assert.match(root.textContent!, /Removed from to-dos/);
+});
+
+test("a dated to-do from a later page goes before the undated ones", async () => {
+  const data = structuredClone(f.todoFixture);
+  data.todos.next = { tool: "agenda", args: { _page: "r:2" } };
+  show(data);
+  answer = () => ({ structuredContent: { view: "row", value: { id: "todo-9.ics", calendar: "todo", title: "Renew the pass", due: "2026-11-16T07:00:00Z", overdue: false, revision: '"r9"', completable: true } } });
+  await click("More");
+  await tick();
+  const text = root.textContent!;
+  const order = ["Pay the invoice", "Book the car service", "Renew the pass", "Water the plants"].map((s) => text.indexOf(s));
+  assert.ok(order.every((n, i) => n > 0 && (!i || n > order[i - 1])), order.join());
+});
+
+test("a matter question offers each answer and opens its linked mail", async () => {
+  const fixture: Data = structuredClone(f.todoFixture);
+  fixture.todos.items[0].matter = { uid: "fixture", next_step: "Check the bill", question: { text: "You replied: is this step done?", id: "q1", answers: ["wait", "keep_open"] }, mails: f.page([{ key:"k1", folder:"Archive", subject:"Bill", sender:"shop@example.test" }]) };
+  show(fixture);
+  assert.match(root.textContent!, /Check the bill/);
+  assert.ok(button("Keep open"));
+  answer = p => ({ structuredContent: p.name === "agenda" ? f.todoFixture : { incomplete:false } });
+  await click("Move to waiting");
+  assert.deepEqual(calls[0], { name:"act", arguments:{ action:"answer_matter", uid:"fixture", question_id:"q1", answer:"wait" } });
+  show(fixture);
+  await click("Bill · shop@example.test");
+  assert.deepEqual(calls.at(-1), { name:"read", arguments:{ key:"k1", folder:"Archive" } });
+});
+
+test("uncertain linked mail shows its location status without a read action", () => {
+  const fixture: Data = structuredClone(f.todoFixture);
+  fixture.todos.items[0].matter = {uid:"one", mails:f.page([{subject:"Bill",sender:"Shop",key:"k"}])};
+  show(fixture);
+  assert.match(root.textContent!, /Bill · Shop · Mail location unknown/);
+  assert.ok(![...root.querySelectorAll("button")].some(b=>b.textContent?.includes("Bill")));
+});
+
+test("deleted matters have both translated answers without a calendar revision", () => {
+  host.locale = "zh";
+  const fixture:Data = structuredClone(f.todoFixture);
+  Object.assign(fixture.todos.items[0], { revision:null, completable:false, matter:{uid:"m",mails:f.page([]), question:{id:"q",text:"The to-do was deleted: not doing it, or deleted by mistake?",answers:["cancel","restore"]}} });
+  show(fixture);
+  assert.ok(button("不再处理"));
+  assert.ok(button("恢复待办"));
+});
+
+test("a saved answer says when its decision will be recorded", () => {
+  show({ ...f.moveFixture, memory_pending: true });
+  assert.match(root.textContent!, /The next sync will record your decision/);
+  host.locale = "zh";
+  show({ ...f.moveFixture, memory_pending: true });
+  assert.match(root.textContent!, /下次同步会记录你的决定/);
+});
+
+test("Undo all shows the corrected matter and the refusal from the same call", async () => {
+  show(f.moveFixture);
+  answer = ({ name }) => ({ structuredContent: name === "act" ? {
+    ...f.moveFixture, set_id: "correction", incomplete: true, changes: f.page([]),
+    calendar: f.page([{ subject: "Invoice", operation: "undo_matter", calendar: "Waiting", state: "executed" }]),
+    undo_note: "Permit: the to-do changed",
+  } : f.moveFixture });
+  await click("Undo all");
+  assert.match(root.textContent!, /Invoice/);
+  assert.match(root.textContent!, /Matter restored · Waiting/);
+  assert.match(root.textContent!, /Permit: the to-do changed/);
+});
+
+test("a clipped matter refusal opens the full reason beside its correction", async () => {
+  const details = { tool: "changes", args: { _page: "refusal" } };
+  show({ ...f.moveFixture, undo_note: "Permit…", details });
+  answer = () => ({ structuredContent: { view: "fragment", value: "Permit was edited on the phone.", total: 31 } });
+  await click("Show all");
+  assert.deepEqual(calls[0], { name: details.tool, arguments: details.args });
+  assert.match(root.textContent!, /Permit was edited on the phone/);
+  assert.match(root.textContent!, /Review with Alex/);
+});
+
+test("a successful matter undo shows the returned calendar correction", async () => {
+  show(f.moveFixture);
+  answer = ({ name }) => ({ structuredContent: name === "act" ? {
+    ...f.moveFixture, set_id: "correction", incomplete: false, changes: f.page([]),
+    calendar: f.page([{ subject: "Permit", operation: "undo_matter", calendar: "Action", state: "executed" }]),
+  } : f.moveFixture });
+  await click("Undo all");
+  assert.match(root.textContent!, /PermitMatter restored · Action/);
+});

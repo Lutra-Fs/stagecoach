@@ -1,0 +1,1036 @@
+//! Durable write-ahead calendar changes; interrupted calls are never replayed.
+pub mod matter;
+use crate::{mutation, source, time};
+use stagecoach_types::{calendar::*, Store};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum Write {
+    Create(Event),
+    /// A VTODO copied between lists or restored from the last phone census.
+    CopyTodo(Event),
+    Update {
+        event: Event,
+        revision: String,
+    },
+    Delete {
+        calendar: String,
+        id: String,
+        revision: String,
+    },
+    Undo(i64),
+}
+fn storage<T>(r: stagecoach_types::anyhow_free::Result<T>) -> Result<T, CalendarError> {
+    r.map_err(|_| {
+        CalendarError::Service(
+            "calendar protective storage failed; inspect persisted changes before retrying".into(),
+        )
+    })
+}
+fn snapshot(mut event: Event, confirmed: bool) -> Result<CalendarSnapshot, CalendarError> {
+    source::allowed_with(&event, confirmed)?;
+    let raw = event
+        .source
+        .take()
+        .ok_or_else(|| time::invalid("private undo source missing"))?;
+    source::validate_with(&raw, &event, confirmed)?;
+    Ok(CalendarSnapshot { event, source: raw })
+}
+fn current(
+    backend: &dyn CalendarBackend,
+    calendar: &str,
+    id: &str,
+    revision: &str,
+    confirmed: bool,
+) -> Result<CalendarSnapshot, CalendarError> {
+    mutation::revision(revision)?;
+    let object = backend.get_object(calendar, id)?;
+    if object.revision.as_deref() != Some(revision) {
+        return Err(CalendarError::Conflict(
+            "event changed; refresh it before writing".into(),
+        ));
+    }
+    snapshot(mutation::single_with(object, confirmed)?, confirmed)
+}
+/// Check a prospective operation without an intent or remote mutation. Used for confirmation previews.
+/// Returned snapshots are private; callers must expose only their Event projections.
+pub fn preview(
+    backend: &dyn CalendarBackend,
+    store: &dyn Store,
+    write: Write,
+) -> Result<CalendarChange, CalendarError> {
+    let _lock = storage(store.lock())?;
+    prepare(backend, store, write, true).map(|(_, change)| change)
+}
+pub fn execute(
+    backend: &dyn CalendarBackend,
+    store: &dyn Store,
+    write: Write,
+) -> Result<CalendarChange, CalendarError> {
+    execute_in_set(backend, store, write, false, None)
+}
+// Follow only durable reversals of dependent operations in the same original set.
+// Never adopt the current backend ETag: an unrelated edit must still conflict.
+fn restored_target(
+    store: &dyn Store,
+    original: &CalendarChange,
+) -> Result<Option<(String, String)>, CalendarError> {
+    let (
+        Some(set),
+        Some(expected),
+        Some(CalendarMutation::Applied {
+            event: Some(event), ..
+        }),
+    ) = (&original.set_id, &original.proposed, &original.mutation)
+    else {
+        return Ok(None);
+    };
+    let Some(mut revision) = event.revision.clone() else {
+        return Ok(None);
+    };
+    let mut id = event.id.clone();
+    let changes = storage(store.calendar_changes())?;
+    for later in changes
+        .iter()
+        .filter(|c| c.id > original.id && c.set_id.as_ref() == Some(set) && c.reverses.is_none())
+    {
+        let Some(before) = &later.before else {
+            continue;
+        };
+        if before.event.calendar != event.calendar
+            || before.event.id != id
+            || before.event.revision.as_deref() != Some(&revision)
+            || !source::equivalent(&before.source, &expected.source)
+        {
+            continue;
+        }
+        let Some(reverse) = later
+            .undone_by
+            .and_then(|rid| changes.iter().find(|c| c.id == rid))
+        else {
+            continue;
+        };
+        if reverse.rejected || reverse.reverses != Some(later.id) {
+            continue;
+        }
+        let (
+            Some(restored),
+            Some(CalendarMutation::Applied {
+                event: Some(result),
+                ..
+            }),
+        ) = (&reverse.proposed, &reverse.mutation)
+        else {
+            continue;
+        };
+        if result.uid != event.uid
+            || result.calendar != event.calendar
+            || !source::equivalent(&restored.source, &expected.source)
+        {
+            continue;
+        }
+        if let Some(next) = &result.revision {
+            id = result.id.clone();
+            revision = next.clone();
+        }
+    }
+    Ok(Some((id, revision)))
+}
+fn is_matter_todo(event: &Event) -> bool {
+    event.component == Component::Todo
+        && ["stagecoach-matter-", "stagecoach-step-", "stagecoach-mail-"]
+            .iter()
+            .any(|prefix| event.uid.starts_with(prefix))
+}
+
+fn prepare(
+    backend: &dyn CalendarBackend,
+    store: &dyn Store,
+    mut write: Write,
+    confirmed: bool,
+) -> Result<(Write, CalendarChange), CalendarError> {
+    let copying = matches!(write, Write::CopyTodo(_));
+    if let Write::CopyTodo(e) = write {
+        if e.component != Component::Todo || e.source.is_none() {
+            return Err(time::invalid("a to-do copy requires its calendar source"));
+        }
+        write = Write::Create(e);
+    }
+    let mut reverses = None;
+    let mut restoring = false;
+    if let Write::Undo(id) = write {
+        let original = storage(store.calendar_change(id))?
+            .ok_or_else(|| time::invalid("unknown calendar change"))?;
+        if original.undone_by.is_some()
+            || !matches!(original.mutation, Some(CalendarMutation::Applied { .. }))
+        {
+            return Err(time::invalid(
+                "change is not confirmed or was already undone",
+            ));
+        }
+        let restored_target = restored_target(store, &original)?;
+        write = match original
+            .undo
+            .ok_or_else(|| time::invalid("change has no safe undo"))?
+        {
+            CalendarUndo::Matter { .. } => {
+                return Err(time::invalid("undo the change set to correct this matter"))
+            }
+            CalendarUndo::Created {
+                calendar,
+                id,
+                revision,
+            } => {
+                let (id, revision) = restored_target.clone().unwrap_or((id, revision));
+                let proposed = original
+                    .proposed
+                    .ok_or_else(|| time::invalid("missing created object"))?;
+                if proposed.event.component == Component::Todo {
+                    let mut event = proposed.event;
+                    event.id = id;
+                    event.status = Some("CANCELLED".into());
+                    event.completed = None;
+                    event.source = Some(source::render(&event, Some(&proposed.source))?);
+                    Write::Update { event, revision }
+                } else {
+                    Write::Delete {
+                        calendar,
+                        id,
+                        revision,
+                    }
+                }
+            }
+            CalendarUndo::Updated { original, revision } => {
+                let mut event = original.event;
+                event.source = Some(original.source);
+                let (id, revision) = restored_target
+                    .clone()
+                    .unwrap_or((event.id.clone(), revision));
+                event.id = id;
+                Write::Update { event, revision }
+            }
+            CalendarUndo::Deleted { original } => {
+                let mut event = original.event;
+                event.source = Some(original.source);
+                event.id.clear();
+                event.revision = None;
+                restoring = true;
+                Write::Create(event)
+            }
+        };
+        reverses = Some(id);
+    }
+    let calendar = match &write {
+        Write::Create(e) | Write::Update { event: e, .. } => &e.calendar,
+        Write::Delete { calendar, .. } => calendar,
+        Write::CopyTodo(_) | Write::Undo(_) => unreachable!(),
+    }
+    .clone();
+    let changes = storage(store.calendar_changes())?;
+    if let Write::Create(event) = &write {
+        if is_matter_todo(event) {
+            matter::check_create(&changes, &event.uid)?;
+        }
+    }
+    if let Some(pending) = changes.iter().find(|c| {
+        c.calendar == calendar
+            && match &write {
+                Write::Create(e) | Write::Update { event: e, .. } if is_matter_todo(e) => c
+                    .before
+                    .iter()
+                    .chain(&c.proposed)
+                    .any(|s| s.event.uid == e.uid),
+                _ => true,
+            }
+            && !c.rejected
+            && !matches!(c.mutation, Some(CalendarMutation::Applied { .. }))
+    }) {
+        return Err(pending.unverified_error());
+    }
+    let (operation, before, proposed) = match &mut write {
+        Write::Create(event) => {
+            source::normalize(event);
+            source::precision(event)?;
+            source::allowed_with(event, confirmed)?;
+            if !restoring && !copying {
+                event.source = Some(source::render_with(event, None, confirmed)?);
+            }
+            (
+                if restoring {
+                    "restore_delete"
+                } else {
+                    "create"
+                },
+                None,
+                Some(snapshot(event.clone(), confirmed)?),
+            )
+        }
+        Write::Update { event, revision } => {
+            source::normalize(event);
+            source::precision(event)?;
+            let old = current(backend, &event.calendar, &event.id, revision, confirmed)?;
+            source::allowed_with(event, confirmed)?;
+            if event.uid != old.event.uid {
+                return Err(time::invalid("updates cannot change UID"));
+            }
+            if reverses.is_none() {
+                event.source = Some(source::render_with(event, Some(&old.source), confirmed)?);
+            }
+            (
+                "update",
+                Some(old),
+                Some(snapshot(event.clone(), confirmed)?),
+            )
+        }
+        Write::Delete {
+            calendar,
+            id,
+            revision,
+        } => {
+            let old = current(backend, calendar, id, revision, confirmed)?;
+            mutation::allow_delete(&old.event)?;
+            ("delete", Some(old), None)
+        }
+        Write::CopyTodo(_) | Write::Undo(_) => unreachable!(),
+    };
+    let change = CalendarChange {
+        matter_edit: false,
+        matter_origin: None,
+        transfer_matter: None,
+        restore_origin: None,
+        set_id: None,
+        id: 0,
+        calendar,
+        operation: operation.into(),
+        before,
+        proposed,
+        mutation: None,
+        undo: None,
+        reverses,
+        undone_by: None,
+        rejected: false,
+    };
+    Ok((write, change))
+}
+/// `confirmed` may be true only after MCP has committed the outbox claim.
+pub fn execute_in_set(
+    backend: &dyn CalendarBackend,
+    store: &dyn Store,
+    write: Write,
+    confirmed: bool,
+    set_id: Option<&str>,
+) -> Result<CalendarChange, CalendarError> {
+    let _lock = storage(store.lock())?;
+    execute_locked(backend, store, write, confirmed, set_id)
+}
+
+/// The caller holds Store::lock across the calendar and its linked matter metadata.
+pub fn execute_locked(
+    backend: &dyn CalendarBackend,
+    store: &dyn Store,
+    write: Write,
+    confirmed: bool,
+    set_id: Option<&str>,
+) -> Result<CalendarChange, CalendarError> {
+    execute_step_locked(backend, store, write, confirmed, set_id, None)
+}
+
+struct MatterStep<'a> {
+    transfer: Option<&'a str>,
+    origin: Option<MatterOrigin>,
+}
+
+fn execute_step_locked(
+    backend: &dyn CalendarBackend,
+    store: &dyn Store,
+    write: Write,
+    confirmed: bool,
+    set_id: Option<&str>,
+    matter: Option<MatterStep>,
+) -> Result<CalendarChange, CalendarError> {
+    let (write, mut change) = prepare(backend, store, write, confirmed)?;
+    let irreversible = change
+        .before
+        .iter()
+        .chain(change.proposed.iter())
+        .any(|s| !s.event.attendees.is_empty());
+    change.set_id = set_id.map(str::to_owned);
+    if let Some(step) = matter {
+        change.matter_edit = true;
+        change.matter_origin = step.origin;
+        change.transfer_matter = step.transfer.map(str::to_owned);
+    }
+    change.id = storage(store.begin_calendar(&change))?;
+    let result = match write {
+        Write::Create(event) => backend.create(&event, confirmed),
+        Write::Update { event, revision } => backend.update(&event, &revision, confirmed),
+        Write::Delete {
+            calendar,
+            id,
+            revision,
+        } => backend.delete(&calendar, &id, &revision, confirmed),
+        Write::CopyTodo(_) | Write::Undo(_) => unreachable!(),
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            change.rejected = true;
+            storage(store.finish_calendar(&change))?;
+            return Err(error);
+        }
+    };
+    attach_undo(&mut change, &result);
+    if irreversible {
+        change.undo = None;
+    }
+    change.mutation = Some(result);
+    storage(store.finish_calendar(&change))?;
+    Ok(change)
+}
+
+fn attach_undo(change: &mut CalendarChange, result: &CalendarMutation) {
+    if let CalendarMutation::Applied { object_id, event } = result {
+        change.undo = match (change.before.clone(), event) {
+            (None, Some(event)) => event
+                .revision
+                .clone()
+                .map(|revision| CalendarUndo::Created {
+                    calendar: change.calendar.clone(),
+                    id: object_id.clone(),
+                    revision,
+                }),
+            (Some(original), Some(event)) => event
+                .revision
+                .clone()
+                .map(|revision| CalendarUndo::Updated { original, revision }),
+            (Some(original), None) => Some(CalendarUndo::Deleted { original }),
+            _ => None,
+        };
+    }
+}
+
+use stagecoach_types::matter::Record;
+
+pub fn record_matter_locked(
+    store: &dyn Store,
+    set: &str,
+    record: &Record,
+    previous: Option<&Record>,
+    steps: Vec<i64>,
+) -> Result<CalendarChange, CalendarError> {
+    let uid = &record.matter.uid;
+    let previous = previous
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|_| time::invalid("invalid matter snapshot"))?;
+    let change = CalendarChange {
+        matter_edit: false,
+        matter_origin: None,
+        transfer_matter: None,
+        restore_origin: None,
+        id: 0,
+        set_id: Some(set.into()),
+        calendar: record.calendar.clone(),
+        operation: "matter".into(),
+        before: None,
+        proposed: None,
+        mutation: Some(CalendarMutation::Applied {
+            object_id: uid.clone(),
+            event: record.cache.todo.clone(),
+        }),
+        undo: Some(CalendarUndo::Matter {
+            uid: uid.clone(),
+            version: record.cache.version.clone(),
+            steps: Some(steps),
+            previous,
+        }),
+        rejected: false,
+        undone_by: None,
+        reverses: None,
+    };
+    storage(store.commit_matter(uid, Some(record), &change))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::FakeCalendar;
+    use stagecoach_mover::SqliteStore;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    fn event() -> Event {
+        Event {
+            id: String::new(),
+            uid: "durable-test".into(),
+            calendar: "test".into(),
+            title: "Original".into(),
+            start: Some(EventTime::DateTime("2026-11-15T01:00:00Z".into())),
+            end: Some(EventTime::DateTime("2026-11-15T02:00:00Z".into())),
+            location: None,
+            description: None,
+            attendees: vec![],
+            recurrence: None,
+            revision: None,
+            source: None,
+            busy: true,
+            recurrence_id: None,
+            recurring: false,
+            timezone: Some("UTC".into()),
+            organizer: None,
+            sequence: 0,
+            status: None,
+            transparency: None,
+            due: None,
+            completed: None,
+            priority: None,
+            component: Component::Event,
+        }
+    }
+    pub(super) fn backend() -> FakeCalendar {
+        FakeCalendar::new(
+            vec![Calendar {
+                id: "test".into(),
+                name: "Test".into(),
+                timezone: Some("UTC".into()),
+                components: None,
+            }],
+            vec![],
+        )
+    }
+    pub(super) fn applied(change: &CalendarChange) -> Event {
+        match &change.mutation {
+            Some(CalendarMutation::Applied { event: Some(e), .. }) => e.clone(),
+            _ => panic!("expected applied event"),
+        }
+    }
+    #[test]
+    fn durable_create_update_delete_and_all_undos_preserve_source() {
+        for operation in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let store = SqliteStore::open(&path).unwrap();
+            let backend = backend();
+            let created = execute(&backend, &store, Write::Create(event())).unwrap();
+            let original = applied(&created);
+            let change = match operation {
+                0 => created,
+                1 => {
+                    let mut proposed = original.clone();
+                    proposed.title = "Changed".into();
+                    execute(
+                        &backend,
+                        &store,
+                        Write::Update {
+                            event: proposed,
+                            revision: original.revision.clone().unwrap(),
+                        },
+                    )
+                    .unwrap()
+                }
+                _ => execute(
+                    &backend,
+                    &store,
+                    Write::Delete {
+                        calendar: original.calendar.clone(),
+                        id: original.id.clone(),
+                        revision: original.revision.clone().unwrap(),
+                    },
+                )
+                .unwrap(),
+            };
+            let saved_source = change.before.as_ref().map(|b| b.source.clone());
+            drop(store);
+            let store = SqliteStore::open(&path).unwrap();
+            let undone = execute(&backend, &store, Write::Undo(change.id)).unwrap();
+            assert_eq!(
+                store.calendar_change(change.id).unwrap().unwrap().undone_by,
+                Some(undone.id)
+            );
+            assert!(execute(&backend, &store, Write::Undo(change.id)).is_err());
+            if operation == 0 {
+                assert!(backend.events.borrow().is_empty());
+            } else {
+                let restored = applied(&undone);
+                assert_eq!(restored.source, saved_source);
+                assert_eq!(restored.uid, original.uid);
+                if operation == 2 {
+                    assert_ne!(restored.id, original.id);
+                    assert_eq!(undone.operation, "restore_delete");
+                }
+            }
+        }
+    }
+    #[test]
+    fn conflicts_on_each_write_and_undo_are_recorded_without_replay() {
+        for undo in [false, true] {
+            for operation in 0..3 {
+                let store = stagecoach_mover::MemStore::new();
+                let backend = backend();
+                let created = execute(&backend, &store, Write::Create(event())).unwrap();
+                let original = applied(&created);
+                let make = || match operation {
+                    0 => {
+                        let mut e = event();
+                        e.uid = "another".into();
+                        Write::Create(e)
+                    }
+                    1 => {
+                        let mut e = original.clone();
+                        e.title = "Changed".into();
+                        Write::Update {
+                            event: e,
+                            revision: original.revision.clone().unwrap(),
+                        }
+                    }
+                    _ => Write::Delete {
+                        calendar: original.calendar.clone(),
+                        id: original.id.clone(),
+                        revision: original.revision.clone().unwrap(),
+                    },
+                };
+                let write = if undo {
+                    let c = execute(&backend, &store, make()).unwrap();
+                    Write::Undo(c.id)
+                } else {
+                    make()
+                };
+                *backend.next_mutation.borrow_mut() =
+                    Some(Err(CalendarError::Conflict("fixture conflict".into())));
+                assert!(matches!(
+                    execute(&backend, &store, write),
+                    Err(CalendarError::Conflict(_))
+                ));
+                let changes = store.calendar_changes().unwrap();
+                assert!(changes.last().unwrap().rejected);
+                assert!(changes.last().unwrap().undo.is_none());
+                assert!(changes.iter().all(|c| c.undone_by.is_none()));
+            }
+        }
+    }
+    #[test]
+    fn queued_and_unconfirmed_results_survive_reopen_and_disable_undo_and_replay() {
+        for mutation in [
+            CalendarMutation::Queued {
+                object_id: "queued".into(),
+            },
+            CalendarMutation::Unconfirmed { object_id: None },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            let store = SqliteStore::open(&path).unwrap();
+            let backend = backend();
+            *backend.next_mutation.borrow_mut() = Some(Ok(mutation.clone()));
+            let change = execute(&backend, &store, Write::Create(event())).unwrap();
+            assert!(change.undo.is_none());
+            drop(store);
+            let store = SqliteStore::open(&path).unwrap();
+            assert_eq!(
+                store.calendar_change(change.id).unwrap().unwrap().mutation,
+                Some(mutation)
+            );
+            assert!(execute(&backend, &store, Write::Undo(change.id)).is_err());
+            assert!(execute(&backend, &store, Write::Create(event())).is_err());
+            assert_eq!(store.calendar_changes().unwrap().len(), 1);
+        }
+    }
+    #[test]
+    fn crashes_after_each_remote_write_leave_private_intents_and_no_replay() {
+        for undo in [false, true] {
+            for operation in 0..3 {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("db");
+                let store = SqliteStore::open(&path).unwrap();
+                let backend = backend();
+                let created = execute(&backend, &store, Write::Create(event())).unwrap();
+                let e = applied(&created);
+                let write = match operation {
+                    0 => {
+                        let mut e = event();
+                        e.uid = "second".into();
+                        Write::Create(e)
+                    }
+                    1 => Write::Update {
+                        event: e.clone(),
+                        revision: e.revision.clone().unwrap(),
+                    },
+                    _ => Write::Delete {
+                        calendar: e.calendar.clone(),
+                        id: e.id.clone(),
+                        revision: e.revision.clone().unwrap(),
+                    },
+                };
+                let write = if undo {
+                    let c = execute(&backend, &store, write).unwrap();
+                    Write::Undo(c.id)
+                } else {
+                    write
+                };
+                backend.panic_after_write.set(true);
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| execute(&backend, &store, write))).is_err()
+                );
+                drop(store);
+                let store = SqliteStore::open(&path).unwrap();
+                let changes = store.calendar_changes().unwrap();
+                let pending = changes.last().unwrap();
+                assert!(pending.mutation.is_none());
+                assert!(pending.undo.is_none());
+                assert!(pending.before.is_some() || pending.proposed.is_some());
+                assert!(execute(&backend, &store, Write::Create(event())).is_err());
+                assert!(execute(&backend, &store, Write::Undo(pending.id)).is_err());
+                assert_eq!(store.calendar_changes().unwrap().len(), changes.len());
+            }
+        }
+    }
+    #[test]
+    fn proposed_and_current_attendees_and_recurrence_refuse_before_intent() {
+        for field in 0..3 {
+            let store = stagecoach_mover::MemStore::new();
+            let backend = backend();
+            let c = execute(&backend, &store, Write::Create(event())).unwrap();
+            let e = applied(&c);
+            let mut forbidden = e.clone();
+            match field {
+                0 => forbidden.attendees.push(Attendee {
+                    address: "mailto:guest@example.test".into(),
+                    status: None,
+                }),
+                1 => forbidden.recurring = true,
+                _ => forbidden.recurrence_id = Some("override".into()),
+            }
+            assert!(execute(&backend, &store, Write::Create(forbidden.clone())).is_err());
+            assert!(execute(
+                &backend,
+                &store,
+                Write::Update {
+                    event: forbidden.clone(),
+                    revision: e.revision.clone().unwrap()
+                }
+            )
+            .is_err());
+            *backend.events.borrow_mut() = vec![forbidden];
+            assert!(execute(
+                &backend,
+                &store,
+                Write::Delete {
+                    calendar: e.calendar.clone(),
+                    id: e.id.clone(),
+                    revision: e.revision.clone().unwrap()
+                }
+            )
+            .is_err());
+            assert!(execute(&backend, &store, Write::Undo(c.id)).is_err());
+            assert_eq!(store.calendar_changes().unwrap().len(), 1);
+        }
+    }
+    #[test]
+    fn first_preflight_checks_revision_before_attendee_and_recurrence_safety() {
+        for operation in ["update", "delete", "undo_create", "undo_update"] {
+            for field in ["attendees", "recurring", "override"] {
+                for stale in [true, false] {
+                    let store = stagecoach_mover::MemStore::new();
+                    let backend = backend();
+                    let created = execute(&backend, &store, Write::Create(event())).unwrap();
+                    let mut original = created.clone();
+                    let mut event = applied(&created);
+                    if operation == "undo_update" {
+                        event.title = "Edited".into();
+                        original = execute(
+                            &backend,
+                            &store,
+                            Write::Update {
+                                event: event.clone(),
+                                revision: event.revision.clone().unwrap(),
+                            },
+                        )
+                        .unwrap();
+                        event = applied(&original);
+                    }
+                    let write = match operation {
+                        "update" => Write::Update {
+                            event: event.clone(),
+                            revision: event.revision.clone().unwrap(),
+                        },
+                        "delete" => Write::Delete {
+                            calendar: event.calendar.clone(),
+                            id: event.id.clone(),
+                            revision: event.revision.clone().unwrap(),
+                        },
+                        _ => Write::Undo(original.id),
+                    };
+                    let count = store.calendar_changes().unwrap().len();
+                    let mut current = event.clone();
+                    if stale {
+                        current.revision = Some("\"new-revision\"".into());
+                    }
+                    match field {
+                        "attendees" => current.attendees.push(Attendee {
+                            address: "mailto:guest@example.test".into(),
+                            status: None,
+                        }),
+                        "recurring" => current.recurring = true,
+                        _ => current.recurrence_id = Some("override".into()),
+                    }
+                    *backend.events.borrow_mut() = vec![current];
+                    let result = execute(&backend, &store, write);
+                    if stale {
+                        assert!(
+                            matches!(result, Err(CalendarError::Conflict(_))),
+                            "{result:?}"
+                        );
+                    } else {
+                        assert!(matches!(result, Err(CalendarError::Other(_))), "{result:?}");
+                    }
+                    assert_eq!(store.calendar_changes().unwrap().len(), count);
+                    assert!(store
+                        .calendar_change(original.id)
+                        .unwrap()
+                        .unwrap()
+                        .undone_by
+                        .is_none());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod todo_tests {
+    use super::tests::{applied, backend};
+    use super::*;
+    use stagecoach_mover::SqliteStore;
+    use stagecoach_types::calendar::Component;
+
+    fn todo(due: Option<&str>) -> Event {
+        Event {
+            id: String::new(),
+            uid: "todo-durable".into(),
+            recurrence_id: None,
+            recurring: false,
+            component: Component::Todo,
+            timezone: None,
+            organizer: None,
+            sequence: 0,
+            status: None,
+            transparency: None,
+            calendar: "test".into(),
+            title: "Pay the invoice".into(),
+            start: None,
+            end: None,
+            due: due.map(|d| EventTime::Date(d.into())),
+            completed: None,
+            priority: Some(3),
+            location: None,
+            description: Some("From the bank".into()),
+            attendees: vec![],
+            recurrence: None,
+            revision: None,
+            source: None,
+            busy: false,
+        }
+    }
+
+    #[test]
+    fn durable_todo_create_complete_and_undo_share_the_event_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = SqliteStore::open(&path).unwrap();
+        let backend = backend();
+        // Create.
+        let created = execute(&backend, &store, Write::Create(todo(Some("2026-11-20")))).unwrap();
+        assert_eq!(created.operation, "create");
+        let made = applied(&created);
+        assert_eq!(made.component, Component::Todo);
+        // Complete: an update of status through the same write path.
+        let revision = made.revision.clone().unwrap();
+        let mut done = made.clone();
+        done.status = Some("COMPLETED".into());
+        done.completed = Some("2026-11-19T22:00:00+00:00".into());
+        let completed = execute(
+            &backend,
+            &store,
+            Write::Update {
+                event: done,
+                revision,
+            },
+        )
+        .unwrap();
+        assert_eq!(completed.operation, "update");
+        assert_eq!(applied(&completed).status.as_deref(), Some("COMPLETED"));
+        // The backend still holds exactly one object, a to-do, occupying no time.
+        assert_eq!(
+            backend
+                .events("test", "2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")
+                .unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            backend.todos("test").unwrap().todos[0].status.as_deref(),
+            Some("COMPLETED")
+        );
+        // Undo after a reopen, exactly as events do.
+        drop(store);
+        let store = SqliteStore::open(&path).unwrap();
+        let undone = execute(&backend, &store, Write::Undo(completed.id)).unwrap();
+        let restored = applied(&undone);
+        assert_eq!(restored.status, None);
+        assert_eq!(restored.completed, None);
+        assert_eq!(restored.uid, "todo-durable");
+        assert_eq!(restored.due, Some(EventTime::Date("2026-11-20".into())));
+    }
+
+    #[test]
+    fn recurring_todo_writes_are_refused_before_any_intent() {
+        for field in 0..2 {
+            let store = stagecoach_mover::MemStore::new();
+            let backend = backend();
+            let mut forbidden = todo(None);
+            match field {
+                0 => forbidden.recurring = true,
+                _ => forbidden.recurrence_id = Some("override".into()),
+            }
+            assert!(execute(&backend, &store, Write::Create(forbidden)).is_err());
+            assert!(store.calendar_changes().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn todo_conflicts_and_crashes_leave_the_same_protective_trails_as_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let store = SqliteStore::open(&path).unwrap();
+        let backend = backend();
+        let created = execute(&backend, &store, Write::Create(todo(None))).unwrap();
+        let made = applied(&created);
+        // A stale revision conflicts in preflight, before any intent: nothing is recorded.
+        let mut edited = made.clone();
+        edited.title = "Edited".into();
+        let before = store.calendar_changes().unwrap().len();
+        assert!(matches!(
+            execute(
+                &backend,
+                &store,
+                Write::Update {
+                    event: edited,
+                    revision: "\"stale\"".into()
+                }
+            ),
+            Err(CalendarError::Conflict(_))
+        ));
+        assert_eq!(store.calendar_changes().unwrap().len(), before);
+        // A crash after the remote write leaves an unresolved intent that blocks replay.
+        backend.panic_after_write.set(true);
+        let mut second = todo(None);
+        second.uid = "todo-second".into();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute(&backend, &store, Write::Create(second))
+        }))
+        .is_err());
+        let changes = store.calendar_changes().unwrap();
+        let pending = changes.last().unwrap();
+        assert!(pending.mutation.is_none());
+        drop(store);
+        let store = SqliteStore::open(&path).unwrap();
+        let mut third = todo(None);
+        third.uid = "todo-third".into();
+        assert!(execute(&backend, &store, Write::Create(third)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod review_recurrence_tests {
+    use super::tests::{applied, backend};
+    use super::*;
+    use stagecoach_mover::MemStore;
+    use stagecoach_types::calendar::Component;
+
+    /// Review round 1 asked to retain this matrix: an update or delete of an object whose
+    /// *source* carries recurrence is refused even when the caller's structured flags say
+    /// nothing about recurrence — the authoritative source decides.
+    #[test]
+    fn source_recurrence_refuses_update_and_delete_for_every_property() {
+        for property in ["RRULE", "RDATE", "EXRULE", "EXDATE", "RECURRENCE-ID"] {
+            for operation in ["update", "delete", "undo_create", "undo_update"] {
+                let store = MemStore::new();
+                let backend = backend();
+                // A plain to-do, created normally.
+                let plain = Event {
+                    id: String::new(),
+                    uid: "recur-matrix".into(),
+                    recurrence_id: None,
+                    recurring: false,
+                    component: Component::Todo,
+                    timezone: None,
+                    organizer: None,
+                    sequence: 0,
+                    status: None,
+                    transparency: None,
+                    calendar: "test".into(),
+                    title: "Plain".into(),
+                    start: None,
+                    end: None,
+                    due: Some(EventTime::Date("2026-11-20".into())),
+                    completed: None,
+                    priority: None,
+                    location: None,
+                    description: None,
+                    attendees: vec![],
+                    recurrence: None,
+                    revision: None,
+                    source: None,
+                    busy: false,
+                };
+                let created = execute(&backend, &store, Write::Create(plain)).unwrap();
+                let made = applied(&created);
+                let original_id = if operation == "undo_update" {
+                    let mut edited = made.clone();
+                    edited.title = "Edited".into();
+                    execute(
+                        &backend,
+                        &store,
+                        Write::Update {
+                            event: edited,
+                            revision: made.revision.clone().unwrap(),
+                        },
+                    )
+                    .unwrap()
+                    .id
+                } else {
+                    created.id
+                };
+                // The server now holds recurrence in the source; the structured row
+                // claims none (recurring=false, no recurrence_id) — the lie a bad client
+                // would send. The source is authoritative and must refuse the write.
+                let mut lying = made.clone();
+                lying.recurring = false;
+                lying.recurrence_id = None;
+                lying.recurrence = None;
+                lying.title = "Lies about recurrence".into();
+                lying.source = lying.source.as_ref().map(|raw| {
+                    raw.replace("END:VTODO", &format!("{property}:FREQ=DAILY\r\nEND:VTODO"))
+                });
+                *backend.events.borrow_mut() = vec![lying];
+                let write = match operation {
+                    "update" => Write::Update {
+                        event: made.clone(),
+                        revision: made.revision.clone().unwrap(),
+                    },
+                    "delete" => Write::Delete {
+                        calendar: "test".into(),
+                        id: made.id.clone(),
+                        revision: made.revision.clone().unwrap(),
+                    },
+                    _ => Write::Undo(original_id),
+                };
+                let error = execute(&backend, &store, write);
+                assert!(error.is_err(), "{property}/{operation} must be refused");
+                // The refusal happened before any intent: no new row was recorded.
+                let changes = store.calendar_changes().unwrap();
+                let setup = if operation == "undo_update" { 2 } else { 1 };
+                assert_eq!(
+                    changes.len(),
+                    setup,
+                    "{property}/{operation} recorded a row for a refused write"
+                );
+            }
+        }
+    }
+}

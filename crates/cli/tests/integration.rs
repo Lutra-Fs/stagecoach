@@ -1,0 +1,1868 @@
+use stagecoach_cli::{run_sync, DisabledScorer, UnconfiguredJudge};
+use stagecoach_mover::{
+    testing::{FakeMail, MoveFault},
+    MemStore, Mover, SqliteStore,
+};
+use stagecoach_sync::run::{ActError, Config};
+use stagecoach_types::*;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    panic::{catch_unwind, AssertUnwindSafe},
+};
+
+fn message(id: usize) -> Message {
+    Message {
+        envelope: Envelope {
+            key: MailKey(format!("mail-{id}@example.test")),
+            at: Location {
+                folder: INBOX.into(),
+                id: id.to_string(),
+            },
+            from_name: String::new(),
+            from_addr: "sender@example.test".into(),
+            subject: format!("Mail {id}"),
+            date: "2026-11-15T00:00:00Z".into(),
+            seen: true,
+            flagged: false,
+            has_attachment: false,
+        },
+        list_id: None,
+        in_reply_to: Vec::new(),
+        references: Vec::new(),
+        body_text: "body".into(),
+        attachments: vec![],
+    }
+}
+fn body(kind: Kind, folder: Option<&str>) -> VerdictBody {
+    VerdictBody::Judged {
+        kind,
+        folder: folder.map(String::from),
+        content_class: "merchant_promotion".into(),
+        suggest_delete: false,
+        next_step: String::new(),
+        deadline: None,
+        attachment_unread: false,
+    }
+}
+#[derive(Default)]
+struct ScriptedJudge {
+    replies: HashMap<MailKey, VerdictBody>,
+    calls: Cell<usize>,
+}
+impl ScriptedJudge {
+    fn new(replies: impl IntoIterator<Item = (usize, VerdictBody)>) -> Self {
+        Self {
+            replies: replies
+                .into_iter()
+                .map(|(id, body)| (message(id).envelope.key, body))
+                .collect(),
+            calls: Cell::new(0),
+        }
+    }
+}
+impl Judge for ScriptedJudge {
+    fn judge(&self, mail: &Message, _: &[Correction]) -> Result<VerdictBody, JudgeError> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(self.replies[&mail.envelope.key].clone())
+    }
+    fn model(&self) -> String {
+        "scripted".into()
+    }
+    fn policy_hash(&self) -> String {
+        "p1".into()
+    }
+}
+#[derive(Default)]
+struct Alerts(RefCell<Vec<String>>);
+impl Notify for Alerts {
+    fn notify(&self, title: &str, _: &str) {
+        self.0.borrow_mut().push(title.into());
+    }
+}
+fn cfg() -> Config {
+    let mut cfg = Config {
+        now: 1794700800,
+        scorer_enabled: false,
+        ..Config::default()
+    };
+    cfg.auto_move.folders.push("Finance".into());
+    cfg
+}
+
+#[test]
+fn verdicts_plan_moves_undo_and_next_run_hands_off() {
+    let mail = FakeMail::new((1..=3).map(message));
+    let store = MemStore::new();
+    let judge = ScriptedJudge::new([
+        (1, body(Kind::Reference, None)),
+        (2, body(Kind::Reference, Some("Finance"))),
+        (3, body(Kind::UserAction, None)),
+    ]);
+    let notify = Alerts::default();
+    let cfg = cfg();
+    let folders = vec!["Finance".into()];
+    let report = run_sync(
+        &mail,
+        &store,
+        &judge,
+        &DisabledScorer,
+        &notify,
+        &cfg,
+        false,
+        &folders,
+    );
+    assert_eq!(
+        (
+            report.judged,
+            report.planned_moves,
+            report.executed,
+            report.exit_code()
+        ),
+        (3, 2, 2, 0)
+    );
+    let key = message(1).envelope.key;
+    let moved = store.last_move(&key).unwrap().unwrap();
+    assert_eq!(moved.state, MoveState::Executed);
+    assert_eq!(mail.find(ARCHIVE, &key).unwrap().unwrap().id, "moved-2");
+    assert!(mail
+        .find("Finance", &message(2).envelope.key)
+        .unwrap()
+        .is_some());
+    let undo = Mover::new(&mail, &store, folders.clone())
+        .undo(moved.id, "cli")
+        .unwrap();
+    assert_eq!(undo.state, MoveState::Executed);
+    assert_eq!(
+        store.get_move(moved.id).unwrap().unwrap().undone_by,
+        undo.move_id
+    );
+    let report = run_sync(
+        &mail,
+        &store,
+        &judge,
+        &DisabledScorer,
+        &notify,
+        &cfg,
+        false,
+        &folders,
+    );
+    assert_eq!(
+        (report.judged, report.executed, report.exit_code()),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        report.plan.iter().find(|p| p.key == key).unwrap().decision,
+        Decision::HandsOff
+    );
+    assert_eq!(store.recent_moves(10).unwrap().len(), 3);
+    assert!(notify.0.borrow().is_empty());
+}
+
+struct ReconciledMail<'a> {
+    mail: &'a FakeMail,
+    store: &'a dyn Store,
+}
+impl MailBackend for ReconciledMail<'_> {
+    fn save_draft(&self, mail: &MailComposition) -> std::result::Result<SavedDraft, BackendError> {
+        self.mail.save_draft(mail)
+    }
+
+    fn delete_draft(&self, draft: &SavedDraft) -> std::result::Result<(), BackendError> {
+        self.mail.delete_draft(draft)
+    }
+
+    fn send(&self, mail: &MailComposition) -> std::result::Result<(), BackendError> {
+        self.mail.send(mail)
+    }
+
+    fn search(
+        &self,
+        folder: &str,
+        query: &str,
+        limit: usize,
+    ) -> std::result::Result<Vec<Envelope>, BackendError> {
+        self.mail.search(folder, query, limit)
+    }
+
+    fn list(&self, folder: &str, limit: usize) -> Result<Vec<Envelope>, BackendError> {
+        assert!(
+            self.store.open_intents().unwrap().is_empty(),
+            "reconcile before even listing Inbox"
+        );
+        self.mail.list(folder, limit)
+    }
+    fn read(&self, at: &Location) -> Result<Message, BackendError> {
+        self.mail.read(at)
+    }
+    fn find(&self, folder: &str, key: &MailKey) -> Result<Option<Location>, BackendError> {
+        self.mail.find(folder, key)
+    }
+    fn move_mail(&self, at: &Location, to: &str) -> Result<(), BackendError> {
+        self.mail.move_mail(at, to)
+    }
+    fn folders(&self) -> Result<Vec<String>, BackendError> {
+        self.mail.folders()
+    }
+}
+
+#[test]
+fn second_sync_recovers_each_crash_boundary_before_listing() {
+    for boundary in 0..3 {
+        let mail = FakeMail::new([message(1)]);
+        let store = MemStore::new();
+        let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
+        match boundary {
+            0 => mail.script(MoveFault::CrashBefore),
+            1 => mail.script(MoveFault::CrashAfter),
+            _ => mail.crash_before_finish(),
+        }
+        assert!(catch_unwind(AssertUnwindSafe(|| run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &Alerts::default(),
+            &cfg(),
+            false,
+            &[]
+        )))
+        .is_err());
+        let intent = store.open_intents().unwrap().pop().unwrap();
+        let checked = ReconciledMail {
+            mail: &mail,
+            store: &store,
+        };
+        let report = run_sync(
+            &checked,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &Alerts::default(),
+            &cfg(),
+            false,
+            &[],
+        );
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert!(store.open_intents().unwrap().is_empty());
+        assert_eq!(
+            store.get_move(intent.id).unwrap().unwrap().state,
+            if boundary == 0 {
+                MoveState::Rejected
+            } else {
+                MoveState::Executed
+            }
+        );
+        assert_eq!(report.executed, usize::from(boundary == 0));
+        assert_eq!(judge.calls.get(), 1);
+        assert!(mail
+            .find(ARCHIVE, &message(1).envelope.key)
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
+fn undo_crash_survives_database_reopen_and_sync_completes_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let mail = FakeMail::new([message(1)]);
+    let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
+    let original;
+    {
+        let store = SqliteStore::open(&path).unwrap();
+        let report = run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &Alerts::default(),
+            &cfg(),
+            false,
+            &[],
+        );
+        assert_eq!(report.executed, 1);
+        original = store
+            .last_move(&message(1).envelope.key)
+            .unwrap()
+            .unwrap()
+            .id;
+        mail.script(MoveFault::CrashAfter);
+        assert!(catch_unwind(AssertUnwindSafe(|| Mover::new(
+            &mail,
+            &store,
+            Vec::<String>::new()
+        )
+        .undo(original, "cli")))
+        .is_err());
+    }
+    let store = SqliteStore::open(&path).unwrap();
+    let report = run_sync(
+        &mail,
+        &store,
+        &judge,
+        &DisabledScorer,
+        &Alerts::default(),
+        &cfg(),
+        false,
+        &[],
+    );
+    assert_eq!(report.plan[0].decision, Decision::HandsOff);
+    assert_eq!((report.executed, report.exit_code()), (0, 0));
+    let reverse = store
+        .get_move(original)
+        .unwrap()
+        .unwrap()
+        .undone_by
+        .unwrap();
+    assert_eq!(
+        store.get_move(reverse).unwrap().unwrap().reverses,
+        Some(original)
+    );
+    assert!(store.open_intents().unwrap().is_empty());
+}
+
+#[test]
+fn adapter_preserves_authorization_errors_and_rejects_changed_location() {
+    let mail = FakeMail::new([message(1)]);
+    let store = MemStore::new();
+    let act = Mover::new(&mail, &store, Vec::<String>::new());
+    let key = message(1).envelope.key;
+    for error in [
+        ActError::Service("offline".into()),
+        ActError::Rejected("hands off".into()),
+    ] {
+        assert_eq!(
+            act.move_authorized::<ActError>(&key, INBOX, ARCHIVE, "sync", &mut || Err(
+                error.clone()
+            )),
+            Err(error)
+        );
+        assert!(store.recent_moves(10).unwrap().is_empty());
+    }
+    assert!(
+        act.move_authorized::<ActError>(&key, INBOX, ARCHIVE, "sync", &mut || Ok(Location {
+            folder: INBOX.into(),
+            id: "stale".into(),
+        }))
+        .unwrap()
+        .state
+            != MoveState::Executed
+    );
+    assert!(mail.find(INBOX, &key).unwrap().is_some());
+    assert!(store.open_intents().unwrap().is_empty());
+}
+
+#[test]
+fn adapter_only_reports_verified_execution_and_preserves_service_errors() {
+    for fault in [
+        None,
+        Some(MoveFault::Noop),
+        Some(MoveFault::Copy),
+        Some(MoveFault::Lose),
+        Some(MoveFault::Refuse),
+        Some(MoveFault::ServiceBefore),
+        Some(MoveFault::ServiceAfter),
+    ] {
+        let mail = FakeMail::new([message(1)]);
+        let store = MemStore::new();
+        if let Some(fault) = fault {
+            mail.script(fault);
+        }
+        let act = Mover::new(&mail, &store, Vec::<String>::new());
+        let result = act.move_authorized::<ActError>(
+            &message(1).envelope.key,
+            INBOX,
+            ARCHIVE,
+            "sync",
+            &mut || Ok(message(1).envelope.at),
+        );
+        if matches!(
+            fault,
+            Some(MoveFault::ServiceBefore | MoveFault::ServiceAfter)
+        ) {
+            assert!(matches!(result, Err(ActError::Service(_))));
+            assert_eq!(store.open_intents().unwrap().len(), 1);
+        } else {
+            assert_eq!(
+                result.unwrap().state == MoveState::Executed,
+                fault.is_none()
+            );
+            assert!(store.open_intents().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn recovery_failures_and_ambiguous_moves_block_new_work_and_alert() {
+    for fault in [MoveFault::Lose, MoveFault::Copy, MoveFault::ServiceBefore] {
+        let mail = FakeMail::new([message(1), message(2)]);
+        let store = MemStore::new();
+        let id = store
+            .begin_move(
+                &message(1).envelope.key,
+                INBOX,
+                ARCHIVE,
+                "sync",
+                0,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        mail.script(fault);
+        let _ = mail.move_mail(&message(1).envelope.at, ARCHIVE);
+        if fault == MoveFault::ServiceBefore {
+            mail.fail_find_after(0);
+        }
+        let judge = ScriptedJudge::default(); // Any classification would panic.
+        let notify = Alerts::default();
+        let report = run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &notify,
+            &cfg(),
+            false,
+            &[],
+        );
+        assert_eq!(
+            (report.seen, report.executed, report.exit_code()),
+            (0, 0, 1)
+        );
+        assert_eq!(notify.0.borrow().len(), 1);
+        assert_eq!(
+            store.get_move(id).unwrap().unwrap().state,
+            if fault == MoveFault::ServiceBefore {
+                MoveState::Intent
+            } else {
+                MoveState::Unverified
+            }
+        );
+        assert_eq!(
+            report.service_failure.is_some(),
+            fault == MoveFault::ServiceBefore
+        );
+    }
+}
+
+#[test]
+fn dry_run_previews_intents_and_verdicts_without_writing_or_notifying() {
+    let mail = FakeMail::new([message(1)]);
+    let store = MemStore::new();
+    let key = message(1).envelope.key;
+    let id = store
+        .begin_move(&key, INBOX, ARCHIVE, "sync", 0, None, None, None)
+        .unwrap();
+    let notify = Alerts::default();
+    let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
+    let report = run_sync(
+        &mail,
+        &store,
+        &judge,
+        &DisabledScorer,
+        &notify,
+        &cfg(),
+        true,
+        &[],
+    );
+    assert_eq!(
+        (
+            report.judged,
+            report.planned_moves,
+            report.executed,
+            report.exit_code()
+        ),
+        (1, 1, 0, 0)
+    );
+    assert!(store.verdict(&key).unwrap().is_none());
+    assert_eq!(
+        store.get_move(id).unwrap().unwrap().state,
+        MoveState::Intent
+    );
+    assert_eq!(store.recent_moves(10).unwrap().len(), 1);
+    assert!(mail.find(INBOX, &key).unwrap().is_some());
+    assert!(notify.0.borrow().is_empty());
+}
+
+#[test]
+fn missing_classifier_lists_inbox_and_fails_without_poisoning_mail() {
+    let mail = FakeMail::new([message(1)]);
+    let store = MemStore::new();
+    let notify = Alerts::default();
+    let report = run_sync(
+        &mail,
+        &store,
+        &UnconfiguredJudge,
+        &DisabledScorer,
+        &notify,
+        &cfg(),
+        true,
+        &[],
+    );
+    assert_eq!(
+        report.service_failure.as_deref(),
+        Some("no classifier configured")
+    );
+    assert_eq!(
+        (report.seen, report.executed, report.exit_code()),
+        (1, 0, 1)
+    );
+    assert!(store.verdict(&message(1).envelope.key).unwrap().is_none());
+    assert!(store.recent_moves(10).unwrap().is_empty());
+}
+
+#[test]
+fn authorization_and_verification_share_the_real_store_lock() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+    use std::time::Duration;
+    struct ProbeMail<'a> {
+        mail: FakeMail,
+        authorized: &'a AtomicBool,
+        acquired: &'a AtomicBool,
+    }
+    impl MailBackend for ProbeMail<'_> {
+        fn save_draft(
+            &self,
+            mail: &MailComposition,
+        ) -> std::result::Result<SavedDraft, BackendError> {
+            self.mail.save_draft(mail)
+        }
+
+        fn delete_draft(&self, draft: &SavedDraft) -> std::result::Result<(), BackendError> {
+            self.mail.delete_draft(draft)
+        }
+
+        fn send(&self, mail: &MailComposition) -> std::result::Result<(), BackendError> {
+            self.mail.send(mail)
+        }
+
+        fn search(
+            &self,
+            folder: &str,
+            query: &str,
+            limit: usize,
+        ) -> std::result::Result<Vec<Envelope>, BackendError> {
+            self.mail.search(folder, query, limit)
+        }
+
+        fn list(&self, folder: &str, n: usize) -> Result<Vec<Envelope>, BackendError> {
+            self.mail.list(folder, n)
+        }
+        fn read(&self, at: &Location) -> Result<Message, BackendError> {
+            self.mail.read(at)
+        }
+        fn find(&self, folder: &str, key: &MailKey) -> Result<Option<Location>, BackendError> {
+            if self.authorized.load(Ordering::SeqCst) {
+                assert!(
+                    !self.acquired.load(Ordering::SeqCst),
+                    "lock released before verification"
+                );
+            }
+            self.mail.find(folder, key)
+        }
+        fn move_mail(&self, at: &Location, to: &str) -> Result<(), BackendError> {
+            assert!(self.authorized.load(Ordering::SeqCst));
+            assert!(
+                !self.acquired.load(Ordering::SeqCst),
+                "lock released before mutation"
+            );
+            self.mail.move_mail(at, to)
+        }
+        fn folders(&self) -> Result<Vec<String>, BackendError> {
+            self.mail.folders()
+        }
+    }
+    let store = MemStore::new();
+    let authorized = AtomicBool::new(false);
+    let acquired = AtomicBool::new(false);
+    let mail = ProbeMail {
+        mail: FakeMail::new([message(1)]),
+        authorized: &authorized,
+        acquired: &acquired,
+    };
+    let act = Mover::new(&mail, &store, Vec::<String>::new());
+    std::thread::scope(|scope| {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut worker = None;
+        assert!(
+            act.move_authorized::<ActError>(
+                &message(1).envelope.key,
+                INBOX,
+                ARCHIVE,
+                "sync",
+                &mut || {
+                    authorized.store(true, Ordering::SeqCst);
+                    let (store, acquired, started_tx, done_tx) =
+                        (&store, &acquired, started_tx.clone(), done_tx.clone());
+                    worker = Some(scope.spawn(move || {
+                        started_tx.send(()).unwrap();
+                        let _guard = store.lock().unwrap();
+                        acquired.store(true, Ordering::SeqCst);
+                        done_tx.send(()).unwrap();
+                    }));
+                    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(
+                        done_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+                        "authorization ran without lock"
+                    );
+                    Ok(message(1).envelope.at)
+                }
+            )
+            .unwrap()
+            .state
+                == MoveState::Executed
+        );
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        worker.unwrap().join().unwrap();
+    });
+    assert_eq!(
+        store
+            .last_move(&message(1).envelope.key)
+            .unwrap()
+            .unwrap()
+            .state,
+        MoveState::Executed
+    );
+}
+
+#[test]
+fn command_handlers_use_shared_fakes_for_undo_outcomes() {
+    use stagecoach_cli::output;
+    for fault in [None, Some(MoveFault::Noop), Some(MoveFault::Copy)] {
+        let mail = FakeMail::new([message(1)]);
+        let store = MemStore::new();
+        let original = Mover::new(&mail, &store, Vec::<String>::new())
+            .move_mail(&message(1).envelope.key, INBOX, ARCHIVE, "test")
+            .unwrap()
+            .move_id
+            .unwrap();
+        if let Some(fault) = fault {
+            mail.script(fault);
+        }
+        let (value, code) = output::undo(&mail, &store, &[], original).unwrap();
+        assert_eq!(code, i32::from(fault.is_some()));
+        assert_eq!(
+            value["state"],
+            match fault {
+                None => "executed",
+                Some(MoveFault::Noop) => "rejected",
+                _ => "unverified",
+            }
+        );
+        let moves = output::status(&store).unwrap();
+        assert_eq!(moves["recent_moves"][0]["id"], value["move_id"]);
+        assert!(output::human("undo", &value).contains(value["state"].as_str().unwrap()));
+        assert!(output::status(&store).unwrap()["open_intents"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+}
+
+mod common;
+#[test]
+fn real_judge_and_sync_share_attachment_protection_with_shared_fakes() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    for (content_type, text, protect) in [
+        ("image/png", None, true),
+        ("application/pdf", None, true),
+        ("application/pdf", Some("readable receipt"), false),
+    ] {
+        let server = common::Server::new(vec![common::completion(None)]);
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("dummy.key");
+        let policy = dir.path().join("policy.md");
+        fs::write(&key, "dummy-token").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&policy, "Classify synthetic evidence.").unwrap();
+        let judge = stagecoach_judge::LlmJudge::new(stagecoach_judge::JudgeConfig {
+            base_url: server.url.clone(),
+            model: "fixture".into(),
+            key_file: key,
+            policy_file: policy,
+            folders: vec![],
+            reasoning_effort: None,
+            timeout_secs: 2,
+            body_chars: 8000,
+            owner_addresses: vec![],
+        })
+        .unwrap();
+        let mut m = message(1);
+        m.attachments = vec![Attachment {
+            filename: "evidence".into(),
+            content_type: content_type.into(),
+            text: text.map(String::from),
+        }];
+        m.envelope.has_attachment = true;
+        let mail = FakeMail::new([m]);
+        let store = MemStore::new();
+        let alerts = Alerts::default();
+        let report = run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &alerts,
+            &cfg(),
+            false,
+            &[],
+        );
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(report.executed, usize::from(!protect));
+        let cached = store.verdict(&message(1).envelope.key).unwrap().unwrap();
+        assert!(
+            matches!(cached.body, VerdictBody::Judged { attachment_unread, .. } if attachment_unread == protect)
+        );
+        if protect {
+            assert_eq!(
+                report.plan[0].decision,
+                Decision::Stay {
+                    reason: StayReason::AttachmentUnread
+                }
+            );
+        }
+        server.finish();
+    }
+}
+
+struct CountedMail {
+    inner: FakeMail,
+    calls: RefCell<Vec<(String, std::time::Duration)>>,
+    flag_on_refresh: bool,
+}
+impl CountedMail {
+    fn record<T>(&self, name: String, operation: impl FnOnce() -> T) -> T {
+        let start = std::time::Instant::now();
+        let result = operation();
+        self.calls.borrow_mut().push((name, start.elapsed()));
+        result
+    }
+}
+impl MailBackend for CountedMail {
+    fn save_draft(&self, mail: &MailComposition) -> std::result::Result<SavedDraft, BackendError> {
+        self.inner.save_draft(mail)
+    }
+
+    fn delete_draft(&self, draft: &SavedDraft) -> std::result::Result<(), BackendError> {
+        self.inner.delete_draft(draft)
+    }
+
+    fn send(&self, mail: &MailComposition) -> std::result::Result<(), BackendError> {
+        self.inner.send(mail)
+    }
+
+    fn search(
+        &self,
+        folder: &str,
+        query: &str,
+        limit: usize,
+    ) -> std::result::Result<Vec<Envelope>, BackendError> {
+        self.inner.search(folder, query, limit)
+    }
+
+    fn list(&self, folder: &str, limit: usize) -> Result<Vec<Envelope>, BackendError> {
+        if self.flag_on_refresh && self.calls.borrow().iter().any(|(s, _)| s == "list:Inbox") {
+            let mut changed = message(1);
+            changed.envelope.flagged = true;
+            self.inner.insert(changed);
+        }
+        self.record(format!("list:{folder}"), || self.inner.list(folder, limit))
+    }
+    fn read(&self, at: &Location) -> Result<Message, BackendError> {
+        self.record(format!("read:{}", at.id), || self.inner.read(at))
+    }
+    fn find(&self, folder: &str, key: &MailKey) -> Result<Option<Location>, BackendError> {
+        self.record(format!("find:{folder}:{}", key.0), || {
+            self.inner.find(folder, key)
+        })
+    }
+    fn move_mail(&self, at: &Location, to: &str) -> Result<(), BackendError> {
+        self.record(format!("move:{}", at.id), || self.inner.move_mail(at, to))
+    }
+    fn folders(&self) -> Result<Vec<String>, BackendError> {
+        panic!("unexpected folder query")
+    }
+}
+struct LowScorer;
+impl Scorer for LowScorer {
+    fn score(&self, _: &Message) -> Score {
+        Score::Ok(0.1)
+    }
+}
+
+#[test]
+fn writable_real_adapter_reads_once_and_only_finds_source_after_mutation() {
+    for (n, k) in [(1, 1), (100, 0), (100, 12)] {
+        let mail = CountedMail {
+            inner: FakeMail::new((1..=n).map(message)),
+            calls: RefCell::new(vec![]),
+            flag_on_refresh: false,
+        };
+        let store = MemStore::new();
+        let judge = ScriptedJudge::new((1..=n).map(|id| (id, body(Kind::Reference, None))));
+        let mut config = cfg();
+        config.batch_cap = k;
+        config.scorer_enabled = true;
+        let report = run_sync(
+            &mail,
+            &store,
+            &judge,
+            &LowScorer,
+            &Alerts::default(),
+            &config,
+            false,
+            &[],
+        );
+        assert_eq!(report.exit_code(), 0, "{:?}", report.errors);
+        assert_eq!((report.seen, report.judged, report.executed), (n, k, k));
+        let calls = mail.calls.borrow();
+        let names: Vec<_> = calls.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names.iter().filter(|s| s.starts_with("read:")).count(), k);
+        assert_eq!(report.timings.read.count, k);
+        assert_eq!(report.timings.read.count, k);
+        // Census, K body reads, then destination check, fresh authorization,
+        // mutation, and two necessary verification lookups per move.
+        assert_eq!(names.len(), 1 + 6 * k);
+        assert_eq!(names[0], "list:Inbox");
+        assert!(names[1..1 + k].iter().all(|s| s.starts_with("read:")));
+        for chunk in names[1 + k..].chunks_exact(5) {
+            let key = chunk[0].strip_prefix("find:Archive:").unwrap();
+            assert_eq!(chunk[1], "list:Inbox");
+            assert!(chunk[2].starts_with("move:"));
+            assert_eq!(chunk[3], format!("find:Inbox:{key}"));
+            assert_eq!(chunk[4], format!("find:Archive:{key}"));
+            assert_eq!(
+                store
+                    .last_move(&MailKey(key.into()))
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                MoveState::Executed
+            );
+        }
+        assert!(store.open_intents().unwrap().is_empty());
+        eprintln!(
+            "Writable N={n} K={k}: {} backend calls in {:?}",
+            names.len(),
+            calls
+                .iter()
+                .map(|(_, elapsed)| *elapsed)
+                .sum::<std::time::Duration>()
+        );
+    }
+}
+
+#[test]
+fn writable_real_adapter_preserves_destination_and_fresh_flag_guards() {
+    for duplicate in [false, true] {
+        let mail = CountedMail {
+            inner: FakeMail::new([message(1)]),
+            calls: RefCell::new(vec![]),
+            flag_on_refresh: !duplicate,
+        };
+        if duplicate {
+            let mut copy = message(1);
+            copy.envelope.at.folder = ARCHIVE.into();
+            mail.inner.insert(copy);
+        }
+        let store = MemStore::new();
+        let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
+        let report = run_sync(
+            &mail,
+            &store,
+            &judge,
+            &LowScorer,
+            &Alerts::default(),
+            &cfg(),
+            false,
+            &[],
+        );
+        assert_eq!(
+            (
+                report.judged,
+                report.planned_moves,
+                report.executed,
+                report.failed
+            ),
+            (1, 1, 0, 1)
+        );
+        assert_eq!(report.timings.read.count, 1);
+        let calls = mail.calls.borrow();
+        assert_eq!(
+            calls.iter().filter(|(s, _)| s.starts_with("read:")).count(),
+            1
+        );
+        assert!(!calls.iter().any(|(s, _)| s.starts_with("move:")));
+        assert!(mail
+            .inner
+            .find(INBOX, &message(1).envelope.key)
+            .unwrap()
+            .is_some());
+        assert!(store.open_intents().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn automatic_set_survives_reopen_and_mcp_undo_restores_every_mail() {
+    use stagecoach_mcp::{
+        core::{Core, Ctx},
+        registry::{ActInput, ChangesInput, ReadInput},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("automatic.db");
+    let mail = FakeMail::new((1..=2).map(message));
+    let store = SqliteStore::open(&path).unwrap();
+    let judge = ScriptedJudge::new((1..=2).map(|id| (id, body(Kind::Reference, None))));
+    let report = run_sync(
+        &mail,
+        &store,
+        &judge,
+        &DisabledScorer,
+        &Alerts::default(),
+        &cfg(),
+        false,
+        &[],
+    );
+    assert_eq!((report.executed, report.exit_code()), (2, 0));
+    drop(store);
+    let store = SqliteStore::open(&path).unwrap();
+    let records = store.changes(None, "owner").unwrap();
+    assert_eq!(records.len(), 2);
+    let moves: Vec<_> = records
+        .into_iter()
+        .map(|row| match row {
+            ChangeRecord::Move(row) => row,
+            _ => panic!("unexpected change"),
+        })
+        .collect();
+    let set = moves[0].set_id.clone().unwrap();
+    assert!(moves.iter().all(|row| row.set_id.as_deref() == Some(&set)));
+    assert!(moves[0]
+        .label
+        .as_deref()
+        .unwrap()
+        .starts_with("Automatic sorting, "));
+    assert_eq!(store.changes(Some(&set), "owner").unwrap().len(), 2);
+    let core = Core::new(mail, store, vec![]);
+    let ctx = Ctx::new("owner");
+    let listing = core.changes(ChangesInput::default(), &ctx).unwrap();
+    // The recent list says what the set is in words, with the time of its last item.
+    // These automatic moves carry no per-mail label, so a same-folder batch is counted.
+    assert_eq!(listing["sets"][0]["set_id"], serde_json::json!(set));
+    assert_eq!(
+        listing["sets"][0]["label"],
+        serde_json::json!("2 mails archived")
+    );
+    assert!(listing["sets"][0]["at"].as_i64().is_some());
+    core.act(
+        ActInput::Undo {
+            set_id: set.clone(),
+        },
+        &ctx,
+    )
+    .unwrap();
+    for id in 1..=2 {
+        core.read(ReadInput {
+            key: message(id).envelope.key.0,
+            folder: INBOX.into(),
+            part: None,
+        })
+        .unwrap();
+    }
+    // Replaying an undo creates no further move records.
+    core.act(ActInput::Undo { set_id: set }, &Ctx::new("owner"))
+        .unwrap();
+    let store = SqliteStore::open(&path).unwrap();
+    let records = store.recent_moves(10).unwrap();
+    assert_eq!(records.len(), 4);
+    assert_eq!(records.iter().filter(|r| r.undone_by.is_some()).count(), 2);
+    assert!(records.iter().all(|r| r.set_id.is_some()));
+}
+
+#[test]
+fn automatic_sets_are_bounded_and_remaining_moves_get_a_new_set() {
+    let mail = FakeMail::new((1..=21).map(message));
+    let store = MemStore::new();
+    let judge = ScriptedJudge::new((1..=21).map(|id| (id, body(Kind::Reference, None))));
+    let notify = Alerts::default();
+    let cfg = cfg();
+    let run = || {
+        run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &notify,
+            &cfg,
+            false,
+            &[],
+        )
+    };
+    let first = run();
+    assert_eq!(
+        (
+            first.planned_moves,
+            first.executed,
+            first.deferred_moves,
+            first.exit_code()
+        ),
+        (21, 20, 1, 0)
+    );
+    let first_set = store.recent_moves(1).unwrap()[0].set_id.clone().unwrap();
+    assert_eq!(store.changes(Some(&first_set), "owner").unwrap().len(), 20);
+    let second = run();
+    assert_eq!(
+        (second.executed, second.deferred_moves, second.exit_code()),
+        (1, 0, 0)
+    );
+    let second_set = store.recent_moves(1).unwrap()[0].set_id.clone().unwrap();
+    assert_ne!(first_set, second_set);
+    assert_eq!(run().executed, 0);
+    assert_eq!(store.changes(None, "owner").unwrap().len(), 21);
+    let core = stagecoach_mcp::core::Core::new(mail, store, vec![]);
+    let ctx = stagecoach_mcp::core::Ctx::new("owner");
+    let result = core
+        .act(
+            stagecoach_mcp::registry::ActInput::Undo { set_id: first_set },
+            &ctx,
+        )
+        .unwrap();
+    assert_eq!(result["incomplete"], false);
+    core.act(
+        stagecoach_mcp::registry::ActInput::Undo { set_id: second_set },
+        &stagecoach_mcp::core::Ctx::new("owner"),
+    )
+    .unwrap();
+    for id in 1..=21 {
+        core.read(stagecoach_mcp::registry::ReadInput {
+            key: message(id).envelope.key.0,
+            folder: INBOX.into(),
+            part: None,
+        })
+        .unwrap();
+    }
+}
+
+#[test]
+fn empty_staying_and_dry_runs_create_no_sets() {
+    for (count, kind, dry) in [
+        (0, Kind::Reference, false),
+        (2, Kind::UserAction, false),
+        (2, Kind::Reference, true),
+    ] {
+        let mail = FakeMail::new((1..=count).map(message));
+        let store = MemStore::new();
+        let judge = ScriptedJudge::new((1..=count).map(|id| (id, body(kind.clone(), None))));
+        let report = run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &Alerts::default(),
+            &cfg(),
+            dry,
+            &[],
+        );
+        assert_eq!((report.executed, report.exit_code()), (0, 0));
+        assert!(store.changes(None, "owner").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cli_undo_creates_a_distinct_durable_set() {
+    let mail = FakeMail::new([message(1)]);
+    let store = MemStore::new();
+    let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
+    assert_eq!(
+        run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &Alerts::default(),
+            &cfg(),
+            false,
+            &[]
+        )
+        .executed,
+        1
+    );
+    let original = store.recent_moves(1).unwrap().remove(0);
+    let (result, code) = stagecoach_cli::output::undo(&mail, &store, &[], original.id).unwrap();
+    assert_eq!(code, 0);
+    let set = result["set_id"].as_str().unwrap();
+    assert_ne!(Some(set), original.set_id.as_deref());
+    let rows = store.changes(Some(set), "owner").unwrap();
+    assert_eq!(rows.len(), 1);
+    let ChangeRecord::Move(row) = &rows[0] else {
+        panic!("expected move")
+    };
+    assert_eq!(row.reverses, Some(original.id));
+    assert!(row.label.as_deref().unwrap().starts_with("Undo, "));
+    assert!(mail.find(INBOX, &original.key).unwrap().is_some());
+}
+
+#[test]
+fn cli_set_undo_walks_dependent_moves_newest_first_and_retries_partial_failure() {
+    use stagecoach_cli::undo::{execute, Target};
+    let mail = FakeMail::new([message(1)]);
+    let store = MemStore::new();
+    let mover = Mover::new(&mail, &store, ["Finance"]).with_set(Some("chain"), None);
+    let first = mover
+        .move_mail(&message(1).envelope.key, INBOX, ARCHIVE, "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+    let second = mover
+        .move_mail(&message(1).envelope.key, ARCHIVE, "Finance", "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+    mail.script(MoveFault::Noop);
+    let target = Target::Set("chain".into());
+    let (failed, code) = execute(&mail, &store, &["Finance".into()], &target).unwrap();
+    assert_eq!(code, 1);
+    assert_eq!(failed["changes"].as_array().unwrap().len(), 1);
+    assert!(store.get_move(first).unwrap().unwrap().undone_by.is_none());
+    let (done, code) = execute(&mail, &store, &["Finance".into()], &target).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(done["changes"].as_array().unwrap().len(), 2);
+    assert!(mail
+        .find(INBOX, &message(1).envelope.key)
+        .unwrap()
+        .is_some());
+    let reversals = store.changes(done["set_id"].as_str(), "cli").unwrap();
+    let ChangeRecord::Move(last) = &reversals[0] else {
+        panic!("move expected")
+    };
+    assert_eq!(last.reverses, Some(first));
+    let ChangeRecord::Move(previous) = &reversals[1] else {
+        panic!("move expected")
+    };
+    assert_eq!(previous.reverses, Some(second));
+}
+
+#[test]
+fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
+    let mail = FakeMail::new([message(1), message(2)]);
+    let judge = ScriptedJudge::new([
+        (1, body(Kind::UserAction, None)),
+        (2, body(Kind::Reference, None)),
+    ]);
+    let store = MemStore::new();
+    let cfg = Config {
+        matters_enabled: true,
+        ..cfg()
+    };
+    let run = |dry| {
+        run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &Alerts::default(),
+            &cfg,
+            dry,
+            &[],
+        )
+    };
+    let backend = matter_calendar();
+    let apply = |dry, report: &mut stagecoach_sync::run::Report| {
+        stagecoach_sync::matters::apply(
+            &backend,
+            &store,
+            &mail,
+            "Tasks",
+            "Waiting",
+            "Australia/Sydney",
+            &[],
+            &Default::default(),
+            dry,
+            report,
+        )
+        .unwrap()
+    };
+    let mut dry = run(true);
+    assert_eq!(dry.preview_mails.len(), 2);
+    apply(true, &mut dry);
+    assert_eq!(dry.matter_plan.len(), 2);
+    assert!(backend.events.borrow().is_empty());
+    assert!(store.matter_inputs().unwrap().is_empty());
+    assert!(store.verdict(&message(1).envelope.key).unwrap().is_none());
+    backend.todo_reads.borrow_mut().clear();
+    let mut live = run(false);
+    assert_eq!(live.judged, 2);
+    let pending = store.matter_inputs().unwrap();
+    assert_eq!(pending.len(), 2);
+    for (m, v, _) in pending {
+        assert_eq!(m.envelope.key, v.key);
+        assert_eq!(store.verdict(&v.key).unwrap().as_ref(), Some(&v));
+    }
+    apply(false, &mut live);
+    assert_eq!(&*backend.todo_reads.borrow(), &["Tasks", "Waiting"]);
+    assert_eq!(backend.events.borrow().len(), 1);
+    assert_eq!(store.matters().unwrap().len(), 1);
+    backend.todo_reads.borrow_mut().clear();
+    let mut again = run(false);
+    apply(false, &mut again);
+    assert_eq!(&*backend.todo_reads.borrow(), &["Tasks", "Waiting"]);
+    assert_eq!(again.judged, 0);
+    assert!(store.matter_inputs().unwrap().is_empty());
+    let output = stagecoach_cli::output::sync(&live);
+    assert_eq!(output["mail_set_id"], serde_json::json!(live.mail_set));
+    assert_ne!(output["mail_set_id"], output["set_id"]);
+    let rows = store.changes(live.matter_set.as_deref(), "cli").unwrap();
+    assert!(rows.iter().all(|r| matches!(r, ChangeRecord::Calendar(_))));
+    assert!(store
+        .recent_moves(20)
+        .unwrap()
+        .iter()
+        .any(|m| m.set_id != live.matter_set));
+}
+
+#[test]
+fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let publisher = SqliteStore::open(&path).unwrap();
+    let consumer = SqliteStore::open(&path).unwrap();
+    let cal = stagecoach_calendula::testing::FakeCalendar::new(
+        ["Tasks", "Waiting"]
+            .map(|id| calendar::Calendar {
+                id: id.into(),
+                name: id.into(),
+                components: None,
+                timezone: None,
+            })
+            .to_vec(),
+        vec![],
+    );
+    let mail = FakeMail::new([]);
+    for id in 0..11 {
+        let m = message(id);
+        let v = Verdict {
+            key: m.envelope.key.clone(),
+            body: body(Kind::UserAction, None),
+            model: "test".into(),
+            policy: "test".into(),
+            at: 0,
+            score: None,
+        };
+        publisher.publish_matter_mail(&m, &v, "A").unwrap();
+    }
+    drop(publisher);
+    let apply = |set: &str| {
+        let mut r = stagecoach_sync::run::Report {
+            matter_set: Some(set.into()),
+            ..Default::default()
+        };
+        stagecoach_sync::matters::apply(
+            &cal,
+            &consumer,
+            &mail,
+            "Tasks",
+            "Waiting",
+            "UTC",
+            &[],
+            &Default::default(),
+            false,
+            &mut r,
+        )
+        .unwrap();
+    };
+    apply("B");
+    assert_eq!(consumer.changes(Some("A"), "cli").unwrap().len(), 20);
+    assert!(consumer.changes(Some("B"), "cli").unwrap().is_empty());
+    assert_eq!(consumer.matter_inputs().unwrap().len(), 1);
+    assert!(consumer.matter_inputs().unwrap()[0].2.is_none());
+    apply("C");
+    assert_eq!(consumer.changes(Some("C"), "cli").unwrap().len(), 2);
+    assert_eq!(consumer.matters().unwrap().len(), 11);
+    let old = message(12);
+    let verdict = Verdict {
+        key: old.envelope.key.clone(),
+        body: body(Kind::UserAction, None),
+        model: "fixture".into(),
+        policy: "test".into(),
+        at: 0,
+        score: None,
+    };
+    consumer
+        .publish_matter_mail(&old, &verdict, "local-legacy-mail")
+        .unwrap();
+    apply("current-matter");
+    assert!(consumer
+        .changes(Some("local-legacy-mail"), "cli")
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        consumer
+            .changes(Some("current-matter"), "cli")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn sent_failure_reports_the_verified_matter_and_undo_set() {
+    let s = MemStore::new();
+    let m = message(1);
+    let v = Verdict {
+        key: m.envelope.key.clone(),
+        body: body(Kind::UserAction, None),
+        model: "test".into(),
+        policy: "test".into(),
+        at: 0,
+        score: None,
+    };
+    s.publish_matter_mail(&m, &v, "A").unwrap();
+    let cal = stagecoach_calendula::testing::FakeCalendar::new(
+        ["Tasks", "Waiting"]
+            .map(|id| calendar::Calendar {
+                id: id.into(),
+                name: id.into(),
+                components: None,
+                timezone: None,
+            })
+            .to_vec(),
+        vec![],
+    );
+    let mail = FakeMail::new([]);
+    mail.fail_list("Sent");
+    let mut r = stagecoach_sync::run::Report {
+        matter_set: Some("A".into()),
+        ..Default::default()
+    };
+    assert!(stagecoach_sync::matters::apply(
+        &cal,
+        &s,
+        &mail,
+        "Tasks",
+        "Waiting",
+        "UTC",
+        &[],
+        &Default::default(),
+        false,
+        &mut r
+    )
+    .is_err());
+    let output = stagecoach_cli::output::sync(&r);
+    assert_eq!(output["set_id"], "A");
+    assert!(output["matters"][0].as_str().unwrap().contains("create"));
+    assert_eq!(s.changes(Some("A"), "cli").unwrap().len(), 2);
+}
+
+#[test]
+fn matter_preview_has_a_separate_budget_and_replaces_old_pending_judgments() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state");
+    let s = SqliteStore::open(&db).unwrap();
+    let m = message(1);
+    let v = Verdict {
+        key: m.envelope.key.clone(),
+        body: body(Kind::UserAction, None),
+        model: "test".into(),
+        policy: "test".into(),
+        at: 0,
+        score: None,
+    };
+    let mut old = v.clone();
+    old.body = body(Kind::Waiting, None);
+    s.publish_matter_mail(&m, &old, "old-policy").unwrap();
+    drop(s);
+    let s = SqliteStore::open(&db).unwrap();
+    let cal = stagecoach_calendula::testing::FakeCalendar::new(
+        ["Tasks", "Waiting"]
+            .map(|id| calendar::Calendar {
+                id: id.into(),
+                name: id.into(),
+                components: None,
+                timezone: None,
+            })
+            .to_vec(),
+        vec![],
+    );
+    let mail = FakeMail::new([]);
+    let mut r = stagecoach_sync::run::Report {
+        matter_set: Some("dry".into()),
+        planned_moves: 19,
+        preview_mails: vec![(m.clone(), v.clone())],
+        ..Default::default()
+    };
+    let apply = |dry: bool, r: &mut stagecoach_sync::run::Report| {
+        stagecoach_sync::matters::apply(
+            &cal,
+            &s,
+            &mail,
+            "Tasks",
+            "Waiting",
+            "UTC",
+            &[],
+            &Default::default(),
+            dry,
+            r,
+        )
+        .unwrap()
+    };
+    apply(true, &mut r);
+    let preview = r.matter_plan;
+    assert_eq!(preview.len(), 1);
+    assert!(preview[0].contains("create") && preview[0].contains("Tasks"));
+    for i in 0..19 {
+        let id = s
+            .begin_move(
+                &MailKey(format!("m{i}")),
+                INBOX,
+                ARCHIVE,
+                "sync",
+                0,
+                None,
+                Some("automatic-mail"),
+                None,
+            )
+            .unwrap();
+        s.finish_move(id, MoveState::Executed).unwrap();
+    }
+    s.publish_matter_mail(&m, &v, "live").unwrap();
+    let mut r = stagecoach_sync::run::Report {
+        matter_set: Some("live".into()),
+        ..Default::default()
+    };
+    apply(false, &mut r);
+    assert_eq!(r.matter_plan, preview);
+    let record = s.matters().unwrap().pop().unwrap();
+    assert_eq!(record.calendar, "Tasks");
+    assert_eq!(record.cache.mails[0].key, m.envelope.key.0);
+    assert_eq!(s.changes(Some("live"), "cli").unwrap().len(), 2);
+    assert!(s.changes(Some("old-policy"), "cli").unwrap().is_empty());
+}
+
+#[test]
+fn repaired_himalaya_read_retries_the_same_sent_page() {
+    use stagecoach_himalaya::{CommandOutput, CommandRunner, Config, Himalaya};
+    use std::{cell::Cell, path::Path, time::Duration};
+    struct Runner<'a>(&'a Cell<u8>);
+    impl CommandRunner for Runner<'_> {
+        fn run(
+            &self,
+            _: &Path,
+            argv: &[String],
+            _: Duration,
+        ) -> Result<CommandOutput, BackendError> {
+            assert!(argv.iter().any(|v| v == "--mailbox=Sent"));
+            let value = if argv.iter().any(|v| v == "list") {
+                assert!(argv
+                    .windows(2)
+                    .any(|pair| pair == ["--page-size", "60"] || pair == ["--page-size", "500"]));
+                let mut page: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../himalaya/tests/fixtures/envelopes.json"
+                ))
+                .unwrap();
+                page["envelopes"][0] = serde_json::Value::Null;
+                page["envelopes"][1]["date"] = serde_json::json!("2026-11-16T09:00:00Z");
+                page
+            } else if self.0.get() == 2 {
+                return Err(BackendError::Other("process refused command line".into()));
+            } else if self.0.get() == 1 {
+                serde_json::json!({"error":"invalid command","code":"usage-invalid","sources":[],"backtrace":null})
+            } else {
+                let mut msg: serde_json::Value = serde_json::from_str(include_str!(
+                    "../../himalaya/tests/fixtures/message.json"
+                ))
+                .unwrap();
+                msg["headers"]["inReplyTo"] = serde_json::json!(["mail-1@example.test"]);
+                msg
+            };
+            Ok(CommandOutput {
+                exit_code: Some(0),
+                stdout: serde_json::to_vec(&value).unwrap(),
+                stderr: vec![],
+            })
+        }
+    }
+    let store = MemStore::new();
+    let broken = Cell::new(2);
+    let adapter = Himalaya::with_runner(Config::default(), Runner(&broken));
+    assert!(adapter.list("Sent", usize::MAX).is_err());
+    let backend = matter_calendar();
+    publish_action(&store, 1);
+    let apply = || {
+        let mut report = stagecoach_sync::run::Report {
+            matter_set: Some("run".into()),
+            ..Default::default()
+        };
+        stagecoach_sync::matters::apply(
+            &backend,
+            &store,
+            &adapter,
+            "Tasks",
+            "Waiting",
+            "UTC",
+            &[],
+            &Default::default(),
+            false,
+            &mut report,
+        )?;
+        Ok::<_, String>(report)
+    };
+    assert!(apply().is_err());
+    assert_eq!(store.matters().unwrap()[0].matter.mails.len(), 1);
+    broken.set(1);
+    assert!(apply().is_err());
+    broken.set(0);
+    let report = apply().unwrap();
+    assert!(report
+        .matter_plan
+        .iter()
+        .any(|p| p.contains("1 unreadable Sent")));
+    let r = store.matters().unwrap().pop().unwrap();
+    assert!(r.question.is_some());
+    assert_eq!(r.matter.mails[1].key.0, "garden-1@example.org");
+}
+
+fn matter_calendar() -> stagecoach_calendula::testing::FakeCalendar {
+    stagecoach_calendula::testing::FakeCalendar::new(
+        ["Tasks", "Waiting"]
+            .map(|name| calendar::Calendar {
+                id: name.into(),
+                name: name.into(),
+                components: None,
+                timezone: None,
+            })
+            .to_vec(),
+        vec![],
+    )
+}
+
+fn publish_action(store: &dyn Store, id: usize) {
+    let m = message(id);
+    let v = Verdict {
+        key: m.envelope.key.clone(),
+        body: body(Kind::UserAction, None),
+        at: 0,
+        score: None,
+        policy: "test".into(),
+        model: "test".into(),
+    };
+    store.publish_matter_mail(&m, &v, "original").unwrap();
+}
+
+#[test]
+fn lost_calendar_response_and_revision_refusal_fail_sync() {
+    for lost in [false, true] {
+        let store = MemStore::new();
+        for id in [1, 2] {
+            publish_action(&store, id);
+        }
+        let backend = matter_calendar();
+        backend.next_mutation.replace(Some(if lost {
+            Ok(calendar::CalendarMutation::Unconfirmed { object_id: None })
+        } else {
+            Err(calendar::CalendarError::Conflict("revision refused".into()))
+        }));
+        let mut report = stagecoach_sync::run::Report {
+            matter_set: Some("next".into()),
+            ..Default::default()
+        };
+        stagecoach_sync::matters::apply(
+            &backend,
+            &store,
+            &FakeMail::default(),
+            "Tasks",
+            "Waiting",
+            "UTC",
+            &[],
+            &Default::default(),
+            false,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(report.exit_code(), 1);
+        let pending = store.matter_inputs().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0.envelope.key, message(1).envelope.key);
+        let record = &store.matters().unwrap()[0];
+        assert_eq!(record.matter.mails[0].key, message(2).envelope.key);
+        let receipt = &store.calendar_changes().unwrap()[0];
+        if lost {
+            assert!(
+                report.errors[0].contains("original")
+                    && report.errors[0].contains("stagecoach-matter-mail-1@example.test")
+            );
+            assert!(matches!(
+                receipt.mutation,
+                Some(calendar::CalendarMutation::Unconfirmed { .. })
+            ));
+            let mut retry = stagecoach_sync::run::Report {
+                matter_set: Some("retry".into()),
+                ..Default::default()
+            };
+            stagecoach_sync::matters::apply(
+                &backend,
+                &store,
+                &FakeMail::default(),
+                "Tasks",
+                "Waiting",
+                "UTC",
+                &[],
+                &Default::default(),
+                false,
+                &mut retry,
+            )
+            .unwrap();
+            assert_eq!(retry.exit_code(), 1);
+            assert_eq!(retry.errors, report.errors);
+            assert_eq!(store.calendar_changes().unwrap().len(), 3);
+        } else {
+            assert!(receipt.rejected);
+        }
+    }
+}
+
+#[test]
+fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
+    let m = message(1);
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("state");
+    let store = SqliteStore::open(&db).unwrap();
+    let mail = FakeMail::new([m.clone()]);
+    let cfg = Config {
+        matters_enabled: true,
+        ..cfg()
+    };
+    let alerts = Alerts::default();
+    let judge = ScriptedJudge::new([(1, body(Kind::Waiting, None))]);
+    run_sync(
+        &mail,
+        &store,
+        &judge,
+        &DisabledScorer,
+        &alerts,
+        &cfg,
+        false,
+        &[],
+    );
+    let (_, mut old, _) = store.matter_inputs().unwrap().pop().unwrap();
+    old.policy = "earlier-policy".into();
+    store.publish_matter_mail(&m, &old, "old").unwrap();
+    let judge = ScriptedJudge::new([(
+        1,
+        VerdictBody::Unjudgeable {
+            error: "bad judgment".into(),
+            fail_count: 1,
+            retry_after: 0,
+        },
+    )]);
+    let cal = matter_calendar();
+    for dry in [true, false] {
+        let mut report = run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &alerts,
+            &cfg,
+            dry,
+            &[],
+        );
+        assert_eq!(report.unjudgeable, 1);
+        assert_eq!(store.matter_inputs().unwrap().len(), usize::from(dry));
+        stagecoach_sync::matters::apply(
+            &cal,
+            &store,
+            &mail,
+            "Tasks",
+            "Waiting",
+            "UTC",
+            &[],
+            &Default::default(),
+            dry,
+            &mut report,
+        )
+        .unwrap();
+        assert!(report.matter_plan.is_empty());
+        assert!(cal.events.borrow().is_empty());
+    }
+    assert!(matches!(
+        store.verdict(&m.envelope.key).unwrap().unwrap().body,
+        VerdictBody::Unjudgeable { .. }
+    ));
+}
+
+#[test]
+fn missing_create_readback_warns_until_next_census_claims_it() {
+    let store = MemStore::new();
+    publish_action(&store, 1);
+    let calendar = matter_calendar();
+    let id = "delayed.ics".to_owned();
+    calendar
+        .next_mutation
+        .replace(Some(Ok(calendar::CalendarMutation::Unconfirmed {
+            object_id: Some(id.clone()),
+        })));
+    let apply = || {
+        let mut report = stagecoach_sync::run::Report {
+            matter_set: Some("next".into()),
+            ..Default::default()
+        };
+        stagecoach_sync::matters::apply(
+            &calendar,
+            &store,
+            &FakeMail::default(),
+            "Tasks",
+            "Waiting",
+            "UTC",
+            &[],
+            &Default::default(),
+            false,
+            &mut report,
+        )
+        .unwrap();
+        stagecoach_cli::output::record_run(&store, &mut report, &Alerts::default()).unwrap();
+        assert_eq!(report.exit_code(), 0);
+        report
+    };
+    let first = apply();
+    assert_eq!(first.warnings().len(), 1);
+    assert!(first.warnings()[0].contains("deferred"));
+    assert_eq!(
+        stagecoach_cli::output::status(&store).unwrap()["last_run"]["warnings"],
+        serde_json::json!(first.warnings())
+    );
+    assert_eq!(store.matter_inputs().unwrap().len(), 1);
+    let proposal = store.calendar_changes().unwrap()[0]
+        .proposed
+        .clone()
+        .unwrap();
+    let mut event = proposal.event;
+    event.id = id;
+    event.revision = Some("r1".into());
+    event.source = Some(proposal.source);
+    calendar.events.borrow_mut().push(event);
+    assert!(apply().warnings().is_empty());
+    assert!(store.matter_inputs().unwrap().is_empty());
+    assert_eq!(store.matters().unwrap().len(), 1);
+    assert_eq!(
+        store
+            .calendar_changes()
+            .unwrap()
+            .iter()
+            .filter(|c| c.operation == "create")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn failed_sync_preserves_recovery_notice_until_a_successful_run() {
+    struct FlakyJudge(Cell<bool>);
+    impl Judge for FlakyJudge {
+        fn judge(&self, _: &Message, _: &[Correction]) -> Result<VerdictBody, JudgeError> {
+            if self.0.get() {
+                Err(JudgeError::Service("request timed out".into()))
+            } else {
+                Ok(body(Kind::UserAction, None))
+            }
+        }
+        fn model(&self) -> String {
+            "fixture".into()
+        }
+        fn policy_hash(&self) -> String {
+            "fixture".into()
+        }
+    }
+
+    let store = MemStore::new();
+    store.put_setting("last_run", r#"{"exit_code":0}"#).unwrap();
+    assert_eq!(
+        stagecoach_cli::output::status(&store).unwrap()["last_run"]["consecutive_service_failures"],
+        0
+    );
+    let mail = FakeMail::new([message(1)]);
+    let judge = FlakyJudge(Cell::new(true));
+    let alerts = Alerts::default();
+    let run = |cfg: Config| {
+        let mut report = run_sync(
+            &mail,
+            &store,
+            &judge,
+            &DisabledScorer,
+            &alerts,
+            &cfg,
+            false,
+            &[],
+        );
+        stagecoach_cli::output::record_run(&store, &mut report, &alerts).unwrap();
+        (report.consecutive_service_failures, report.exit_code())
+    };
+    assert_eq!(run(cfg()), (1, 0));
+    assert_eq!(run(cfg()), (2, 0));
+    assert!(alerts.0.borrow().is_empty());
+    assert_eq!(run(cfg()), (3, 1));
+    judge.0.set(false);
+    assert_eq!(
+        run(Config {
+            failure_ratio: 2.0,
+            ..cfg()
+        }),
+        (0, 1)
+    );
+    assert_eq!(
+        alerts.0.borrow().as_slice(),
+        &["Sync service failure", "Sync failed"]
+    );
+    assert_eq!(run(cfg()), (0, 0));
+    assert_eq!(run(cfg()), (0, 0));
+    assert_eq!(
+        alerts.0.borrow().as_slice(),
+        &[
+            "Sync service failure",
+            "Sync failed",
+            "Sync classifier recovered"
+        ]
+    );
+}
+
+#[test]
+fn concurrent_summary_updates_do_not_lose_or_duplicate_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sync.db");
+    let connections: Vec<_> = (0..6).map(|_| SqliteStore::open(&path).unwrap()).collect();
+    let barrier = std::sync::Barrier::new(connections.len());
+    let mut observed = std::thread::scope(|scope| {
+        let workers: Vec<_> = connections
+            .into_iter()
+            .map(|store| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut report = stagecoach_sync::run::Report {
+                        classifier_outage: true,
+                        service_failure: Some("timeout".into()),
+                        failures: 1,
+                        ..Default::default()
+                    };
+                    let alerts = Alerts::default();
+                    barrier.wait();
+                    stagecoach_cli::output::record_run(&store, &mut report, &alerts).unwrap();
+                    (
+                        report.consecutive_service_failures,
+                        alerts.0.into_inner().len(),
+                    )
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    observed.sort_unstable();
+    assert_eq!(observed, [(1, 0), (2, 0), (3, 1), (4, 0), (5, 0), (6, 1)]);
+}

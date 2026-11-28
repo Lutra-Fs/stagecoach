@@ -1,0 +1,311 @@
+use stagecoach_types::{anyhow_free::StoreError, *};
+use std::{
+    collections::HashSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum MoveError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("mail operation failed: {0}; reconcile open intents before retrying")]
+    Backend(#[from] BackendError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveOutcome {
+    pub move_id: Option<i64>,
+    pub state: MoveState,
+    pub reason: Option<String>,
+}
+
+pub struct Mover<'a> {
+    pub mail: &'a dyn MailBackend,
+    pub store: &'a dyn Store,
+    allowed: HashSet<String>,
+    set_id: Option<&'a str>,
+    label: Option<&'a str>,
+}
+
+enum Prepared {
+    Ready(Location),
+    Rejected(MoveOutcome),
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+impl<'a> Mover<'a> {
+    /// Standard folders are always allowed; pass additional configured folders.
+    pub fn new(
+        mail: &'a dyn MailBackend,
+        store: &'a dyn Store,
+        folders: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let mut allowed: HashSet<_> = [INBOX, ARCHIVE, TRASH]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        allowed.extend(folders.into_iter().map(Into::into));
+        Self {
+            mail,
+            store,
+            allowed,
+            set_id: None,
+            label: None,
+        }
+    }
+
+    pub fn with_set(mut self, set_id: Option<&'a str>, label: Option<&'a str>) -> Self {
+        self.set_id = set_id;
+        self.label = label;
+        self
+    }
+
+    pub fn move_mail(
+        &self,
+        key: &MailKey,
+        from: &str,
+        to: &str,
+        via: &str,
+    ) -> Result<MoveOutcome, MoveError> {
+        let _guard = self.store.lock()?;
+        self.move_locked(key, from, to, via, None)
+    }
+
+    /// Authorize under the same lock as the intent, mutation and verification.
+    /// Use the callback's freshly resolved location; never acquire this lock in the callback.
+    /// The callback must verify source identity and flags, and reject unauthorized moves.
+    pub fn move_authorized<E: From<MoveError>>(
+        &self,
+        key: &MailKey,
+        from: &str,
+        to: &str,
+        via: &str,
+        authorize: &mut dyn FnMut() -> Result<Location, E>,
+    ) -> Result<MoveOutcome, E> {
+        let _guard = self.store.lock().map_err(MoveError::from)?;
+        self.require_reconciled()?;
+        if !self.allowed.contains(from) || !self.allowed.contains(to) {
+            return Ok(self.reject(
+                key,
+                from,
+                to,
+                via,
+                "folder is not allowed; configure it before moving mail",
+            )?);
+        }
+        if from == to {
+            return Ok(self.reject(key, from, to, via, "source and destination are the same")?);
+        }
+        if self.mail.find(to, key).map_err(MoveError::from)?.is_some() {
+            return Ok(self.reject(
+                key,
+                from,
+                to,
+                via,
+                "mail key already exists in destination; resolve the duplicate first",
+            )?);
+        }
+        let authorized = authorize()?;
+        if authorized.folder != from {
+            return Ok(self.reject(
+                key,
+                from,
+                to,
+                via,
+                "mail location changed during authorization; refresh the plan",
+            )?);
+        }
+        Ok(self.execute(key, &authorized, to, via, None)?)
+    }
+
+    fn require_reconciled(&self) -> Result<(), MoveError> {
+        if !self.store.open_intents()?.is_empty() {
+            return Err(BackendError::Service(
+                "pending moves need reconciliation; inspect status and retry".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn reject(
+        &self,
+        key: &MailKey,
+        from: &str,
+        to: &str,
+        via: &str,
+        reason: &str,
+    ) -> Result<MoveOutcome, MoveError> {
+        let id = self
+            .store
+            .record_rejected(key, from, to, via, now(), self.set_id, self.label)?;
+        Ok(MoveOutcome {
+            move_id: Some(id),
+            state: MoveState::Rejected,
+            reason: Some(reason.into()),
+        })
+    }
+
+    fn move_locked(
+        &self,
+        key: &MailKey,
+        from: &str,
+        to: &str,
+        via: &str,
+        reverses: Option<i64>,
+    ) -> Result<MoveOutcome, MoveError> {
+        match self.prepare(key, from, to, via)? {
+            Prepared::Ready(at) => self.execute(key, &at, to, via, reverses),
+            Prepared::Rejected(outcome) => Ok(outcome),
+        }
+    }
+
+    fn prepare(
+        &self,
+        key: &MailKey,
+        from: &str,
+        to: &str,
+        via: &str,
+    ) -> Result<Prepared, MoveError> {
+        self.require_reconciled()?;
+        let reject = |reason| {
+            self.reject(key, from, to, via, reason)
+                .map(Prepared::Rejected)
+        };
+        if !self.allowed.contains(from) || !self.allowed.contains(to) {
+            return reject("folder is not allowed; configure it before moving mail");
+        }
+        if from == to {
+            return reject("source and destination are the same");
+        }
+        let Some(at) = self.mail.find(from, key)? else {
+            return reject("mail is absent from the planned source; refresh the plan");
+        };
+        if from == INBOX && self.mail.read(&at)?.envelope.flagged {
+            return reject("flagged mail must stay in Inbox");
+        }
+        // A duplicate durable key in the destination cannot prove that this copy moved.
+        if self.mail.find(to, key)?.is_some() {
+            return reject("mail key already exists in destination; resolve the duplicate first");
+        }
+        Ok(Prepared::Ready(at))
+    }
+
+    fn execute(
+        &self,
+        key: &MailKey,
+        at: &Location,
+        to: &str,
+        via: &str,
+        reverses: Option<i64>,
+    ) -> Result<MoveOutcome, MoveError> {
+        let from = &at.folder;
+        let id =
+            self.store
+                .begin_move(key, from, to, via, now(), reverses, self.set_id, self.label)?;
+        let result = self.mail.move_mail(at, to);
+        // A service failure must remain loud. The committed intent records the uncertain outcome.
+        if let Err(BackendError::Service(_)) = &result {
+            return Err(result.unwrap_err().into());
+        }
+        let state = self.locate(key, from, to)?;
+        self.store.finish_move(id, state)?;
+        Ok(MoveOutcome {
+            move_id: Some(id),
+            state,
+            reason: result.err().map(|e| e.to_string()).or_else(|| match state {
+                MoveState::Rejected => {
+                    Some("mail remains in source; refresh the plan before retrying".into())
+                }
+                MoveState::Unverified => {
+                    Some("mail is in both folders or neither; inspect the mailbox".into())
+                }
+                _ => None,
+            }),
+        })
+    }
+
+    fn locate(&self, key: &MailKey, from: &str, to: &str) -> Result<MoveState, MoveError> {
+        let source = self.mail.find(from, key)?.is_some();
+        let destination = self.mail.find(to, key)?.is_some();
+        Ok(match (source, destination) {
+            (false, true) => MoveState::Executed,
+            (true, false) => MoveState::Rejected,
+            _ => MoveState::Unverified,
+        })
+    }
+
+    /// Call at the start of each run, before planning or executing new moves.
+    /// Does not retry a backend write. Read failures leave the intent open.
+    pub fn reconcile(&self) -> Result<Vec<MoveOutcome>, MoveError> {
+        self.reconcile_inner(true)
+    }
+
+    /// Resolve locations for a dry run without closing any protective records.
+    pub fn preview_reconcile(&self) -> Result<Vec<MoveOutcome>, MoveError> {
+        self.reconcile_inner(false)
+    }
+
+    fn reconcile_inner(&self, persist: bool) -> Result<Vec<MoveOutcome>, MoveError> {
+        let _guard = self.store.lock()?;
+        let mut outcomes = Vec::new();
+        for intent in self.store.open_intents()? {
+            let state = self.locate(&intent.key, &intent.from, &intent.to)?;
+            if persist {
+                self.store.finish_move(intent.id, state)?;
+            }
+            outcomes.push(MoveOutcome {
+                move_id: Some(intent.id),
+                state,
+                reason: (state == MoveState::Unverified)
+                    .then(|| "mail is in both folders or neither; inspect the mailbox".into()),
+            });
+        }
+        Ok(outcomes)
+    }
+
+    pub fn undo(&self, move_id: i64, via: &str) -> Result<MoveOutcome, MoveError> {
+        let _guard = self.store.lock()?;
+        let Some(original) = self.store.get_move(move_id)? else {
+            return Ok(MoveOutcome {
+                move_id: None,
+                state: MoveState::Rejected,
+                reason: Some(format!("move {move_id} does not exist")),
+            });
+        };
+        if original.state != MoveState::Executed
+            || original.undone_by.is_some()
+            || self
+                .store
+                .open_intents()?
+                .iter()
+                .any(|m| m.reverses == Some(move_id))
+        {
+            return self.reject(
+                &original.key,
+                &original.to,
+                &original.from,
+                via,
+                "only an executed move that has not been undone can be undone",
+            );
+        }
+        // Persist the person's request before the reverse move, so a crash cannot
+        // expose returned inbox mail to another automatic tidy-up.
+        if original.from == INBOX {
+            self.store.set_hands_off(&original.key, now())?;
+        }
+        self.move_locked(
+            &original.key,
+            &original.to,
+            &original.from,
+            via,
+            Some(move_id),
+        )
+    }
+}

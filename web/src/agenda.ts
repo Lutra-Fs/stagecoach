@@ -1,0 +1,150 @@
+import { items, View, Notice, type Data, type Bridge } from "./ui";
+import { changes } from "./changes";
+import { mail } from "./mail";
+import type { Key } from "./i18n";
+const answerLabels: Record<string,Key> = { wait:"Move to waiting", keep_open:"Keep open", cancel:"Not doing it", restore:"Restore to-do" };
+const HOUR = 3600000;
+/** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
+export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
+  const draw = () => {
+    const v = new View(root, bridge, data), t = v.t, zone = data.time_zone ?? "UTC";
+    if (data.configured === false) return void v.heading(t("Calendar not configured"));
+    const allDay = (e: Data) => typeof e.start === "string" && e.start.length <= 10;
+    const stamp = (s: string) => Date.parse(s.length <= 10 ? `${s}T00:00:00` : s);
+    const day = (s: string) => s.length <= 10 ? s : new Date(s).toLocaleDateString("en-CA", { timeZone: zone });
+    const clock = (s: string) => new Date(s).toLocaleTimeString(v.locale, { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: zone });
+    const title = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString(v.locale, { weekday: "long", month: "long", day: "numeric", timeZone: "UTC" });
+    const events: Data[] = items(data.events).sort((a, b) => stamp(a.start) - stamp(b.start));
+    const calendars = new Set(events.map((e) => e.calendar).filter(Boolean)).size > 1;
+    const days = new Map<string, Data[]>();
+    for (const e of events) days.set(day(e.start), [...(days.get(day(e.start)) ?? []), e]);
+    const week = days.size > 1 || stamp(data.day_end ?? "") - stamp(data.day_start ?? "") > 36 * HOUR;
+    const row = (e: Data) => {
+      const r = v.add(root, "article", "", "row");
+      v.add(r, "time", allDay(e) ? t("All day") : `${clock(e.start)}–${clock(e.end)}`);
+      const main = v.add(r, "div", "", "grow");
+      v.add(main, "span", e.title, "subject");
+      const meta = [e.place, calendars ? e.calendar : "", e.from_mail ? t("from mail") : ""].filter(Boolean).join(" · ");
+      if (meta) v.add(main, "p", meta, "meta");
+    };
+    // To-dos are their own list: never busy time, so never mixed into the day's events.
+    // Later pages can hold earlier rows, so the order is made here: overdue, by deadline, then undated.
+    const at = (d: Data) => (d.due ? stamp(d.due) : Infinity);
+    const todos: Data[] = items(data.todos).sort((a, b) =>
+      Number(b.overdue) - Number(a.overdue) || (at(a) === at(b) ? 0 : at(a) - at(b)) || String(a.title).localeCompare(String(b.title)));
+    const lists = new Set(todos.map((d) => d.calendar).filter(Boolean)).size > 1;
+    // Deadlines are the calendar zone's, like the events. A date-only one arrives as that zone's midnight.
+    const deadline = (s: string) => {
+      const date = new Date(`${day(s)}T12:00:00Z`).toLocaleDateString(v.locale, { month: "short", day: "numeric", timeZone: "UTC" });
+      const time = s.length <= 10 ? "" : new Date(s).toLocaleTimeString(v.locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: zone });
+      return time && time !== "00:00" ? `${date} ${time}` : date;
+    };
+    const todo = (d: Data) => {
+      const r = v.add(root, "article", "", "row"), main = v.add(r, "div", "", "grow");
+      v.add(main, "span", d.title, "subject");
+      const due = d.due ? t(d.overdue ? "Overdue since {0}" : "Due {0}", deadline(d.due)) : "";
+      const meta = [due, lists ? d.calendar : ""].filter(Boolean).join(" · ");
+      if (meta) v.add(main, "p", meta, d.overdue ? "meta warning" : "meta");
+      if (d.matter && v.full && !d.done) {
+        const matter = d.matter;
+        if (matter.next_step) v.add(main, "p", matter.next_step);
+        for (const m of items(matter.mails)) {
+          const label = [m.subject, m.sender].filter(Boolean).join(" · ");
+          if (!m.folder) v.add(main, "p", label + " · " + t("Mail location unknown"));
+          else v.button(main, label, async () =>
+            mail(root, await v.call("read", { key:m.key, folder:m.folder }), bridge));
+        }
+        v.more(main, matter.mails, t("More"), undefined, draw);
+        const q = matter.question;
+        if (q) {
+          v.add(main, "p", t(q.text));
+          for (const answer of q.answers) {
+            v.button(main, t(answerLabels[answer]), async () => {
+              const result = await v.call("act", { action:"answer_matter", uid:matter.uid, question_id:q.id, answer });
+              if (result.incomplete || result.memory_pending) return changes(root, result, bridge);
+              v.failure(result);
+              agenda(root, await v.call("agenda", { date:data.date, view:week ? "week" : "day" }), bridge);
+            });
+          }
+        }
+      }
+      if (d.done) {
+        v.state(r, "executed");
+        return void v.button(r, t("Undo"), async () => {
+          const x = await v.call("act", { action: "undo", set_id: d.done });
+          if (x.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
+          // the restored to-do has a new revision: the row is only a control again once it is read again
+          d.done = d.revision = undefined;
+          draw();
+          v.failure(x);
+          agenda(root, await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), bridge);
+        });
+      }
+      if (!v.full || d.completable === false || !d.revision) return;
+      v.button(r, t("Done"), async () => {
+        const x = await v.call("act", { action: "complete_todo", calendar: d.calendar, id: d.id, expected_revision: d.revision });
+        // Done only when the server says this change was executed; anything else (a confirmation to give, an
+        // unverified outcome) is shown as the change set it is.
+        const c = items(x.calendar)[0];
+        if (x.incomplete || c?.state !== "executed") {
+          changes(root, x, bridge);
+          return v.failure(x);
+        }
+        d.done = c.set_id ?? x.set_id;
+        draw();
+        v.failure(x);
+      });
+    };
+    // To-dos the server could not read are counted, never hidden.
+    const unreadable = () => {
+      if (data.unreadable > 0) v.add(root, "p", t("{0} to-dos could not be read; check the calendar.", data.unreadable), "meta warning");
+    };
+    const todoList = () => {
+      if (!todos.length) return unreadable();
+      v.add(root, "h3", t("To-do list")).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(data.todos?.total ?? todos.length) }));
+      todos.forEach(todo);
+      unreadable();
+      v.more(root, data.todos, t("More"), "todos", draw);
+    };
+    if (!v.full) {
+      v.heading(week ? t("Week") : title(data.date), String(events.length || ""));
+      if (!events.length) v.add(root, "p", t("Nothing scheduled"), "meta");
+      events.slice(0, 4).forEach(row);
+      if (events.length > 4) v.add(root, "p", t("{0} more", events.length - 4), "meta");
+      const late = todos.filter((d) => d.overdue).length;
+      if (todos.length)
+        v.add(root, "p", [t("{0} to-dos", data.todos?.total ?? todos.length), late ? t("{0} overdue", late) : ""].filter(Boolean).join(" · "), late ? "meta warning" : "meta");
+      unreadable();
+      return void v.expand(v.actions(), draw);
+    }
+    if (data.week_available) {
+      const bar = v.actions();
+      bar.classList.add("segmented");
+      for (const [label, view, on] of [[t("Day"), "day", !week], [t("Week"), "week", week]] as const)
+        v.button(bar, label, async () => agenda(root, await v.call("agenda", { date: data.date, view }), bridge), on ? "on" : "")
+          .setAttribute("aria-pressed", String(on));
+    }
+    if (!week) {
+      v.heading(title(data.date));
+      const gaps: Data[] = items(data.free_gaps).sort((a, b) => stamp(a.start) - stamp(b.start));
+      const free = (until: number) => {
+        while (gaps.length && stamp(gaps[0].start) <= until) {
+          const g = gaps.shift()!;
+          if (stamp(g.end) - stamp(g.start) >= HOUR) v.add(root, "p", `${clock(g.start)} · ${t("Free until {0}", clock(g.end))}`, "free meta");
+        }
+      };
+      for (const e of events) { if (!allDay(e)) free(stamp(e.start)); row(e); }
+      free(Infinity);
+      if (!events.length) v.add(root, "p", t("Nothing scheduled"), "meta");
+      v.more(root, data.events, t("More"), "events", draw);
+      return todoList();
+    }
+    for (const [d, list] of days) {
+      v.add(root, "h3", title(d));
+      list.forEach(row);
+    }
+    v.more(root, data.events, t("More"), "events", draw);
+    todoList();
+  };
+  draw();
+}

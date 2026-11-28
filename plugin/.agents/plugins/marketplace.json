@@ -1,0 +1,4 @@
+{
+  "name": "stagecoach",
+  "plugins": [{"name": "stagecoach", "source": {"source": "local", "path": "./"}}]
+}

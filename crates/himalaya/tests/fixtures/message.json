@@ -1,0 +1,51 @@
+{
+  "headers": {
+    "from": [
+      {
+        "name": "Alex Gardener",
+        "email": "alex@example.org"
+      }
+    ],
+    "to": [
+      {
+        "name": "Sam Reader",
+        "email": "sam@example.net"
+      }
+    ],
+    "cc": [],
+    "bcc": [],
+    "replyTo": [],
+    "sender": [],
+    "subject": "Invented garden update 0",
+    "date": "2026-11-15T09:00:00+00:00",
+    "messageId": "garden-0@example.org",
+    "inReplyTo": [],
+    "references": [],
+    "listId": "Garden project\r\n <garden.example.org>",
+    "listUnsubscribe": null,
+    "precedence": null,
+    "autoSubmitted": null,
+    "invalid": {
+      "to": [],
+      "cc": [],
+      "bcc": [],
+      "replyTo": [],
+      "from": [],
+      "sender": []
+    }
+  },
+  "text": "The community garden opens on Saturday.\n",
+  "html": "<p>The community garden opens on Saturday.</p>",
+  "parts": [
+    {
+      "id": "0",
+      "role": "body",
+      "mime": "text/plain",
+      "filename": null,
+      "size": 50,
+      "contentId": null,
+      "charset": "utf-8",
+      "method": null
+    }
+  ]
+}

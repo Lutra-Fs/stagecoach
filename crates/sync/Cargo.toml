@@ -1,0 +1,17 @@
+[package]
+name = "stagecoach-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+stagecoach-matters = { path="../matters" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+rand = "0.8"
+serde = { workspace = true }
+stagecoach-types.workspace = true
+stagecoach-calendula = { path = "../calendula" }
+stagecoach-mover = { path = "../mover" }
+
+[dev-dependencies]
+stagecoach-mover = { path = "../mover", features = ["testing"] }
