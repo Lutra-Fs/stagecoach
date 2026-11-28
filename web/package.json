@@ -11,9 +11,9 @@
     "@modelcontextprotocol/ext-apps": "2.0.4"
   },
   "devDependencies": {
-    "esbuild": "0.25.12",
+    "esbuild": "0.28.2",
     "typescript": "5.9.3",
-    "tsx": "4.21.0",
+    "tsx": "4.23.15",
     "jsdom": "26.1.0",
     "@types/jsdom": "21.1.7"
   }
