@@ -220,7 +220,7 @@ pub(super) fn walk(
                 } else if c.transfer_matter.is_some() {
                     Err("transfer is unfinished; inspect both to-do lists".into())
                 } else if c.undo.is_some() {
-                    match crate::calendar::undo(calendar, store, c.id, workflow, ctx) {
+                    match crate::calendar::undo(calendar, c.id, workflow, ctx) {
                         // A reversal that itself needs confirmation (attendees appeared on
                         // the restored event) did not happen yet: never record success.
                         Ok(crate::calendar::CalendarWriteOutput::Pending(_)) => Err(format!(

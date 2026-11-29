@@ -39,8 +39,10 @@ fn failed<T, E>(r: Result<T, E>) -> Result<T, FunctionError> {
 fn value(v: impl Serialize) -> Result<Value, FunctionError> {
     failed(serde_json::to_value(v))
 }
-fn reconcile_before_write(mover: &Mover<'_>) -> Result<(), FunctionError> {
-    let reconciled = failed(mover.reconcile())?;
+fn check_reconciliation(
+    result: Result<Vec<stagecoach_journal::MoveOutcome>, stagecoach_journal::MoveError>,
+) -> Result<(), FunctionError> {
+    let reconciled = failed(result)?;
     if reconciled
         .iter()
         .any(|m| m.state != core::MoveState::Executed && m.state != core::MoveState::Rejected)
@@ -215,7 +217,7 @@ impl Core {
             store: &*s.1,
             writer: &*s.0,
         };
-        crate::calendar::call_write(self.calendar.as_ref(), &*s.1, name, args, &workflow, ctx)
+        crate::calendar::call_write(self.calendar.as_ref(), name, args, &workflow, ctx)
     }
     pub fn draft(&self, args: Value, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.draft_receipt(args, ctx).and_then(value)
@@ -330,11 +332,9 @@ impl Core {
         if rows.iter().any(
             |row| matches!(row, core::ChangeRecord::Move(m) if m.state == core::MoveState::Intent),
         ) {
-            reconcile_before_write(&Mover::new(
-                &*state.0,
-                &*state.1,
-                self.folders.iter().cloned(),
-            ))?;
+            check_reconciliation(
+                Mover::new(&*state.0, &*state.1, self.folders.iter().cloned()).reconcile(),
+            )?;
             rows = read_set()?;
         }
         // An ambiguous move in this run's set halts the run, also after a caught error.
@@ -359,12 +359,50 @@ impl Core {
     pub fn act(&self, input: ActInput, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.act_receipt(input, ctx).and_then(ChangeSet::into_value)
     }
+    /// Complete the unique open copy of a matter and retain its operation lock through the receipt.
+    pub fn complete_matter_uid(&self, uid: &str, ctx: &Ctx) -> Result<ChangeSet, String> {
+        let state = failed(self.state.lock()).map_err(|e| e.to_string())?;
+        let (mail, store) = (&*state.0, &*state.1);
+        let backend = self
+            .calendar
+            .as_ref()
+            .ok_or(FunctionError::CalendarUnavailable.to_string())?;
+        // Match calendar confirmations' lock order when resolving and acting on a UID.
+        let backend = backend
+            .lock()
+            .map_err(|_| FunctionError::CalendarFailed.to_string())?;
+        let guard = core::OpLockGuard::acquire(store).map_err(|e| e.to_string())?;
+        let target = stagecoach_matters::live::completion_target(
+            uid,
+            &**backend,
+            &guard,
+            &self.lists.groups,
+            self.lists.todo.as_deref(),
+            self.lists.waiting.as_deref(),
+        )?;
+        let input = crate::calendar::TodoRevision {
+            calendar: target.calendar,
+            id: target.id,
+            expected_revision: target
+                .revision
+                .ok_or("missing revision; refresh the to-do")?,
+        };
+        check_reconciliation(Mover::reconcile_locked(mail, &guard)).map_err(|e| e.to_string())?;
+        let output = crate::calendar::complete_locked(&**backend, &guard, input, mail, ctx)
+            .map_err(|e| e.to_string())?;
+        drop(guard);
+        drop(backend);
+        let mut receipt =
+            change_set(mail, store, &ctx.set_id, &ctx.subject).map_err(|e| e.to_string())?;
+        receipt.incomplete |= output.incomplete();
+        Ok(receipt)
+    }
     pub fn act_receipt(&self, input: ActInput, ctx: &Ctx) -> Result<ChangeSet, FunctionError> {
         let s = failed(self.state.lock())?;
         let (mail, store) = (&*s.0, &*s.1);
         let mover =
             Mover::new(mail, store, self.folders.iter().cloned()).with_set(Some(&ctx.set_id), None);
-        reconcile_before_write(&mover)?;
+        check_reconciliation(mover.reconcile())?;
         let mut incomplete = false;
         let mut memory_pending = false;
         let mut reasons = std::collections::BTreeMap::new();
@@ -479,20 +517,22 @@ impl Core {
                 id,
                 expected_revision,
             } => {
-                let result = crate::calendar::complete_todo(
-                    self.calendar.as_ref(),
-                    store,
-                    crate::calendar::CompleteInput {
+                let backend = self
+                    .calendar
+                    .as_ref()
+                    .ok_or(FunctionError::CalendarUnavailable)?
+                    .lock()
+                    .map_err(|_| FunctionError::CalendarFailed)?;
+                let guard = failed(core::OpLockGuard::acquire(store))?;
+                let result = crate::calendar::complete_locked(
+                    &**backend,
+                    &guard,
+                    crate::calendar::TodoRevision {
                         calendar,
                         id,
                         expected_revision,
-                        status: crate::calendar::TodoStatus::Completed,
-                        completed_at: None,
                     },
-                    &MailWorkflow {
-                        store,
-                        writer: mail,
-                    },
+                    mail,
                     ctx,
                 )?;
                 incomplete |= result.incomplete();

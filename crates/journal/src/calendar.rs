@@ -45,13 +45,12 @@ fn current(
 }
 /// Check a prospective operation without an intent or remote mutation. Used for confirmation previews.
 /// Returned snapshots are private; callers must expose only their Event projections.
-pub fn preview(
+pub fn preview_locked(
     backend: &dyn CalendarBackend,
-    store: &dyn Store,
+    store: &OpLockGuard<'_>,
     write: Write,
 ) -> Result<CalendarChange, CalendarError> {
-    let _lock = store.lock()?;
-    prepare(backend, store, write, true).map(|(_, change)| change)
+    prepare(backend, &**store, write, true).map(|(_, change)| change)
 }
 pub fn execute(
     backend: &dyn CalendarBackend,

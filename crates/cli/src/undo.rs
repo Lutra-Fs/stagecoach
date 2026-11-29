@@ -258,15 +258,14 @@ pub fn configured(
                 .ok_or("configure the original calendar before undoing this matter set")?;
             let backend = stagecoach_calendula::Calendula::new(calendar.backend())
                 .map_err(|e| e.to_string())?;
-            let receipt = crate::matters::act(
-                cfg,
-                calendar,
-                backend,
-                store,
-                stagecoach_mcp::registry::ActInput::Undo {
-                    set_id: set.clone(),
-                },
-            )?;
+            let receipt = crate::matters::configured_core(cfg, calendar, backend, store)
+                .act_receipt(
+                    stagecoach_mcp::registry::ActInput::Undo {
+                        set_id: set.clone(),
+                    },
+                    &stagecoach_mcp::core::Ctx::new("cli"),
+                )
+                .map_err(|e| e.to_string())?;
             let code = i32::from(receipt.incomplete);
             let mut result = receipt.into_value().map_err(|e| e.to_string())?;
             result["undo_of"] = json!(set);

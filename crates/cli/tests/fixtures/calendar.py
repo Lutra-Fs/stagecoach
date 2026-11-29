@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stateful item fixture for live enumeration, conditional update and read-back."""
+import fcntl
 import json
 from pathlib import Path
 import sys
@@ -8,6 +9,16 @@ path = Path("calendar.json")
 items = json.loads(path.read_text())
 args = sys.argv[1:]
 calendar = next((a.split("=", 1)[1] for a in args if a.startswith("--calendar=")), None)
+
+# A second process probes the real operation lock at every observed calendar read and write.
+if Path("check-completion-lock").exists():
+    with Path("state.db.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        else:
+            Path("observed-lock-gap").write_text(" ".join(args[:5]))
 
 if "caldav" in args and "list" in args:
     result = {"calendars": [{"id": name, "name": name} for name in items]}

@@ -252,11 +252,16 @@ fn complete_selects_the_only_open_copy_and_prints_its_set_id() {
     let closed = item("invoice", "STATUS:CANCELLED\r\n");
     let dir = fixture(vec![closed.clone()], vec![open], vec![]);
     let path = dir.path();
+    fs::write(path.join("check-completion-lock"), "").unwrap();
     let result = command(path, &["matters", "complete", "invoice"]);
     assert!(
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        !path.join("observed-lock-gap").exists(),
+        "completion released the operation lock"
     );
     let set = String::from_utf8(result.stdout).unwrap();
     let store = SqliteStore::open(path.join("state.db")).unwrap();

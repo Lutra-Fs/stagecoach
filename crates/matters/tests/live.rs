@@ -2339,7 +2339,7 @@ fn completion_resolves_duplicate_uids_from_one_read_of_each_configured_list() {
     let target = completion_target(
         "step",
         &backend,
-        &store,
+        &OpLockGuard::acquire(&store).unwrap(),
         &ListGroups::default(),
         Some("action"),
         Some("waiting"),

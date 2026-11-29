@@ -1,20 +1,19 @@
 use super::{outside_locations, History, ListGroups, ListedTodos};
 use stagecoach_types::{
     calendar::{CalendarBackend, Event},
-    Store,
+    OpLockGuard,
 };
 
 /// Locate the sole open to-do bound to this matter, using the current lists and durable history.
 pub fn completion_target(
     uid: &str,
     backend: &dyn CalendarBackend,
-    store: &dyn Store,
+    guard: &OpLockGuard<'_>,
     groups: &ListGroups,
     action: Option<&str>,
     waiting: Option<&str>,
 ) -> Result<Event, String> {
-    let guard = stagecoach_types::OpLockGuard::acquire(store).map_err(|e| e.to_string())?;
-    let records = store.matters().map_err(|e| e.to_string())?;
+    let records = guard.matters().map_err(|e| e.to_string())?;
     let record = records.iter().find(|r| r.matter.uid == uid);
     let bound = record.map_or(uid, |r| r.todo_uid());
     if records
@@ -44,7 +43,7 @@ pub fn completion_target(
     if !read.complete {
         return Err("could not read every configured to-do; refresh the lists".into());
     }
-    let history = History::read(&guard, &read, &roles, true).map_err(|e| e.to_string())?;
+    let history = History::read(guard, &read, &roles, true).map_err(|e| e.to_string())?;
     if history.copies.get(uid).is_some_and(|copies| {
         copies.iter().any(|copy| {
             copy != bound

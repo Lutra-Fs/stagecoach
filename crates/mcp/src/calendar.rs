@@ -191,38 +191,12 @@ pub struct AgendaEvent {
     pub attendees: Vec<String>,
     pub busy: bool,
 }
-/// The status a to-do write may set. `COMPLETED` stamps the completed time server-agnostically
-/// (the adapter requires it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum TodoStatus {
-    NeedsAction,
-    InProcess,
-    Completed,
-    Cancelled,
-}
-impl TodoStatus {
-    fn as_status(self) -> &'static str {
-        match self {
-            Self::NeedsAction => "NEEDS-ACTION",
-            Self::InProcess => "IN-PROCESS",
-            Self::Completed => "COMPLETED",
-            Self::Cancelled => "CANCELLED",
-        }
-    }
-}
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct CompleteInput {
-    /// Calendar holding the to-do.
+pub(crate) struct TodoRevision {
     pub calendar: String,
-    /// Server object id of the to-do.
     pub id: String,
     pub expected_revision: String,
-    pub status: TodoStatus,
-    /// For `completed`: RFC 3339 UTC with whole seconds. Defaults to now.
-    pub completed_at: Option<String>,
 }
+
 /// The to-do census read (code mode). Events keep their own bounded read,
 /// `calendar.events`; there is no kind parameter to accept and then refuse.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -677,7 +651,7 @@ pub(crate) fn mail_todo(
         description,
         due,
     );
-    let result = write(&**b, store, Write::Create(todo), workflow, ctx)?;
+    let result = write(&**b, Write::Create(todo), workflow, ctx)?;
     Ok(result.incomplete())
 }
 
@@ -850,7 +824,6 @@ pub(crate) fn call(
 }
 pub(crate) fn call_write(
     backend: Option<&Backend>,
-    store: &dyn Store,
     name: &str,
     args: Value,
     workflow: &crate::confirmation::MailWorkflow<'_>,
@@ -863,13 +836,12 @@ pub(crate) fn call_write(
     match name {
         "calendar.create" => {
             let i: EventInput = parse(args)?;
-            write(&**b, store, Write::Create(i.event), workflow, ctx)
+            write(&**b, Write::Create(i.event), workflow, ctx)
         }
         "calendar.update" => {
             let i: UpdateInput = parse(args)?;
             write(
                 &**b,
-                store,
                 Write::Update {
                     event: i.event,
                     revision: i.expected_revision,
@@ -882,7 +854,6 @@ pub(crate) fn call_write(
             let i: DeleteInput = parse(args)?;
             write(
                 &**b,
-                store,
                 Write::Delete {
                     calendar: i.calendar,
                     id: i.id,
@@ -899,23 +870,19 @@ pub(crate) fn call_write(
 /// the revision the card's row carries — the same strong ETag the update path demands —
 /// and refuses on mismatch, so a stale card conflicts instead of overwriting a newer
 /// write. The change lands in the call's set, so the one undo walk reverses it.
-pub(crate) fn complete_todo(
-    backend: Option<&Backend>,
-    store: &dyn Store,
-    input: CompleteInput,
-    workflow: &crate::confirmation::MailWorkflow<'_>,
+pub(crate) fn complete_locked(
+    backend: &dyn CalendarBackend,
+    guard: &core_types::OpLockGuard<'_>,
+    input: TodoRevision,
+    mail: &dyn core_types::MailBackend,
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
-    let Some(backend) = backend else {
-        return Err(FunctionError::CalendarUnavailable);
-    };
-    let b = backend.lock().map_err(|_| FunctionError::CalendarFailed)?;
     valid_name(&input.calendar)?;
     valid_name(&input.id)?;
     if input.expected_revision.trim().is_empty() {
         return Err(FunctionError::InvalidArguments);
     }
-    let object = b
+    let object = backend
         .get_object(&input.calendar, &input.id)
         .map_err(calendar_error)?;
     if object.revision.as_deref() != Some(input.expected_revision.as_str()) {
@@ -934,37 +901,22 @@ pub(crate) fn complete_todo(
             "recurring to-dos are read-only; use the calendar client".into(),
         ));
     }
-    let completed_at = match input.status {
-        TodoStatus::Completed => Some(
-            input
-                .completed_at
-                .unwrap_or_else(|| Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        ),
-        _ => None,
-    };
-    if let Some(at) = &completed_at {
-        let stamp = time::timestamp(at).map_err(|_| FunctionError::InvalidArguments)?;
-        if stamp.timestamp_subsec_nanos() != 0 || stamp != stamp.with_timezone(&chrono::Utc) {
-            return Err(FunctionError::InvalidArguments);
-        }
-    }
-    todo.status = Some(input.status.as_status().to_owned());
-    todo.completed = completed_at;
-    write(
-        &**b,
-        store,
+    todo.status = Some("COMPLETED".into());
+    todo.completed = Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    write_locked(
+        backend,
+        guard,
         Write::Update {
             event: todo,
             revision: input.expected_revision,
         },
-        workflow,
+        mail,
         ctx,
     )
 }
 
 pub(crate) fn undo(
     backend: Option<&Backend>,
-    store: &dyn Store,
     id: i64,
     workflow: &crate::confirmation::MailWorkflow<'_>,
     ctx: &crate::core::Ctx,
@@ -973,35 +925,56 @@ pub(crate) fn undo(
         .ok_or(FunctionError::CalendarUnavailable)?
         .lock()
         .map_err(|_| FunctionError::CalendarFailed)?;
-    write(&**b, store, Write::Undo(id), workflow, ctx)
+    write(&**b, Write::Undo(id), workflow, ctx)
 }
 fn write(
     backend: &dyn CalendarBackend,
-    store: &dyn Store,
     write: Write,
     workflow: &crate::confirmation::MailWorkflow<'_>,
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
-    let preview = writes::preview(backend, store, write.clone()).map_err(calendar_error)?;
+    let guard = core_types::OpLockGuard::acquire(workflow.store)
+        .map_err(|_| FunctionError::CalendarFailed)?;
+    write_locked(backend, &guard, write, workflow.writer, ctx)
+}
+
+fn write_locked(
+    backend: &dyn CalendarBackend,
+    guard: &core_types::OpLockGuard<'_>,
+    write: Write,
+    mail: &dyn core_types::MailBackend,
+    ctx: &crate::core::Ctx,
+) -> Result<CalendarWriteOutput, FunctionError> {
+    let preview = writes::preview_locked(backend, guard, write.clone()).map_err(calendar_error)?;
     if preview.involves_attendees() {
-        return workflow
-            .pending_calendar(
-                &ctx.subject,
-                &ctx.set_id,
-                crate::confirmation::CalendarConfirmation {
-                    calendar_write: write,
-                    before: preview.before.map(|s| s.event),
-                    proposed: preview.proposed.map(|s| s.event),
-                    operation: preview.operation,
-                },
-                Utc::now().timestamp(),
-            )
-            .map(CalendarWriteOutput::Pending);
+        return crate::confirmation::MailWorkflow {
+            store: &**guard,
+            writer: mail,
+        }
+        .pending_calendar(
+            &ctx.subject,
+            &ctx.set_id,
+            crate::confirmation::CalendarConfirmation {
+                calendar_write: write,
+                before: preview.before.map(|s| s.event),
+                proposed: preview.proposed.map(|s| s.event),
+                operation: preview.operation,
+            },
+            Utc::now().timestamp(),
+        )
+        .map(CalendarWriteOutput::Pending);
     }
-    writes::execute_in_set(backend, store, write, Some(&ctx.set_id))
-        .map_err(calendar_error)
-        .map(public_change)
-        .map(CalendarWriteOutput::Applied)
+    writes::execute_locked(
+        backend,
+        guard,
+        write,
+        writes::WriteIntent::Direct {
+            set_id: Some(&ctx.set_id),
+        },
+    )
+    .map_err(calendar_error)
+    .map(public_change)
+    .map(CalendarWriteOutput::Applied)
 }
 pub(crate) fn confirm_locked(
     backend: &dyn CalendarBackend,

@@ -224,7 +224,7 @@ impl<'a> Mover<'a> {
         if let Err(BackendError::Service(_)) = &result {
             return Err(result.unwrap_err().into());
         }
-        let state = self.locate(key, from, to)?;
+        let state = Self::locate(self.mail, key, from, to)?;
         store.finish_move(id, state)?;
         Ok(MoveOutcome {
             move_id: Some(id),
@@ -241,9 +241,14 @@ impl<'a> Mover<'a> {
         })
     }
 
-    fn locate(&self, key: &MailKey, from: &str, to: &str) -> Result<MoveState, MoveError> {
-        let source = self.mail.find(from, key)?.is_some();
-        let destination = self.mail.find(to, key)?.is_some();
+    fn locate(
+        mail: &dyn MailBackend,
+        key: &MailKey,
+        from: &str,
+        to: &str,
+    ) -> Result<MoveState, MoveError> {
+        let source = mail.find(from, key)?.is_some();
+        let destination = mail.find(to, key)?.is_some();
         Ok(match (source, destination) {
             (false, true) => MoveState::Executed,
             (true, false) => MoveState::Rejected,
@@ -254,19 +259,30 @@ impl<'a> Mover<'a> {
     /// Call at the start of each run, before planning or executing new moves.
     /// Does not retry a backend write. Read failures leave the intent open.
     pub fn reconcile(&self) -> Result<Vec<MoveOutcome>, MoveError> {
-        self.reconcile_inner(true)
+        Self::reconcile_locked(self.mail, &OpLockGuard::acquire(self.store)?)
     }
 
     /// Resolve locations for a dry run without closing any protective records.
     pub fn preview_reconcile(&self) -> Result<Vec<MoveOutcome>, MoveError> {
-        self.reconcile_inner(false)
+        Self::reconcile_inner(self.mail, &OpLockGuard::acquire(self.store)?, false)
     }
 
-    fn reconcile_inner(&self, persist: bool) -> Result<Vec<MoveOutcome>, MoveError> {
-        let guard = OpLockGuard::acquire(self.store)?;
+    /// Reconcile already recorded mail intents under the same lock as the caller's operation.
+    pub fn reconcile_locked(
+        mail: &dyn MailBackend,
+        guard: &OpLockGuard<'_>,
+    ) -> Result<Vec<MoveOutcome>, MoveError> {
+        Self::reconcile_inner(mail, guard, true)
+    }
+
+    fn reconcile_inner(
+        mail: &dyn MailBackend,
+        guard: &OpLockGuard<'_>,
+        persist: bool,
+    ) -> Result<Vec<MoveOutcome>, MoveError> {
         let mut outcomes = Vec::new();
         for intent in guard.open_intents()? {
-            let state = self.locate(&intent.key, &intent.from, &intent.to)?;
+            let state = Self::locate(mail, &intent.key, &intent.from, &intent.to)?;
             if persist {
                 guard.finish_move(intent.id, state)?;
             }
