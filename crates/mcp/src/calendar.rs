@@ -443,7 +443,7 @@ fn agenda(
         r.matter.state == core_types::matter::State::Open
             && r.question
                 .as_ref()
-                .is_some_and(|q| q.text == stagecoach_matters::live::DELETED)
+                .is_some_and(stagecoach_matters::live::is_deletion_question)
     }) {
         if let Some(e) = &r.cache.todo {
             todos.push(AgendaTodo {
@@ -743,7 +743,7 @@ pub(crate) fn call(
                         if !r.same_step(todo, roles[&todo.calendar])
                             || r.question
                                 .as_ref()
-                                .is_some_and(|q| q.text == stagecoach_matters::live::DELETED)
+                                .is_some_and(stagecoach_matters::live::is_deletion_question)
                         {
                             r.question = None;
                         }

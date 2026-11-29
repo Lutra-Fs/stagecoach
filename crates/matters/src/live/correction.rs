@@ -73,7 +73,7 @@ impl Session<'_> {
             .map_err(fail)?;
         let restoring_absence = previous
             .as_ref()
-            .is_some_and(|r| r.question.as_ref().is_some_and(|q| q.text == DELETED));
+            .is_some_and(|r| r.question.as_ref().is_some_and(is_deletion_question));
         let missing = restoring_absence
             && self.absent.contains(uid)
             && current.matter.state == State::Cancelled;

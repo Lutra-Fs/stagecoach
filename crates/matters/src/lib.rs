@@ -207,6 +207,17 @@ fn create(
     }
 }
 
+const REPLY_QUESTION: &str = "You replied: is this step done?";
+
+fn turn_question(id: String, text: String) -> stagecoach_types::matter::Question {
+    use stagecoach_types::matter::{Answer, Question};
+    Question {
+        id,
+        text,
+        answers: vec![Answer::Wait, Answer::KeepOpen],
+    }
+}
+
 fn latest_ask(matter: &Matter) -> Option<DateTime<chrono::FixedOffset>> {
     matter
         .mails
@@ -235,7 +246,7 @@ fn link(
     }
     let question = if matter.kind == MatterKind::UserAction {
         if current && quotes_owner {
-            Some("You replied: is this step done?".to_owned())
+            Some(REPLY_QUESTION.to_owned())
         } else if current && kind == Kind::Waiting {
             Some("Is your step done? Then I'll move it to waiting.".to_owned())
         } else {

@@ -114,11 +114,7 @@ impl Bindings {
                     ));
                 }
             } else {
-                record.question = Some(Question {
-                    id: format!("import:{}", event.id),
-                    text,
-                    answers: vec![Answer::Wait, Answer::KeepOpen],
-                });
+                record.question = Some(crate::turn_question(format!("import:{}", event.id), text));
             }
         }
         for mail in event.mails {

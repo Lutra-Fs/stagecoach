@@ -55,7 +55,7 @@ impl<'a> Session<'a> {
                 read.complete
                     && roles.contains_key(&r.calendar)
                     && r.matter.state == State::Open
-                    && !r.question.as_ref().is_some_and(|q| q.text == DELETED)
+                    && !r.question.as_ref().is_some_and(is_deletion_question)
                     && !read.todos.contains_key(r.todo_uid())
             })
             .map(|r| r.matter.uid.clone())
@@ -183,7 +183,7 @@ impl<'a> Session<'a> {
                     });
                 }
                 if state != State::Open
-                    || record.question.as_ref().is_some_and(|q| q.text == DELETED)
+                    || record.question.as_ref().is_some_and(is_deletion_question)
                 {
                     record.question = None;
                 }
@@ -196,7 +196,11 @@ impl<'a> Session<'a> {
                 session.unresolved.insert(uid.clone());
                 if confirm_absences && complete && first_absences.contains(&uid) {
                     record.cache.version = id();
-                    record.question = Some(question(DELETED));
+                    record.question = Some(Question {
+                        id: id(),
+                        text: DELETED.into(),
+                        answers: vec![Answer::Cancel, Answer::Restore],
+                    });
                     session.plan.push(format!("Ask about deleted to-do {uid}"));
                 }
             }

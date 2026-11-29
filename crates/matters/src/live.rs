@@ -25,20 +25,13 @@ pub use sent::read_sent;
 
 type Result<T> = std::result::Result<T, String>;
 pub const DELETED: &str = "The to-do was deleted: not doing it, or deleted by mistake?";
-pub const REPLIED: &str = "You replied: is this step done?";
+pub const REPLIED: &str = crate::REPLY_QUESTION;
 fn id() -> String {
     format!("{:032x}", rand::random::<u128>())
 }
-fn question(text: &str) -> Question {
-    Question {
-        id: id(),
-        text: text.into(),
-        answers: if text == DELETED {
-            vec![Answer::Cancel, Answer::Restore]
-        } else {
-            vec![Answer::Wait, Answer::KeepOpen]
-        },
-    }
+/// Stored questions identify a deleted to-do by this exact wording.
+pub fn is_deletion_question(question: &Question) -> bool {
+    question.text == DELETED
 }
 fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -199,7 +192,7 @@ impl<'a> Session<'a> {
                 && r.matter.kind == MatterKind::UserAction
                 && r.matter.state == State::Open
             {
-                r.question = Some(question(REPLIED));
+                r.question = Some(crate::turn_question(id(), REPLIED.into()));
             }
             let key = MatterKey {
                 kind: KeyKind::Mid,
@@ -241,10 +234,11 @@ impl<'a> Session<'a> {
         if !self.in_scope(&r) {
             return Err("the to-do is outside the configured lists".into());
         }
-        if self.unresolved.contains(uid) && (q.text != DELETED || !self.census_complete) {
+        let deleted = is_deletion_question(q);
+        if self.unresolved.contains(uid) && (!deleted || !self.census_complete) {
             return Err("a to-do could not be read; refresh both lists before answering the deletion question".into());
         }
-        if q.text == DELETED {
+        if deleted {
             for _ in 0..2 {
                 let read = ListedTodos::read(self.backend, &self.roles).map_err(fail)?;
                 if !read.complete || read.todos.contains_key(r.todo_uid()) {
@@ -262,7 +256,7 @@ impl<'a> Session<'a> {
             .todo
             .as_ref()
             .ok_or("no calendar snapshot to restore")?;
-        if q.text != DELETED {
+        if !deleted {
             let live = self
                 .backend
                 .get(&original.calendar, &original.id)
