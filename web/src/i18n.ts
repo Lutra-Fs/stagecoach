@@ -99,6 +99,7 @@ const zh = {
   "waiting for you": "等待你确认",
   "in progress": "进行中",
   uncertain: "不确定",
+  skipped: "已跳过",
   "not done": "未执行",
   discarded: "已丢弃",
   expired: "已过期",

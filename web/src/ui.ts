@@ -1,4 +1,5 @@
 import { translator, type Key, type T } from "./i18n";
+import type { ItemState } from "./wire";
 export type Data = Record<string, any>;
 export interface Bridge {
   callServerTool(p: { name: string; arguments: Data }): Promise<any>;
@@ -58,15 +59,19 @@ export function toolData(result: Data): Data {
   return { ...data, card_tokens: result._meta?.card_tokens, tool_error: result.isError ? said || true : undefined };
 }
 // Every typed state the server reports, mapped once to a label and a tone.
-const states: Record<string, [Key, "ok" | "wait" | "warn" | "off"]> = {
+type StateLabel = [Key, "ok" | "wait" | "warn" | "off"];
+const states = {
+  done: ["done", "ok"], refused: ["not done", "off"], skipped: ["skipped", "off"], uncertain: ["uncertain", "warn"],
   executed: ["done", "ok"], confirmed: ["sent", "ok"], saved: ["saved", "ok"], applied: ["done", "ok"],
   pending: ["waiting for you", "wait"], intent: ["in progress", "wait"],
   sending: ["uncertain", "warn"], saving: ["uncertain", "warn"], deleting: ["uncertain", "warn"],
   unverified: ["uncertain", "warn"],
   rejected: ["not done", "off"], discarded: ["discarded", "off"], deleted: ["discarded", "off"],
   expired: ["expired", "off"], undone: ["undone", "off"],
-};
-export const uncertain = (state: string) => states[state]?.[1] === "warn";
+} satisfies Record<ItemState | "applied" | "undone", StateLabel>;
+const stateLabel = (state: string): StateLabel =>
+  Object.hasOwn(states, state) ? states[state as keyof typeof states] : states.uncertain;
+export const uncertain = (state: string) => stateLabel(state)[1] === "warn";
 
 /** One view of one tool result: where it renders, how it talks to the host, and the only way it shows messages. */
 export class View {
@@ -112,7 +117,7 @@ export class View {
     return h;
   }
   state(parent: HTMLElement, state: string) {
-    const [label, tone] = states[state] ?? ["uncertain", "warn"];
+    const [label, tone] = stateLabel(state);
     return this.add(parent, "span", this.t(label), `state ${tone}`);
   }
   actions(parent: HTMLElement = this.root) {

@@ -205,6 +205,16 @@ test("an uncertain outcome warns and offers nothing to repeat", () => {
   assert.equal(buttons().length, 0);
 });
 
+test("unknown and uncertain receipts warn consistently, and the skipped state has its own label", () => {
+  for (const state of ["uncertain", "future_state", "constructor"]) {
+    show({ ...f.uncertainFixture, state });
+    assert.match(root.querySelector(".notice")!.textContent!, /do not repeat it/);
+    assert.equal(buttons().length, 0);
+  }
+  show({ ...f.uncertainFixture, state: "skipped" });
+  assert.equal(root.querySelector(".state")!.textContent, "skipped");
+});
+
 test("recent changes and a change set read as what happened, with one undo for the set", async () => {
   show(f.recentFixture);
   assert.match(root.textContent!, /Waiting for your confirmation[\s\S]*3 mails archived[\s\S]*Draft/);
