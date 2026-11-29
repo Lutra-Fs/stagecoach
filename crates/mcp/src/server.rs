@@ -109,11 +109,7 @@ impl ServerHandler for McpServer {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let mut result = ListToolsResult::default();
-        result.ttl_ms = Some(3600000);
-        result.cache_scope = Some(CacheScope::Public);
-        result.tools = registry::TOOLS.iter().map(|f| f.tool()).collect();
-        Ok(result)
+        Ok(registry::list_tools())
     }
     async fn call_tool(
         &self,

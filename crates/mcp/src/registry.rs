@@ -800,6 +800,13 @@ fn build_functions() -> Vec<Function> {
 pub(crate) static TOOLS: std::sync::LazyLock<Vec<Function>> =
     std::sync::LazyLock::new(build_registry);
 
+/// The complete public catalog served by tools/list and the offline schema exporter.
+pub fn list_tools() -> rmcp::model::ListToolsResult {
+    rmcp::model::ListToolsResult::with_all_items(TOOLS.iter().map(Function::tool).collect())
+        .with_ttl_ms(3_600_000)
+        .with_cache_scope(rmcp::model::CacheScope::Public)
+}
+
 pub fn registry() -> Vec<Function> {
     TOOLS.to_vec()
 }

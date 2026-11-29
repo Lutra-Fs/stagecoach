@@ -12,7 +12,7 @@ const TOOLS_LIST_BUDGET: usize = 30_500;
 #[test]
 fn exact_tools_annotations_and_budgets() {
     let f = registry::registry();
-    let tools: Vec<_> = f.iter().map(|f| f.tool()).collect();
+    let response = registry::list_tools();
     assert_eq!(
         f.iter().map(|f| f.name).collect::<Vec<_>>(),
         [
@@ -20,10 +20,8 @@ fn exact_tools_annotations_and_budgets() {
             "status"
         ]
     );
-    let mut response = rmcp::model::ListToolsResult::default();
-    response.tools = tools;
-    response.ttl_ms = Some(3_600_000);
-    response.cache_scope = Some(rmcp::model::CacheScope::Public);
+    assert_eq!(response.ttl_ms, Some(3_600_000));
+    assert_eq!(response.cache_scope, Some(rmcp::model::CacheScope::Public));
     let bytes = serde_json::to_vec(&response).unwrap().len();
     // 26,204: complete output schemas (every $ref resolvable) cost ~5 KB more than the
     // truncated ones this budget was written against; the cap still bounds the model's context.
@@ -418,14 +416,6 @@ fn status_and_agenda_carry_global_entry_point_metadata() {
     assert_eq!(status["ok"], true);
     let agenda = call(&core, "agenda", serde_json::json!({}), &ctx).unwrap();
     assert_eq!(agenda["view"], "agenda");
-    // tools/list budget: entry points and titles cost a bounded number of bytes, said here.
-    let mut response = rmcp::model::ListToolsResult::default();
-    response.tools = tools.iter().map(|f| f.tool()).collect();
-    let bytes = serde_json::to_vec(&response).unwrap().len();
-    // Lane Z's few fields cost 248 bytes over the pre-existing cap; see the budget test.
-    // Lane X (to-dos) grows the shared calendar item type; see the budget test's note.
-    assert!(bytes <= TOOLS_LIST_BUDGET, "{bytes}");
-    eprintln!("tools/list with entry points={bytes}");
 }
 
 #[test]
