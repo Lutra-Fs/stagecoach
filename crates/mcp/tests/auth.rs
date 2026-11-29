@@ -337,7 +337,7 @@ fn resource_derives_host_and_public_origin_without_changing_subjects() {
 async fn discovers_keys_from_exact_issuer_metadata() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
-    let metadata = json!({"issuer":issuer, "jwks_uri":format!("{issuer}/keys")});
+    let metadata = json!({"issuer":issuer, "jwks_uri":format!("{issuer}/keys?version=fixture")});
     let keys = json!({"keys":[common::jwk("old")]});
     let app = axum::Router::new()
         .route(

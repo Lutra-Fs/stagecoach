@@ -103,17 +103,7 @@ impl JwtVerifier {
             }
             let uri = metadata["jwks_uri"].as_str().ok_or(AuthError)?;
             let url = url::Url::parse(uri).map_err(|_| AuthError)?;
-            let loopback = url.host_str().is_some_and(|h| {
-                h == "localhost"
-                    || h.trim_matches(['[', ']'])
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            });
-            if !(url.scheme() == "https" || url.scheme() == "http" && loopback)
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.fragment().is_some()
-            {
+            if !crate::config::trusted_endpoint(&url) {
                 return Err(AuthError);
             }
             uri.to_owned()
