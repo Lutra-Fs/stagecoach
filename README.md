@@ -119,6 +119,7 @@ External mail clients do not take Stagecoach's local lock. Verification reduces 
 ## Develop and evaluate
 
 ```sh
+python3 tools/check-architecture.py
 CARGO_BUILD_JOBS=2 cargo check --workspace --all-targets
 CARGO_BUILD_JOBS=2 cargo test --workspace --locked
 cargo fmt --all -- --check
