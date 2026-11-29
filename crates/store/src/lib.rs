@@ -876,6 +876,7 @@ impl Store for SqliteStore {
     ) -> Result<i64> {
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
+        require_open_set(&tx, set_id)?;
         tx.execute(
             "INSERT INTO moves(key,source,destination,via,state,at,set_id,label,seq) VALUES (?,?,?,?,?,?,COALESCE(?,'move-' || lower(hex(randomblob(16)))),?,?)",
             params![key.0, from, to, via, encode(&MoveState::Rejected)?, at, set_id, label, next_seq(&tx)?],

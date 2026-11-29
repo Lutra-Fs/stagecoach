@@ -81,14 +81,12 @@ pub(super) fn walk(
         .todo
         .as_deref()
         .map(|action| (action, lists.waiting.as_deref().unwrap_or(action)));
-    // Close the set before reading it: from here on no new confirmable outbox row can join
-    // it (the store refuses), so an edit of a pending item in this set cannot land a fresh
-    // confirmable replacement after this walk. Rows that committed earlier are in the
-    // snapshot below and get discarded by it. Durable, so it holds across processes.
-    let lock = failed(store.lock())?;
-    failed(store.close_set(set_id, &ctx.subject, chrono::Utc::now().timestamp()))?;
-    let rows = failed(store.changes(Some(set_id), &ctx.subject))?;
-    drop(lock);
+    let rows = failed(stagecoach_journal::undo_snapshot(
+        store,
+        set_id,
+        &ctx.subject,
+        chrono::Utc::now().timestamp(),
+    ))?;
     let mut scope_mode = None;
     let mut todo_scope = Vec::new();
     let mut check_todo_scope = |c: &core::calendar::CalendarChange| {

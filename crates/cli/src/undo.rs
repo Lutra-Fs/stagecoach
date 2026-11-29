@@ -60,6 +60,14 @@ pub fn execute(
             "change set {source_set} was not found; inspect status for move set IDs"
         ));
     }
+    // A caller of the mail-only API can retry a mixed set through the full walk.
+    if rows.iter().any(|r| !matches!(r, ChangeRecord::Move(_))) {
+        return Err(
+            "this set contains non-mail changes; use MCP act with its set_id to undo it".into(),
+        );
+    }
+    let rows = stagecoach_journal::undo_snapshot(store, source_set, "cli", at)
+        .map_err(|e| e.to_string())?;
     let mut moves = Vec::new();
     for row in rows {
         match row {
@@ -247,6 +255,26 @@ mod tests {
         assert_eq!(report["changes"], json!([]));
         assert!(report["set_id"].is_null());
         assert_eq!(mail.list(ARCHIVE, 10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mail_set_undo_seals_the_source_before_another_writer_can_append() {
+        let store = SqliteStore::in_memory().unwrap();
+        let mail = FakeMail::new([message(1)]);
+        let key = message(1).envelope.key;
+        let mover = Mover::new(&mail, &store, Vec::<String>::new()).with_set(Some("source"), None);
+        mover.move_mail(&key, INBOX, ARCHIVE, "sync").unwrap();
+        let (_, code) = execute(&mail, &store, &[], &Target::Set("source".into())).unwrap();
+        assert_eq!(code, 0);
+        assert!(store.set_is_closed("source").unwrap());
+        assert!(store
+            .begin_move(&key, INBOX, ARCHIVE, "sync", 7, None, Some("source"), None)
+            .is_err());
+        assert!(store
+            .record_rejected(&key, INBOX, ARCHIVE, "cli", 8, Some("source"), None)
+            .is_err());
+        assert!(execute(&mail, &store, &[], &Target::Set("never-created".into())).is_err());
+        assert!(!store.set_is_closed("never-created").unwrap());
     }
 
     #[test]
