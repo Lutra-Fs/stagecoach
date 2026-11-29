@@ -7,6 +7,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: python3 tools/test-check-public.py
+      - run: sh tools/check-public.sh
       - run: python3 tools/check-architecture.py
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --locked
