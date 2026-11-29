@@ -69,7 +69,9 @@ impl<'a> Session<'a> {
             complete,
             duplicates,
         } = read;
-        let used = store.changes(Some(set), "cli").map_err(fail)?.len();
+        let limit = stagecoach_types::remaining_set_capacity(
+            &store.changes(Some(set), "cli").map_err(fail)?,
+        );
         let mut session = Self {
             backend,
             store: lock,
@@ -82,7 +84,7 @@ impl<'a> Session<'a> {
             unlinked: Default::default(),
             plan: vec![],
             writes: 0,
-            limit: stagecoach_types::SET_CAPACITY.saturating_sub(used),
+            limit,
             calendars: calendars.clone(),
             outside: None,
             census_complete: complete,

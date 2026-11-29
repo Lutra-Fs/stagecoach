@@ -87,7 +87,7 @@ impl CalendarWriteOutput {
 pub(crate) fn public_change(change: CalendarChange) -> CalendarChangeOutput {
     let incomplete =
         !change.rejected && !matches!(change.mutation, Some(CalendarMutation::Applied { .. }));
-    let undo_available = !incomplete && change.undo.is_some() && change.undone_by.is_none();
+    let undo_available = !incomplete && change.undo_slot() == core_types::UndoSlot::Reversible;
     let mut instructions = if undo_available {
         format!(
             "Call act({{action:'undo',set_id:{:?}}}).",
@@ -611,24 +611,10 @@ pub(crate) fn mail_todo(
             false,
         )
         .map_err(FunctionError::CalendarRefused)?;
-        // Intake already budgets moves and calendar records. Its CLI view omits this
-        // subject's outbox, whose pending confirmations and saved drafts also need undo.
         if ctx.subject != "cli" {
-            let rows = store
-                .changes(Some(&ctx.set_id), &ctx.subject)
-                .map_err(|_| FunctionError::OperationFailed)?;
-            let outbox = rows
-                .iter()
-                .filter(|row| {
-                    matches!(row, core_types::ChangeRecord::Outbox(_))
-                        && crate::core::undo::undoable(row)
-                })
-                .count();
-            if outbox > 0 {
-                session
-                    .select_set(&ctx.set_id, outbox)
-                    .map_err(FunctionError::CalendarRefused)?;
-            }
+            session
+                .select_set(&ctx.set_id, &ctx.subject, 0)
+                .map_err(FunctionError::CalendarRefused)?;
         }
         let outcome = session
             .intake_with_due(

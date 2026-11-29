@@ -1,4 +1,6 @@
 //! SQLite persistence, transaction boundaries and operation locks for Stagecoach.
+pub use stagecoach_types::OutboxState;
+
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -20,76 +22,6 @@ mod tests;
 
 fn err(e: impl std::fmt::Display) -> StoreError {
     StoreError(e.to_string())
-}
-/// The typed outbox states. Stored as these strings (never `Expired`: a lapsed pending row
-/// reads as expired without a write). One place owns every transition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OutboxState {
-    /// Prepared and waiting for the person; still confirmable until `expires`.
-    Pending,
-    /// The claim committed and submission may be in flight. Never replayed.
-    Sending,
-    /// Submission accepted.
-    Confirmed,
-    /// Submission outcome unknown. Never replayed.
-    Unverified,
-    Discarded,
-    Rejected,
-    Saving,
-    Saved,
-    Deleting,
-    Deleted,
-}
-impl OutboxState {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Sending => "sending",
-            Self::Confirmed => "confirmed",
-            Self::Unverified => "unverified",
-            Self::Discarded => "discarded",
-            Self::Rejected => "rejected",
-            Self::Saving => "saving",
-            Self::Saved => "saved",
-            Self::Deleting => "deleting",
-            Self::Deleted => "deleted",
-        }
-    }
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "pending" => Self::Pending,
-            "sending" => Self::Sending,
-            "confirmed" => Self::Confirmed,
-            "unverified" => Self::Unverified,
-            "discarded" => Self::Discarded,
-            "rejected" => Self::Rejected,
-            "saving" => Self::Saving,
-            "saved" => Self::Saved,
-            "deleting" => Self::Deleting,
-            "deleted" => Self::Deleted,
-            _ => return None,
-        })
-    }
-    /// An outcome that is not final and not merely waiting: a step whose backend answer
-    /// never came, so the write may still be in flight. (`Pending` is not uncertain: it is
-    /// waiting for the person, and discarding it is always safe.)
-    pub fn is_uncertain(&self) -> bool {
-        matches!(
-            self,
-            Self::Sending | Self::Saving | Self::Deleting | Self::Unverified
-        )
-    }
-    /// Nothing more will happen to this row.
-    pub fn is_final(&self) -> bool {
-        matches!(
-            self,
-            Self::Confirmed | Self::Unverified | Self::Discarded | Self::Rejected | Self::Deleted
-        )
-    }
-    /// A submission that went out or may have gone out; it can never be taken back.
-    pub fn is_submitted(&self) -> bool {
-        matches!(self, Self::Confirmed | Self::Unverified | Self::Sending)
-    }
 }
 /// Every allowed transition, in one place. `claim` is the atomic token-checked claim of a
 /// pending row; `finish` closes a step whose expected state was committed before the backend

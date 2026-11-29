@@ -1,4 +1,4 @@
-use crate::{OutboxState, SqliteStore};
+use crate::SqliteStore;
 use stagecoach_types::*;
 use std::{
     sync::{mpsc, Arc},

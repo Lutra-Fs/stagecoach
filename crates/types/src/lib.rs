@@ -324,13 +324,8 @@ pub struct OutboxRecord {
     pub at: i64,
 }
 
-/// Unified protective change view, ordered by creation time and record id.
-#[derive(Debug, Clone)]
-pub enum ChangeRecord {
-    Move(MoveRecord),
-    Calendar(calendar::CalendarChange),
-    Outbox(OutboxRecord),
-}
+mod change;
+pub use change::{remaining_set_capacity, ChangeRecord, OutboxState, UndoSlot};
 
 /// The operation lock and the exact store that granted it. Taking the store from this
 /// guard keeps a locked write from using a different database handle by mistake.

@@ -2198,3 +2198,43 @@ fn act_undo_changes_and_pending_send_wire_bytes() {
     }
     assert!(expected.next().is_none());
 }
+
+#[test]
+fn a_run_cannot_reverse_two_full_sets() {
+    let mail = Arc::new(FakeMail::new((0..2 * SET_CAPACITY).map(message)));
+    let core = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
+    let mut script = String::new();
+    for batch in 0..2 {
+        let set = ctx();
+        let keys = (batch * SET_CAPACITY..(batch + 1) * SET_CAPACITY)
+            .map(|i| message(i).envelope.key.0)
+            .collect();
+        core.act(
+            ActInput::Archive {
+                keys,
+                folder: INBOX.into(),
+            },
+            &set,
+        )
+        .unwrap();
+        script.push_str(&format!(
+            "await mail.act({{action:'undo',set_id:{}}});",
+            json!(set.set_id)
+        ));
+    }
+    assert_eq!(
+        mail.list(ARCHIVE, usize::MAX).unwrap().len(),
+        2 * SET_CAPACITY
+    );
+    let run = run::execute(core, &script, &ctx(), false);
+    assert!(run
+        .error
+        .expect("the second undo must exceed the run limit")
+        .message
+        .contains("run permits at most"));
+    assert_eq!(mail.list(ARCHIVE, usize::MAX).unwrap().len(), SET_CAPACITY);
+}

@@ -57,6 +57,7 @@ fn own_events_conditional_writes_snapshot_and_unified_undo() {
     assert_eq!(changed["mutation"]["event"]["title"], "Edited");
     let undo = c.act(ActInput::Undo { set_id: y.set_id }, &ctx()).unwrap();
     assert_eq!(undo["incomplete"], false);
+    assert_eq!(undo["calendar"][0]["undo_available"], false);
     let current = c
         .calendar(
             "calendar.get",

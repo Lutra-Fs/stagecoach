@@ -123,7 +123,7 @@ pub fn apply_groups(
         } else {
             owner
         };
-        session.select_set(owner, simulated.get(owner).copied().unwrap_or(0))?;
+        session.select_set(owner, "cli", simulated.get(owner).copied().unwrap_or(0))?;
         let today = stagecoach_matters::local_day(verdict.at, zone)?;
         let outcome = match session.intake(&message, &verdict, today, owners) {
             Ok(outcome) => outcome,
@@ -166,7 +166,7 @@ pub fn apply_groups(
                 .map_err(|e| e.to_string())?;
         }
     }
-    session.select_set(set, simulated.get(set).copied().unwrap_or(0))?;
+    session.select_set(set, "cli", simulated.get(set).copied().unwrap_or(0))?;
     let sent = headers.and_then(|(h, unreadable)| {
         if unreadable > 0 {
             report.matter_plan.push(format!(

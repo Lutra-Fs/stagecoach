@@ -34,23 +34,6 @@ fn identity(row: &core::ChangeRecord) -> String {
         }
     }
 }
-// Both run and undo charge only records the undo walk can act on.
-pub(crate) fn undoable(row: &core::ChangeRecord) -> bool {
-    match row {
-        core::ChangeRecord::Move(m) => {
-            m.state == core::MoveState::Executed && m.undone_by.is_none()
-        }
-        // Only actionable reversals count: a refused, already-undone or snapshot-less
-        // calendar change is not something this walk can reverse.
-        core::ChangeRecord::Calendar(c) => !c.rejected && c.undone_by.is_none() && c.undo.is_some(),
-        core::ChangeRecord::Outbox(r) => {
-            let state = stagecoach_store::OutboxState::parse(&r.state);
-            matches!(state, Some(stagecoach_store::OutboxState::Pending))
-                || (r.kind == "draft"
-                    && matches!(state, Some(stagecoach_store::OutboxState::Saved)))
-        }
-    }
-}
 fn resolve_undo_scope(
     calendar: Option<&crate::calendar::Backend>,
     lists: &crate::calendar::Lists,
@@ -136,7 +119,12 @@ pub(super) fn walk(
         }
         Ok(())
     };
-    if rows.iter().filter(|row| undoable(row)).count() > core::SET_CAPACITY {
+    if rows
+        .iter()
+        .filter(|row| row.undo_slot() == core::UndoSlot::Reversible)
+        .count()
+        > core::SET_CAPACITY
+    {
         return Err(FunctionError::InvalidArguments);
     }
     // The word the note uses for the uncertain state of one row. A reversal that itself
@@ -262,13 +250,13 @@ pub(super) fn walk(
                 }
             }
             core::ChangeRecord::Outbox(r) => {
-                let state = stagecoach_store::OutboxState::parse(&r.state);
+                let state = stagecoach_types::OutboxState::parse(&r.state);
                 let attempt = match state {
                     // Prepared but not done: discarding it is the reversal.
-                    Some(stagecoach_store::OutboxState::Pending) => {
+                    Some(stagecoach_types::OutboxState::Pending) => {
                         Some(workflow.discard_pending(&ctx.subject, &r.id).is_ok())
                     }
-                    Some(stagecoach_store::OutboxState::Saved) if r.kind == "draft" => {
+                    Some(stagecoach_types::OutboxState::Saved) if r.kind == "draft" => {
                         Some(workflow.undo_draft(&ctx.subject, &r.id).is_ok())
                     }
                     _ => None,
@@ -302,7 +290,7 @@ pub(super) fn walk(
 /// history, a sent one is final (said, and the walk goes on), anything in flight stops the
 /// walk because a person must look.
 fn outbox_settled(r: &core::OutboxRecord, irreversible: &mut Vec<String>) -> Result<(), String> {
-    use stagecoach_store::OutboxState as S;
+    use stagecoach_types::OutboxState as S;
     match S::parse(&r.state) {
         Some(S::Deleted | S::Discarded | S::Rejected) => Ok(()),
         Some(S::Confirmed) => {

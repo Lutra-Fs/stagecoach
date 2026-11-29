@@ -343,18 +343,7 @@ impl Core {
         ) {
             return Err(FunctionError::OperationFailed);
         }
-        let undoable = rows.iter().filter(|row| undo::undoable(row)).count();
-        // Keep a slot for each pending to-do that a calendar census can still verify.
-        let pending = rows
-            .iter()
-            .filter(|row| {
-                matches!(row, core::ChangeRecord::Calendar(c)
-            if !c.rejected && c.undone_by.is_none() && c.undo.is_none()
-                && !matches!(c.mutation, Some(core::calendar::CalendarMutation::Applied { .. }))
-                && c.proposed.as_ref().is_some_and(|s| s.event.component == Component::Todo))
-            })
-            .count();
-        Ok(core::SET_CAPACITY.saturating_sub(undoable + pending))
+        Ok(core::remaining_set_capacity(&rows))
     }
     pub fn act(&self, input: ActInput, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.act_receipt(input, ctx).and_then(ChangeSet::into_value)
@@ -902,8 +891,7 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
         // the row's outcome; unreadable payloads fall back to plain words, never an id.
         let contents = crate::confirmation::sealed_contents(r);
         let now = chrono::Utc::now().timestamp();
-        let lapsed = stagecoach_store::OutboxState::parse(&r.state)
-            == Some(stagecoach_store::OutboxState::Pending)
+        let lapsed = core::OutboxState::parse(&r.state) == Some(core::OutboxState::Pending)
             && r.expires <= now;
         let words = |subject: Option<&str>, verb: &str| {
             subject
@@ -934,19 +922,11 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
                 // An in-progress state (save or delete committed, backend answer never came)
                 // never claims the draft exists — or is gone.
                 return Some(
-                    match stagecoach_store::OutboxState::parse(&r.state)
-                        .unwrap_or(stagecoach_store::OutboxState::Saving)
-                    {
-                        stagecoach_store::OutboxState::Saved => words(subject.as_deref(), "saved"),
-                        stagecoach_store::OutboxState::Deleted => {
-                            words(subject.as_deref(), "deleted")
-                        }
-                        stagecoach_store::OutboxState::Deleting => {
-                            words(subject.as_deref(), "being deleted")
-                        }
-                        stagecoach_store::OutboxState::Saving => {
-                            words(subject.as_deref(), "being saved")
-                        }
+                    match core::OutboxState::parse(&r.state).unwrap_or(core::OutboxState::Saving) {
+                        core::OutboxState::Saved => words(subject.as_deref(), "saved"),
+                        core::OutboxState::Deleted => words(subject.as_deref(), "deleted"),
+                        core::OutboxState::Deleting => words(subject.as_deref(), "being deleted"),
+                        core::OutboxState::Saving => words(subject.as_deref(), "being saved"),
                         _ => words(subject.as_deref(), "saved, outcome unverified"),
                     },
                 );
@@ -956,22 +936,14 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
                     Some(crate::confirmation::Sealed::Send(d)) => Some(d.subject.clone()),
                     _ => None,
                 };
-                let said = match stagecoach_store::OutboxState::parse(&r.state) {
-                    Some(stagecoach_store::OutboxState::Confirmed) => {
-                        words(subject.as_deref(), "sent")
-                    }
-                    Some(stagecoach_store::OutboxState::Unverified) => {
+                let said = match core::OutboxState::parse(&r.state) {
+                    Some(core::OutboxState::Confirmed) => words(subject.as_deref(), "sent"),
+                    Some(core::OutboxState::Unverified) => {
                         words(subject.as_deref(), "sent, outcome unverified")
                     }
-                    Some(stagecoach_store::OutboxState::Discarded) => {
-                        words(subject.as_deref(), "discarded")
-                    }
-                    Some(stagecoach_store::OutboxState::Rejected) => {
-                        words(subject.as_deref(), "refused")
-                    }
-                    Some(stagecoach_store::OutboxState::Sending) => {
-                        words(subject.as_deref(), "sending")
-                    }
+                    Some(core::OutboxState::Discarded) => words(subject.as_deref(), "discarded"),
+                    Some(core::OutboxState::Rejected) => words(subject.as_deref(), "refused"),
+                    Some(core::OutboxState::Sending) => words(subject.as_deref(), "sending"),
                     _ if lapsed => words(subject.as_deref(), "waiting expired"),
                     _ if closed => words(subject.as_deref(), "closed for confirmation"),
                     _ => words(subject.as_deref(), "waiting for confirmation"),
@@ -983,20 +955,18 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
                     Some(crate::confirmation::Sealed::Event(p)) => Some(title(p)),
                     _ => None,
                 };
-                let said = match stagecoach_store::OutboxState::parse(&r.state) {
-                    Some(stagecoach_store::OutboxState::Confirmed) => {
+                let said = match core::OutboxState::parse(&r.state) {
+                    Some(core::OutboxState::Confirmed) => {
                         event_words(title.as_deref(), "confirmed")
                     }
-                    Some(stagecoach_store::OutboxState::Unverified) => {
+                    Some(core::OutboxState::Unverified) => {
                         event_words(title.as_deref(), "confirmed, outcome unverified")
                     }
-                    Some(stagecoach_store::OutboxState::Discarded) => {
+                    Some(core::OutboxState::Discarded) => {
                         event_words(title.as_deref(), "discarded")
                     }
-                    Some(stagecoach_store::OutboxState::Rejected) => {
-                        event_words(title.as_deref(), "refused")
-                    }
-                    Some(stagecoach_store::OutboxState::Sending) => {
+                    Some(core::OutboxState::Rejected) => event_words(title.as_deref(), "refused"),
+                    Some(core::OutboxState::Sending) => {
                         event_words(title.as_deref(), "being confirmed")
                     }
                     _ if lapsed => event_words(title.as_deref(), "waiting expired"),
@@ -1046,7 +1016,7 @@ fn recent_sets(store: &dyn Store, subject: &str) -> Result<RecentSets, FunctionE
     for row in outbox
         .iter()
         .rev()
-        .filter(|r| r.state == stagecoach_store::OutboxState::Pending.as_str() && r.expires > now)
+        .filter(|r| r.state == core::OutboxState::Pending.as_str() && r.expires > now)
     {
         let closed = match availability.entry(&row.set_id) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),

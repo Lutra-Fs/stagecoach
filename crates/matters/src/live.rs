@@ -78,11 +78,12 @@ pub struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    pub fn select_set(&mut self, set: &str, preview_cost: usize) -> Result<()> {
+    pub fn select_set(&mut self, set: &str, subject: &str, preview_cost: usize) -> Result<()> {
         self.set = set.into();
         self.writes = preview_cost;
-        self.limit = stagecoach_types::SET_CAPACITY
-            .saturating_sub(self.store.changes(Some(set), "cli").map_err(fail)?.len());
+        self.limit = stagecoach_types::remaining_set_capacity(
+            &self.store.changes(Some(set), subject).map_err(fail)?,
+        );
         Ok(())
     }
     pub fn used(&self) -> usize {

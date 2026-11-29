@@ -1037,9 +1037,9 @@ fn queued_create_is_linked_after_live_verification_without_resubmission() {
     let news = fixture("news", Some("first"));
     let plan = |dry| {
         let mut run = session(&b, &s, "later", dry);
-        run.select_set("original", 0).unwrap();
+        run.select_set("original", "cli", 0).unwrap();
         assert!(intake(&mut run, &m, Kind::UserAction));
-        run.select_set("later", 0).unwrap();
+        run.select_set("later", "cli", 0).unwrap();
         assert!(intake(&mut run, &news, Kind::Reference));
         run.plan
     };
@@ -1147,7 +1147,7 @@ fn sent_consumption_survives_receipt_undo_and_two_restarts() {
     let mail = FakeMail::new([m]);
     let mut run = Session::open(&b, &s, "action", "waiting", "intake", false).unwrap();
     intake(&mut run, &fixture("one", None), Kind::UserAction);
-    run.select_set("sent", 0).unwrap();
+    run.select_set("sent", "cli", 0).unwrap();
     run.apply_sent(
         stagecoach_matters::live::read_sent(&s, &mail, false)
             .unwrap()
@@ -1222,7 +1222,7 @@ fn memory_undo(undo_during_search: bool) {
     intake(&mut run, &fixture("one", None), Kind::UserAction);
     intake(&mut run, &fixture("wait", Some("one")), Kind::Waiting);
     let r = s.matters().unwrap().pop().unwrap();
-    run.select_set("answer", 0).unwrap();
+    run.select_set("answer", "cli", 0).unwrap();
     run.answer(
         &r.matter.uid,
         &r.question.unwrap().prompt.id,
@@ -1452,7 +1452,7 @@ fn undo_wait_reissues_question_and_allows_a_fresh_transfer() {
     intake(&mut run, &fixture("two", Some("one")), Kind::Waiting);
     let r = s.matters().unwrap().pop().unwrap();
     let old = r.question.unwrap().prompt.id;
-    run.select_set("answer", 0).unwrap();
+    run.select_set("answer", "cli", 0).unwrap();
     run.answer(&r.matter.uid, &old, Answer::Wait).unwrap();
     let old_destination = b.todos("waiting").unwrap().todos[0].uid.clone();
     drop(run);
@@ -2433,4 +2433,30 @@ fn recovery_of_an_update_requires_the_original_resource_id() {
         store.calendar_change(receipt.id).unwrap().unwrap().mutation,
         Some(CalendarMutation::Applied { .. })
     ));
+}
+
+#[test]
+fn rejected_mail_history_leaves_room_for_a_follow_up_in_the_same_set() {
+    let (calendar, store) = (calendar(), SqliteStore::in_memory().unwrap());
+    for n in 0..SET_CAPACITY {
+        store
+            .record_rejected(
+                &MailKey(format!("refused-{n}")),
+                INBOX,
+                ARCHIVE,
+                "fixture",
+                1,
+                Some("mixed"),
+                None,
+            )
+            .unwrap();
+    }
+    let mail = fixture("follow-up", None);
+    assert!(intake(
+        &mut session(&calendar, &store, "mixed", false),
+        &mail,
+        Kind::UserAction
+    ));
+    assert_eq!(store.matters().unwrap().len(), 1);
+    assert_eq!(store.calendar_changes().unwrap().len(), 2);
 }
