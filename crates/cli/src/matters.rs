@@ -33,7 +33,7 @@ fn completion(
     cfg: &Config,
     calendar: &CalendarConfig,
 ) -> Result<ActInput, String> {
-    let _lock = store.lock().map_err(|e| e.to_string())?;
+    let guard = stagecoach_types::OpLockGuard::acquire(store).map_err(|e| e.to_string())?;
     let records = store.matters().map_err(|e| e.to_string())?;
     let record = records.iter().find(|r| r.matter.uid == uid);
     let bound = record.map_or(uid, |r| r.todo_uid());
@@ -59,7 +59,7 @@ fn completion(
     if !read.complete {
         return Err("could not read every configured to-do; refresh the lists".into());
     }
-    let history = History::read(store, &read, &roles, true).map_err(|e| e.to_string())?;
+    let history = History::read(&guard, &read, &roles, true).map_err(|e| e.to_string())?;
     let open = |todo: &Event| {
         !todo.status.as_deref().is_some_and(|s| {
             s.eq_ignore_ascii_case("COMPLETED") || s.eq_ignore_ascii_case("CANCELLED")

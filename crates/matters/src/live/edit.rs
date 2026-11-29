@@ -29,7 +29,7 @@ impl Session<'_> {
         }
         let (steps, event) = writes::matter::edit(
             self.backend,
-            self.store,
+            &self.store,
             &self.set,
             &record.matter.uid,
             before.as_ref(),

@@ -332,9 +332,35 @@ pub enum ChangeRecord {
     Outbox(OutboxRecord),
 }
 
-/// The local state. `verdicts` is a cache (safe to delete); moves and hands-off marks are
-/// protective state (keep, back up). Settings hold non-protective operational metadata.
-/// One implementation (SQLite, WAL, busy timeout); an in-memory one for tests.
+/// The operation lock and the exact store that granted it. Taking the store from this
+/// guard keeps a locked write from using a different database handle by mistake.
+pub struct OpLockGuard<'a> {
+    store: &'a dyn Store,
+    _lock: Box<dyn Send>,
+}
+
+impl<'a> OpLockGuard<'a> {
+    pub fn acquire(store: &'a dyn Store) -> anyhow_free::Result<Self> {
+        Ok(Self {
+            store,
+            _lock: store.lock()?,
+        })
+    }
+
+    /// Release the non-reentrant operation lock before a later operation takes it again.
+    pub fn release(self) -> &'a dyn Store {
+        self.store
+    }
+}
+
+impl<'a> std::ops::Deref for OpLockGuard<'a> {
+    type Target = dyn Store + 'a;
+    fn deref(&self) -> &Self::Target {
+        self.store
+    }
+}
+
+/// Local observations, queued matter inputs and protective history. See README for retention.
 pub trait Store {
     fn matter_deliveries(&self) -> anyhow_free::Result<Vec<matter::Delivery>> {
         Ok(vec![])

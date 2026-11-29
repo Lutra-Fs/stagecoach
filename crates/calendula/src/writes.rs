@@ -1,7 +1,7 @@
 //! Durable write-ahead calendar changes; interrupted calls are never replayed.
 pub mod matter;
 use crate::{mutation, source, time};
-use stagecoach_types::{calendar::*, Store};
+use stagecoach_types::{calendar::*, OpLockGuard, Store};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub enum Write {
@@ -319,14 +319,22 @@ pub fn execute_in_set(
     confirmed: bool,
     set_id: Option<&str>,
 ) -> Result<CalendarChange, CalendarError> {
-    let _lock = storage(store.lock())?;
-    execute_locked(backend, store, write, confirmed, set_id)
+    let guard = storage(OpLockGuard::acquire(store))?;
+    execute_locked(backend, &guard, write, confirmed, set_id)
 }
 
-/// The caller holds Store::lock across the calendar and its linked matter metadata.
+/// Apply a change under the caller's existing operation lock.
+///
+/// ```compile_fail
+/// use stagecoach_calendula::writes::{execute_locked, Write};
+/// use stagecoach_types::{calendar::CalendarBackend, Store};
+/// fn submit(backend: &dyn CalendarBackend, store: &dyn Store, write: Write) {
+///     execute_locked(backend, store, write, false, None).unwrap();
+/// }
+/// ```
 pub fn execute_locked(
     backend: &dyn CalendarBackend,
-    store: &dyn Store,
+    store: &OpLockGuard<'_>,
     write: Write,
     confirmed: bool,
     set_id: Option<&str>,
@@ -341,13 +349,13 @@ struct MatterStep<'a> {
 
 fn execute_step_locked(
     backend: &dyn CalendarBackend,
-    store: &dyn Store,
+    store: &OpLockGuard<'_>,
     write: Write,
     confirmed: bool,
     set_id: Option<&str>,
     matter: Option<MatterStep>,
 ) -> Result<CalendarChange, CalendarError> {
-    let (write, mut change) = prepare(backend, store, write, confirmed)?;
+    let (write, mut change) = prepare(backend, &**store, write, confirmed)?;
     let irreversible = change
         .before
         .iter()
@@ -411,7 +419,7 @@ fn attach_undo(change: &mut CalendarChange, result: &CalendarMutation) {
 use stagecoach_types::matter::Record;
 
 pub fn record_matter_locked(
-    store: &dyn Store,
+    store: &OpLockGuard<'_>,
     set: &str,
     record: &Record,
     previous: Option<&Record>,

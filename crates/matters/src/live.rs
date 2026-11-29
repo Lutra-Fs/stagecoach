@@ -7,7 +7,7 @@ use stagecoach_calendula::writes::{self, matter::History};
 use stagecoach_types::{
     calendar::*,
     matter::{Answer, Cache, MailRef, Outcome, QuestionKind, Record},
-    MailBackend, Message, Store, Verdict,
+    MailBackend, Message, OpLockGuard, Store, Verdict,
 };
 use std::collections::BTreeMap;
 
@@ -51,7 +51,7 @@ impl CalendarEdit {
 
 pub struct Session<'a> {
     backend: &'a dyn CalendarBackend,
-    store: &'a dyn Store,
+    store: OpLockGuard<'a>,
     set: String,
     action: String,
     waiting: String,
@@ -69,7 +69,6 @@ pub struct Session<'a> {
     creates: Vec<CalendarChange>,
     duplicates: std::collections::BTreeSet<String>,
     unresolved: std::collections::BTreeSet<String>,
-    _lock: Option<Box<dyn Send>>,
 }
 
 impl<'a> Session<'a> {
@@ -108,7 +107,7 @@ impl<'a> Session<'a> {
                 CalendarEdit::Change(old) => self.apply_edit(&mut record, Some(old))?,
             };
             writes::record_matter_locked(
-                self.store,
+                &self.store,
                 &self.set,
                 &record,
                 self.records.get(&uid),
@@ -304,12 +303,11 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    pub fn memories(mut self, config: &crate::mem::Config) -> Result<()> {
+    pub fn memories(self, config: &crate::mem::Config) -> Result<()> {
         if self.dry || config.nmem.is_none() {
             return Ok(());
         }
-        drop(self._lock.take());
-        flush_memories(self.store, config)
+        flush_memories(self.store.release(), config)
     }
 }
 

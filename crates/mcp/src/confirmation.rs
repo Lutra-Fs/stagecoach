@@ -485,7 +485,9 @@ impl MailWorkflow<'_> {
         } else {
             None
         };
-        let _guard = confirming.then(|| db(self.store.lock())).transpose()?;
+        let guard = confirming
+            .then(|| db(stagecoach_types::OpLockGuard::acquire(self.store)))
+            .transpose()?;
         let now = clock();
         let claim = if confirming {
             OutboxState::Sending
@@ -502,7 +504,7 @@ impl MailWorkflow<'_> {
             return Err(FunctionError::OperationFailed);
         }
         let mut immediate_result = None;
-        if confirming {
+        if let Some(guard) = guard {
             // The committed claim precedes every remote submission. A crash cannot replay it.
             let (state, durable_result) = match sealed.action {
                 PendingAction::Mail(d) => (
@@ -518,7 +520,7 @@ impl MailWorkflow<'_> {
                         .as_deref()
                         .ok_or(FunctionError::CalendarUnavailable)?
                         .as_ref(),
-                    self.store,
+                    &guard,
                     c.calendar_write,
                     &row.set_id,
                 ) {

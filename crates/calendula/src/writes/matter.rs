@@ -12,7 +12,7 @@ pub struct History {
 
 impl History {
     pub fn read(
-        store: &dyn Store,
+        store: &OpLockGuard<'_>,
         read: &ListedTodos,
         roles: &BTreeMap<String, MatterKind>,
         dry: bool,
@@ -196,7 +196,7 @@ fn reconcile_matter_step(change: &mut CalendarChange, event: Event) -> bool {
 /// Apply the calendar side of an intake edit or forward correction while the caller holds the lock.
 pub fn edit(
     backend: &dyn CalendarBackend,
-    store: &dyn Store,
+    store: &OpLockGuard<'_>,
     set: &str,
     uid: &str,
     before: Option<&Event>,

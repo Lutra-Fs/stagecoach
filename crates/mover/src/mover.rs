@@ -73,8 +73,8 @@ impl<'a> Mover<'a> {
         to: &str,
         via: &str,
     ) -> Result<MoveOutcome, MoveError> {
-        let _guard = self.store.lock()?;
-        self.move_locked(key, from, to, via, None)
+        let guard = OpLockGuard::acquire(self.store)?;
+        self.move_locked(&guard, key, from, to, via, None)
     }
 
     /// Authorize under the same lock as the intent, mutation and verification.
@@ -88,10 +88,11 @@ impl<'a> Mover<'a> {
         via: &str,
         authorize: &mut dyn FnMut() -> Result<Location, E>,
     ) -> Result<MoveOutcome, E> {
-        let _guard = self.store.lock().map_err(MoveError::from)?;
-        self.require_reconciled()?;
+        let guard = OpLockGuard::acquire(self.store).map_err(MoveError::from)?;
+        Self::require_reconciled(&guard)?;
         if !self.allowed.contains(from) || !self.allowed.contains(to) {
             return Ok(self.reject(
+                &guard,
                 key,
                 from,
                 to,
@@ -100,10 +101,18 @@ impl<'a> Mover<'a> {
             )?);
         }
         if from == to {
-            return Ok(self.reject(key, from, to, via, "source and destination are the same")?);
+            return Ok(self.reject(
+                &guard,
+                key,
+                from,
+                to,
+                via,
+                "source and destination are the same",
+            )?);
         }
         if self.mail.find(to, key).map_err(MoveError::from)?.is_some() {
             return Ok(self.reject(
+                &guard,
                 key,
                 from,
                 to,
@@ -114,6 +123,7 @@ impl<'a> Mover<'a> {
         let authorized = authorize()?;
         if authorized.folder != from {
             return Ok(self.reject(
+                &guard,
                 key,
                 from,
                 to,
@@ -121,11 +131,11 @@ impl<'a> Mover<'a> {
                 "mail location changed during authorization; refresh the plan",
             )?);
         }
-        Ok(self.execute(key, &authorized, to, via, None)?)
+        Ok(self.execute(&guard, key, &authorized, to, via, None)?)
     }
 
-    fn require_reconciled(&self) -> Result<(), MoveError> {
-        if !self.store.open_intents()?.is_empty() {
+    fn require_reconciled(store: &OpLockGuard<'_>) -> Result<(), MoveError> {
+        if !store.open_intents()?.is_empty() {
             return Err(BackendError::Service(
                 "pending moves need reconciliation; inspect status and retry".into(),
             )
@@ -136,15 +146,14 @@ impl<'a> Mover<'a> {
 
     fn reject(
         &self,
+        store: &OpLockGuard<'_>,
         key: &MailKey,
         from: &str,
         to: &str,
         via: &str,
         reason: &str,
     ) -> Result<MoveOutcome, MoveError> {
-        let id = self
-            .store
-            .record_rejected(key, from, to, via, now(), self.set_id, self.label)?;
+        let id = store.record_rejected(key, from, to, via, now(), self.set_id, self.label)?;
         Ok(MoveOutcome {
             move_id: Some(id),
             state: MoveState::Rejected,
@@ -154,28 +163,30 @@ impl<'a> Mover<'a> {
 
     fn move_locked(
         &self,
+        store: &OpLockGuard<'_>,
         key: &MailKey,
         from: &str,
         to: &str,
         via: &str,
         reverses: Option<i64>,
     ) -> Result<MoveOutcome, MoveError> {
-        match self.prepare(key, from, to, via)? {
-            Prepared::Ready(at) => self.execute(key, &at, to, via, reverses),
+        match self.prepare(store, key, from, to, via)? {
+            Prepared::Ready(at) => self.execute(store, key, &at, to, via, reverses),
             Prepared::Rejected(outcome) => Ok(outcome),
         }
     }
 
     fn prepare(
         &self,
+        store: &OpLockGuard<'_>,
         key: &MailKey,
         from: &str,
         to: &str,
         via: &str,
     ) -> Result<Prepared, MoveError> {
-        self.require_reconciled()?;
+        Self::require_reconciled(store)?;
         let reject = |reason| {
-            self.reject(key, from, to, via, reason)
+            self.reject(store, key, from, to, via, reason)
                 .map(Prepared::Rejected)
         };
         if !self.allowed.contains(from) || !self.allowed.contains(to) {
@@ -199,6 +210,7 @@ impl<'a> Mover<'a> {
 
     fn execute(
         &self,
+        store: &OpLockGuard<'_>,
         key: &MailKey,
         at: &Location,
         to: &str,
@@ -206,16 +218,14 @@ impl<'a> Mover<'a> {
         reverses: Option<i64>,
     ) -> Result<MoveOutcome, MoveError> {
         let from = &at.folder;
-        let id =
-            self.store
-                .begin_move(key, from, to, via, now(), reverses, self.set_id, self.label)?;
+        let id = store.begin_move(key, from, to, via, now(), reverses, self.set_id, self.label)?;
         let result = self.mail.move_mail(at, to);
         // A service failure must remain loud. The committed intent records the uncertain outcome.
         if let Err(BackendError::Service(_)) = &result {
             return Err(result.unwrap_err().into());
         }
         let state = self.locate(key, from, to)?;
-        self.store.finish_move(id, state)?;
+        store.finish_move(id, state)?;
         Ok(MoveOutcome {
             move_id: Some(id),
             state,
@@ -253,12 +263,12 @@ impl<'a> Mover<'a> {
     }
 
     fn reconcile_inner(&self, persist: bool) -> Result<Vec<MoveOutcome>, MoveError> {
-        let _guard = self.store.lock()?;
+        let guard = OpLockGuard::acquire(self.store)?;
         let mut outcomes = Vec::new();
-        for intent in self.store.open_intents()? {
+        for intent in guard.open_intents()? {
             let state = self.locate(&intent.key, &intent.from, &intent.to)?;
             if persist {
-                self.store.finish_move(intent.id, state)?;
+                guard.finish_move(intent.id, state)?;
             }
             outcomes.push(MoveOutcome {
                 move_id: Some(intent.id),
@@ -271,8 +281,8 @@ impl<'a> Mover<'a> {
     }
 
     pub fn undo(&self, move_id: i64, via: &str) -> Result<MoveOutcome, MoveError> {
-        let _guard = self.store.lock()?;
-        let Some(original) = self.store.get_move(move_id)? else {
+        let guard = OpLockGuard::acquire(self.store)?;
+        let Some(original) = guard.get_move(move_id)? else {
             return Ok(MoveOutcome {
                 move_id: None,
                 state: MoveState::Rejected,
@@ -281,13 +291,13 @@ impl<'a> Mover<'a> {
         };
         if original.state != MoveState::Executed
             || original.undone_by.is_some()
-            || self
-                .store
+            || guard
                 .open_intents()?
                 .iter()
                 .any(|m| m.reverses == Some(move_id))
         {
             return self.reject(
+                &guard,
                 &original.key,
                 &original.to,
                 &original.from,
@@ -298,9 +308,10 @@ impl<'a> Mover<'a> {
         // Persist the person's request before the reverse move, so a crash cannot
         // expose returned inbox mail to another automatic tidy-up.
         if original.from == INBOX {
-            self.store.set_hands_off(&original.key, now())?;
+            guard.set_hands_off(&original.key, now())?;
         }
         self.move_locked(
+            &guard,
             &original.key,
             &original.to,
             &original.from,

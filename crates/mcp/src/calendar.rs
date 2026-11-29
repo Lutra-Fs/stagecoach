@@ -1010,7 +1010,7 @@ fn write(
 }
 pub(crate) fn confirm_locked(
     backend: &dyn CalendarBackend,
-    store: &dyn Store,
+    store: &stagecoach_types::OpLockGuard<'_>,
     write: Write,
     set_id: &str,
 ) -> Result<CalendarChangeOutput, FunctionError> {

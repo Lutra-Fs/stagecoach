@@ -42,7 +42,7 @@ impl<'a> Session<'a> {
         dry: bool,
         confirm_absences: bool,
     ) -> Result<Self> {
-        let lock = store.lock().map_err(fail)?;
+        let lock = OpLockGuard::acquire(store).map_err(fail)?;
         let calendars = backend.calendars().map_err(fail)?;
         let roles = groups.resolve(&calendars, action, waiting)?;
         let action = resolve_list(&calendars, action)?;
@@ -63,7 +63,7 @@ impl<'a> Session<'a> {
         if confirm_absences && !first_absences.is_empty() {
             read = ListedTodos::read(backend, &roles).map_err(fail)?;
         }
-        let mut history = History::read(store, &read, &roles, dry).map_err(fail)?;
+        let mut history = History::read(&lock, &read, &roles, dry).map_err(fail)?;
         let ListedTodos {
             mut todos,
             complete,
@@ -72,7 +72,7 @@ impl<'a> Session<'a> {
         let used = store.changes(Some(set), "cli").map_err(fail)?.len();
         let mut session = Self {
             backend,
-            store,
+            store: lock,
             set: set.into(),
             action,
             waiting,
@@ -90,7 +90,6 @@ impl<'a> Session<'a> {
             unresolved: Default::default(),
             creates: history.creates().cloned().collect(),
             duplicates: Default::default(),
-            _lock: Some(lock),
         };
         let needs_lookup = records
             .iter()
