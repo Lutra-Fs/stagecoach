@@ -176,6 +176,11 @@ impl OutboxTransition {
 fn encode(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(err)
 }
+fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
+    db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(err)
+}
+
 fn decode<T: DeserializeOwned>(value: String) -> Result<T> {
     serde_json::from_str(&value).map_err(err)
 }
@@ -317,9 +322,7 @@ impl SqliteStore {
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
         db.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
         db.pragma_update(None, "synchronous", "FULL").map_err(err)?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         let version: i64 = tx
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(err)?;
@@ -435,9 +438,7 @@ impl SqliteStore {
             return Err(err("calendar result is still unresolved"));
         }
         let mut db = self.db()?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         let (raw, finished): (String, bool) = tx
             .query_row(
                 "SELECT body,finished FROM calendar_changes WHERE id=?",
@@ -541,7 +542,7 @@ impl Store for SqliteStore {
     }
     fn publish_judgment(&self, verdict: &Verdict, input: Option<(&Message, &str)>) -> Result<()> {
         let mut db = self.db()?;
-        let tx = db.transaction().map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         let input = input.filter(|_| matches!(verdict.body, VerdictBody::Judged { .. }));
         let set = input.map(|(_, set)| set);
         require_open_set(&tx, set)?;
@@ -630,9 +631,7 @@ impl Store for SqliteStore {
     }
     fn insert_outbox(&self, r: &OutboxRecord) -> Result<()> {
         let mut db = self.db()?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         // A closed set (an undo walk has read it to undo it) accepts no new confirmable
         // item. The check shares this insert's immediate transaction, so it cannot
         // interleave with a walk writing the marker: whichever commits first decides —
@@ -735,9 +734,7 @@ impl Store for SqliteStore {
             return Err(err("new calendar intent must be unresolved"));
         }
         let mut db = self.db()?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         if change.reverses.is_none() {
             require_open_set(&tx, change.set_id.as_deref())?;
         }
@@ -874,9 +871,7 @@ impl Store for SqliteStore {
         label: Option<&str>,
     ) -> Result<i64> {
         let mut db = self.db()?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         if reverses.is_none() {
             require_open_set(&tx, set_id)?;
         }
@@ -923,9 +918,7 @@ impl Store for SqliteStore {
         label: Option<&str>,
     ) -> Result<i64> {
         let mut db = self.db()?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         tx.execute(
             "INSERT INTO moves(key,source,destination,via,state,at,set_id,label,seq) VALUES (?,?,?,?,?,?,COALESCE(?,'move-' || lower(hex(randomblob(16)))),?,?)",
             params![key.0, from, to, via, encode(&MoveState::Rejected)?, at, set_id, label, next_seq(&tx)?],
@@ -942,9 +935,7 @@ impl Store for SqliteStore {
             ));
         }
         let mut db = self.db()?;
-        let tx = db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         let count = tx
             .execute(
                 "UPDATE moves SET state=? WHERE id=? AND state=?",
@@ -1328,6 +1319,28 @@ fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRecord> {
 #[cfg(test)]
 mod matter_schema_tests {
     use super::*;
+
+    #[test]
+    fn writer_reserves_wal_before_checking_set_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let other = Connection::open(&path).unwrap();
+        other.busy_timeout(Duration::ZERO).unwrap();
+        let mut db = store.db().unwrap();
+        let tx = write_transaction(&mut db).unwrap();
+        require_open_set(&tx, Some("test")).unwrap();
+        let write = "INSERT INTO settings VALUES ('second','ok')";
+        let conflict = other.execute(write, []).unwrap_err();
+        assert_eq!(
+            conflict.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        tx.execute("INSERT INTO settings VALUES ('first','ok')", [])
+            .unwrap();
+        tx.commit().unwrap();
+        other.execute(write, []).unwrap();
+    }
 
     #[test]
     fn fresh_store_creates_all_matter_tables() {

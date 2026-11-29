@@ -1,4 +1,4 @@
-use super::{decode, encode, err, Result};
+use super::{decode, encode, err, write_transaction, Result};
 use rusqlite::{params, Connection};
 use stagecoach_types::{matter::*, MailKey};
 
@@ -136,7 +136,7 @@ impl super::SqliteStore {
     /// Keep the receipt with the metadata so retry cannot resurrect an answered question.
     pub fn save_imported_matter(&self, event_id: &str, record: &Record) -> Result<()> {
         let mut db = self.db()?;
-        let tx = db.transaction().map_err(err)?;
+        let tx = write_transaction(&mut db)?;
         tx.execute(
             "INSERT INTO settings(key,value) VALUES(?,?)",
             params![import_key(event_id), record.matter.uid],
@@ -152,7 +152,7 @@ fn import_key(event_id: &str) -> String {
 }
 
 pub(super) fn save(db: &mut Connection, record: &Record) -> Result<()> {
-    let tx = db.transaction().map_err(err)?;
+    let tx = write_transaction(db)?;
     save_in(&tx, record)?;
     tx.commit().map_err(err)
 }
@@ -187,7 +187,7 @@ pub(super) fn commit(
     change: &CalendarChange,
     settled: &[i64],
 ) -> Result<CalendarChange> {
-    let tx = db.transaction().map_err(err)?;
+    let tx = write_transaction(db)?;
     super::require_open_set(&tx, change.set_id.as_deref())?;
     if let Some(original) = change.reverses {
         let result = insert_change(&tx, change)?;
@@ -302,7 +302,7 @@ pub(super) fn finish_delivery(
     space: &str,
     pointer: &str,
 ) -> Result<()> {
-    let tx = db.transaction().map_err(err)?;
+    let tx = write_transaction(db)?;
     let withdrawal = delivery.withdrawn && delivery.pointer.is_some();
     let changed = tx.execute("UPDATE matter_deliveries SET pointer=?2, finished=(withdrawn=0 OR ?3) WHERE id=?1 AND finished=0 AND space=?4",
         params![delivery.outcome.id,pointer,withdrawal,space]).map_err(err)?;
