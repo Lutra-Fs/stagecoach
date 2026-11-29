@@ -438,7 +438,7 @@ pub trait Store {
     ) -> anyhow_free::Result<()> {
         Err(anyhow_free::StoreError("matter storage unavailable".into()))
     }
-    /// One read across protective logs; None selects the 20 most recent sets.
+    /// Protective changes, newest creation sequence first. None selects the 20 most recent sets.
     /// Outbox rows are visible only to their creating subject.
     fn changes(
         &self,

@@ -140,35 +140,25 @@ pub(super) fn walk(
         // = the walk stops here: this row's outcome cannot be established, or a reversal
         // it attempted was refused or itself became uncertain.
         let step: Result<(), String> = match row {
-            core::ChangeRecord::Move(m) => {
-                if m.undone_by.is_some() {
-                    // Undone by a completed reversal: history, nothing to do.
-                    Ok(())
-                } else if m.state == core::MoveState::Rejected {
-                    // Nothing was attempted; a refusal changed nothing.
-                    Ok(())
-                } else if m.reverses.is_some() {
-                    // A reversal this set attempted earlier. Its own outcome decides:
-                    // executed reversals are history, anything else is unresolved mail.
-                    match m.state {
-                        core::MoveState::Executed => Ok(()),
-                        _ => Err(uncertain("reversal", &m.key.0)),
-                    }
-                } else {
-                    match m.state {
-                        core::MoveState::Executed => {
-                            let mover = Mover::new(mail, store, folders.iter().cloned())
-                                .with_set(Some(&ctx.set_id), None);
-                            match mover.undo(m.id, "mcp") {
-                                Ok(o) if o.state == core::MoveState::Executed => Ok(()),
-                                _ => Err(format!("mail {} could not be moved back", m.key.0)),
-                            }
-                        }
-                        // Intent/Unverified: the mail's place is unknown; a person must look.
-                        _ => Err(uncertain("move", &m.key.0)),
+            core::ChangeRecord::Move(m) => match m.undo_slot() {
+                core::UndoSlot::Free | core::UndoSlot::Spent => Ok(()),
+                core::UndoSlot::Reserved => Err(uncertain(
+                    if m.reverses.is_some() {
+                        "reversal"
+                    } else {
+                        "move"
+                    },
+                    &m.key.0,
+                )),
+                core::UndoSlot::Reversible => {
+                    let mover = Mover::new(mail, store, folders.iter().cloned())
+                        .with_set(Some(&ctx.set_id), None);
+                    match mover.undo(m.id, "mcp") {
+                        Ok(o) if o.state == core::MoveState::Executed => Ok(()),
+                        _ => Err(format!("mail {} could not be moved back", m.key.0)),
                     }
                 }
-            }
+            },
             core::ChangeRecord::Calendar(c) => {
                 let c =
                     failed(store.calendar_change(c.id))?.ok_or(FunctionError::CalendarFailed)?;

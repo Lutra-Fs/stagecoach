@@ -93,12 +93,7 @@ pub enum UndoSlot {
 impl ChangeRecord {
     pub fn undo_slot(&self) -> UndoSlot {
         match self {
-            Self::Move(m) if m.undone_by.is_none() => match m.state {
-                MoveState::Executed if m.reverses.is_none() => UndoSlot::Reversible,
-                MoveState::Executed => UndoSlot::Spent,
-                MoveState::Intent | MoveState::Unverified => UndoSlot::Reserved,
-                MoveState::Rejected => UndoSlot::Free,
-            },
+            Self::Move(m) => m.undo_slot(),
             Self::Calendar(c) => c.undo_slot(),
             Self::Outbox(row) => match OutboxState::parse(&row.state) {
                 Some(OutboxState::Pending) => UndoSlot::Reversible,
@@ -106,7 +101,20 @@ impl ChangeRecord {
                 Some(OutboxState::Saving) if row.kind == "draft" => UndoSlot::Reserved,
                 _ => UndoSlot::Free,
             },
-            _ => UndoSlot::Free,
+        }
+    }
+}
+
+impl MoveRecord {
+    pub fn undo_slot(&self) -> UndoSlot {
+        if self.undone_by.is_some() {
+            return UndoSlot::Free;
+        }
+        match self.state {
+            MoveState::Executed if self.reverses.is_none() => UndoSlot::Reversible,
+            MoveState::Executed => UndoSlot::Spent,
+            MoveState::Intent | MoveState::Unverified => UndoSlot::Reserved,
+            MoveState::Rejected => UndoSlot::Free,
         }
     }
 }

@@ -72,20 +72,20 @@ pub fn execute(
             }
         }
     }
-    // Creation order, rather than wall-clock time, determines move dependencies.
-    moves.sort_by_key(|row| std::cmp::Reverse(row.id));
     let mut changes = Vec::new();
     let mut incomplete = false;
     let mut error = None;
     for row in moves {
-        if row.undone_by.is_some() || row.reverses.is_some() || row.state == MoveState::Rejected {
-            continue;
-        }
-        if row.state != MoveState::Executed {
-            incomplete = true;
-            error =
-                Some("set has an unresolved move; reconcile it before retrying undo".to_owned());
-            break;
+        match row.undo_slot() {
+            UndoSlot::Free | UndoSlot::Spent => continue,
+            UndoSlot::Reserved => {
+                incomplete = true;
+                error = Some(
+                    "set has an unresolved move; reconcile it before retrying undo".to_owned(),
+                );
+                break;
+            }
+            UndoSlot::Reversible => {}
         }
         match mover.undo(row.id, "cli") {
             Ok(result) => {
@@ -213,6 +213,40 @@ mod tests {
         assert_eq!(code, 0);
         assert_eq!(done["changes"].as_array().unwrap().len(), 2);
         assert!(mail.find(INBOX, &key).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unverified_reversal_stops_the_cli_before_an_older_move() {
+        let mail = FakeMail::new([message(1), message(2)]);
+        let store = SqliteStore::in_memory().unwrap();
+        let mover = Mover::new(&mail, &store, Vec::<String>::new());
+        let original = mover
+            .move_mail(&message(1).envelope.key, INBOX, ARCHIVE, "cli")
+            .unwrap()
+            .move_id
+            .unwrap();
+        mover
+            .with_set(Some("mixed"), None)
+            .move_mail(&message(2).envelope.key, INBOX, ARCHIVE, "cli")
+            .unwrap();
+        let reverse = store
+            .begin_move(
+                &message(1).envelope.key,
+                ARCHIVE,
+                INBOX,
+                "cli",
+                1,
+                Some(original),
+                Some("mixed"),
+                None,
+            )
+            .unwrap();
+        store.finish_move(reverse, MoveState::Unverified).unwrap();
+        let (report, code) = execute(&mail, &store, &[], &Target::Set("mixed".into())).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(report["changes"], json!([]));
+        assert!(report["set_id"].is_null());
+        assert_eq!(mail.list(ARCHIVE, 10).unwrap().len(), 2);
     }
 
     #[test]
