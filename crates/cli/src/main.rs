@@ -1,7 +1,7 @@
 use stagecoach_cli::{config::Config, matters, output, run_sync, undo};
 use stagecoach_himalaya::Himalaya;
-use stagecoach_mover::SqliteStore;
 use stagecoach_notify::Notifier;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::Notify;
 use std::path::PathBuf;
 

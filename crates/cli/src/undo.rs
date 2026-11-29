@@ -119,10 +119,8 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stagecoach_mover::{
-        testing::{FakeMail, MoveFault},
-        MemStore,
-    };
+    use stagecoach_mover::testing::{FakeMail, MoveFault};
+    use stagecoach_store::SqliteStore;
 
     fn message(id: usize) -> Message {
         Message {
@@ -162,7 +160,7 @@ mod tests {
     #[test]
     fn set_restores_both_messages_and_replay_writes_nothing() {
         let mail = FakeMail::new([message(1), message(2)]);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let mover = Mover::new(&mail, &store, Vec::<String>::new()).with_set(Some("source"), None);
         for id in 1..=2 {
             mover
@@ -195,7 +193,7 @@ mod tests {
     #[test]
     fn dependent_undo_stops_on_failure_and_can_be_retried() {
         let mail = FakeMail::new([message(1)]);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let folders = vec!["Work".into()];
         let mover = Mover::new(&mail, &store, folders.clone()).with_set(Some("chain"), None);
         let key = message(1).envelope.key;
@@ -220,7 +218,7 @@ mod tests {
     #[test]
     fn rejected_sets_are_noops_and_unknown_sets_report_an_error() {
         let mail = FakeMail::new([]);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         store
             .record_rejected(
                 &message(1).envelope.key,
@@ -243,7 +241,7 @@ mod tests {
 /// Matter sets can interleave calendar changes and moves. Use the same reverse walk as act.
 pub fn configured(
     cfg: &crate::config::Config,
-    store: stagecoach_mover::SqliteStore,
+    store: stagecoach_store::SqliteStore,
     target: &Target,
 ) -> Result<(Value, i32), String> {
     if let Target::Set(set) = target {

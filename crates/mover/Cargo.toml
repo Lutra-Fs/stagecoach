@@ -10,12 +10,10 @@ testing = ["dep:chrono"]
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 stagecoach-types.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-fs2 = "0.4"
 thiserror = "2"
 
 [dev-dependencies]
+rusqlite.workspace = true
+stagecoach-store.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 tempfile = "3"

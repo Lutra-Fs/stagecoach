@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+stagecoach-store.workspace = true
 stagecoach-matters = { path="../matters" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rand = "0.8"

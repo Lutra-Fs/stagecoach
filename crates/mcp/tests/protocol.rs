@@ -6,7 +6,8 @@ use stagecoach_mcp::{
     core::Core,
     server::router,
 };
-use stagecoach_mover::{testing::FakeMail, MemStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;
 struct Owner;
@@ -45,8 +46,12 @@ async fn start_with_messages(
 ) {
     let mail = Arc::new(FakeMail::new(messages));
     let core = Arc::new(
-        Core::new(Mail(mail.clone()), MemStore::new(), vec![])
-            .with_calendar(Box::new(calendar()), "UTC".into()),
+        Core::new(
+            Mail(mail.clone()),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(calendar()), "UTC".into()),
     );
     let app = router(
         common::config("https://auth.example/jwks".into()),

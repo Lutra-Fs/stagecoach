@@ -17,7 +17,7 @@
 //! without cleanup, printing the test UID for manual inspection.
 use stagecoach_calendula::writes::{execute, Write};
 use stagecoach_calendula::{Calendula, Config};
-use stagecoach_mover::SqliteStore;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::calendar::{
     CalendarBackend, CalendarChange, CalendarMutation, Component, Event, EventTime,
 };

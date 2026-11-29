@@ -576,7 +576,7 @@ fn durable_writes_confirm_text_and_all_day_inputs_and_allow_followup() {
                 "all_day",
             ] {
                 let (backend, runner) = adapter();
-                let store = stagecoach_mover::MemStore::new();
+                let store = stagecoach_store::SqliteStore::in_memory().unwrap();
                 let mut original = if confirmed { row() } else { own_row() };
                 original[field] = json!("previous value");
                 runner.reply(write_read(original.clone(), confirmed));
@@ -702,7 +702,7 @@ fn unsupported_write_inputs_refuse_without_remote_mutation_or_calendar_block() {
         for update in [false, true] {
             for field in ["start", "end", "timezone", "missing_timezone"] {
                 let (backend, runner) = adapter();
-                let store = stagecoach_mover::MemStore::new();
+                let store = stagecoach_store::SqliteStore::in_memory().unwrap();
                 let original_row = if confirmed { row() } else { own_row() };
                 runner.reply(write_read(original_row.clone(), confirmed));
                 let original = backend.get("cal", "object-1.ics").unwrap();
@@ -782,7 +782,7 @@ fn second_preflight_errors_reject_intents_and_release_undo_reservations() {
     for operation in ["update", "delete", "undo_create", "undo_update"] {
         for failure in ["service", "stale_attendees", "attendees", "not_found"] {
             let (backend, runner) = adapter();
-            let store = stagecoach_mover::MemStore::new();
+            let store = stagecoach_store::SqliteStore::in_memory().unwrap();
             let event = own(&backend, &runner);
             runner.reply(json!({"id":"object-1.ics"}));
             runner.reply(json!({"contents":"__last_written_source__","events":[own_row()]}));
@@ -921,7 +921,7 @@ fn durable_command_and_readback_uncertainty_still_blocks_further_writes() {
     for operation in ["create", "update", "delete"] {
         for failed_readback in [false, true] {
             let (backend, runner) = adapter();
-            let store = stagecoach_mover::MemStore::new();
+            let store = stagecoach_store::SqliteStore::in_memory().unwrap();
             let event = own(&backend, &runner);
             if operation != "create" {
                 for _ in 0..2 {
@@ -991,8 +991,12 @@ fn confirmed_attendee_writes_use_conditional_adapter_and_never_offer_undo() {
                 revision: "\"revision-1\"".into(),
             },
         };
-        let change =
-            execute_confirmed(&backend, &stagecoach_mover::MemStore::new(), write).unwrap();
+        let change = execute_confirmed(
+            &backend,
+            &stagecoach_store::SqliteStore::in_memory().unwrap(),
+            write,
+        )
+        .unwrap();
         assert!(
             matches!(change.mutation, Some(CalendarMutation::Applied { .. })),
             "{change:?}"
@@ -1182,7 +1186,7 @@ fn accepted_todo_create_records_the_verified_object_on_the_third_read() {
     use stagecoach_calendula::writes::{execute, Write};
     use stagecoach_types::Store;
     let (backend, runner) = adapter();
-    let store = stagecoach_mover::MemStore::new();
+    let store = stagecoach_store::SqliteStore::in_memory().unwrap();
     runner.reply(json!({"id": "assigned.ics"}));
     failed(&runner, "WebDAV server returned HTTP 404");
     failed(&runner, "WebDAV server returned HTTP 404");
@@ -1223,7 +1227,7 @@ fn accepted_todo_create_still_absent_after_four_reads_keeps_receipt() {
     use stagecoach_calendula::writes::{execute, Write};
     use stagecoach_types::Store;
     let (backend, runner) = adapter();
-    let store = stagecoach_mover::MemStore::new();
+    let store = stagecoach_store::SqliteStore::in_memory().unwrap();
     runner.reply(json!({"id": "assigned.ics"}));
     for _ in 0..4 {
         failed(&runner, "WebDAV server returned HTTP 404");
@@ -1306,7 +1310,7 @@ fn a_default_z_spelled_completion_applies_and_offers_undo() {
     use stagecoach_calendula::writes::{execute, Write};
     use stagecoach_types::{calendar::Component, Store};
     let (backend, runner) = adapter();
-    let store = stagecoach_mover::MemStore::new();
+    let store = stagecoach_store::SqliteStore::in_memory().unwrap();
     // Create a to-do.
     let todo = Event {
         id: String::new(),
@@ -1541,7 +1545,7 @@ fn wire_census_defers_intake_for_unknown_objects_but_allows_identified_events() 
             runner.reply(json!({"items":[item],"nextPage":null}));
             runner.reply(json!({"items":[],"nextPage":null}));
         }
-        let store = stagecoach_mover::MemStore::new();
+        let store = stagecoach_store::SqliteStore::in_memory().unwrap();
         let mut session = Session::open(&backend, &store, "Tasks", "Both", "wire", true).unwrap();
         let m:Message=serde_json::from_value(json!({"envelope":{"key":"k","at":{"folder":"Inbox","id":"1"},"from_name":"","from_addr":"a@example.com","subject":"ask","date":"","seen":true,"flagged":false,"has_attachment":false},"attachments":[],"body_text":""})).unwrap();
         let v = Verdict {

@@ -9,6 +9,7 @@ name = "stagecoach"
 path = "src/main.rs"
 
 [dependencies]
+stagecoach-store.workspace = true
 stagecoach-matters = { path="../matters" }
 stagecoach-calendula = { path = "../calendula" }
 stagecoach-types.workspace = true

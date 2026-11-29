@@ -5,10 +5,8 @@ use stagecoach_mcp::{
     registry::{ActInput, ChangesInput, StatusInput},
     run,
 };
-use stagecoach_mover::{
-    testing::{FakeMail, MoveFault},
-    MemStore, SqliteStore,
-};
+use stagecoach_mover::testing::{FakeMail, MoveFault};
+use stagecoach_store::SqliteStore;
 use stagecoach_types::*;
 use std::sync::Arc;
 use support::*;
@@ -33,7 +31,7 @@ fn escaping_heavy_presentation_text_shortens_the_page_instead_of_failing() {
         m.envelope.from_name = q.clone();
         m
     }));
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     for i in 0..2000 {
         let body = match i % 4 {
             0 => VerdictBody::Judged {
@@ -100,7 +98,7 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
         m.envelope.subject = "x".repeat(10000);
         m
     }));
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     for i in 0..2000 {
         let body = match i % 4 {
             0 => VerdictBody::Judged {
@@ -203,7 +201,11 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
 fn search_defaults_max_and_read_parts_have_explicit_overflow() {
     let mut messages: Vec<_> = (0..150).map(message).collect();
     messages[0].body_text = "é".repeat(30000);
-    let c = Arc::new(Core::new(FakeMail::new(messages), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new(messages),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let v = call(&c, "search", json!({"folder":"Inbox","query":""}), &x).unwrap();
     assert_eq!(v["items"].as_array().unwrap().len(), 20);
@@ -283,7 +285,11 @@ fn moves_have_atomic_membership_and_survive_uncertain_return_and_restart() {
 }
 #[test]
 fn query_omits_all_writes_and_oversized_results_are_clipped() {
-    let c = Arc::new(Core::new(FakeMail::default(), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let v = run::execute(
         c.clone(),
         "return [typeof mail.act,typeof mail.send,typeof calendar.create,typeof apply,typeof run];",
@@ -319,7 +325,7 @@ fn one_run_groups_draft_and_dependent_move_and_undo_restores_before_deletion() {
     let mail = Arc::new(FakeMail::default());
     let c = Arc::new(Core::new(
         Mail(mail.clone()),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Drafts".into()],
     ));
     let x = ctx();
@@ -357,7 +363,11 @@ fn one_run_groups_draft_and_dependent_move_and_undo_restores_before_deletion() {
 #[test]
 fn interruption_and_write_cap_leave_completed_writes_inspectable() {
     let mail = Arc::new(FakeMail::default());
-    let c = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let r=run::execute(c.clone(),"for(let i=0;i<21;i++) await mail.draft({to:'a@example.test',subject:'draft',body:'body'});",&x,false);
     assert!(r.error.is_some());
@@ -380,7 +390,11 @@ fn interruption_and_write_cap_leave_completed_writes_inspectable() {
 #[test]
 fn changed_uid_cannot_return_a_different_identity() {
     let mail = Arc::new(FakeMail::new([message(1)]));
-    let c = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     assert!(call(
         &c,
         "read",
@@ -442,7 +456,7 @@ fn reverse_dependent_moves_newest_first() {
     let mail = Arc::new(FakeMail::new([message(1)]));
     let c = Arc::new(Core::new(
         Mail(mail.clone()),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Work".into()],
     ));
     let x = ctx();
@@ -459,7 +473,11 @@ fn reverse_dependent_moves_newest_first() {
 fn oversized_labels_remain_reviewable_while_search_and_run_enforce_budgets() {
     let mut m = message(1);
     m.envelope.subject = "x".repeat(60000);
-    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new([m]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let searched = call(&c, "search", json!({"folder":"Inbox","query":""}), &x).unwrap();
     // Display text is clipped; the row keeps its identity and a recovery call.
@@ -606,7 +624,7 @@ fn core_rejects_identity_change_between_resolution_and_read() {
             unreachable!()
         }
     }
-    let c = Arc::new(Core::new(Racy, MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(Racy, SqliteStore::in_memory().unwrap(), vec![]));
     assert!(call(
         &c,
         "read",
@@ -622,7 +640,11 @@ fn ignored_incomplete_and_caught_write_errors_remain_incomplete() {
         if !caught {
             mail.script(MoveFault::ServiceAfter);
         }
-        let c = Arc::new(Core::new(Mail(mail), MemStore::new(), vec![]));
+        let c = Arc::new(Core::new(
+            Mail(mail),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
         let source = if caught {
             "try { await mail.draft({to:'',subject:'bad',body:'bad'}); } catch(e) {} return 'done';"
         } else {
@@ -637,7 +659,11 @@ fn ignored_incomplete_and_caught_write_errors_remain_incomplete() {
 #[test]
 fn large_pending_set_has_individually_reviewable_proposals() {
     let mail = Arc::new(FakeMail::default());
-    let c = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let r=run::execute(c.clone(),"for(let i=0;i<2;i++) await mail.send({to:'a@example.test',subject:'large',body:'x'.repeat(30000)}); return 2;",&x,false);
     assert_eq!(r.result.unwrap(), 2);
@@ -693,7 +719,11 @@ fn large_pending_set_has_individually_reviewable_proposals() {
 #[test]
 fn edited_discarded_history_does_not_consume_undo_capacity() {
     let mail = Arc::new(FakeMail::default());
-    let c = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let result = run::execute(c.clone(), "for(let i=0;i<19;i++) await mail.draft({to:'a@example.test',subject:'draft',body:'body'}); return await mail.send({to:'a@example.test',subject:'send',body:'body'});", &x, false);
     assert!(!result.incomplete);
@@ -792,7 +822,11 @@ fn irreversible_items_do_not_block_independent_draft_undo() {
 #[test]
 fn unresolved_move_still_blocks_draft_deletion() {
     let mail = Arc::new(FakeMail::default());
-    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec!["Drafts".into()]);
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec!["Drafts".into()],
+    );
     let x = ctx();
     c.draft(draft(), &x).unwrap();
     c.act(
@@ -813,7 +847,11 @@ fn unresolved_move_still_blocks_draft_deletion() {
 #[test]
 fn actual_undo_operations_still_have_a_twenty_write_cap() {
     let mail = Arc::new(FakeMail::default());
-    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec![]);
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let x = ctx();
     for _ in 0..21 {
         c.draft(draft(), &x).unwrap();
@@ -905,7 +943,11 @@ fn one_walk_undoes_a_move_calendar_change_draft_and_discards_a_pending_send() {
 #[test]
 fn undoing_twice_is_a_no_op() {
     let mail = Arc::new(FakeMail::new([message(1)]));
-    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec![]);
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let x = ctx();
     c.act(
         ActInput::Archive {
@@ -946,7 +988,11 @@ fn undoing_twice_is_a_no_op() {
 #[test]
 fn an_uncertain_item_in_the_middle_stops_the_walk() {
     let mail = Arc::new(FakeMail::new([message(1), message(2)]));
-    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec![]);
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let x = ctx();
     // 1. archive mail 1 (oldest, clean).
     c.act(
@@ -1035,7 +1081,11 @@ fn archive_of_five_where_sync_already_moved_one() {
     let mut moved = message(5);
     moved.envelope.at.folder = "Archive".into();
     let mail = FakeMail::new([message(1), message(2), message(3), message(4), moved]);
-    let c = Arc::new(Core::new(Mail(Arc::new(mail)), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(Arc::new(mail)),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let result = c
         .act(
@@ -1133,7 +1183,11 @@ fn undo_survives_a_database_reopen() {
 #[test]
 fn undoing_a_failed_undo_set_reports_the_uncertain_reversal() {
     let mail = Arc::new(FakeMail::new([message(1)]));
-    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec![]);
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let a = ctx();
     let b = ctx();
     c.act(
@@ -1199,7 +1253,11 @@ fn undoing_a_failed_undo_set_reports_the_uncertain_reversal() {
 #[test]
 fn a_walk_that_stops_immediately_names_its_target() {
     let mail = Arc::new(FakeMail::new([message(1), message(2)]));
-    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec![]);
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let x = ctx();
     c.act(
         ActInput::Archive {
@@ -1250,7 +1308,11 @@ fn a_walk_that_stops_immediately_names_its_target() {
 #[test]
 fn undoing_an_uncertain_reversal_is_not_a_success() {
     let mail = Arc::new(FakeMail::new([message(1)]));
-    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec![]);
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let a = ctx();
     let b = ctx();
     c.act(
@@ -1377,7 +1439,7 @@ fn an_interrupted_mixed_kind_undo_resumes_after_reopen() {
 /// never be stored are refused by the store itself.
 #[test]
 fn outbox_transitions_are_typed_and_checked_in_one_place() {
-    use stagecoach_mover::{OutboxState, OutboxTransition};
+    use stagecoach_store::{OutboxState, OutboxTransition};
     // Every allowed transition passes; everything else is refused.
     for (from, to, allowed) in [
         (OutboxState::Saving, OutboxState::Saved, true),
@@ -1457,7 +1519,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     }
     /// Pause the edit immediately before its atomic database operation.
     struct PausingStore {
-        inner: stagecoach_mover::SqliteStore,
+        inner: stagecoach_store::SqliteStore,
         pause_before: Arc<std::sync::Mutex<Option<String>>>,
         gate: Arc<Gate>,
         /// Runs once, right after the first set snapshot is read: another connection acting
@@ -1631,7 +1693,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     {
         let c = Core::new(
             Mail(mail.clone()),
-            stagecoach_mover::SqliteStore::open(&path).unwrap(),
+            stagecoach_store::SqliteStore::open(&path).unwrap(),
             vec![],
         );
         c.draft(draft(), &x).unwrap();
@@ -1640,7 +1702,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     let pending_id = {
         let c = Core::new(
             Mail(mail.clone()),
-            stagecoach_mover::SqliteStore::open(&path).unwrap(),
+            stagecoach_store::SqliteStore::open(&path).unwrap(),
             vec![],
         );
         let rows = c.changes(ChangesInput::default(), &x).unwrap();
@@ -1652,7 +1714,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     let token = {
         let c = Core::new(
             Mail(mail.clone()),
-            stagecoach_mover::SqliteStore::open(&path).unwrap(),
+            stagecoach_store::SqliteStore::open(&path).unwrap(),
             vec![],
         );
         c.confirmation_preview("owner", &pending_id).unwrap().1
@@ -1662,7 +1724,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     let gate = Arc::new(Gate::default());
     let pause_before = Arc::new(std::sync::Mutex::new(Some(x.set_id.clone())));
     let edit_store = PausingStore {
-        inner: stagecoach_mover::SqliteStore::open(&path).unwrap(),
+        inner: stagecoach_store::SqliteStore::open(&path).unwrap(),
         pause_before: pause_before.clone(),
         gate: gate.clone(),
         after_snapshot: Default::default(),
@@ -1685,7 +1747,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     let walk = {
         let c = Core::new(
             Mail(mail.clone()),
-            stagecoach_mover::SqliteStore::open(&path).unwrap(),
+            stagecoach_store::SqliteStore::open(&path).unwrap(),
             vec![],
         );
         c.act(ActInput::Undo { set_id: edit_set }, &ctx()).unwrap()
@@ -1707,7 +1769,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     // No confirmable send exists anywhere: not the old row, not a replacement.
     let c = Core::new(
         Mail(mail.clone()),
-        stagecoach_mover::SqliteStore::open(&path).unwrap(),
+        stagecoach_store::SqliteStore::open(&path).unwrap(),
         vec![],
     );
     let rows = c.changes(ChangesInput::default(), &x).unwrap();
@@ -1727,7 +1789,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     let (pending2, token2) = {
         let c = Core::new(
             Mail(mail2.clone()),
-            stagecoach_mover::SqliteStore::open(&path2).unwrap(),
+            stagecoach_store::SqliteStore::open(&path2).unwrap(),
             vec![],
         );
         c.draft(draft(), &y).unwrap();
@@ -1740,13 +1802,13 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
     };
     let (other_mail, other_path, other_ctx) = (mail2.clone(), path2.clone(), ctx());
     let racing = PausingStore {
-        inner: stagecoach_mover::SqliteStore::open(&path2).unwrap(),
+        inner: stagecoach_store::SqliteStore::open(&path2).unwrap(),
         pause_before: Default::default(),
         gate: Default::default(),
         after_snapshot: std::sync::Mutex::new(Some(Box::new(move || {
             let c = Core::new(
                 Mail(other_mail),
-                stagecoach_mover::SqliteStore::open(&other_path).unwrap(),
+                stagecoach_store::SqliteStore::open(&other_path).unwrap(),
                 vec![],
             );
             c.apply(
@@ -1784,7 +1846,11 @@ fn a_clipped_undo_note_keeps_its_identity_and_recovers_whole() {
     m2.envelope.key.0 = "k2".repeat(200);
     let (key1, key2) = (m1.envelope.key.0.clone(), m2.envelope.key.0.clone());
     let mail = Arc::new(FakeMail::new([m1, m2]));
-    let c = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     c.act(
         ActInput::Archive {
@@ -1892,7 +1958,11 @@ fn refused_keys_leave_room_for_later_writes_in_the_run() {
     let mail = Arc::new(FakeMail::new(
         (0..SET_CAPACITY).map(message).chain([flagged]),
     ));
-    let core = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let core = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let keys: Vec<_> = (0..SET_CAPACITY).map(|n| format!("{n}@fixture")).collect();
     let script = format!(
         "await mail.act({{action:'archive',folder:'Inbox',keys:['{SET_CAPACITY}@fixture']}});
@@ -1922,7 +1992,11 @@ fn refused_keys_leave_room_for_later_writes_in_the_run() {
 fn a_move_reconciled_after_a_lost_reply_consumes_its_slot() {
     let mail = Arc::new(FakeMail::new((0..=SET_CAPACITY).map(message)));
     mail.script(MoveFault::ServiceAfter);
-    let core = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let core = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let keys: Vec<_> = (1..=SET_CAPACITY).map(|n| format!("{n}@fixture")).collect();
     let set = ctx();
     let run = run::execute(
@@ -2049,7 +2123,11 @@ fn act_undo_changes_and_pending_send_wire_bytes() {
         ),
         "1e24e3c16382baa8e3c1ce85ac131f387e50cdbf359903888c91b6eb30a19bc2"
     );
-    let c = Core::new(FakeMail::new([message(1)]), MemStore::new(), vec![]);
+    let c = Core::new(
+        FakeMail::new([message(1)]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let mut x = ctx();
     x.set_id = "original".into();
     let act = c

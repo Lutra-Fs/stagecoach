@@ -1,3 +1,4 @@
+//! SQLite persistence, transaction boundaries and operation locks for Stagecoach.
 use fs2::FileExt;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
@@ -12,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-#[path = "matter_store.rs"]
 mod matter_store;
 
 const ORDERED_V1_SCHEMA: &str = "
@@ -311,7 +311,8 @@ impl SqliteStore {
         Self::initialize(db, Lock::File(lock_path.into()))
     }
 
-    fn in_memory() -> Result<Self> {
+    /// An isolated database with the same schema and operation locking as a file-backed store.
+    pub fn in_memory() -> Result<Self> {
         Self::initialize(
             Connection::open_in_memory().map_err(err)?,
             Lock::Memory(Arc::new(Gate::default())),
@@ -1170,68 +1171,6 @@ impl Lock {
     }
 }
 
-/// Isolated in-memory Store with exactly the same SQL semantics as the disk store.
-/// No files are created. Its operation lock is shared by threads using this instance.
-pub struct MemStore(SqliteStore);
-impl MemStore {
-    pub fn new() -> Self {
-        Self(SqliteStore::in_memory().expect("initialize in-memory SQLite store"))
-    }
-}
-impl Default for MemStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-macro_rules! delegate {
-    ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty; )*) => {
-        impl Store for MemStore { $(fn $name(&self $(, $arg: $ty)*) -> $ret { self.0.$name($($arg),*) })* }
-    };
-}
-delegate! {
-    fn commit_matter_changes(&self,uid:&str,record:Option<&matter::Record>,change:&calendar::CalendarChange,settled:&[i64])->Result<calendar::CalendarChange>;
-    fn matter_deliveries(&self)->Result<Vec<matter::Delivery>>;
-    fn claim_matter_delivery(&self,id:&str,space:&str)->Result<bool>;
-    fn finish_matter_delivery(&self,delivery:&matter::Delivery,space:&str,pointer:&str)->Result<()>;
-    fn publish_judgment(&self, verdict:&Verdict,input:Option<(&Message,&str)>)->Result<()>;
-    fn matter_inputs(&self)->Result<Vec<(Message,Verdict,Option<String>)>>;
-    fn handoff_matter_mail(&self,key:&MailKey)->Result<()>;
-    fn matter_mail_location(&self,key:&MailKey)->Result<Option<MoveRecord>>;
-
-    fn finish_matter_mail(&self,key:&MailKey)->Result<()>;
-    fn matters(&self) -> Result<Vec<matter::Record>>;
-    fn save_matter(&self, record: &matter::Record) -> Result<()>;
-    fn changes(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<ChangeRecord>>;
-    fn insert_outbox(&self, record: &OutboxRecord) -> Result<()>;
-    fn replace_pending_mail(&self, original: &str, token_hash: &[u8], now: i64, replacement: &OutboxRecord) -> Result<()>;
-    fn outbox(&self, id: &str) -> Result<Option<OutboxRecord>>;
-    fn list_outbox(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<OutboxRecord>>;
-    fn claim_outbox(&self, id: &str, subject: &str, token_hash: &[u8], now: i64, state: &str) -> Result<bool>;
-    fn finish_outbox(&self, id: &str, expected: &str, state: &str, backend_id: Option<&str>, result: Option<&str>) -> Result<()>;
-    fn begin_calendar(&self, change: &calendar::CalendarChange) -> Result<i64>;
-    fn confirm_matter_step(&self,change:&calendar::CalendarChange)->Result<()>;
-    fn finish_calendar(&self, change: &calendar::CalendarChange) -> Result<()>;
-    fn calendar_change(&self, id: i64) -> Result<Option<calendar::CalendarChange>>;
-    fn calendar_changes(&self) -> Result<Vec<calendar::CalendarChange>>;
-    fn get_setting(&self, key: &str) -> Result<Option<String>>;
-    fn put_setting(&self, key: &str, value: &str) -> Result<()>;
-    fn verdict(&self, key: &MailKey) -> Result<Option<Verdict>>;
-    fn put_verdict(&self, v: &Verdict) -> Result<()>;
-    fn unjudgeable(&self) -> Result<Vec<Verdict>>;
-    fn begin_move(&self, key: &MailKey, from: &str, to: &str, via: &str, at: i64, reverses: Option<i64>, set_id: Option<&str>, label: Option<&str>) -> Result<i64>;
-    fn finish_move(&self, id: i64, state: MoveState) -> Result<()>;
-    fn open_intents(&self) -> Result<Vec<MoveRecord>>;
-    fn get_move(&self, id: i64) -> Result<Option<MoveRecord>>;
-    fn last_move(&self, key: &MailKey) -> Result<Option<MoveRecord>>;
-    fn record_rejected(&self, key: &MailKey, from: &str, to: &str, via: &str, at: i64, set_id: Option<&str>, label: Option<&str>) -> Result<i64>;
-    fn recent_moves(&self, limit: usize) -> Result<Vec<MoveRecord>>;
-    fn set_hands_off(&self, key: &MailKey, at: i64) -> Result<()>;
-    fn is_hands_off(&self, key: &MailKey) -> Result<bool>;
-    fn recent_corrections(&self, k: usize) -> Result<Vec<Correction>>;
-    fn mem_lock(&self) -> Result<Box<dyn Send>>;
-    fn lock(&self) -> Result<Box<dyn Send>>;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1310,7 +1249,7 @@ mod calendar_tests {
     }
     #[test]
     fn reversal_reservation_and_completion_are_atomic() {
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let mut original = intent();
         original.id = store.begin_calendar(&original).unwrap();
         original.mutation = Some(calendar::CalendarMutation::Applied {

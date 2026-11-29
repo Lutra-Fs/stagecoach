@@ -462,7 +462,7 @@ pub fn record_matter_locked(
 mod tests {
     use super::*;
     use crate::testing::FakeCalendar;
-    use stagecoach_mover::SqliteStore;
+    use stagecoach_store::SqliteStore;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     fn event() -> Event {
         Event {
@@ -570,7 +570,7 @@ mod tests {
     fn conflicts_on_each_write_and_undo_are_recorded_without_replay() {
         for undo in [false, true] {
             for operation in 0..3 {
-                let store = stagecoach_mover::MemStore::new();
+                let store = stagecoach_store::SqliteStore::in_memory().unwrap();
                 let backend = backend();
                 let created = execute(&backend, &store, Write::Create(event())).unwrap();
                 let original = applied(&created);
@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn proposed_and_current_attendees_and_recurrence_refuse_before_intent() {
         for field in 0..3 {
-            let store = stagecoach_mover::MemStore::new();
+            let store = stagecoach_store::SqliteStore::in_memory().unwrap();
             let backend = backend();
             let c = execute(&backend, &store, Write::Create(event())).unwrap();
             let e = applied(&c);
@@ -734,7 +734,7 @@ mod tests {
         for operation in ["update", "delete", "undo_create", "undo_update"] {
             for field in ["attendees", "recurring", "override"] {
                 for stale in [true, false] {
-                    let store = stagecoach_mover::MemStore::new();
+                    let store = stagecoach_store::SqliteStore::in_memory().unwrap();
                     let backend = backend();
                     let created = execute(&backend, &store, Write::Create(event())).unwrap();
                     let mut original = created.clone();
@@ -804,7 +804,7 @@ mod tests {
 mod todo_tests {
     use super::tests::{applied, backend};
     use super::*;
-    use stagecoach_mover::SqliteStore;
+    use stagecoach_store::SqliteStore;
     use stagecoach_types::calendar::Component;
 
     fn todo(due: Option<&str>) -> Event {
@@ -888,7 +888,7 @@ mod todo_tests {
     #[test]
     fn recurring_todo_writes_are_refused_before_any_intent() {
         for field in 0..2 {
-            let store = stagecoach_mover::MemStore::new();
+            let store = stagecoach_store::SqliteStore::in_memory().unwrap();
             let backend = backend();
             let mut forbidden = todo(None);
             match field {
@@ -947,7 +947,7 @@ mod todo_tests {
 mod review_recurrence_tests {
     use super::tests::{applied, backend};
     use super::*;
-    use stagecoach_mover::MemStore;
+    use stagecoach_store::SqliteStore;
     use stagecoach_types::calendar::Component;
 
     /// Review round 1 asked to retain this matrix: an update or delete of an object whose
@@ -957,7 +957,7 @@ mod review_recurrence_tests {
     fn source_recurrence_refuses_update_and_delete_for_every_property() {
         for property in ["RRULE", "RDATE", "EXRULE", "EXDATE", "RECURRENCE-ID"] {
             for operation in ["update", "delete", "undo_create", "undo_update"] {
-                let store = MemStore::new();
+                let store = SqliteStore::in_memory().unwrap();
                 let backend = backend();
                 // A plain to-do, created normally.
                 let plain = Event {

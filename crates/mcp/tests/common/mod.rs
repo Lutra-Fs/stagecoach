@@ -70,7 +70,7 @@ pub async fn jwks_server() -> (String, Arc<Mutex<Value>>, Arc<AtomicUsize>) {
 pub fn core() -> stagecoach_mcp::core::Core {
     stagecoach_mcp::core::Core::new(
         stagecoach_mover::testing::FakeMail::default(),
-        stagecoach_mover::MemStore::new(),
+        stagecoach_store::SqliteStore::in_memory().unwrap(),
         vec![],
     )
 }

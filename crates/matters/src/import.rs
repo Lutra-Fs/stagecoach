@@ -4,7 +4,7 @@ mod source;
 use bindings::Bindings;
 use serde::Serialize;
 use stagecoach_calendula::todo::lists::{outside_locations, ListGroups, ListedTodos};
-use stagecoach_mover::SqliteStore;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::{calendar::CalendarBackend, matter::*, Store};
 use std::path::Path;
 

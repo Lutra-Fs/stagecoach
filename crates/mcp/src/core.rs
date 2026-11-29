@@ -302,7 +302,7 @@ impl Core {
                     r.subject == ctx.subject && Some(r.set_id.as_str()) == input.set_id.as_deref()
                 })
                 .ok_or(FunctionError::InvalidArguments)?;
-            let closed = failed(stagecoach_mover::set_is_closed(&*s.1, &row.set_id))?;
+            let closed = failed(stagecoach_store::set_is_closed(&*s.1, &row.set_id))?;
             let item = MailWorkflow::show_record(&row, chrono::Utc::now().timestamp(), closed)?;
             return Ok(ChangesOutput::Set(ChangeSet {
                 set_id: row.set_id,
@@ -863,8 +863,8 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
         // the row's outcome; unreadable payloads fall back to plain words, never an id.
         let contents = crate::confirmation::sealed_contents(r);
         let now = chrono::Utc::now().timestamp();
-        let lapsed = stagecoach_mover::OutboxState::parse(&r.state)
-            == Some(stagecoach_mover::OutboxState::Pending)
+        let lapsed = stagecoach_store::OutboxState::parse(&r.state)
+            == Some(stagecoach_store::OutboxState::Pending)
             && r.expires <= now;
         let words = |subject: Option<&str>, verb: &str| {
             subject
@@ -895,17 +895,17 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
                 // An in-progress state (save or delete committed, backend answer never came)
                 // never claims the draft exists — or is gone.
                 return Some(
-                    match stagecoach_mover::OutboxState::parse(&r.state)
-                        .unwrap_or(stagecoach_mover::OutboxState::Saving)
+                    match stagecoach_store::OutboxState::parse(&r.state)
+                        .unwrap_or(stagecoach_store::OutboxState::Saving)
                     {
-                        stagecoach_mover::OutboxState::Saved => words(subject.as_deref(), "saved"),
-                        stagecoach_mover::OutboxState::Deleted => {
+                        stagecoach_store::OutboxState::Saved => words(subject.as_deref(), "saved"),
+                        stagecoach_store::OutboxState::Deleted => {
                             words(subject.as_deref(), "deleted")
                         }
-                        stagecoach_mover::OutboxState::Deleting => {
+                        stagecoach_store::OutboxState::Deleting => {
                             words(subject.as_deref(), "being deleted")
                         }
-                        stagecoach_mover::OutboxState::Saving => {
+                        stagecoach_store::OutboxState::Saving => {
                             words(subject.as_deref(), "being saved")
                         }
                         _ => words(subject.as_deref(), "saved, outcome unverified"),
@@ -917,20 +917,20 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
                     Some(crate::confirmation::Sealed::Send(d)) => Some(d.subject.clone()),
                     _ => None,
                 };
-                let said = match stagecoach_mover::OutboxState::parse(&r.state) {
-                    Some(stagecoach_mover::OutboxState::Confirmed) => {
+                let said = match stagecoach_store::OutboxState::parse(&r.state) {
+                    Some(stagecoach_store::OutboxState::Confirmed) => {
                         words(subject.as_deref(), "sent")
                     }
-                    Some(stagecoach_mover::OutboxState::Unverified) => {
+                    Some(stagecoach_store::OutboxState::Unverified) => {
                         words(subject.as_deref(), "sent, outcome unverified")
                     }
-                    Some(stagecoach_mover::OutboxState::Discarded) => {
+                    Some(stagecoach_store::OutboxState::Discarded) => {
                         words(subject.as_deref(), "discarded")
                     }
-                    Some(stagecoach_mover::OutboxState::Rejected) => {
+                    Some(stagecoach_store::OutboxState::Rejected) => {
                         words(subject.as_deref(), "refused")
                     }
-                    Some(stagecoach_mover::OutboxState::Sending) => {
+                    Some(stagecoach_store::OutboxState::Sending) => {
                         words(subject.as_deref(), "sending")
                     }
                     _ if lapsed => words(subject.as_deref(), "waiting expired"),
@@ -944,20 +944,20 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
                     Some(crate::confirmation::Sealed::Event(p)) => Some(title(p)),
                     _ => None,
                 };
-                let said = match stagecoach_mover::OutboxState::parse(&r.state) {
-                    Some(stagecoach_mover::OutboxState::Confirmed) => {
+                let said = match stagecoach_store::OutboxState::parse(&r.state) {
+                    Some(stagecoach_store::OutboxState::Confirmed) => {
                         event_words(title.as_deref(), "confirmed")
                     }
-                    Some(stagecoach_mover::OutboxState::Unverified) => {
+                    Some(stagecoach_store::OutboxState::Unverified) => {
                         event_words(title.as_deref(), "confirmed, outcome unverified")
                     }
-                    Some(stagecoach_mover::OutboxState::Discarded) => {
+                    Some(stagecoach_store::OutboxState::Discarded) => {
                         event_words(title.as_deref(), "discarded")
                     }
-                    Some(stagecoach_mover::OutboxState::Rejected) => {
+                    Some(stagecoach_store::OutboxState::Rejected) => {
                         event_words(title.as_deref(), "refused")
                     }
-                    Some(stagecoach_mover::OutboxState::Sending) => {
+                    Some(stagecoach_store::OutboxState::Sending) => {
                         event_words(title.as_deref(), "being confirmed")
                     }
                     _ if lapsed => event_words(title.as_deref(), "waiting expired"),
@@ -1007,12 +1007,12 @@ fn recent_sets(store: &dyn Store, subject: &str) -> Result<RecentSets, FunctionE
     for row in outbox
         .iter()
         .rev()
-        .filter(|r| r.state == stagecoach_mover::OutboxState::Pending.as_str() && r.expires > now)
+        .filter(|r| r.state == stagecoach_store::OutboxState::Pending.as_str() && r.expires > now)
     {
         let closed = match availability.entry(&row.set_id) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                *entry.insert(failed(stagecoach_mover::set_is_closed(store, &row.set_id))?)
+                *entry.insert(failed(stagecoach_store::set_is_closed(store, &row.set_id))?)
             }
         };
         if !closed {
@@ -1064,7 +1064,7 @@ fn change_set(
     }
     // Judge expiry after the mail lookups, so a slow lookup cannot show an expired send as pending.
     let now = chrono::Utc::now().timestamp();
-    let closed = !outbox.is_empty() && failed(stagecoach_mover::set_is_closed(store, set))?;
+    let closed = !outbox.is_empty() && failed(stagecoach_store::set_is_closed(store, set))?;
     let items = outbox
         .iter()
         .map(|r| MailWorkflow::show_record(r, now, closed))

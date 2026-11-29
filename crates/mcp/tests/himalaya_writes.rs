@@ -1,7 +1,7 @@
 use serde_json::json;
 use stagecoach_himalaya::{CommandOutput, CommandRunner, Config, Himalaya};
 use stagecoach_mcp::core::{Core, Ctx};
-use stagecoach_mover::MemStore;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::BackendError;
 use std::{
     collections::VecDeque,
@@ -35,7 +35,7 @@ impl CommandRunner for FakeRunner {
 fn configured_backend_sends_exact_edited_content_once_after_confirmation() {
     let calls = Arc::new(Mutex::new(vec![]));
     let backend=Himalaya::with_runner(Config::default(),FakeRunner {calls:calls.clone(),outputs:Mutex::new([r#"{"capabilities":[{"name":"message.read","backend":"imap","level":"full"},{"name":"message.add","backend":"imap","level":"full"},{"name":"submit","backend":"smtp","level":"full"}]}"#,r#"{"sent":true,"queued":false}"#].into())});
-    let core = Core::new(backend, MemStore::new(), vec![]);
+    let core = Core::new(backend, SqliteStore::in_memory().unwrap(), vec![]);
     let ctx = Ctx::new("owner");
     let p = core
         .send(

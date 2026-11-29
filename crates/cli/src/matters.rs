@@ -10,7 +10,7 @@ use stagecoach_mcp::{
     core::{Core, Ctx},
     registry::{ActInput, ChangeSet},
 };
-use stagecoach_mover::SqliteStore;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::{
     calendar::{CalendarBackend, Event},
     matter::Answer,

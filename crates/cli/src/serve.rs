@@ -1,7 +1,7 @@
 use crate::config::Config;
 use stagecoach_himalaya::Himalaya;
 use stagecoach_mcp::{auth::JwtVerifier, core::Core, server};
-use stagecoach_mover::SqliteStore;
+use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 
 /// Explicit authenticated MCP actions share sync's persistent store and move lock.

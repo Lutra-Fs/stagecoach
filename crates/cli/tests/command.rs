@@ -1,5 +1,5 @@
 use stagecoach_cli::config::Config;
-use stagecoach_mover::SqliteStore;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::*;
 use std::{
     fs,

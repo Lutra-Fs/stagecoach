@@ -8,7 +8,8 @@ use stagecoach_matters::{
     live::{IntakeOutcome, Session, DELETED, REPLIED},
     State,
 };
-use stagecoach_mover::{testing::FakeMail, MemStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::{calendar::*, matter::Answer, *};
 
 fn calendar() -> FakeCalendar {
@@ -56,7 +57,7 @@ fn verdict(m: &Message, kind: Kind) -> Verdict {
         score: None,
     }
 }
-fn session<'a>(b: &'a FakeCalendar, s: &'a MemStore, set: &'a str, dry: bool) -> Session<'a> {
+fn session<'a>(b: &'a FakeCalendar, s: &'a SqliteStore, set: &'a str, dry: bool) -> Session<'a> {
     Session::open(b, s, "action", "waiting", set, dry).unwrap()
 }
 fn correct(b: &FakeCalendar, s: &dyn Store, set: &str) -> Result<(), String> {
@@ -73,7 +74,7 @@ fn correct(b: &FakeCalendar, s: &dyn Store, set: &str) -> Result<(), String> {
 }
 #[test]
 fn dry_run_links_to_its_planned_create_and_leaves_every_store_empty() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "dry", true);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     intake(&mut run, &fixture("next", Some("first")), Kind::Waiting);
@@ -86,7 +87,7 @@ fn dry_run_links_to_its_planned_create_and_leaves_every_store_empty() {
 }
 #[test]
 fn undo_censuses_both_lists_once_for_consecutive_independent_matters() {
-    let (backend, store) = (calendar(), MemStore::new());
+    let (backend, store) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&backend, &store, "two", false);
     for key in ["first", "second"] {
         assert!(intake(&mut run, &fixture(key, None), Kind::UserAction));
@@ -101,7 +102,7 @@ fn undo_censuses_both_lists_once_for_consecutive_independent_matters() {
 
 #[test]
 fn intake_links_reopens_and_corrects_a_whole_set_once() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let first = fixture("first", None);
     {
         let mut run = session(&b, &s, "source", false);
@@ -131,7 +132,7 @@ fn intake_links_reopens_and_corrects_a_whole_set_once() {
         .iter()
         .all(|e| e.status.as_deref() == Some("CANCELLED")));
     assert!(s.matters().unwrap().is_empty());
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "second", false);
     intake(&mut run, &first, Kind::UserAction);
     drop(run);
@@ -150,7 +151,7 @@ fn intake_links_reopens_and_corrects_a_whole_set_once() {
 }
 #[test]
 fn phone_fields_turn_and_deletion_answers_survive_a_sync() {
-    let (mut b, s) = (calendar(), MemStore::new());
+    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "one", false),
         &fixture("first", None),
@@ -208,7 +209,7 @@ fn phone_fields_turn_and_deletion_answers_survive_a_sync() {
 }
 #[test]
 fn quoted_alias_and_sent_references_ask_once_and_link_the_next_reply() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "one", false);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     let mut quote = fixture("quoted", Some("first"));
@@ -256,7 +257,7 @@ fn quoted_alias_and_sent_references_ask_once_and_link_the_next_reply() {
 #[test]
 fn memory_retry_keeps_closed_state_and_supersedes_the_previous_outcome() {
     use std::{fs, os::unix::fs::PermissionsExt};
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "one", false),
         &fixture("first", None),
@@ -307,7 +308,7 @@ else:
 
 #[test]
 fn later_runs_take_deferred_matters_without_exceeding_the_undo_cap() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "full", false);
     for k in 0..10 {
         assert!(intake(
@@ -330,7 +331,7 @@ fn later_runs_take_deferred_matters_without_exceeding_the_undo_cap() {
 
 #[test]
 fn stale_phone_revision_defers_the_list_move_without_creating_a_copy() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "first", false),
         &fixture("first", None),
@@ -367,7 +368,7 @@ fn stale_phone_revision_defers_the_list_move_without_creating_a_copy() {
 
 #[test]
 fn legacy_card_todo_is_adopted_without_changing_its_uid_or_owner_fields() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let source = fixture("first", None);
     // Make a VTODO with the identity used by the pre-matter card action.
     let mut old:Event=serde_json::from_value(json!({"id":"","uid":"stagecoach-mail-first","recurrence_id":null,"recurring":false,"component":"todo","timezone":null,"organizer":null,"sequence":0,"status":null,"transparency":null,"calendar":"waiting","title":"Owner title","description":"Leave this note","attendees":[],"busy":false})).unwrap();
@@ -392,7 +393,7 @@ fn legacy_card_todo_is_adopted_without_changing_its_uid_or_owner_fields() {
 #[test]
 fn an_answer_links_a_decision_to_the_existing_memory_found_by_search() {
     use std::{fs, os::unix::fs::PermissionsExt};
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "decision", false);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     intake(&mut run, &fixture("reply", Some("first")), Kind::Waiting);
@@ -436,7 +437,7 @@ else:
 
 #[test]
 fn github_mirrors_are_excluded_by_list_id_regardless_of_sender() {
-    let (calendar, store) = (calendar(), MemStore::new());
+    let (calendar, store) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&calendar, &store, "sync", false);
     let mut mirror = fixture("mirror", None);
     mirror.list_id = Some("Project <project.github.com>".into());
@@ -461,7 +462,7 @@ fn interrupted_request_does_not_replay_or_block_an_unrelated_create() {
         let b = calendar();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
-        let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+        let s = stagecoach_store::SqliteStore::open(&path).unwrap();
         let mut run = Session::open(&b, &s, "action", "waiting", "one", false).unwrap();
         b.panic_after_write.set(true);
         assert!(catch_unwind(AssertUnwindSafe(|| intake(
@@ -475,7 +476,7 @@ fn interrupted_request_does_not_replay_or_block_an_unrelated_create() {
         }
         drop(run);
         drop(s);
-        let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+        let s = stagecoach_store::SqliteStore::open(&path).unwrap();
         let mut next = Session::open(&b, &s, "action", "waiting", "next", false).unwrap();
         assert!(intake(
             &mut next,
@@ -489,7 +490,7 @@ fn interrupted_request_does_not_replay_or_block_an_unrelated_create() {
 #[test]
 fn reconfiguration_freezes_old_list_with_or_without_a_phone_copy() {
     for present in [true, false] {
-        let (mut b, s) = (calendar(), MemStore::new());
+        let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
         intake(
             &mut session(&b, &s, "one", false),
             &fixture("first", None),
@@ -537,7 +538,7 @@ fn reconfiguration_freezes_old_list_with_or_without_a_phone_copy() {
 
 #[test]
 fn census_confirms_a_phone_move_between_list_reads() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "first", false),
         &fixture("one", None),
@@ -558,7 +559,7 @@ fn census_confirms_a_phone_move_between_list_reads() {
 
 #[test]
 fn unresolved_replies_preserve_the_deletion_choice_and_unrelated_intake() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "first", false),
         &fixture("one", None),
@@ -583,7 +584,7 @@ fn unresolved_replies_preserve_the_deletion_choice_and_unrelated_intake() {
 
 #[test]
 fn new_owner_ask_withdraws_the_old_wait_answer() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "one", false);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     intake(&mut run, &fixture("waiting", Some("first")), Kind::Waiting);
@@ -609,7 +610,7 @@ fn new_owner_ask_withdraws_the_old_wait_answer() {
 
 #[test]
 fn preview_matches_capacity_and_preserved_phone_fields() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "old", false),
         &fixture("first", None),
@@ -640,7 +641,7 @@ fn preview_matches_capacity_and_preserved_phone_fields() {
 #[test]
 fn revised_phone_step_refuses_both_old_answers() {
     for answer in [Answer::KeepOpen, Answer::Wait] {
-        let (b, s) = (calendar(), MemStore::new());
+        let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
         let mut run = session(&b, &s, "ask", false);
         intake(&mut run, &fixture("one", None), Kind::UserAction);
         intake(&mut run, &fixture("two", Some("one")), Kind::Waiting);
@@ -663,7 +664,7 @@ fn revised_phone_step_refuses_both_old_answers() {
 
 #[test]
 fn failed_sent_reads_retry_and_successful_headers_are_read_once() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let sent = |key: &str, parent: &str| {
         let mut m = fixture(key, Some(parent));
         m.envelope.at.folder = "Sent".into();
@@ -697,7 +698,7 @@ fn failed_sent_reads_retry_and_successful_headers_are_read_once() {
 
 #[test]
 fn reply_first_adopts_phone_moved_card_and_refuses_two_candidates() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let old:Event=serde_json::from_value(json!({"id":"","uid":"stagecoach-mail-first","recurrence_id":null,"recurring":false,"component":"todo","timezone":null,"organizer":null,"sequence":0,"status":null,"transparency":null,"calendar":"waiting","title":"Owner title","description":"Owner step","attendees":[],"busy":false})).unwrap();
     let mut second = old.clone();
     second.uid = "stagecoach-mail-second".into();
@@ -733,7 +734,7 @@ fn reply_first_adopts_phone_moved_card_and_refuses_two_candidates() {
 #[test]
 fn memory_space_change_and_partial_link_retry_reuse_the_added_id() {
     use std::{fs, os::unix::fs::PermissionsExt};
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "first", false),
         &fixture("first", None),
@@ -789,7 +790,7 @@ fn stalled_memory_process_times_out_outside_the_operation_lock() {
     };
     let b = calendar();
     let dir = tempfile::tempdir().unwrap();
-    let s = stagecoach_mover::SqliteStore::open(dir.path().join("state")).unwrap();
+    let s = stagecoach_store::SqliteStore::open(dir.path().join("state")).unwrap();
     let mut run = Session::open(&b, &s, "action", "waiting", "first", false).unwrap();
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     drop(run);
@@ -823,7 +824,7 @@ time.sleep(60)
 
 #[test]
 fn deletion_answers_reconfirm_both_lists_at_the_time_of_the_answer() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "old", false),
         &fixture("first", None),
@@ -853,7 +854,7 @@ fn mixed_set_phone_edit_preserves_briefing_link_across_restart() {
     let path = dir.path().join("db");
     let b = calendar();
     let m = fixture("one", None);
-    let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let mail = FakeMail::new([m.clone()]);
     stagecoach_mover::Mover::new(&mail, &s, Vec::<String>::new())
         .with_set(Some("mixed"), None)
@@ -863,7 +864,7 @@ fn mixed_set_phone_edit_preserves_briefing_link_across_restart() {
     intake(&mut run, &m, Kind::UserAction);
     drop(run);
     drop(s);
-    let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     b.events.borrow_mut()[0].title = "Phone".into();
     b.events.borrow_mut()[0].revision = Some("phone-edit".into());
     let metadata = s.calendar_changes().unwrap().pop().unwrap();
@@ -883,7 +884,7 @@ fn mixed_set_phone_edit_preserves_briefing_link_across_restart() {
 
 #[test]
 fn uncertain_mail_move_is_explicit_in_the_briefing() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let m = fixture("one", None);
     intake(&mut session(&b, &s, "one", false), &m, Kind::UserAction);
     let id = s
@@ -909,7 +910,7 @@ fn uncertain_mail_move_is_explicit_in_the_briefing() {
 
 #[test]
 fn transfer_and_undo_use_no_deletes_even_if_phone_removes_a_copy() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "before", false);
     intake(&mut run, &fixture("one", None), Kind::Waiting);
     drop(run);
@@ -941,7 +942,7 @@ fn transfer_and_undo_use_no_deletes_even_if_phone_removes_a_copy() {
 
 #[test]
 fn sent_scan_never_backfills_beyond_newest_sixty() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let sent = |key: &str| {
         let mut m = fixture(key, Some("first"));
         m.envelope.at.folder = "Sent".into();
@@ -973,7 +974,7 @@ fn sent_scan_never_backfills_beyond_newest_sixty() {
 
 #[test]
 fn pending_create_blocks_the_same_mail_in_a_new_destination() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mail = fixture("first", None);
     let judge = |kind, set, dry| {
         session(&b, &s, set, dry).intake(
@@ -1013,7 +1014,7 @@ fn pending_create_blocks_the_same_mail_in_a_new_destination() {
 
 #[test]
 fn queued_create_is_linked_after_live_verification_without_resubmission() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let m = fixture("first", None);
     let mut run = session(&b, &s, "original", false);
     b.next_mutation.replace(Some(Ok(CalendarMutation::Queued {
@@ -1068,7 +1069,7 @@ fn queued_create_is_linked_after_live_verification_without_resubmission() {
 
 #[test]
 fn ambiguous_tracked_thread_waits_while_independent_intake_proceeds() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "set", false);
     for key in ["one", "two"] {
         intake(&mut run, &fixture(key, None), Kind::Waiting);
@@ -1094,7 +1095,7 @@ fn ambiguous_tracked_thread_waits_while_independent_intake_proceeds() {
 #[test]
 fn older_sent_and_quoted_replies_cannot_ask_about_a_newer_step_in_either_delivery_order() {
     for sent_first in [true, false] {
-        let (b, s) = (calendar(), MemStore::new());
+        let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
         let mut run = session(&b, &s, "intake", false);
         intake(&mut run, &fixture("initial", None), Kind::UserAction);
         let mut old = fixture("sent", Some("initial"));
@@ -1143,7 +1144,7 @@ fn sent_consumption_survives_receipt_undo_and_two_restarts() {
     let b = calendar();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
-    let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let mut m = fixture("sent", Some("one"));
     m.envelope.at.folder = "Sent".into();
     let mail = FakeMail::new([m]);
@@ -1161,7 +1162,7 @@ fn sent_consumption_survives_receipt_undo_and_two_restarts() {
     correct(&b, &s, receipt.set_id.as_deref().unwrap()).unwrap();
     drop(s);
     for _ in 0..2 {
-        let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+        let s = stagecoach_store::SqliteStore::open(&path).unwrap();
         Session::open(&b, &s, "action", "waiting", "next", false)
             .unwrap()
             .apply_sent(
@@ -1179,10 +1180,10 @@ fn sent_consumption_survives_receipt_undo_and_two_restarts() {
 
 #[test]
 fn a_closed_set_refuses_new_metadata_and_calendar_requests() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "one", false);
     intake(&mut run, &fixture("one", None), Kind::UserAction);
-    stagecoach_mover::close_set(&s, "one", "cli", 0).unwrap();
+    stagecoach_store::close_set(&s, "one", "cli", 0).unwrap();
     let mut sent = fixture("sent", Some("one"));
     sent.envelope.at.folder = "Sent".into();
     assert!(run.apply_sent(vec![sent]).is_err());
@@ -1218,7 +1219,7 @@ fn memory_undo(undo_during_search: bool) {
     };
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let b = calendar();
     let mut run = Session::open(&b, &s, "action", "waiting", "intake", false).unwrap();
     intake(&mut run, &fixture("one", None), Kind::UserAction);
@@ -1263,7 +1264,7 @@ else:
     };
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            let client = stagecoach_mover::SqliteStore::open(&path).unwrap();
+            let client = stagecoach_store::SqliteStore::open(&path).unwrap();
             stagecoach_matters::live::flush_memories(&client, &config).unwrap();
         });
         let start = Instant::now();
@@ -1286,7 +1287,7 @@ else:
         db.execute_batch("DROP TRIGGER crash").unwrap();
     }
     drop(s);
-    let s = stagecoach_mover::SqliteStore::open(path).unwrap();
+    let s = stagecoach_store::SqliteStore::open(path).unwrap();
     stagecoach_matters::live::flush_memories(&s, &config).unwrap();
     let superseded = fs::read_to_string(dir.path().join("superseded")).unwrap();
     let (original, withdrawal) = superseded.split_once(' ').unwrap();
@@ -1303,7 +1304,7 @@ fn a_refused_update_replans_after_restart_and_keeps_the_phone_step() {
     let b = calendar();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let mut run = Session::open(&b, &s, "action", "waiting", "first", false).unwrap();
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     let m = fixture("new", Some("first"));
@@ -1318,7 +1319,7 @@ fn a_refused_update_replans_after_restart_and_keeps_the_phone_step() {
     assert!(intake(&mut run, &fixture("other", None), Kind::UserAction));
     drop(run);
     drop(s);
-    let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let mut run = Session::open(&b, &s, "action", "waiting", "later", false).unwrap();
     assert!(run.intake(&m, &v, today, &[]).unwrap() == IntakeOutcome::Applied);
     assert_eq!(
@@ -1330,7 +1331,7 @@ fn a_refused_update_replans_after_restart_and_keeps_the_phone_step() {
 
 #[test]
 fn deletion_requires_the_same_absence_twice_and_an_existing_question_needs_one_census() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "first", false);
     intake(&mut run, &fixture("a", None), Kind::UserAction);
     intake(&mut run, &fixture("b", None), Kind::UserAction);
@@ -1363,7 +1364,7 @@ fn interrupted_transfer_freezes_all_replies_without_publishing_a_closure() {
         let b = calendar();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
-        let store = stagecoach_mover::SqliteStore::open(&path).unwrap();
+        let store = stagecoach_store::SqliteStore::open(&path).unwrap();
         let mut run = Session::open(&b, &store, "action", "waiting", "first", false).unwrap();
         intake(&mut run, &fixture("first", None), Kind::Waiting);
         let transfer = fixture("transfer", Some("first"));
@@ -1392,7 +1393,7 @@ fn interrupted_transfer_freezes_all_replies_without_publishing_a_closure() {
         }
         drop(run);
         drop(store);
-        let store = stagecoach_mover::SqliteStore::open(&path).unwrap();
+        let store = stagecoach_store::SqliteStore::open(&path).unwrap();
         let mut run = Session::open(&b, &store, "action", "waiting", "next", false).unwrap();
         let copy = b.events.borrow()[1].uid.clone();
         assert!(run
@@ -1418,7 +1419,7 @@ fn interrupted_transfer_freezes_all_replies_without_publishing_a_closure() {
 
 #[test]
 fn sent_own_id_and_parent_must_agree_before_consumption() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "sync", false);
     intake(&mut run, &fixture("A", Some("S")), Kind::UserAction);
     intake(&mut run, &fixture("B", None), Kind::UserAction);
@@ -1448,7 +1449,7 @@ fn sent_own_id_and_parent_must_agree_before_consumption() {
 
 #[test]
 fn undo_wait_reissues_question_and_allows_a_fresh_transfer() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "one", false);
     intake(&mut run, &fixture("one", None), Kind::UserAction);
     intake(&mut run, &fixture("two", Some("one")), Kind::Waiting);
@@ -1501,7 +1502,7 @@ fn undo_wait_reissues_question_and_allows_a_fresh_transfer() {
 fn completion_reversal_withdraws_delivered_and_suppresses_pending_memory() {
     use std::{fs, os::unix::fs::PermissionsExt};
     for delivered in [false, true] {
-        let (b, s) = (calendar(), MemStore::new());
+        let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
         intake(
             &mut session(&b, &s, "first", false),
             &fixture("one", None),
@@ -1575,7 +1576,7 @@ fn overlapping_memory_flushes_publish_one_outcome() {
     };
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state");
-    let store = stagecoach_mover::SqliteStore::open(&db).unwrap();
+    let store = stagecoach_store::SqliteStore::open(&db).unwrap();
     let b = calendar();
     let mut run = Session::open(&b, &store, "action", "waiting", "one", false).unwrap();
     intake(&mut run, &fixture("one", None), Kind::UserAction);
@@ -1602,7 +1603,7 @@ esac
         space: "test".into(),
     };
     let flush = || {
-        let client = stagecoach_mover::SqliteStore::open(&db).unwrap();
+        let client = stagecoach_store::SqliteStore::open(&db).unwrap();
         stagecoach_matters::live::flush_memories(&client, &config).unwrap();
     };
     thread::scope(|scope| {
@@ -1636,7 +1637,7 @@ esac
 
 #[test]
 fn interrupted_wait_answer_freezes_its_matter_until_the_copy_is_removed() {
-    let (backend, store) = (calendar(), MemStore::new());
+    let (backend, store) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&backend, &store, "ask", false);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     intake(&mut run, &fixture("waiting", Some("first")), Kind::Waiting);
@@ -1676,7 +1677,7 @@ fn interrupted_wait_answer_freezes_its_matter_until_the_copy_is_removed() {
 #[test]
 fn grouped_census_tracks_phone_moves_and_freezes_unlisted_objects() {
     use stagecoach_matters::{live::ListGroups, MatterKind};
-    let (mut b, s) = (calendar(), MemStore::new());
+    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     for name in ["school", "later", "personal"] {
         b.calendars.push(Calendar {
             id: name.into(),
@@ -1761,7 +1762,7 @@ fn grouped_census_tracks_phone_moves_and_freezes_unlisted_objects() {
 #[test]
 fn an_unconfirmed_create_does_not_reserve_a_related_mail() {
     for parent in [Some("first"), None] {
-        let (b, s) = (calendar(), MemStore::new());
+        let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
         let mut first = fixture("first", None);
         first.envelope.subject = "Quote QTEN123456".into();
         let mut related = fixture("related", parent);
@@ -1795,7 +1796,7 @@ fn an_unconfirmed_create_does_not_reserve_a_related_mail() {
 
 #[test]
 fn completed_card_parent_reopens_for_a_distinct_ask() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let old: Event = serde_json::from_value(json!({"id":"","uid":"stagecoach-mail-parent","recurring":false,"component":"todo","sequence":0,"calendar":"action","title":"Owner title","description":"Owner step","attendees":[],"busy":false})).unwrap();
     execute_in_set(&b, &s, Write::Create(old), false, Some("card")).unwrap();
     let mut completed = b.events.borrow()[0].clone();
@@ -1826,7 +1827,7 @@ fn completed_card_parent_reopens_for_a_distinct_ask() {
 
 #[test]
 fn verified_update_keeps_later_asks_writable_and_phone_overrides_sticky() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "create", false);
     assert!(intake(&mut run, &fixture("first", None), Kind::UserAction));
     let day = "2026-11-25".parse().unwrap();
@@ -1889,7 +1890,7 @@ fn verified_update_keeps_later_asks_writable_and_phone_overrides_sticky() {
 
 #[test]
 fn incomplete_outside_lookup_withdraws_deletion_and_allows_independent_intake() {
-    let (mut b, s) = (calendar(), MemStore::new());
+    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     b.calendars.push(Calendar {
         id: "personal".into(),
         name: "Personal".into(),
@@ -1930,7 +1931,7 @@ fn incomplete_outside_lookup_withdraws_deletion_and_allows_independent_intake() 
 
 #[test]
 fn outside_card_parent_defers_reply_until_original_returns() {
-    let (mut b, s) = (calendar(), MemStore::new());
+    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     b.calendars.push(Calendar {
         id: "personal".into(),
         name: "Personal".into(),
@@ -1969,7 +1970,7 @@ fn outside_card_parent_defers_reply_until_original_returns() {
 fn failed_judgment_publication_preserves_the_pending_input() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
-    let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let m = fixture("pending", None);
     let old = verdict(&m, Kind::Waiting);
     s.publish_matter_mail(&m, &old, "source").unwrap();
@@ -1988,7 +1989,7 @@ fn failed_judgment_publication_preserves_the_pending_input() {
 
 #[test]
 fn restore_retry_uses_a_fresh_conditional_create_and_keeps_both_receipts() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "first", false),
         &fixture("first", None),
@@ -2041,7 +2042,7 @@ fn restore_retry_uses_a_fresh_conditional_create_and_keeps_both_receipts() {
     assert_eq!(s.matters().unwrap()[0].todo_uid(), b.events.borrow()[0].uid);
 }
 
-fn card_parent(b: &FakeCalendar, s: &MemStore, list: &str) {
+fn card_parent(b: &FakeCalendar, s: &SqliteStore, list: &str) {
     let event = serde_json::from_value(json!({
         "id": "", "uid": "stagecoach-mail-parent", "recurring": false, "sequence": 0,
         "component": "todo", "calendar": list, "title": "Original",
@@ -2053,7 +2054,7 @@ fn card_parent(b: &FakeCalendar, s: &MemStore, list: &str) {
 
 #[test]
 fn missing_card_parent_is_replaced_after_one_census_and_one_outside_lookup() {
-    let (mut b, s) = (calendar(), MemStore::new());
+    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     b.calendars.push(Calendar {
         id: "personal".into(),
         name: "Personal".into(),
@@ -2075,7 +2076,7 @@ fn missing_card_parent_is_replaced_after_one_census_and_one_outside_lookup() {
 
 #[test]
 fn reply_adopts_card_parent_seen_in_the_absence_confirmation_read() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "unrelated", false),
         &fixture("other", None),
@@ -2103,7 +2104,7 @@ fn reply_adopts_card_parent_seen_in_the_absence_confirmation_read() {
 
 #[test]
 fn full_set_defers_before_checking_the_pending_create_in_preview_and_live() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mail = fixture("pending", None);
     let today = "2026-11-25".parse().unwrap();
     b.next_mutation.replace(Some(Ok(CalendarMutation::Queued {
@@ -2136,7 +2137,7 @@ fn full_set_defers_before_checking_the_pending_create_in_preview_and_live() {
 
 #[test]
 fn same_verified_parent_uid_in_two_listed_calendars_defers_the_reply() {
-    let (b, s) = (calendar(), MemStore::new());
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     card_parent(&b, &s, "action");
     let mut copy = b.events.borrow()[0].clone();
     copy.calendar = "waiting".into();
@@ -2158,7 +2159,7 @@ fn same_verified_parent_uid_in_two_listed_calendars_defers_the_reply() {
 #[test]
 fn removing_a_group_freezes_a_matter_even_when_its_calendar_did_not_change() {
     use stagecoach_matters::live::ListGroups;
-    let (mut b, s) = (calendar(), MemStore::new());
+    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     b.calendars.push(Calendar {
         id: "school-id".into(),
         name: "School".into(),
@@ -2195,7 +2196,7 @@ fn removing_a_group_freezes_a_matter_even_when_its_calendar_did_not_change() {
 #[ignore = "known limit (C4 ruling 4): scope and records commit separately; a group change interrupted mid-census self-heals on the next census"]
 fn interrupted_scope_change_keeps_the_previous_briefing_until_retry() {
     use stagecoach_matters::live::ListGroups;
-    use stagecoach_mover::SqliteStore;
+    use stagecoach_store::SqliteStore;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");

@@ -1,6 +1,7 @@
 mod support;
 use stagecoach_mcp::{core::Core, registry::ActInput, run};
-use stagecoach_mover::{testing::FakeMail, SqliteStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::Store;
 use std::sync::Arc;
 use support::{ctx, message};

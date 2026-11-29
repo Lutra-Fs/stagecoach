@@ -1,8 +1,9 @@
 use stagecoach_cli::{run_sync, DisabledScorer, UnconfiguredJudge};
 use stagecoach_mover::{
     testing::{FakeMail, MoveFault},
-    MemStore, Mover, SqliteStore,
+    Mover,
 };
+use stagecoach_store::SqliteStore;
 use stagecoach_sync::run::{ActError, Config};
 use stagecoach_types::*;
 use std::{
@@ -93,7 +94,7 @@ fn cfg() -> Config {
 #[test]
 fn verdicts_plan_moves_undo_and_next_run_hands_off() {
     let mail = FakeMail::new((1..=3).map(message));
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let judge = ScriptedJudge::new([
         (1, body(Kind::Reference, None)),
         (2, body(Kind::Reference, Some("Finance"))),
@@ -210,7 +211,7 @@ impl MailBackend for ReconciledMail<'_> {
 fn second_sync_recovers_each_crash_boundary_before_listing() {
     for boundary in 0..3 {
         let mail = FakeMail::new([message(1)]);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
         match boundary {
             0 => mail.script(MoveFault::CrashBefore),
@@ -325,7 +326,7 @@ fn undo_crash_survives_database_reopen_and_sync_completes_link() {
 #[test]
 fn adapter_preserves_authorization_errors_and_rejects_changed_location() {
     let mail = FakeMail::new([message(1)]);
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let act = Mover::new(&mail, &store, Vec::<String>::new());
     let key = message(1).envelope.key;
     for error in [
@@ -365,7 +366,7 @@ fn adapter_only_reports_verified_execution_and_preserves_service_errors() {
         Some(MoveFault::ServiceAfter),
     ] {
         let mail = FakeMail::new([message(1)]);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         if let Some(fault) = fault {
             mail.script(fault);
         }
@@ -397,7 +398,7 @@ fn adapter_only_reports_verified_execution_and_preserves_service_errors() {
 fn recovery_failures_and_ambiguous_moves_block_new_work_and_alert() {
     for fault in [MoveFault::Lose, MoveFault::Copy, MoveFault::ServiceBefore] {
         let mail = FakeMail::new([message(1), message(2)]);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let id = store
             .begin_move(
                 &message(1).envelope.key,
@@ -450,7 +451,7 @@ fn recovery_failures_and_ambiguous_moves_block_new_work_and_alert() {
 #[test]
 fn dry_run_previews_intents_and_verdicts_without_writing_or_notifying() {
     let mail = FakeMail::new([message(1)]);
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let key = message(1).envelope.key;
     let id = store
         .begin_move(&key, INBOX, ARCHIVE, "sync", 0, None, None, None)
@@ -489,7 +490,7 @@ fn dry_run_previews_intents_and_verdicts_without_writing_or_notifying() {
 #[test]
 fn missing_classifier_lists_inbox_and_fails_without_poisoning_mail() {
     let mail = FakeMail::new([message(1)]);
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let notify = Alerts::default();
     let report = run_sync(
         &mail,
@@ -577,7 +578,7 @@ fn authorization_and_verification_share_the_real_store_lock() {
             self.mail.folders()
         }
     }
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let authorized = AtomicBool::new(false);
     let acquired = AtomicBool::new(false);
     let mail = ProbeMail {
@@ -636,7 +637,7 @@ fn command_handlers_use_shared_fakes_for_undo_outcomes() {
     use stagecoach_cli::output;
     for fault in [None, Some(MoveFault::Noop), Some(MoveFault::Copy)] {
         let mail = FakeMail::new([message(1)]);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let original = Mover::new(&mail, &store, Vec::<String>::new())
             .move_mail(&message(1).envelope.key, INBOX, ARCHIVE, "test")
             .unwrap()
@@ -701,7 +702,7 @@ fn real_judge_and_sync_share_attachment_protection_with_shared_fakes() {
         }];
         m.envelope.has_attachment = true;
         let mail = FakeMail::new([m]);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let alerts = Alerts::default();
         let report = run_sync(
             &mail,
@@ -804,7 +805,7 @@ fn writable_real_adapter_reads_once_and_only_finds_source_after_mutation() {
             calls: RefCell::new(vec![]),
             flag_on_refresh: false,
         };
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let judge = ScriptedJudge::new((1..=n).map(|id| (id, body(Kind::Reference, None))));
         let mut config = cfg();
         config.batch_cap = k;
@@ -871,7 +872,7 @@ fn writable_real_adapter_preserves_destination_and_fresh_flag_guards() {
             copy.envelope.at.folder = ARCHIVE.into();
             mail.inner.insert(copy);
         }
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
         let report = run_sync(
             &mail,
@@ -988,7 +989,7 @@ fn automatic_set_survives_reopen_and_mcp_undo_restores_every_mail() {
 #[test]
 fn automatic_sets_are_bounded_and_remaining_moves_get_a_new_set() {
     let mail = FakeMail::new((1..=21).map(message));
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let judge = ScriptedJudge::new((1..=21).map(|id| (id, body(Kind::Reference, None))));
     let notify = Alerts::default();
     let cfg = cfg();
@@ -1057,7 +1058,7 @@ fn empty_staying_and_dry_runs_create_no_sets() {
         (2, Kind::Reference, true),
     ] {
         let mail = FakeMail::new((1..=count).map(message));
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let judge = ScriptedJudge::new((1..=count).map(|id| (id, body(kind.clone(), None))));
         let report = run_sync(
             &mail,
@@ -1077,7 +1078,7 @@ fn empty_staying_and_dry_runs_create_no_sets() {
 #[test]
 fn cli_undo_creates_a_distinct_durable_set() {
     let mail = FakeMail::new([message(1)]);
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
     assert_eq!(
         run_sync(
@@ -1112,7 +1113,7 @@ fn cli_undo_creates_a_distinct_durable_set() {
 fn cli_set_undo_walks_dependent_moves_newest_first_and_retries_partial_failure() {
     use stagecoach_cli::undo::{execute, Target};
     let mail = FakeMail::new([message(1)]);
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mover = Mover::new(&mail, &store, ["Finance"]).with_set(Some("chain"), None);
     let first = mover
         .move_mail(&message(1).envelope.key, INBOX, ARCHIVE, "sync")
@@ -1155,7 +1156,7 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
         (1, body(Kind::UserAction, None)),
         (2, body(Kind::Reference, None)),
     ]);
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let cfg = Config {
         matters_enabled: true,
         ..cfg()
@@ -1312,7 +1313,7 @@ fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
 
 #[test]
 fn sent_failure_reports_the_verified_matter_and_undo_set() {
-    let s = MemStore::new();
+    let s = SqliteStore::in_memory().unwrap();
     let m = message(1);
     let v = Verdict {
         key: m.envelope.key.clone(),
@@ -1487,7 +1488,7 @@ fn repaired_himalaya_read_retries_the_same_sent_page() {
             })
         }
     }
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let broken = Cell::new(2);
     let adapter = Himalaya::with_runner(Config::default(), Runner(&broken));
     assert!(adapter.list("Sent", usize::MAX).is_err());
@@ -1557,7 +1558,7 @@ fn publish_action(store: &dyn Store, id: usize) {
 #[test]
 fn lost_calendar_response_and_revision_refusal_fail_sync() {
     for lost in [false, true] {
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         for id in [1, 2] {
             publish_action(&store, id);
         }
@@ -1698,7 +1699,7 @@ fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
 
 #[test]
 fn missing_create_readback_warns_until_next_census_claims_it() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     publish_action(&store, 1);
     let calendar = matter_calendar();
     let id = "delayed.ics".to_owned();
@@ -1779,7 +1780,7 @@ fn failed_sync_preserves_recovery_notice_until_a_successful_run() {
         }
     }
 
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     store.put_setting("last_run", r#"{"exit_code":0}"#).unwrap();
     assert_eq!(
         stagecoach_cli::output::status(&store).unwrap()["last_run"]["consecutive_service_failures"],

@@ -6,7 +6,8 @@ use stagecoach_mcp::{
     registry::{ActInput, ChangesInput},
     run,
 };
-use stagecoach_mover::{testing::FakeMail, MemStore, SqliteStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::{
     calendar::{Calendar, Component, Event, EventTime},
     Store, Verdict, VerdictBody,
@@ -46,7 +47,7 @@ fn two_calendars() -> stagecoach_calendula::testing::FakeCalendar {
         vec![],
     )
 }
-fn core_with_lists(mail: FakeMail, store: MemStore) -> Core {
+fn core_with_lists(mail: FakeMail, store: SqliteStore) -> Core {
     Core::new(mail, store, vec![])
         .with_calendar(Box::new(two_calendars()), "UTC".into())
         .with_todo_lists(lists().todo, lists().waiting, lists().mail_link)
@@ -98,11 +99,15 @@ fn agenda_lists_open_todos_separately_and_never_counts_them_busy() {
         todo("done", Some("2026-11-18"), Some("COMPLETED")),
         todo("cancelled", Some("2026-11-18"), Some("CANCELLED")),
     ]);
-    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     drop(c);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into())
-        .with_todo_lists(lists().todo, lists().waiting, lists().mail_link);
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into())
+    .with_todo_lists(lists().todo, lists().waiting, lists().mail_link);
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -134,8 +139,12 @@ fn calendar_items_lists_todos_and_calendar_get_reads_one() {
     b.events
         .borrow_mut()
         .push(todo("task", Some("2026-11-20"), None));
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let all = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
     assert_eq!(all["items"].as_array().unwrap().len(), 1);
     assert_eq!(all["items"][0]["component"], "todo");
@@ -165,7 +174,7 @@ fn calendar_items_lists_todos_and_calendar_get_reads_one() {
 
 #[test]
 fn completing_a_todo_is_an_update_undone_by_the_one_undo_walk() {
-    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     let created = c
         .calendar(
             "calendar.create",
@@ -216,7 +225,7 @@ fn completing_a_todo_is_an_update_undone_by_the_one_undo_walk() {
 #[test]
 fn mail_todo_creates_in_the_configured_list_and_undoes_like_any_calendar_change() {
     let mail = mail_with_subject("Pay the invoice");
-    let c = core_with_lists(mail, MemStore::new());
+    let c = core_with_lists(mail, SqliteStore::in_memory().unwrap());
     let x = ctx();
     let result = c
         .act(
@@ -253,7 +262,7 @@ fn mail_todo_creates_in_the_configured_list_and_undoes_like_any_calendar_change(
 #[test]
 fn waiting_mail_uses_the_waiting_list_and_unconfigured_lists_refuse() {
     let mail = mail_with_subject("Waiting on the courier");
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     store
         .put_verdict(&Verdict {
             score: None,
@@ -287,8 +296,12 @@ fn waiting_mail_uses_the_waiting_list_and_unconfigured_lists_refuse() {
     assert_eq!(items["items"][0]["calendar"], "cal-waiting");
 
     // No configured list: the action says what to configure, and nothing is written.
-    let c = Core::new(mail_with_subject("No list"), MemStore::new(), vec![])
-        .with_calendar(Box::new(two_calendars()), "UTC".into());
+    let c = Core::new(
+        mail_with_subject("No list"),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(two_calendars()), "UTC".into());
     let x = ctx();
     let error = c
         .act(
@@ -302,9 +315,13 @@ fn waiting_mail_uses_the_waiting_list_and_unconfigured_lists_refuse() {
         .unwrap_err();
     assert!(error.to_string().contains("todo_list"), "{error}");
     // An unknown list name fails closed too.
-    let c = Core::new(mail_with_subject("Bad list"), MemStore::new(), vec![])
-        .with_calendar(Box::new(two_calendars()), "UTC".into())
-        .with_todo_lists(Some("no-such-list".into()), None, None);
+    let c = Core::new(
+        mail_with_subject("Bad list"),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(two_calendars()), "UTC".into())
+    .with_todo_lists(Some("no-such-list".into()), None, None);
     assert!(c
         .act(
             ActInput::Todo {
@@ -320,7 +337,7 @@ fn waiting_mail_uses_the_waiting_list_and_unconfigured_lists_refuse() {
 #[test]
 fn mail_todo_set_label_and_identity_name_the_todo() {
     let mail = mail_with_subject("Renew the passport");
-    let c = core_with_lists(mail, MemStore::new());
+    let c = core_with_lists(mail, SqliteStore::in_memory().unwrap());
     let x = ctx();
     c.act(
         ActInput::Todo {
@@ -343,7 +360,7 @@ fn mail_todo_set_label_and_identity_name_the_todo() {
 
 #[test]
 fn recurring_todo_writes_are_refused() {
-    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     let mut t = todo("recurring", Some("2026-11-20"), None);
     t.recurring = true;
     assert!(c
@@ -387,7 +404,7 @@ fn todo_crash_leaves_protective_state_across_restart() {
 #[test]
 fn code_mode_completes_and_creates_todos_through_the_same_registry() {
     let mail = mail_with_subject("Reply to the auditor");
-    let c = std::sync::Arc::new(core_with_lists(mail, MemStore::new()));
+    let c = std::sync::Arc::new(core_with_lists(mail, SqliteStore::in_memory().unwrap()));
     let x = ctx();
     // Mail → to-do inside run, then complete it, then read it back: one set.
     let script = r#"
@@ -412,7 +429,7 @@ fn code_mode_completes_and_creates_todos_through_the_same_registry() {
 
 #[test]
 fn attendee_todo_writes_wait_for_confirmation_like_events() {
-    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     let mut t = todo("invite", Some("2026-11-20"), None);
     t.attendees.push(stagecoach_types::calendar::Attendee {
         address: "mailto:guest@example.test".into(),
@@ -453,8 +470,12 @@ fn oversized_todo_lists_follow_the_truncate_and_continue_rule() {
         t.description = Some("x".repeat(900));
         b.events.borrow_mut().push(t);
     }
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -485,7 +506,7 @@ fn the_card_actions_are_listed_tools_and_dispatch() {
         assert!(listed.contains(&name), "{name} must be in tools/list");
     }
     // The completion call the contract documents goes through the real handler.
-    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     let created = c
         .calendar(
             "calendar.create",
@@ -519,7 +540,7 @@ fn the_card_actions_are_listed_tools_and_dispatch() {
 /// A stale card conflicts instead of silently adopting a newer revision (finding 3).
 #[test]
 fn a_stale_card_completion_conflicts_rather_than_overwrites() {
-    let c = core_with_lists(FakeMail::default(), MemStore::new());
+    let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     let created = c
         .calendar(
             "calendar.create",
@@ -586,8 +607,12 @@ fn todo_rows_carry_the_revision_and_completable_flag() {
     let mut bare = todo("bare", Some("2026-11-20"), None);
     bare.revision = None;
     b.events.borrow_mut().extend([plain, recurring, bare]);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -614,7 +639,7 @@ fn status_and_read_report_todo_available() {
     // Without a calendar or todo_list: false, and the action refuses.
     let bare = Core::new(
         mail_with_subject("Check the meter"),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     );
     let status = bare.status(Default::default()).unwrap();
@@ -630,7 +655,7 @@ fn status_and_read_report_todo_available() {
     // Calendar but no configured list: still false.
     let no_list = Core::new(
         mail_with_subject("Check the meter"),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     )
     .with_calendar(Box::new(two_calendars()), "UTC".into());
@@ -639,7 +664,10 @@ fn status_and_read_report_todo_available() {
         false
     );
     // Both: true, and rendered views carry it too.
-    let c = core_with_lists(mail_with_subject("Check the meter"), MemStore::new());
+    let c = core_with_lists(
+        mail_with_subject("Check the meter"),
+        SqliteStore::in_memory().unwrap(),
+    );
     assert_eq!(
         c.status(Default::default()).unwrap()["todo_available"],
         true
@@ -721,8 +749,12 @@ fn the_todo_continuation_is_walked_to_the_last_row() {
         b.events.borrow_mut().push(t);
     }
     let c = std::sync::Arc::new(
-        Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(b), "UTC".into()),
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(b), "UTC".into()),
     );
     let x = ctx();
     let first = call(&c, "agenda", json!({"date": "2026-11-20"}), &x).unwrap();
@@ -826,7 +858,7 @@ fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
         vec![],
     );
     let mail = mail_with_subject("Renew the passport");
-    let c = Core::new(mail, MemStore::new(), vec![])
+    let c = Core::new(mail, SqliteStore::in_memory().unwrap(), vec![])
         .with_calendar(Box::new(b), "UTC".into())
         .with_todo_lists(Some("admin".into()), None, None);
     c.act(
@@ -859,9 +891,13 @@ fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
         ],
         vec![],
     );
-    let c = Core::new(mail_with_subject("Ambiguous"), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into())
-        .with_todo_lists(Some("admin".into()), None, None);
+    let c = Core::new(
+        mail_with_subject("Ambiguous"),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into())
+    .with_todo_lists(Some("admin".into()), None, None);
     let error = c
         .act(
             ActInput::Todo {
@@ -884,9 +920,13 @@ fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
         }],
         vec![],
     );
-    let c = Core::new(mail_with_subject("Named"), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into())
-        .with_todo_lists(Some("Tasks".into()), None, None);
+    let c = Core::new(
+        mail_with_subject("Named"),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into())
+    .with_todo_lists(Some("Tasks".into()), None, None);
     c.act(
         ActInput::Todo {
             key: "1@fixture".into(),
@@ -909,8 +949,12 @@ fn a_recurring_todo_series_keeps_the_agenda_readable() {
     series.recurring = true;
     series.recurrence = Some("recurring series".into());
     b.events.borrow_mut().push(series);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -934,8 +978,12 @@ fn an_unreadable_todo_is_counted_and_the_agenda_survives() {
         .borrow_mut()
         .push(todo("floating", Some("2026-11-20"), None));
     b.unreadable_todos = vec!["broken-1.ics".into(), "broken-2.ics".into()];
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -1002,8 +1050,12 @@ fn the_agenda_censuses_only_calendars_that_accept_vtodo() {
     let mut other = todo("task2", Some("2026-11-20"), None);
     other.calendar = "unknown".into();
     b.events.borrow_mut().push(other);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -1044,8 +1096,12 @@ fn a_backend_that_reports_no_components_reads_every_calendar() {
     let mut t2 = todo("two", Some("2026-11-20"), None);
     t2.calendar = "b".into();
     b.events.borrow_mut().extend([t1, t2]);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -1067,8 +1123,12 @@ fn an_events_only_calendar_keeps_events_and_skips_the_census() {
     e.id = "e1.ics".into();
     e.uid = "e1".into();
     b.events.borrow_mut().push(e);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-15"}), &ctx())
         .unwrap();
@@ -1099,8 +1159,12 @@ fn undated_todos_list_after_dated_ones_and_recurring_ones_stay_out() {
         todo("undated-done", None, Some("COMPLETED")),
         todo("undated-cancelled", None, Some("CANCELLED")),
     ]);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -1149,8 +1213,12 @@ fn agenda_todo_order_spans_overdue_dated_and_undated() {
         todo("z-free", None, None),
         todo("a-free", None, None),
     ]);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
         .unwrap();
@@ -1190,7 +1258,7 @@ fn a_mail_todo_without_due_is_visible_and_completable() {
     b.events
         .borrow_mut()
         .push(todo("dated", Some("2026-11-20"), None));
-    let c = Core::new(mail, MemStore::new(), vec![])
+    let c = Core::new(mail, SqliteStore::in_memory().unwrap(), vec![])
         .with_calendar(Box::new(b), "UTC".into())
         .with_todo_lists(lists().todo, lists().waiting, lists().mail_link);
     let x = ctx();
@@ -1262,8 +1330,12 @@ fn the_continuation_reaches_undated_rows() {
         b.events.borrow_mut().push(t);
     }
     let c = std::sync::Arc::new(
-        Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(b), "UTC".into()),
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(b), "UTC".into()),
     );
     let x = ctx();
     // The authoritative order: every dated row, then the undated ones by title.
@@ -1328,8 +1400,12 @@ fn the_continuation_reaches_undated_rows() {
 fn calendar_items_reports_unreadable_entries_to_code_mode() {
     let mut b = two_calendars();
     b.unreadable_todos = vec!["broken.ics".into()];
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     // The only to-do on the server is unreadable: the census carries no rows for it.
     // The fake reports the same id for each of the 3 calendars, exactly as the agenda
     // counts them (3 calendars × 1 id); the two surfaces agree on the total.
@@ -1370,7 +1446,7 @@ fn calendar_items_reports_unreadable_entries_to_code_mode() {
 
 #[test]
 fn card_and_sync_share_matter_identity_and_bounded_agenda() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let backend = two_calendars();
     let first = message(1);
     let mut reply = message(2);
@@ -1482,7 +1558,7 @@ fn card_and_sync_share_matter_identity_and_bounded_agenda() {
 
 #[test]
 fn matter_set_undo_cancels_the_todo_and_mail_set_undo_restores_the_message() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let backend = two_calendars();
     let first = message(1);
     let mail = FakeMail::new([first.clone()]);
@@ -1577,7 +1653,7 @@ fn matter_set_undo_cancels_the_todo_and_mail_set_undo_restores_the_message() {
 
 #[test]
 fn long_matter_mail_list_has_a_continuation_but_scripts_get_every_link() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let backend = two_calendars();
     let first = message(1);
     let v = Verdict {
@@ -1890,7 +1966,7 @@ fn secondary_action_list_supports_agent_reads_card_links_and_undo() {
     };
     let core = core_with_lists(
         FakeMail::new([first.clone(), reply.clone()]),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
     )
     .with_matters(Default::default(), vec![]);
     assert_eq!(core.act(add(&first), &card).unwrap()["incomplete"], false);
@@ -1935,11 +2011,8 @@ fn single_todo_list_supports_ordinary_add_and_undo() {
     for waiting in [None, lists().todo] {
         let m = message(1);
         let key = m.envelope.key.0.clone();
-        let core = core_with_lists(FakeMail::new([m]), MemStore::new()).with_todo_lists(
-            lists().todo,
-            waiting,
-            None,
-        );
+        let core = core_with_lists(FakeMail::new([m]), SqliteStore::in_memory().unwrap())
+            .with_todo_lists(lists().todo, waiting, None);
         let card = ctx();
         core.act(
             ActInput::Todo {
@@ -1966,7 +2039,7 @@ fn single_todo_list_supports_ordinary_add_and_undo() {
 
 #[test]
 fn agent_reads_show_a_frozen_matter_in_its_current_calendar() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let backend = two_calendars();
     let mail = message(1);
     let verdict = Verdict {
@@ -2030,10 +2103,14 @@ fn mixed_run_capacity_in_both_orders_preserves_undo() {
             };
             let mail = Arc::new(FakeMail::new(messages.clone()));
             let core = Arc::new(
-                Core::new(Mail(mail.clone()), MemStore::new(), vec![])
-                    .with_calendar(Box::new(two_calendars()), "UTC".into())
-                    .with_todo_lists(lists().todo, lists().waiting, None)
-                    .with_matters(Default::default(), vec![]),
+                Core::new(
+                    Mail(mail.clone()),
+                    SqliteStore::in_memory().unwrap(),
+                    vec![],
+                )
+                .with_calendar(Box::new(two_calendars()), "UTC".into())
+                .with_todo_lists(lists().todo, lists().waiting, None)
+                .with_matters(Default::default(), vec![]),
             );
             let set = ctx();
             let result = run::execute(core.clone(), &script, &set, false);
@@ -2093,8 +2170,11 @@ fn mixed_run_capacity_in_both_orders_preserves_undo() {
 fn matter_intake_reserves_capacity_for_the_owners_saved_drafts() {
     use stagecoach_types::SET_CAPACITY;
     let core = std::sync::Arc::new(
-        core_with_lists(FakeMail::new([message(0)]), MemStore::new())
-            .with_matters(Default::default(), vec![]),
+        core_with_lists(
+            FakeMail::new([message(0)]),
+            SqliteStore::in_memory().unwrap(),
+        )
+        .with_matters(Default::default(), vec![]),
     );
     let set = ctx();
     let run = run::execute(core.clone(), &format!(
@@ -2130,7 +2210,7 @@ fn a_queued_todo_keeps_room_for_its_calendar_readback() {
     let core = std::sync::Arc::new(
         Core::new(
             FakeMail::new((0..=SET_CAPACITY).map(message)),
-            MemStore::new(),
+            SqliteStore::in_memory().unwrap(),
             vec![],
         )
         .with_calendar(Box::new(backend), "UTC".into())

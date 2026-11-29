@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use stagecoach_himalaya::{CommandOutput, CommandRunner, Config, Himalaya};
-use stagecoach_mover::MemStore;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::*;
 use std::{
     cell::{Cell, RefCell},
@@ -98,7 +98,7 @@ fn thousand_mail_run_has_only_census_and_k_reads_and_reviewable_output() {
             calls: RefCell::new(vec![]),
         };
         let mail = Himalaya::with_runner(Config::default(), &runner);
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let judge = JudgeFake(Cell::new(0));
         let score = ScoreFake(Cell::new(0));
         let cfg = stagecoach_sync::run::Config {
@@ -158,7 +158,7 @@ fn cached_scored_mail_has_only_timing_totals_and_counts() {
         calls: RefCell::new(vec![]),
     };
     let mail = Himalaya::with_runner(Config::default(), &runner);
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let judge = JudgeFake(Cell::new(0));
     for envelope in mail.list(INBOX, usize::MAX).unwrap() {
         store
@@ -256,7 +256,7 @@ fn thousand_cached_missing_scores_with_zero_batch_do_no_body_reads_or_scores() {
         calls: RefCell::new(vec![]),
     };
     let mail = Himalaya::with_runner(Config::default(), &runner);
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let judge = JudgeFake(Cell::new(0));
     for envelope in mail.list(INBOX, usize::MAX).unwrap() {
         store

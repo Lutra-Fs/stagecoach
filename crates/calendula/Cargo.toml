@@ -17,6 +17,7 @@ ical = { version = "0.11", default-features = false, features = ["ical"] }
 testing = []
 
 [dev-dependencies]
+stagecoach-store.workspace = true
 stagecoach-mover = { path = "../mover", features = ["testing"] }
 tempfile = "3"
 stagecoach-matters = { path = "../matters" }

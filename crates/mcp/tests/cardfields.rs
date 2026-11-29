@@ -5,8 +5,9 @@ mod support;
 use serde_json::{json, Value};
 use stagecoach_mcp::core::{Core, Ctx};
 use stagecoach_mcp::{output, run};
+use stagecoach_mover::testing::FakeMail;
 use stagecoach_mover::testing::MoveFault;
-use stagecoach_mover::{testing::FakeMail, MemStore, SqliteStore};
+use stagecoach_store::SqliteStore;
 use stagecoach_types::calendar::{Attendee, CalendarError};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -33,7 +34,7 @@ fn every_card_result_carries_a_strictly_growing_seq() {
     m.envelope.subject = "s".repeat(400); // forces the subject's cached recovery page
     let c = Arc::new(Core::new(
         FakeMail::new([m.clone()]),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Work".into(), "Receipts".into()],
     ));
     let x = ctx();
@@ -70,7 +71,11 @@ fn every_card_result_carries_a_strictly_growing_seq() {
     // Continuations carry it too. A cached continuation page (an oversized query return
     // value) keeps the seq it was made with on retry — a retry is the same result, not a newer
     // one — while the pages of one chain still grow past every earlier one.
-    let c2 = Arc::new(Core::new(FakeMail::default(), MemStore::new(), vec![]));
+    let c2 = Arc::new(Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x2 = ctx();
     let page = call(
         &c2,
@@ -129,7 +134,7 @@ fn every_card_result_carries_a_strictly_growing_seq() {
 fn seq_never_repeats_across_many_rapid_results() {
     let c = Arc::new(Core::new(
         FakeMail::new((0..3).map(message)),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     ));
     let x = ctx();
@@ -154,7 +159,7 @@ fn recent_sets_are_listed_in_words_with_their_last_time() {
             message(2),
             message(3),
         ]))),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Work".into(), "Archive".into()],
     ));
     // One archived mail with a subject: named, not counted. Each call gets its own set.
@@ -242,7 +247,7 @@ fn recent_sets_are_listed_in_words_with_their_last_time() {
 fn an_undone_set_is_said_in_words() {
     let c = Arc::new(Core::new(
         Mail(Arc::new(FakeMail::new([message(1)]))),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     ));
     let x = ctx();
@@ -276,8 +281,12 @@ fn an_undone_set_is_said_in_words() {
 fn calendar_set_labels_state_the_actual_outcome() {
     // Applied create: said as done.
     let c = Arc::new(
-        Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(calendar()), "UTC".into()),
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(calendar()), "UTC".into()),
     );
     let x = ctx();
     c.calendar("calendar.create", json!({"event":event()}), &x)
@@ -319,8 +328,12 @@ fn calendar_set_labels_state_the_actual_outcome() {
     let b = calendar();
     *b.next_mutation.borrow_mut() = Some(Err(CalendarError::Conflict("fixture conflict".into())));
     let c = Arc::new(
-        Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(b), "UTC".into()),
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(b), "UTC".into()),
     );
     let x = ctx();
     let mut guest = event();
@@ -352,7 +365,7 @@ fn calendar_set_labels_state_the_actual_outcome() {
 fn pending_send_and_event_sets_are_named_by_their_contents() {
     let m = Arc::new(FakeMail::default());
     let c = Arc::new(
-        Core::new(Mail(m.clone()), MemStore::new(), vec![])
+        Core::new(Mail(m.clone()), SqliteStore::in_memory().unwrap(), vec![])
             .with_calendar(Box::new(calendar()), "UTC".into()),
     );
 
@@ -433,7 +446,7 @@ fn pending_send_and_event_sets_are_named_by_their_contents() {
 fn a_batch_to_different_folders_is_said_per_destination() {
     let c = Arc::new(Core::new(
         FakeMail::new([message(1), message(2), message(3), message(4)]),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Work".into(), "Receipts".into(), "Archive".into()],
     ));
     let x = ctx();
@@ -474,7 +487,7 @@ fn interrupted_draft_operations_are_not_said_as_done() {
     use stagecoach_types::Store;
     let owner = ctx();
     for (state, verb) in [("saving", "being saved"), ("deleting", "being deleted")] {
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         store
             .insert_outbox(&stagecoach_types::OutboxRecord {
                 id: format!("draft-{state}"),
@@ -517,7 +530,11 @@ fn interrupted_draft_operations_are_not_said_as_done() {
 fn uncertain_move_sets_keep_a_label() {
     let mail = FakeMail::new([message(1)]);
     mail.script(MoveFault::ServiceAfter);
-    let c = Arc::new(Core::new(Mail(Arc::new(mail)), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(Arc::new(mail)),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let archived = call(
         &c,
@@ -544,7 +561,7 @@ fn uncertain_move_sets_keep_a_label() {
 fn move_labels_count_mails_not_records() {
     let c = Arc::new(Core::new(
         FakeMail::new([message(1)]),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Work".into(), "Archive".into()],
     ));
     let x = ctx();
@@ -571,7 +588,11 @@ fn a_clipped_set_label_is_recoverable_through_the_shared_contract() {
     let mut m = message(1);
     m.envelope.subject = "S".repeat(1_000);
     let mail = FakeMail::new([m]);
-    let c = Arc::new(Core::new(Mail(Arc::new(mail)), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(Arc::new(mail)),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     call(
         &c,
@@ -608,7 +629,7 @@ fn a_clipped_set_label_is_recoverable_through_the_shared_contract() {
 fn search_and_read_carry_the_configured_folders_as_status_does() {
     let c = Arc::new(Core::new(
         Mail(Arc::new(FakeMail::new([message(1)]))),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Work".into(), "Receipts".into(), "Travel".into()],
     ));
     let x = ctx();
@@ -645,7 +666,7 @@ fn search_and_read_carry_the_configured_folders_as_status_does() {
 fn pending_rows_mark_a_clipped_body_with_body_next_only() {
     let c = Arc::new(Core::new(
         Mail(Arc::new(FakeMail::default())),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     ));
     let x = ctx();
@@ -717,7 +738,11 @@ fn seq_is_part_of_the_typed_output_schema() {
         );
     }
     // A continuation's fragment shape carries it too (the shared Outcome).
-    let c = Arc::new(Core::new(FakeMail::default(), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let v = call(
         &c,
@@ -748,7 +773,11 @@ fn seq_is_part_of_the_typed_output_schema() {
 fn refused_move_sets_keep_a_label() {
     let mut flagged = message(1);
     flagged.envelope.flagged = true;
-    let c = Arc::new(Core::new(FakeMail::new([flagged]), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new([flagged]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let x = ctx();
     let r = call(
         &c,

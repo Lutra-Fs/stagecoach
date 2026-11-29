@@ -1,5 +1,6 @@
 #![allow(dead_code)]
-use stagecoach_mover::{testing::FakeMail, MemStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use stagecoach_sync::run::{sync, Config, Deps, Report};
 use stagecoach_types::anyhow_free::{Result, StoreError};
 use stagecoach_types::*;
@@ -43,9 +44,8 @@ pub fn stored(id: usize, body: VerdictBody) -> Verdict {
         at: 0,
     }
 }
-#[derive(Default)]
 pub struct Mem {
-    pub inner: MemStore,
+    pub inner: SqliteStore,
     pub writes: Cell<usize>,
     pub fail: Cell<bool>,
     pub fail_write: Cell<bool>,
@@ -54,6 +54,21 @@ pub struct Mem {
     pub write_lock: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub require_write_lock: Cell<bool>,
     pub correction_calls: RefCell<Vec<usize>>,
+}
+impl Default for Mem {
+    fn default() -> Self {
+        Self {
+            inner: SqliteStore::in_memory().unwrap(),
+            writes: Default::default(),
+            fail: Default::default(),
+            fail_write: Default::default(),
+            fail_corrections: Default::default(),
+            fail_hands: Default::default(),
+            write_lock: Default::default(),
+            require_write_lock: Default::default(),
+            correction_calls: Default::default(),
+        }
+    }
 }
 impl Store for Mem {
     fn changes(

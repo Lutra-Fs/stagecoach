@@ -2,6 +2,7 @@ use crate::{
     testing::{FakeMail, MoveFault},
     *,
 };
+use stagecoach_store::SqliteStore;
 use stagecoach_types::*;
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
@@ -119,7 +120,7 @@ fn store_contract(store: &dyn Store) {
 
 #[test]
 fn memory_store_contract() {
-    store_contract(&MemStore::new());
+    store_contract(&SqliteStore::in_memory().unwrap());
 }
 #[test]
 fn sqlite_store_contract_and_reopen() {
@@ -166,7 +167,7 @@ fn future_schema_is_rejected() {
 }
 #[test]
 fn move_and_undo_resolve_new_uid() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, false)]);
     let mover = mover(&mail, &store);
     let moved = mover.move_mail(&key(), INBOX, ARCHIVE, "sync").unwrap();
@@ -192,7 +193,7 @@ fn move_and_undo_resolve_new_uid() {
 }
 #[test]
 fn undo_non_inbox_does_not_set_hands_off() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(ARCHIVE, false)]);
     let mover = mover(&mail, &store);
     let id = mover
@@ -205,7 +206,7 @@ fn undo_non_inbox_does_not_set_hands_off() {
 }
 #[test]
 fn undo_invalid_records_is_rejected() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::default();
     let mover = mover(&mail, &store);
     assert_eq!(mover.undo(999, "cli").unwrap().state, MoveState::Rejected);
@@ -226,7 +227,7 @@ fn undo_invalid_records_is_rejected() {
 }
 #[test]
 fn undo_failure_keeps_original_unmarked_and_protects_mail() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, false)]);
     let mover = mover(&mail, &store);
     let id = mover
@@ -242,7 +243,7 @@ fn undo_failure_keeps_original_unmarked_and_protects_mail() {
 }
 #[test]
 fn flagged_inbox_mail_stays() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, true)]);
     assert_eq!(
         mover(&mail, &store)
@@ -257,7 +258,7 @@ fn flagged_inbox_mail_stays() {
 }
 #[test]
 fn flagged_mail_outside_inbox_can_move() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(ARCHIVE, true)]);
     assert_eq!(
         mover(&mail, &store)
@@ -269,7 +270,7 @@ fn flagged_mail_outside_inbox_can_move() {
 }
 #[test]
 fn missing_source_records_only_rejection() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(ARCHIVE, false)]);
     assert_eq!(
         mover(&mail, &store)
@@ -283,7 +284,7 @@ fn missing_source_records_only_rejection() {
 }
 #[test]
 fn invalid_and_identical_folders_are_rejected() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, false)]);
     for (from, to) in [(INBOX, "Typo"), ("Typo", ARCHIVE), (INBOX, INBOX)] {
         assert_eq!(
@@ -305,7 +306,7 @@ fn invalid_and_identical_folders_are_rejected() {
 }
 #[test]
 fn duplicate_destination_is_rejected_before_backend_move() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, false), message(ARCHIVE, false)]);
     assert_eq!(
         mover(&mail, &store)
@@ -324,7 +325,7 @@ fn backend_faults_are_verified() {
         (MoveFault::Noop, MoveState::Rejected),
         (MoveFault::Copy, MoveState::Unverified),
     ] {
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::new([message(INBOX, false)]);
         mail.script(fault);
         assert_eq!(
@@ -344,7 +345,7 @@ fn service_errors_are_loud_and_reconcilable() {
         (MoveFault::ServiceBefore, MoveState::Rejected),
         (MoveFault::ServiceAfter, MoveState::Executed),
     ] {
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::new([message(INBOX, false)]);
         mail.script(fault);
         let mover = mover(&mail, &store);
@@ -359,7 +360,7 @@ fn service_errors_are_loud_and_reconcilable() {
 #[test]
 fn read_errors_do_not_guess_move_outcomes() {
     for fail_after in [0, 1, 2, 3] {
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::new([message(INBOX, false)]);
         mail.fail_find_after(fail_after);
         let mover = mover(&mail, &store);
@@ -383,7 +384,7 @@ fn reconciliation_covers_all_locations_and_is_idempotent() {
         (false, false, MoveState::Unverified),
         (true, true, MoveState::Unverified),
     ] {
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::default();
         if source {
             mail.insert(message(INBOX, false));
@@ -403,7 +404,7 @@ fn reconciliation_covers_all_locations_and_is_idempotent() {
 }
 #[test]
 fn reconciliation_failure_preserves_intent() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::default();
     store
         .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
@@ -469,7 +470,7 @@ fn crash_before_finish_recovers() {
 }
 #[test]
 fn crash_during_undo_keeps_hands_off() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, false)]);
     let mover = mover(&mail, &store);
     let id = mover
@@ -507,7 +508,7 @@ fn thread_contention<S: Store + Send + Sync + 'static>(first: Arc<S>, second: Ar
 }
 #[test]
 fn memory_lock_contends_across_threads() {
-    let store = Arc::new(MemStore::new());
+    let store = Arc::new(SqliteStore::in_memory().unwrap());
     thread_contention(store.clone(), store);
 }
 #[test]
@@ -575,7 +576,7 @@ fn sqlite_lock_contends_across_processes() {
 }
 #[test]
 fn concurrent_moves_recheck_source_under_lock() {
-    let store = Arc::new(MemStore::new());
+    let store = Arc::new(SqliteStore::in_memory().unwrap());
     let mail = Arc::new(FakeMail::new([message(INBOX, false)]));
     let threads: Vec<_> = (0..2)
         .map(|_| {
@@ -981,7 +982,7 @@ fn undo_crash_windows_reopen_and_remain_single_use() {
 
 #[test]
 fn store_validates_reverse_identity_and_blocks_pending_duplicates() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let original = store
         .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
         .unwrap();
@@ -1016,7 +1017,7 @@ fn store_validates_reverse_identity_and_blocks_pending_duplicates() {
 
 #[test]
 fn owner_examples_are_derived_bounded_and_use_prior_verdict() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mut v = verdict();
     v.at = 0;
     v.body = VerdictBody::Judged {
@@ -1096,7 +1097,7 @@ fn owner_examples_are_derived_bounded_and_use_prior_verdict() {
 #[test]
 fn every_new_move_refuses_an_unrelated_open_intent() {
     for authorized in [false, true] {
-        let store = MemStore::new();
+        let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::new([message(INBOX, false)]);
         store
             .begin_move(
@@ -1212,7 +1213,7 @@ fn correction_verdict_is_fixed_at_intent_despite_delayed_publication() {
 
 #[test]
 fn verdict_published_after_an_unjudged_move_is_not_an_override() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let id = store
         .begin_move(&key(), INBOX, ARCHIVE, "cli", 110, None, None, None)
         .unwrap();
@@ -1225,7 +1226,7 @@ fn verdict_published_after_an_unjudged_move_is_not_an_override() {
 
 #[test]
 fn undo_refuses_an_unrelated_open_intent_without_moving_mail() {
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, false)]);
     let mover = mover(&mail, &store);
     let original = mover
@@ -1346,8 +1347,8 @@ fn an_earlier_version_one_shape_is_refused_not_misread() {
 
 #[test]
 fn outbox_states_are_stored_only_through_the_typed_transitions() {
-    use crate::store::OutboxState;
-    let store = MemStore::new();
+    use stagecoach_store::OutboxState;
+    let store = SqliteStore::in_memory().unwrap();
     let row = |state: &str| OutboxRecord {
         id: format!("id-{state}"),
         set_id: "set".into(),

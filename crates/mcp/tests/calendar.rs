@@ -5,7 +5,8 @@ use stagecoach_mcp::{
     registry::{ActInput, ChangesInput},
     run,
 };
-use stagecoach_mover::{testing::FakeMail, MemStore, SqliteStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::{calendar::*, Store};
 use std::sync::Arc;
 use support::*;
@@ -82,8 +83,12 @@ fn own_events_conditional_writes_snapshot_and_unified_undo() {
 #[test]
 fn attendee_writes_in_run_are_pending_until_apply_then_not_undoable() {
     let c = Arc::new(
-        Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(calendar()), "UTC".into()),
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(calendar()), "UTC".into()),
     );
     let mut e = event();
     e.attendees.push(Attendee {
@@ -160,8 +165,12 @@ fn queued_calendar_write_blocks_further_mutation() {
     *b.next_mutation.borrow_mut() = Some(Ok(CalendarMutation::Queued {
         object_id: "queued".into(),
     }));
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let x = ctx();
     let v = c
         .calendar("calendar.create", json!({"event":event()}), &x)
@@ -175,8 +184,12 @@ fn queued_calendar_write_blocks_further_mutation() {
 fn recurrence_is_refused_and_agenda_budget_is_enforced() {
     let mut e = event();
     e.recurring = true;
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(calendar()), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(calendar()), "UTC".into());
     assert!(c
         .calendar("calendar.create", json!({"event":e}), &ctx())
         .is_err());
@@ -184,8 +197,12 @@ fn recurrence_is_refused_and_agenda_budget_is_enforced() {
     e.description = Some("x".repeat(60000));
     let b = calendar();
     b.events.borrow_mut().push(e);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date":"2026-11-15"}), &ctx())
         .unwrap();
@@ -228,8 +245,12 @@ fn calendar_crash_keeps_private_snapshot_and_blocks_replay_after_restart() {
 }
 #[test]
 fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(calendar()), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(calendar()), "UTC".into());
     let created = c
         .calendar("calendar.create", json!({"event":event()}), &ctx())
         .unwrap();
@@ -295,8 +316,12 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
 #[test]
 fn dependent_calendar_updates_and_create_undo_as_one_set() {
     for created_in_set in [false, true] {
-        let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(calendar()), "UTC".into());
+        let c = Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(calendar()), "UTC".into());
         let x = ctx();
         let initial = if created_in_set { x.clone() } else { ctx() };
         let mut e = c
@@ -331,8 +356,12 @@ fn dependent_calendar_updates_and_create_undo_as_one_set() {
 }
 #[test]
 fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(calendar()), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(calendar()), "UTC".into());
     let x = ctx();
     let mut e = c
         .calendar("calendar.create", json!({"event":event()}), &x)
@@ -372,8 +401,12 @@ fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
 #[test]
 fn event_constructed_using_help_contract_keeps_title_and_description() {
     let c = Arc::new(
-        Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(calendar()), "UTC".into()),
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(calendar()), "UTC".into()),
     );
     let mut e = event();
     e.title = "Published title".into();
@@ -628,8 +661,12 @@ fn calendar_identity_is_not_limited_by_the_presentation_budget() {
 
 #[test]
 fn aggregate_calendar_history_compacts_event_details_without_losing_records() {
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(calendar()), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(calendar()), "UTC".into());
     let x = ctx();
     for n in 0..60 {
         let mut e = event();

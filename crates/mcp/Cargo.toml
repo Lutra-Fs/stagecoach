@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+stagecoach-store.workspace = true
 stagecoach-matters = { path="../matters" }
 stagecoach-sync = { path = "../sync" }
 stagecoach-calendula = { path = "../calendula" }

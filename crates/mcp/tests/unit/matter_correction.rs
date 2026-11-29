@@ -2,7 +2,8 @@ use super::*;
 use serde_json::json;
 use stagecoach_calendula::testing::FakeCalendar;
 use stagecoach_matters::live::{Session, DELETED};
-use stagecoach_mover::{testing::FakeMail, MemStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use stagecoach_types::{
     calendar::{Calendar, CalendarBackend},
     matter::Answer,
@@ -66,7 +67,7 @@ fn undo(core: &Core, set: &str) -> Value {
     core.act(ActInput::Undo { set_id: set.into() }, &Ctx::new("owner"))
         .unwrap()
 }
-fn core(b: FakeCalendar, s: MemStore) -> Core {
+fn core(b: FakeCalendar, s: SqliteStore) -> Core {
     Core::new(FakeMail::default(), s, vec![])
         .with_calendar(Box::new(b), "UTC".into())
         .with_todo_lists(Some("action".into()), Some("waiting".into()), None)
@@ -75,7 +76,7 @@ fn core(b: FakeCalendar, s: MemStore) -> Core {
 fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
     for parent in [None, Some(1)] {
         let b = calendar();
-        let s = MemStore::new();
+        let s = SqliteStore::in_memory().unwrap();
         let set = "mixed";
         let (first, v) = mail(1, None, Kind::UserAction);
         s.publish_matter_mail(&first, &v, set).unwrap();
@@ -111,7 +112,7 @@ fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
 #[test]
 fn undo_corrects_interleaved_matter_histories_in_reverse_order() {
     let backend = calendar();
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     for (key, parent) in [(1, None), (2, None), (3, Some(1))] {
         let (message, verdict) = mail(key, parent, Kind::UserAction);
         store
@@ -127,7 +128,7 @@ fn undo_corrects_interleaved_matter_histories_in_reverse_order() {
 #[test]
 fn newer_uncertain_move_stops_undo_before_an_older_calendar_requires_configuration() {
     let backend = calendar();
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let set = "mixed-no-calendar";
     let (message, verdict) = mail(1, None, Kind::UserAction);
     store.publish_matter_mail(&message, &verdict, set).unwrap();
@@ -158,7 +159,7 @@ fn newer_uncertain_move_stops_undo_before_an_older_calendar_requires_configurati
 fn an_interrupted_older_receipt_preserves_the_reversal_of_a_complete_later_edit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
-    let store = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let store = stagecoach_store::SqliteStore::open(&path).unwrap();
     let backend = calendar();
     let set = "interleaved-receipts";
     for (n, parent) in [(1, None), (2, Some(1))] {
@@ -214,7 +215,7 @@ fn an_interrupted_older_receipt_preserves_the_reversal_of_a_complete_later_edit(
 fn public_transfer_correction_refuses_phone_move_or_edit_before_writing() {
     for moved in [false, true] {
         let b = calendar();
-        let s = MemStore::new();
+        let s = SqliteStore::in_memory().unwrap();
         for (set, (m, v)) in [
             ("before", mail(1, None, Kind::Waiting)),
             ("transfer", mail(2, Some(1), Kind::UserAction)),
@@ -260,7 +261,7 @@ fn public_transfer_correction_refuses_phone_move_or_edit_before_writing() {
 #[test]
 fn public_restore_correction_keeps_deletion_question_until_owner_restores_again() {
     let b = calendar();
-    let s = MemStore::new();
+    let s = SqliteStore::in_memory().unwrap();
     let (first, v) = mail(1, None, Kind::UserAction);
     s.publish_matter_mail(&first, &v, "initial").unwrap();
     sync(&b, &s, "initial");
@@ -329,7 +330,7 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
 #[test]
 fn public_adoption_transfer_undo_keeps_the_parent_for_the_next_reply() {
     let b = calendar();
-    let s = MemStore::new();
+    let s = SqliteStore::in_memory().unwrap();
     let parent = "stagecoach-mail-1";
     let event = serde_json::from_value(json!({"id":"","uid":parent,"recurring":false,"sequence":0,"component":"todo","calendar":"waiting","title":"Original","attendees":[],"busy":false})).unwrap();
     use stagecoach_calendula::writes::{execute_in_set, Write};

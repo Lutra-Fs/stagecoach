@@ -1,7 +1,8 @@
 use rmcp::ServerHandler;
 mod support;
 use stagecoach_mcp::{core::Core, registry, server::McpServer};
-use stagecoach_mover::{testing::FakeMail, MemStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;
 
@@ -66,7 +67,7 @@ fn exact_tools_annotations_and_budgets() {
     assert!(!run.description.contains("[key: string]: unknown"));
     let server = McpServer::new(Arc::new(Core::new(
         FakeMail::default(),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     )));
     assert!(server.get_info().instructions.unwrap().len() <= 1000);
@@ -298,7 +299,11 @@ fn output_schemas_resolve_every_ref_and_validate_real_outcomes() {
     // Real serialized outcomes, one per view: status, search, read, agenda, changes, code,
     // and the shared continuation shapes (row, fragment).
     let mail = FakeMail::new((0..3).map(message));
-    let core = Arc::new(Core::new(Mail(Arc::new(mail)), MemStore::new(), vec![]));
+    let core = Arc::new(Core::new(
+        Mail(Arc::new(mail)),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let ctx = stagecoach_mcp::core::Ctx::new("owner");
     let outcomes: Vec<(&str, Value)> = vec![
         (
@@ -406,7 +411,11 @@ fn status_and_agenda_carry_global_entry_point_metadata() {
     }
     // Both still answer `{}` with a useful start (every input optional).
     let mail = FakeMail::new((0..2).map(message));
-    let core = Arc::new(Core::new(Mail(Arc::new(mail)), MemStore::new(), vec![]));
+    let core = Arc::new(Core::new(
+        Mail(Arc::new(mail)),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let ctx = stagecoach_mcp::core::Ctx::new("owner");
     let status = call(&core, "status", serde_json::json!({}), &ctx).unwrap();
     assert_eq!(status["view"], "status");

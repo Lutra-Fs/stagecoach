@@ -1,7 +1,8 @@
 mod support;
 use serde_json::{json, Value};
 use stagecoach_mcp::{core::Core, output, run};
-use stagecoach_mover::{testing::FakeMail, MemStore};
+use stagecoach_mover::testing::FakeMail;
+use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;
 
@@ -20,7 +21,11 @@ fn every_truncated_result_names_a_valid_next_call() {
     let mut m = message(1);
     m.envelope.subject = "x".repeat(60_000);
     m.body_text = "b".repeat(20_000);
-    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new([m]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     for (tool, args) in [
         ("status", json!({})),
         ("search", json!({"folder":"Inbox","query":""})),
@@ -90,7 +95,7 @@ fn long_identity_row_is_deferred_whole_and_neighbours_are_shown() {
     huge.envelope.key.0 = "!".repeat(18_000);
     let c = Arc::new(Core::new(
         FakeMail::new(std::iter::once(huge).chain((1..20).map(message))),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     ));
     let first = call(&c, "status", json!({}), &ctx()).unwrap();
@@ -129,7 +134,7 @@ fn status_group_pages_always_advance_even_with_one_huge_row() {
     other.envelope.subject = "s".repeat(200);
     let c = Arc::new(Core::new(
         FakeMail::new([huge, other]),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     ));
     let first = call(&c, "status", json!({}), &ctx()).unwrap();
@@ -173,7 +178,11 @@ fn status_group_pages_always_advance_even_with_one_huge_row() {
 fn sixty_kilobyte_subject_in_search_and_read_is_clipped_with_recovery() {
     let mut m = message(1);
     m.envelope.subject = "x".repeat(60_000);
-    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new([m]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let row = call(&c, "search", json!({"folder":"Inbox","query":""}), &ctx()).unwrap();
     let subject = row["items"][0]["subject"].as_str().unwrap();
     assert!(subject.ends_with('…') && subject.len() < 1_000);
@@ -222,7 +231,11 @@ fn sixty_kilobyte_subject_in_search_and_read_is_clipped_with_recovery() {
 fn read_body_continues_with_byte_parts() {
     let mut m = message(1);
     m.body_text = "b".repeat(20_000);
-    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new([m]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let ctx = ctx();
     let mut page = call(
         &c,
@@ -284,8 +297,12 @@ fn teams_week_shows_every_event_with_a_description_recovery_call() {
     }
     b.events.borrow_mut()[0].description = Some("x".repeat(60_000));
     let c = Arc::new(
-        Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(b), "UTC".into()),
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(b), "UTC".into()),
     );
     let v = call(
         &c,
@@ -321,8 +338,12 @@ fn code_mode_read_of_large_event_returns_only_the_title() {
     e.description = Some("x".repeat(60_000));
     b.events.borrow_mut().push(e);
     let c = Arc::new(
-        Core::new(FakeMail::default(), MemStore::new(), vec![])
-            .with_calendar(Box::new(b), "UTC".into()),
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(b), "UTC".into()),
     );
     let r = run::execute(
         c,
@@ -339,7 +360,11 @@ fn reply_ignores_display_headers_and_fetches_full_subject_and_sender() {
     let mut m = message(1);
     m.envelope.subject = "x".repeat(200);
     let mail = Arc::new(FakeMail::new([m]));
-    let c = Core::new(Mail(mail.clone()), MemStore::new(), vec![]);
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     c.draft(
         json!({"reply_key":"1@fixture","reply_folder":"Inbox","to":"wrong@example.test","subject":"clipped…","body":"Hello"}),
         &ctx(),
@@ -356,7 +381,11 @@ fn pending_body_edit_uses_authoritative_text_not_the_clipped_preview() {
     let mut m = message(1);
     m.envelope.subject = "x".repeat(200);
     let mail = Arc::new(FakeMail::new([m]));
-    let c = Arc::new(Core::new(Mail(mail.clone()), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let draft = call(
         &c,
         "draft",
@@ -403,7 +432,11 @@ fn historical_rejection_is_not_a_failed_read() {
         .into_iter()
         .find(|f| f.name == "changes")
         .unwrap();
-    let core = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let core = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let mut item = core.send(draft(), &ctx()).unwrap();
     item["state"] = json!("rejected");
     item["result"] = json!({"error":"conflict"});
@@ -420,7 +453,7 @@ fn stale_moves_are_typed_noops_and_do_not_abort_the_batch() {
     archived.envelope.at.folder = "Archive".into();
     let mut flagged = message(2);
     flagged.envelope.flagged = true;
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     store.set_hands_off(&message(3).envelope.key, 1).unwrap();
     let c = Arc::new(Core::new(
         FakeMail::new([archived, flagged, message(3), message(4)]),
@@ -468,7 +501,7 @@ fn only_gone_or_already_moved_items_are_successful_calls() {
     archived.envelope.at.folder = "Archive".into();
     let c = Arc::new(Core::new(
         FakeMail::new([archived]),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     ));
     let v = call(
@@ -483,7 +516,11 @@ fn only_gone_or_already_moved_items_are_successful_calls() {
 
 #[test]
 fn large_query_arguments_never_enter_continuation_wire_output() {
-    let c = Arc::new(Core::new(FakeMail::default(), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let context = ctx();
     let args = json!({"source":format!("/*{}*/return 'x'.repeat(100000);","c".repeat(60000))});
     let f = stagecoach_mcp::registry::registry()
@@ -497,7 +534,11 @@ fn large_query_arguments_never_enter_continuation_wire_output() {
     let next = output.page.next.clone().unwrap();
     assert!(next.args.to_string().len() < 150);
     assert!(output::resolve("query", &next.args, &c.output_scope("another owner")).is_err());
-    let other = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let other = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     assert!(output::resolve("query", &next.args, &other.output_scope(&context.subject)).is_err());
     // The full return value is recoverable from the fragments: they re-deliver the whole value
     // in order (the first page is a prefix of them, not an additional piece).
@@ -528,7 +569,11 @@ fn clipped_search_fields_do_not_hide_the_next_backend_page() {
         m.envelope.subject = "s".repeat(200);
         m
     });
-    let c = Arc::new(Core::new(FakeMail::new(messages), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new(messages),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let context = ctx();
     let mut page = call(&c, "search", json!({"folder":"Inbox","query":""}), &context).unwrap();
     let mut rows = page["items"].as_array().unwrap().len();
@@ -554,7 +599,7 @@ fn many_pending_confirmations_are_paged_not_failed() {
     // The store returns at most 20 recent sets/pending rows; the edge must page even those
     // without ever failing for size.
     let mail = FakeMail::default();
-    let store = MemStore::new();
+    let store = SqliteStore::in_memory().unwrap();
     let owner = ctx();
     for n in 0..20 {
         let mut row = stagecoach_types::OutboxRecord {
@@ -610,7 +655,11 @@ fn attachment_names_are_display_text() {
             .unwrap()
         })
         .collect();
-    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new([m]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let first = call(
         &c,
         "read",
@@ -717,7 +766,11 @@ fn read_parts_preserve_escape_heavy_and_boundary_bodies() {
     for body in ["x".repeat(5999), "\"\\\n界…".repeat(3000)] {
         let mut m = message(1);
         m.body_text = body.clone();
-        let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+        let c = Arc::new(Core::new(
+            FakeMail::new([m]),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
         let mut args = json!({"key":"1@fixture","folder":"Inbox"});
         let mut full = String::new();
         loop {
@@ -793,8 +846,12 @@ fn agenda_capabilities_and_all_clipped_fields_have_recovery() {
     let mut e = event();
     e.description = Some("d".repeat(500));
     b.events.borrow_mut().push(e);
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![])
-        .with_calendar(Box::new(b), "UTC".into());
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
     let args = json!({"date":"2026-11-15"});
     let out = wire(
         "agenda",
@@ -814,7 +871,11 @@ fn serialized_pending_events_keep_complete_proposals_and_operation() {
     before.description = Some("old".into());
     let mut proposed = before.clone();
     proposed.description = Some("new".repeat(100));
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let mut raw = c.send(draft(), &ctx()).unwrap();
     raw["kind"] = json!("event");
     raw["operation"] = json!("update");
@@ -830,7 +891,11 @@ fn serialized_pending_events_keep_complete_proposals_and_operation() {
 
 #[test]
 fn authoritative_pending_body_is_reassembled_under_the_wire_budget() {
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let mut raw = c.send(draft(), &ctx()).unwrap();
     let body = "\"\n界".repeat(12000);
     raw["body"] = json!(body);
@@ -856,7 +921,11 @@ fn authoritative_pending_body_is_reassembled_under_the_wire_budget() {
 
 #[test]
 fn draft_wire_keeps_saved_and_uncertain_outcomes_and_rejects_unknown_states() {
-    let c = Core::new(FakeMail::default(), MemStore::new(), vec![]);
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
     let raw = c.draft(draft(), &ctx()).unwrap();
     for state in ["saved", "saving"] {
         let mut raw = raw.clone();
@@ -907,7 +976,11 @@ fn long_error_metadata_is_bounded_and_has_its_own_recovery() {
 fn clipped_sender_is_reported_by_search_and_status_without_long_subjects() {
     let mut m = message(1);
     m.envelope.from_name = "n".repeat(500);
-    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new([m]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     for (tool, args) in [
         ("status", json!({})),
         ("search", json!({"folder":"Inbox","query":""})),
@@ -924,7 +997,11 @@ fn oversized_identity_in_a_read_cursor_cannot_make_a_continuation_loop() {
     m.envelope.key.0 = "k".repeat(18000);
     m.body_text = "b".repeat(20000);
     let key = m.envelope.key.0.clone();
-    let c = Arc::new(Core::new(FakeMail::new([m]), MemStore::new(), vec![]));
+    let c = Arc::new(Core::new(
+        FakeMail::new([m]),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
     let f = stagecoach_mcp::registry::registry()
         .into_iter()
         .find(|f| f.name == "read")
@@ -956,7 +1033,7 @@ fn oversized_identity_in_a_read_cursor_cannot_make_a_continuation_loop() {
 fn undo_rows_keep_the_reversal_link_over_the_wire() {
     let c = Arc::new(Core::new(
         FakeMail::new([message(1)]),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Inbox".into(), "Archive".into()],
     ));
     let context = ctx();
@@ -1004,7 +1081,7 @@ fn undo_rows_keep_the_reversal_link_over_the_wire() {
 fn oversized_pending_proposal_keeps_its_actionable_shell() {
     let c = Arc::new(Core::new(
         Mail(Arc::new(FakeMail::default())),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec![],
     ));
     let x = ctx();
@@ -1145,7 +1222,7 @@ fn the_last_deferred_row_keeps_clipping_and_recovery_metadata() {
         .collect();
     let c = Arc::new(Core::new(
         FakeMail::new(messages),
-        MemStore::new(),
+        SqliteStore::in_memory().unwrap(),
         vec!["Inbox".into(), "Archive".into()],
     ));
     let x = ctx();

@@ -39,9 +39,9 @@ pub fn import_matters(
     let calendar =
         stagecoach_calendula::Calendula::new(config.backend()).map_err(|e| e.to_string())?;
     let store = if dry {
-        stagecoach_mover::SqliteStore::open_read_only(&cfg.database)
+        stagecoach_store::SqliteStore::open_read_only(&cfg.database)
     } else {
-        stagecoach_mover::SqliteStore::open(&cfg.database)
+        stagecoach_store::SqliteStore::open(&cfg.database)
     }
     .map_err(|e| e.to_string())?;
     source.import(&calendar, &store, action, waiting, &cfg.matters.groups, dry)

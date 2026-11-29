@@ -2241,6 +2241,7 @@ dependencies = [
  "stagecoach-mcp",
  "stagecoach-mover",
  "stagecoach-process",
+ "stagecoach-store",
  "stagecoach-sync",
  "stagecoach-types",
  "tempfile",
@@ -2259,6 +2260,7 @@ dependencies = [
  "stagecoach-mcp",
  "stagecoach-mover",
  "stagecoach-notify",
+ "stagecoach-store",
  "stagecoach-sync",
  "stagecoach-types",
  "tempfile",
@@ -2306,6 +2308,7 @@ dependencies = [
  "serde_json",
  "stagecoach-calendula",
  "stagecoach-mover",
+ "stagecoach-store",
  "stagecoach-types",
  "tempfile",
  "thiserror 2.0.21",
@@ -2335,6 +2338,7 @@ dependencies = [
  "stagecoach-matters",
  "stagecoach-mover",
  "stagecoach-sandbox",
+ "stagecoach-store",
  "stagecoach-sync",
  "stagecoach-types",
  "tempfile",
@@ -2349,10 +2353,8 @@ name = "stagecoach-mover"
 version = "0.0.1"
 dependencies = [
  "chrono",
- "fs2",
  "rusqlite",
- "serde",
- "serde_json",
+ "stagecoach-store",
  "stagecoach-types",
  "tempfile",
  "thiserror 2.0.21",
@@ -2387,6 +2389,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "stagecoach-store"
+version = "0.0.1"
+dependencies = [
+ "fs2",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "stagecoach-types",
+ "tempfile",
+]
+
+[[package]]
 name = "stagecoach-sync"
 version = "0.0.1"
 dependencies = [
@@ -2396,6 +2410,7 @@ dependencies = [
  "stagecoach-calendula",
  "stagecoach-matters",
  "stagecoach-mover",
+ "stagecoach-store",
  "stagecoach-types",
 ]
 

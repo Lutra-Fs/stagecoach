@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use stagecoach_mover::OutboxState;
+use stagecoach_store::OutboxState;
 use stagecoach_types::{MailBackend, MailComposition, OutboxRecord, SavedDraft, Store};
 
 pub fn new_id() -> String {
@@ -346,7 +346,7 @@ impl MailWorkflow<'_> {
         Self::show_record(
             &row,
             now,
-            db(stagecoach_mover::set_is_closed(self.store, &row.set_id))?,
+            db(stagecoach_store::set_is_closed(self.store, &row.set_id))?,
         )
     }
     pub(crate) fn show_record(
