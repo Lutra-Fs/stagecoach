@@ -2235,12 +2235,12 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "ical",
- "libc",
  "serde",
  "serde_json",
  "stagecoach-matters",
  "stagecoach-mcp",
  "stagecoach-mover",
+ "stagecoach-process",
  "stagecoach-sync",
  "stagecoach-types",
  "tempfile",
@@ -2275,6 +2275,7 @@ dependencies = [
  "libc",
  "serde_json",
  "sha2 0.10.9",
+ "stagecoach-process",
  "stagecoach-types",
 ]
 
@@ -2366,6 +2367,13 @@ dependencies = [
  "stagecoach-types",
  "tempfile",
  "ureq",
+]
+
+[[package]]
+name = "stagecoach-process"
+version = "0.0.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

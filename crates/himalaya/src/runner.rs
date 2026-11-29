@@ -1,9 +1,6 @@
 use stagecoach_types::BackendError;
 use std::{path::Path, time::Duration};
 
-#[path = "subprocess.rs"]
-mod subprocess;
-
 pub struct CommandOutput {
     /// Process exit code, or the corresponding command status for a REPL reply.
     /// A process terminated by a signal has no exit code.
@@ -31,7 +28,7 @@ impl CommandRunner for ProcessRunner {
         args: &[String],
         timeout: Duration,
     ) -> Result<CommandOutput, BackendError> {
-        subprocess::run_bounded(binary, args, timeout, |result| {
+        stagecoach_process::run_bounded(binary, args, timeout, |result| {
             let output = result.map_err(|e| BackendError::Service(format!("himalaya: {e}")))?;
             if output.status.code() == Some(2) {
                 return Err(BackendError::Other("himalaya refused the command line; install the documented version and check configuration".into()));

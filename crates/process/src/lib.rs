@@ -11,8 +11,9 @@ use std::{
 
 const MAX_STREAM_BYTES: u64 = 16 * 1024 * 1024;
 
-// Interpret the adapter result before cleanup so adapter refusals release helpers too.
-pub(super) fn run_bounded<T, E>(
+/// Run a command with bounded output and a deadline. An error from the adapter
+/// also terminates the process group, including helpers with detached pipes.
+pub fn run_bounded<T, E>(
     binary: &Path,
     args: &[String],
     timeout: Duration,

@@ -1,9 +1,5 @@
 use std::{io, path::Path, time::Duration};
 
-// Keep transport mechanics shared without coupling the two backend crates.
-#[path = "../../himalaya/src/subprocess.rs"]
-mod subprocess;
-
 /// Raw CLI output; callers must never expose private stderr in public errors.
 #[derive(Debug)]
 pub struct CommandOutput {
@@ -22,7 +18,7 @@ pub struct ProcessRunner;
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, binary: &Path, args: &[String], timeout: Duration) -> io::Result<CommandOutput> {
-        subprocess::run_bounded(binary, args, timeout, |result| {
+        stagecoach_process::run_bounded(binary, args, timeout, |result| {
             let output = result.map_err(|e| io::Error::new(e.kind(), format!("calendula: {e}")))?;
             Ok(CommandOutput {
                 success: output.status.success(),
