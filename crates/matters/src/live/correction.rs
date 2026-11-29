@@ -22,6 +22,84 @@ pub fn correct_set(
     session.correct_set(original_set)
 }
 
+/// Correct consecutive matter actions at this point in an ordered undo walk.
+/// Linked calendar writes belong to their metadata receipt. An unrelated row is a barrier.
+pub fn correct_run(
+    backend: &dyn CalendarBackend,
+    store: &dyn Store,
+    action: &str,
+    waiting: &str,
+    groups: &ListGroups,
+    correction_set: &str,
+    remaining: &[stagecoach_types::ChangeRecord],
+) -> Result<()> {
+    use stagecoach_types::ChangeRecord;
+    let mut session = Session::census(
+        backend,
+        store,
+        action,
+        waiting,
+        groups,
+        correction_set,
+        true,
+        false,
+    )?;
+    let history = store.calendar_changes().map_err(fail)?;
+    let mut remaining = remaining;
+    let mut corrected = std::collections::HashSet::new();
+    while let Some(ChangeRecord::Calendar(first)) = remaining.first() {
+        let Some(CalendarUndo::Matter { uid, .. }) = &first.undo else {
+            break;
+        };
+        // A non-adjacent repeat needs a fresh census after its previous correction.
+        if !corrected.insert(uid) {
+            break;
+        }
+        let mut receipts = Vec::new();
+        let mut steps = std::collections::HashSet::new();
+        while let Some(ChangeRecord::Calendar(entry)) = remaining.first() {
+            if entry.set_id != first.set_id {
+                break;
+            }
+            if !steps.remove(&entry.id) {
+                let receipt = history
+                    .iter()
+                    .find(|c| c.id == entry.id)
+                    .ok_or("missing matter receipt")?;
+                let Some(CalendarUndo::Matter {
+                    uid: owner,
+                    steps: linked,
+                    ..
+                }) = &receipt.undo
+                else {
+                    break;
+                };
+                if owner != uid || receipt.undone_by.is_some() {
+                    break;
+                }
+                receipts.push(receipt);
+                steps.extend(
+                    linked
+                        .as_deref()
+                        .ok_or("missing matter step history; inspect the calendar")?
+                        .iter()
+                        .copied(),
+                );
+            }
+            remaining = &remaining[1..];
+        }
+        if !steps.is_empty() {
+            return Err("another change intervened between the to-do write and its matter receipt; review the set".into());
+        }
+        if receipts.is_empty() {
+            break;
+        }
+        receipts.reverse();
+        session.correct(uid, &receipts, &history)?;
+    }
+    Ok(())
+}
+
 impl Session<'_> {
     /// The census and the correction share the session's operation lock. All edits for a
     /// matter collapse to its first snapshot, including multiple asks in the same run.

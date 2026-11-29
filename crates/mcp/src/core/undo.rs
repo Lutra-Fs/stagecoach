@@ -137,14 +137,7 @@ pub(super) fn walk(
     }
     let mut stop: Option<String> = None;
     let mut irreversible: Vec<String> = Vec::new();
-    if rows.iter().any(|r| matches!(r, core::ChangeRecord::Calendar(c) if c.operation == "matter" && c.undone_by.is_none())) {
-        let (action, waiting) = roles.ok_or(FunctionError::CalendarUnavailable)?;
-        let backend = calendar.ok_or(FunctionError::CalendarUnavailable)?.lock().map_err(|_| FunctionError::CalendarFailed)?;
-        if let Err(reason) = stagecoach_matters::live::correct_set(&**backend, store, action, waiting, &lists.groups, set_id, &ctx.set_id) {
-            return Ok(Walk { stop: Some(reason), irreversible });
-        }
-    }
-    for row in &rows {
+    for (index, row) in rows.iter().enumerate() {
         // One outcome per row. Ok = this row is settled and needs nothing. `Err(reason)`
         // = the walk stops here: this row's outcome cannot be established, or a reversal
         // it attempted was refused or itself became uncertain.
@@ -194,6 +187,21 @@ pub(super) fn walk(
                     }
                 } else if c.undone_by.is_some() {
                     Ok(())
+                } else if matches!(c.undo, Some(core::calendar::CalendarUndo::Matter { .. })) {
+                    let (action, waiting) = roles.ok_or(FunctionError::CalendarUnavailable)?;
+                    let backend = calendar
+                        .ok_or(FunctionError::CalendarUnavailable)?
+                        .lock()
+                        .map_err(|_| FunctionError::CalendarFailed)?;
+                    stagecoach_matters::live::correct_run(
+                        &**backend,
+                        store,
+                        action,
+                        waiting,
+                        &lists.groups,
+                        &ctx.set_id,
+                        &rows[index..],
+                    )
                 } else if c.transfer_matter.is_some() {
                     Err("transfer is unfinished; inspect both to-do lists".into())
                 } else if c.undo.is_some() {

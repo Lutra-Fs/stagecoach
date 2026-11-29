@@ -72,6 +72,59 @@ fn core(b: FakeCalendar, s: MemStore) -> Core {
         .with_todo_lists(Some("action".into()), Some("waiting".into()), None)
 }
 #[test]
+fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
+    for parent in [None, Some(1)] {
+        let b = calendar();
+        let s = MemStore::new();
+        let set = "mixed";
+        let (first, v) = mail(1, None, Kind::UserAction);
+        s.publish_matter_mail(&first, &v, set).unwrap();
+        sync(&b, &s, set);
+        let pending = s
+            .begin_move(
+                &stagecoach_types::MailKey("unsettled".into()),
+                "Inbox",
+                "Archive",
+                "fixture",
+                0,
+                None,
+                Some(set),
+                None,
+            )
+            .unwrap();
+        s.finish_move(pending, stagecoach_types::MoveState::Unverified)
+            .unwrap();
+        let (second, v) = mail(2, parent, Kind::UserAction);
+        s.publish_matter_mail(&second, &v, set).unwrap();
+        sync(&b, &s, set);
+        let core = core(b, s);
+        let result = undo(&core, set);
+        assert_eq!(result["incomplete"], true);
+        let state = core.state.lock().unwrap();
+        let matters = state.1.matters().unwrap();
+        assert_eq!(matters.len(), 1);
+        assert_eq!(matters[0].matter.mails.len(), 1);
+        assert_eq!(matters[0].matter.mails[0].key, first.envelope.key);
+    }
+}
+
+#[test]
+fn undo_corrects_interleaved_matter_histories_in_reverse_order() {
+    let backend = calendar();
+    let store = MemStore::new();
+    for (key, parent) in [(1, None), (2, None), (3, Some(1))] {
+        let (message, verdict) = mail(key, parent, Kind::UserAction);
+        store
+            .publish_matter_mail(&message, &verdict, "one-set")
+            .unwrap();
+        sync(&backend, &store, "one-set");
+    }
+    let core = core(backend, store);
+    assert_eq!(undo(&core, "one-set")["incomplete"], false);
+    assert!(core.state.lock().unwrap().1.matters().unwrap().is_empty());
+}
+
+#[test]
 fn public_transfer_correction_refuses_phone_move_or_edit_before_writing() {
     for moved in [false, true] {
         let b = calendar();

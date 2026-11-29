@@ -15,7 +15,7 @@ mod adopt;
 pub(crate) use adopt::new_record;
 mod census;
 mod correction;
-pub use correction::correct_set;
+pub use correction::{correct_run, correct_set};
 mod edit;
 use stagecoach_calendula::todo::lists::ListedTodos;
 pub use stagecoach_calendula::todo::lists::{outside_locations, resolve_list, ListGroups};
