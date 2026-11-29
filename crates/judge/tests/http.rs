@@ -337,7 +337,7 @@ fn stored_verdicts_without_deadline_read_unchanged() {
     let verdict: stagecoach_types::Verdict = serde_json::from_str(old).unwrap();
     let VerdictBody::Judged {
         deadline: ref old_deadline,
-        next_step: ref next_step,
+        ref next_step,
         ..
     } = verdict.body
     else {
@@ -452,6 +452,21 @@ fn explicit_provider_configuration_errors_stop_without_retry_or_echoing_the_body
         assert!(!error.to_string().contains("private fixture content"));
         assert_eq!(server.finish().len(), 1);
     }
+}
+
+#[test]
+fn a_truncated_quota_envelope_cannot_suppress_a_rate_limit_retry() {
+    let mut bytes = br#"{"error":{"code":"insufficient_quota"}}"#.to_vec();
+    bytes.resize(65_536, b' ');
+    bytes.extend_from_slice(b"invalid trailing data");
+    let mut limited = step(429, String::from_utf8(bytes).unwrap());
+    limited.headers = "Retry-After: 0\r\n".into();
+    let server = Server::new(vec![limited, success(output())]);
+    Fixture::new(&server.url)
+        .judge()
+        .judge(&mail(), &[])
+        .unwrap();
+    assert_eq!(server.finish().len(), 2);
 }
 
 #[test]

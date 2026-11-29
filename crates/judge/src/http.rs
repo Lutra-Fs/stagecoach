@@ -107,17 +107,7 @@ impl Client {
             }
             if status == 429 {
                 let retry_after = response.header("Retry-After").map(str::to_owned);
-                // Error envelopes are small. Unreadable, oversized or unknown bodies retain
-                // ordinary rate-limit handling; provider text never enters a diagnostic.
-                let envelope = serde_json::from_reader::<_, serde_json::Value>(
-                    response.into_reader().take(65_536),
-                )
-                .ok();
-                if let Some(error) = envelope
-                    .as_ref()
-                    .and_then(|v| v.get("error"))
-                    .and_then(configuration_error)
-                {
+                if let Some(error) = rate_limit_configuration(response) {
                     return Err(error);
                 }
                 if budget.retries < 2 {
@@ -154,6 +144,23 @@ impl Client {
         }
     }
 }
+fn rate_limit_configuration(response: ureq::Response) -> Option<JudgeError> {
+    // Parse only a complete error envelope. Malformed or oversized responses keep the
+    // retry policy for ordinary throttling.
+    const LIMIT: usize = 65_536;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > LIMIT {
+        return None;
+    }
+    let envelope: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    configuration_error(envelope.get("error")?)
+}
+
 /// Classify explicit provider codes without guessing from human-readable messages.
 pub(crate) fn configuration_error(error: &serde_json::Value) -> Option<JudgeError> {
     for field in ["code", "type"] {
