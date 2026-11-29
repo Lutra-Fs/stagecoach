@@ -33,30 +33,29 @@ pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
     if !exists("matters")? {
         return Ok(vec![]);
     }
-    let cached = has_column(db, "matters", "cache")?;
+    // Older read-only stores have no cache column. Project NULL so every row
+    // follows the same decoding path without upgrading the database.
+    let cache_column = if has_column(db, "matters", "cache")? {
+        "cache"
+    } else {
+        "NULL"
+    };
     let mut records = Vec::new();
-    let mut stmt = db
-        .prepare(
-            "SELECT uid,calendar,kind,state,open_question,mem_pointer FROM matters ORDER BY uid",
-        )
-        .map_err(err)?;
+    let mut stmt = db.prepare(&format!(
+        "SELECT uid,calendar,kind,state,open_question,mem_pointer,{cache_column} FROM matters ORDER BY uid"
+    )).map_err(err)?;
     let mut rows = stmt.query([]).map_err(err)?;
     while let Some(row) = rows.next().map_err(err)? {
         let uid: String = row.get(0).map_err(err)?;
-        let cache: Cache = if cached {
-            db.query_row("SELECT cache FROM matters WHERE uid=?", [&uid], |r| {
-                r.get::<_, Option<String>>(0)
-            })
+        let cache: Cache = row
+            .get::<_, Option<String>>(6)
             .map_err(err)?
             .map(decode)
             .transpose()?
-            .unwrap_or_default()
-        } else {
-            Cache::default()
-        };
+            .unwrap_or_default();
         let mut keys = vec![];
         let mut stmt = db
-            .prepare("SELECT key FROM matter_keys WHERE uid=? ORDER BY rowid")
+            .prepare_cached("SELECT key FROM matter_keys WHERE uid=? ORDER BY rowid")
             .map_err(err)?;
         for raw in stmt
             .query_map([&uid], |r| r.get::<_, String>(0))
@@ -80,7 +79,7 @@ pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
                 value: value.into(),
             });
         }
-        let mut stmt=db.prepare("SELECT mail_key,message_id,ask,sender_domain,sent_at FROM matter_mails WHERE uid=? ORDER BY rowid").map_err(err)?;
+        let mut stmt=db.prepare_cached("SELECT mail_key,message_id,ask,sender_domain,sent_at FROM matter_mails WHERE uid=? ORDER BY rowid").map_err(err)?;
         let mails = stmt
             .query_map([&uid], |r| {
                 Ok(LinkedMail {
@@ -329,4 +328,33 @@ pub(super) fn finish_delivery(
         }
     }
     tx.commit().map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_matter_rows_before_and_after_the_cache_column_was_added() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "
+            CREATE TABLE matters(uid, calendar, kind, state, open_question, mem_pointer);
+            CREATE TABLE matter_keys(uid, key);
+            CREATE TABLE matter_mails(uid, mail_key, message_id, ask, sender_domain, sent_at);
+            INSERT INTO matters VALUES ('one','Tasks','user_action','open','Review?',NULL);
+        ",
+        )
+        .unwrap();
+        let before = read(&db).unwrap().pop().unwrap();
+        assert!(before.cache.todo.is_none());
+        assert_eq!(before.question.unwrap().id, "one:Review?");
+
+        db.execute_batch("ALTER TABLE matters ADD COLUMN cache TEXT")
+            .unwrap();
+        assert!(read(&db).unwrap()[0].cache.todo.is_none());
+        db.execute("UPDATE matters SET cache = 'invalid'", [])
+            .unwrap();
+        assert!(read(&db).is_err());
+    }
 }
