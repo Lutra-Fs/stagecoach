@@ -89,13 +89,6 @@ impl<'a> Session<'a> {
     pub fn used(&self) -> usize {
         self.writes
     }
-    fn save(&mut self, r: Record) -> Result<()> {
-        if !self.dry {
-            self.store.save_matter(&r).map_err(fail)?;
-        }
-        self.records.insert(r.matter.uid.clone(), r);
-        Ok(())
-    }
     fn journal(
         &mut self,
         mut record: Record,

@@ -1,5 +1,5 @@
 use super::{decode, encode, err, write_transaction, Result};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use stagecoach_types::{matter::*, MailKey};
 
 fn token(v: &impl serde::Serialize) -> Result<String> {
@@ -120,6 +120,10 @@ pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
 }
 
 impl super::SqliteStore {
+    pub fn save_matter(&self, record: &Record) -> Result<()> {
+        save(&mut *self.db()?, record)
+    }
+
     pub fn imported_event(&self, event_id: &str) -> Result<bool> {
         use stagecoach_types::Store;
         Ok(self.get_setting(&import_key(event_id))?.is_some())
@@ -146,6 +150,48 @@ fn import_key(event_id: &str) -> String {
 pub(super) fn save(db: &mut Connection, record: &Record) -> Result<()> {
     let tx = write_transaction(db)?;
     save_in(&tx, record)?;
+    tx.commit().map_err(err)
+}
+
+const LIST_SCOPE: &str = "matters.list_scope";
+
+pub(super) fn census(db: &mut Connection) -> Result<MatterCensus> {
+    // A briefing can read while a live refresh commits on another connection.
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(err)?;
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM settings WHERE key=?",
+            [LIST_SCOPE],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(err)?;
+    let calendars = raw
+        .map(|raw| serde_json::from_str(&raw))
+        .transpose()
+        .map_err(|e| err(format!("cannot read matter list scope: {e}")))?;
+    let records = read(&tx)?;
+    tx.commit().map_err(err)?;
+    Ok(MatterCensus { records, calendars })
+}
+
+pub(super) fn publish_census(
+    db: &mut Connection,
+    records: &[Record],
+    calendars: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    let tx = write_transaction(db)?;
+    for record in records {
+        save_in(&tx, record)?;
+    }
+    tx.execute(
+        "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE
+         SET value=excluded.value WHERE value<>excluded.value",
+        params![LIST_SCOPE, encode(calendars)?],
+    )
+    .map_err(err)?;
     tx.commit().map_err(err)
 }
 fn save_in(tx: &rusqlite::Transaction, record: &Record) -> Result<()> {

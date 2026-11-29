@@ -101,6 +101,7 @@ impl<'a> Session<'a> {
         } else {
             (BTreeMap::new(), true)
         };
+        let mut observed = Vec::with_capacity(records.len());
         for mut record in records {
             record.cache.outcomes.retain(|outcome| {
                 outcome
@@ -199,7 +200,7 @@ impl<'a> Session<'a> {
                     session.plan.push(format!("Ask about deleted to-do {uid}"));
                 }
             }
-            session.save(record)?;
+            observed.push(record);
         }
         if needs_lookup {
             session.outside = Some((outside, outside_complete));
@@ -207,10 +208,12 @@ impl<'a> Session<'a> {
         session.duplicates = duplicates;
         session.unlinked = todos;
         if !dry {
-            let scope = serde_json::to_string(&roles.keys().collect::<Vec<_>>()).map_err(fail)?;
-            if store.get_setting(crate::LIST_SCOPE).map_err(fail)?.as_ref() != Some(&scope) {
-                store.put_setting(crate::LIST_SCOPE, &scope).map_err(fail)?;
-            }
+            store
+                .publish_matter_census(&observed, &roles.into_keys().collect())
+                .map_err(fail)?;
+        }
+        for record in observed {
+            session.records.insert(record.matter.uid.clone(), record);
         }
         Ok(session)
     }

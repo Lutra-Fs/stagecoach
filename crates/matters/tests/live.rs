@@ -2188,7 +2188,6 @@ fn removing_a_group_freezes_a_matter_even_when_its_calendar_did_not_change() {
 }
 
 #[test]
-#[ignore = "known limit (C4 ruling 4): scope and records commit separately; a group change interrupted mid-census self-heals on the next census"]
 fn interrupted_scope_change_keeps_the_previous_briefing_until_retry() {
     use stagecoach_matters::live::ListGroups;
     use stagecoach_store::SqliteStore;

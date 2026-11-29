@@ -427,7 +427,15 @@ pub trait Store {
     fn matters(&self) -> anyhow_free::Result<Vec<matter::Record>> {
         Err(anyhow_free::StoreError("matter storage unavailable".into()))
     }
-    fn save_matter(&self, _record: &matter::Record) -> anyhow_free::Result<()> {
+    fn matter_census(&self) -> anyhow_free::Result<matter::MatterCensus> {
+        Err(anyhow_free::StoreError("matter storage unavailable".into()))
+    }
+    /// Publish observed records and their calendar scope as one offline snapshot.
+    fn publish_matter_census(
+        &self,
+        _records: &[matter::Record],
+        _calendars: &std::collections::BTreeSet<String>,
+    ) -> anyhow_free::Result<()> {
         Err(anyhow_free::StoreError("matter storage unavailable".into()))
     }
     /// One read across protective logs; None selects the 20 most recent sets.

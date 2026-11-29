@@ -274,21 +274,16 @@ pub fn local_day(timestamp: i64, zone: &str) -> Result<NaiveDate, String> {
         .date_naive())
 }
 
-// The briefing is an offline read. Calendar display names need the directory to
-// resolve, so keep the group IDs from the last live census.
-const LIST_SCOPE: &str = "matters.list_scope";
-
 pub fn briefing(store: &dyn stagecoach_types::Store) -> Result<serde_json::Value, String> {
-    let scope: Option<std::collections::BTreeSet<String>> = store
-        .get_setting(LIST_SCOPE)
-        .map_err(|e| e.to_string())?
-        .map(|raw| serde_json::from_str(&raw))
-        .transpose()
-        .map_err(|e| format!("cannot read matter list scope: {e}"))?;
+    let stagecoach_types::matter::MatterCensus {
+        mut records,
+        calendars: scope,
+    } = store.matter_census().map_err(|e| e.to_string())?;
+    resolve_mail_locations(store, &mut records)?;
     let mut frozen = Vec::new();
     let mut action = Vec::new();
     let mut waiting = Vec::new();
-    for record in read_records(store)? {
+    for record in records {
         if record.matter.state != State::Open {
             continue;
         }
@@ -330,7 +325,15 @@ pub fn read_records(
     store: &dyn stagecoach_types::Store,
 ) -> Result<Vec<stagecoach_types::matter::Record>, String> {
     let mut records = store.matters().map_err(|e| e.to_string())?;
-    for record in &mut records {
+    resolve_mail_locations(store, &mut records)?;
+    Ok(records)
+}
+
+fn resolve_mail_locations(
+    store: &dyn stagecoach_types::Store,
+    records: &mut [stagecoach_types::matter::Record],
+) -> Result<(), String> {
+    for record in records {
         for mail in &mut record.cache.mails {
             if let Some(last) = store
                 .matter_mail_location(&MailKey(mail.key.clone()))
@@ -344,5 +347,5 @@ pub fn read_records(
             }
         }
     }
-    Ok(records)
+    Ok(())
 }

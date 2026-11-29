@@ -509,8 +509,15 @@ impl Store for SqliteStore {
     fn matters(&self) -> Result<Vec<matter::Record>> {
         matter_store::read(&*self.db()?)
     }
-    fn save_matter(&self, record: &matter::Record) -> Result<()> {
-        matter_store::save(&mut *self.db()?, record)
+    fn matter_census(&self) -> Result<matter::MatterCensus> {
+        matter_store::census(&mut *self.db()?)
+    }
+    fn publish_matter_census(
+        &self,
+        records: &[matter::Record],
+        calendars: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        matter_store::publish_census(&mut *self.db()?, records, calendars)
     }
     fn changes(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<ChangeRecord>> {
         let db = self.db()?;

@@ -165,6 +165,13 @@ pub struct Outcome {
     #[serde(default)]
     pub status_changed: bool,
 }
+/// Offline view of the records and the configured calendars from the same census.
+pub struct MatterCensus {
+    pub records: Vec<Record>,
+    /// Older databases may have no recorded scope.
+    pub calendars: Option<std::collections::BTreeSet<String>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record<Q = StoredQuestion> {
     pub matter: Matter,
