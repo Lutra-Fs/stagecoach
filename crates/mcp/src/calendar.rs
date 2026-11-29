@@ -647,7 +647,8 @@ pub(crate) fn mail_todo(
             let outbox = rows
                 .iter()
                 .filter(|row| {
-                    matches!(row, core_types::ChangeRecord::Outbox(_)) && crate::core::undoable(row)
+                    matches!(row, core_types::ChangeRecord::Outbox(_))
+                        && crate::core::undo::undoable(row)
                 })
                 .count();
             if outbox > 0 {
