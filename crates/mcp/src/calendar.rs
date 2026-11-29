@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use stagecoach_calendula::time;
-use stagecoach_calendula::writes::{self, Write};
+use stagecoach_journal::calendar::{self as writes, Write};
 use stagecoach_types::{self as core_types, calendar::*, Store};
 use std::sync::Mutex;
 

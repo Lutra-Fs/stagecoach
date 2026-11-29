@@ -37,7 +37,7 @@ pub(crate) fn failure(bytes: &[u8]) -> CalendarError {
         CalendarError::Service("calendula failed; inspect the calendar before retrying".into())
     }
 }
-pub(crate) fn allow_delete(event: &Event) -> Result<(), CalendarError> {
+pub fn allow_delete(event: &Event) -> Result<(), CalendarError> {
     if event.component == Component::Todo {
         return Err(time::invalid("cancel the to-do by updating its status"));
     }
@@ -64,7 +64,7 @@ pub fn revision(value: &str) -> Result<(), CalendarError> {
     }
     Ok(())
 }
-pub(crate) fn single_with(object: CalendarObject, confirmed: bool) -> Result<Event, CalendarError> {
+pub fn single_with(object: CalendarObject, confirmed: bool) -> Result<Event, CalendarError> {
     if object.events.len() != 1 {
         return Err(time::invalid(
             "recurring series and multi-component writes are refused",

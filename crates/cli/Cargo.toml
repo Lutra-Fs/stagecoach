@@ -15,7 +15,7 @@ stagecoach-calendula = { path = "../calendula" }
 stagecoach-types.workspace = true
 stagecoach-judge = { path = "../judge" }
 stagecoach-notify = { path = "../notify" }
-stagecoach-mover = { path = "../mover" }
+stagecoach-journal = { path = "../journal" }
 stagecoach-himalaya = { path = "../himalaya" }
 stagecoach-sync = { path = "../sync" }
 stagecoach-mcp = { path = "../mcp" }
@@ -27,5 +27,5 @@ url = "2"
 
 [dev-dependencies]
 stagecoach-calendula = { path="../calendula", features=["testing"] }
-stagecoach-mover = { path = "../mover", features = ["testing"] }
+stagecoach-journal = { path = "../journal", features = ["testing"] }
 tempfile = "3"

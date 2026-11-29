@@ -1,7 +1,7 @@
 mod support;
 use serde_json::{json, Value};
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{core::Core, output, run};
-use stagecoach_mover::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;

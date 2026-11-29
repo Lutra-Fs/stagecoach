@@ -1,5 +1,5 @@
 [package]
-name = "stagecoach-mover"
+name = "stagecoach-journal"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,11 +8,15 @@ license.workspace = true
 testing = ["dep:chrono"]
 
 [dependencies]
+stagecoach-calendula = { path = "../calendula" }
+serde.workspace = true
+serde_json.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 stagecoach-types.workspace = true
 thiserror = "2"
 
 [dev-dependencies]
+stagecoach-calendula = { path = "../calendula", features = ["testing"] }
 rusqlite.workspace = true
 stagecoach-store.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }

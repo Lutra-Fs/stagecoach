@@ -1,10 +1,10 @@
 #![allow(dead_code)]
 use serde_json::{json, Value};
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{
     core::{Core, Ctx},
     registry::{self, FunctionError},
 };
-use stagecoach_mover::testing::FakeMail;
 use stagecoach_types::*;
 use std::sync::Arc;
 pub struct Mail(pub Arc<FakeMail>);

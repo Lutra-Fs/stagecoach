@@ -7,7 +7,7 @@ pub mod source;
 pub mod testing;
 pub mod time;
 pub mod todo;
-pub mod writes;
+pub use mutation::{allow_delete, revision as validate_revision, single_with as writable_event};
 pub use runner::{CommandOutput, CommandRunner, ProcessRunner};
 use serde::Deserialize;
 use stagecoach_types::calendar::*;

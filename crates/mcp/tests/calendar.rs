@@ -1,11 +1,11 @@
 mod support;
 use serde_json::json;
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{
     core::Core,
     registry::{ActInput, ChangesInput},
     run,
 };
-use stagecoach_mover::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::{calendar::*, Store};
 use std::sync::Arc;
@@ -423,7 +423,7 @@ fn event_constructed_using_help_contract_keeps_title_and_description() {
 }
 #[test]
 fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
-    use stagecoach_calendula::writes::{execute_in_set, Write};
+    use stagecoach_journal::calendar::{execute_in_set, Write};
     for unrelated in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");

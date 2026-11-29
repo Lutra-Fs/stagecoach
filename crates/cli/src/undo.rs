@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use stagecoach_mover::{MoveOutcome, Mover};
+use stagecoach_journal::{MoveOutcome, Mover};
 use stagecoach_types::*;
 use std::str::FromStr;
 
@@ -119,7 +119,7 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stagecoach_mover::testing::{FakeMail, MoveFault};
+    use stagecoach_journal::testing::{FakeMail, MoveFault};
     use stagecoach_store::SqliteStore;
 
     fn message(id: usize) -> Message {

@@ -1,6 +1,6 @@
 //! Calendar evidence used to reconcile matter writes with the current list contents.
 use super::*;
-use crate::todo::lists::ListedTodos;
+use stagecoach_calendula::todo::lists::ListedTodos;
 use stagecoach_types::matter::MatterKind;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -167,7 +167,7 @@ fn reconcile_matter_step(change: &mut CalendarChange, event: Event) -> bool {
                 && event
                     .revision
                     .as_deref()
-                    .is_some_and(|r| mutation::revision(r).is_ok())
+                    .is_some_and(|r| validate_revision(r).is_ok())
                 && match &change.mutation {
                     Some(CalendarMutation::Queued { object_id })
                     | Some(CalendarMutation::Unconfirmed {

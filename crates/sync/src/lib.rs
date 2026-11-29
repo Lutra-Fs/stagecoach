@@ -8,7 +8,7 @@ mod time;
 pub mod matters;
 
 use run::{Config, Deps, Report};
-use stagecoach_mover::{MoveError, Mover};
+use stagecoach_journal::{MoveError, Mover};
 use stagecoach_types::{BackendError, Judge, MailBackend, MoveState, Notify, Scorer, Store};
 use std::time::Instant;
 

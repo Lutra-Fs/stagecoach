@@ -369,7 +369,7 @@ fn identity_mismatch_cannot_judge_cache_score_or_move() {
                 judge: &f.judge,
                 scorer: &NeverScore,
                 notify: &f.notify,
-                mover: stagecoach_mover::Mover::new(&f.mail, &f.store, ["Work"]),
+                mover: stagecoach_journal::Mover::new(&f.mail, &f.store, ["Work"]),
             },
             &f.cfg,
             false,
@@ -499,7 +499,7 @@ fn clearing_census_flag_before_classification_does_not_skip_enabled_scorer() {
                 judge: &f.judge,
                 scorer: &scorer,
                 notify: &f.notify,
-                mover: stagecoach_mover::Mover::new(&f.mail, &f.store, ["Work"]),
+                mover: stagecoach_journal::Mover::new(&f.mail, &f.store, ["Work"]),
             },
             &f.cfg,
             false,
@@ -591,7 +591,7 @@ fn delayed_classification_cannot_overwrite_a_newer_verdict() {
                     judge: &judge,
                     scorer: &f.scorer,
                     notify: &f.notify,
-                    mover: stagecoach_mover::Mover::new(&f.mail, &f.store, ["Work"]),
+                    mover: stagecoach_journal::Mover::new(&f.mail, &f.store, ["Work"]),
                 },
                 &f.cfg,
                 false,
@@ -946,7 +946,7 @@ fn automatic_moves_revalidate_protections_under_mover_lock() {
             before_find: &hook,
             before_move: &|| {},
         };
-        let mover = stagecoach_mover::Mover::new(&mail, &f.store, ["Work"]);
+        let mover = stagecoach_journal::Mover::new(&mail, &f.store, ["Work"]);
         let r = sync(
             Deps {
                 mail: &mail,
@@ -976,10 +976,10 @@ fn move_service_failure_stops_remaining_moves_and_keeps_verdicts() {
     let f = Fixture::new(3);
     f.mail
         .inner
-        .script(stagecoach_mover::testing::MoveFault::Noop);
+        .script(stagecoach_journal::testing::MoveFault::Noop);
     f.mail
         .inner
-        .script(stagecoach_mover::testing::MoveFault::ServiceAfter);
+        .script(stagecoach_journal::testing::MoveFault::ServiceAfter);
     let r = f.run(false);
     assert!(r.service_failure.is_some());
     assert_eq!(r.judged, 3);
@@ -1009,7 +1009,7 @@ fn competing_judgment_cannot_publish_during_authorized_move() {
         before_find: &|_, _| {},
         before_move: &hook,
     };
-    let mover = stagecoach_mover::Mover::new(&mail, &f.store, ["Work"]);
+    let mover = stagecoach_journal::Mover::new(&mail, &f.store, ["Work"]);
     let r = sync(
         Deps {
             mail: &mail,

@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-use stagecoach_mover::testing::FakeMail;
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use stagecoach_sync::run::{sync, Config, Deps, Report};
 use stagecoach_types::anyhow_free::{Result, StoreError};
@@ -487,7 +487,7 @@ impl Fixture {
                 judge: &self.judge,
                 scorer: &self.scorer,
                 notify: &self.notify,
-                mover: stagecoach_mover::Mover::new(
+                mover: stagecoach_journal::Mover::new(
                     &self.mail,
                     &self.store,
                     self.cfg.auto_move.folders.iter().cloned(),

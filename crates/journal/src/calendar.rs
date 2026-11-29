@@ -1,6 +1,6 @@
 //! Durable write-ahead calendar changes; interrupted calls are never replayed.
 pub mod matter;
-use crate::{mutation, source, time};
+use stagecoach_calendula::{allow_delete, source, time, validate_revision, writable_event};
 use stagecoach_types::{calendar::*, OpLockGuard, Store};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -42,14 +42,14 @@ fn current(
     revision: &str,
     confirmed: bool,
 ) -> Result<CalendarSnapshot, CalendarError> {
-    mutation::revision(revision)?;
+    validate_revision(revision)?;
     let object = backend.get_object(calendar, id)?;
     if object.revision.as_deref() != Some(revision) {
         return Err(CalendarError::Conflict(
             "event changed; refresh it before writing".into(),
         ));
     }
-    snapshot(mutation::single_with(object, confirmed)?, confirmed)
+    snapshot(writable_event(object, confirmed)?, confirmed)
 }
 /// Check a prospective operation without an intent or remote mutation. Used for confirmation previews.
 /// Returned snapshots are private; callers must expose only their Event projections.
@@ -287,7 +287,7 @@ fn prepare(
             revision,
         } => {
             let old = current(backend, calendar, id, revision, confirmed)?;
-            mutation::allow_delete(&old.event)?;
+            allow_delete(&old.event)?;
             ("delete", Some(old), None)
         }
         Write::CopyTodo(_) | Write::Undo(_) => unreachable!(),
@@ -326,7 +326,7 @@ pub fn execute_in_set(
 /// Apply a change under the caller's existing operation lock.
 ///
 /// ```compile_fail
-/// use stagecoach_calendula::writes::{execute_locked, Write};
+/// use stagecoach_journal::calendar::{execute_locked, Write};
 /// use stagecoach_types::{calendar::CalendarBackend, Store};
 /// fn submit(backend: &dyn CalendarBackend, store: &dyn Store, write: Write) {
 ///     execute_locked(backend, store, write, false, None).unwrap();
@@ -461,7 +461,7 @@ pub fn record_matter_locked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::FakeCalendar;
+    use stagecoach_calendula::testing::FakeCalendar;
     use stagecoach_store::SqliteStore;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     fn event() -> Event {

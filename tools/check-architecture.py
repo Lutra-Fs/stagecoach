@@ -19,6 +19,10 @@ for package in json.loads(metadata)["packages"]:
             "tokio", "axum", "rmcp", "stagecoach-cli", "stagecoach-mcp"
         }:
             errors.append(f"{name}: keep {dep['name']} at the application boundary")
+        if name in {"stagecoach-calendula", "stagecoach-himalaya"} and dep["name"] in {
+            "stagecoach-store", "stagecoach-journal", "stagecoach-matters", "stagecoach-sync"
+        }:
+            errors.append(f"{name}: backend adapter depends on application crate {dep['name']}")
         if name == "stagecoach-store" and dep["name"].startswith("stagecoach-") and dep["name"] != "stagecoach-types":
             errors.append(f"{name}: persistence depends on application crate {dep['name']}")
         if name in {"stagecoach-types", "stagecoach-process"} and dep["name"].startswith("stagecoach-"):

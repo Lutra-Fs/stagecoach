@@ -1,10 +1,10 @@
 mod support;
 use serde_json::json;
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{
     core::{Core, Ctx},
     registry::ChangesInput,
 };
-use stagecoach_mover::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use std::sync::{Arc, Barrier};
 use support::*;
@@ -246,7 +246,7 @@ fn confirmation_reason_is_returned_once_and_never_written_to_storage() {
             "owner",
             "set",
             CalendarConfirmation {
-                calendar_write: stagecoach_calendula::writes::Write::Create(event()),
+                calendar_write: stagecoach_journal::calendar::Write::Create(event()),
                 before: None,
                 proposed: Some(event()),
                 operation: "create".into(),

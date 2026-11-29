@@ -1,4 +1,5 @@
-//! Durable mail moves. All callers sharing a mailbox must share the same store lock.
+//! Durable mail and calendar mutations. Writers sharing a store use its operation lock.
+pub mod calendar;
 mod mover;
 
 pub use mover::{MoveError, MoveOutcome, Mover};

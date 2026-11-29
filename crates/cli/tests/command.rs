@@ -779,10 +779,8 @@ fn briefing_opens_read_only_and_matters_default_off() {
 
 #[test]
 fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
-    use stagecoach_calendula::{
-        testing::FakeCalendar,
-        writes::{execute_in_set, Write},
-    };
+    use stagecoach_calendula::testing::FakeCalendar;
+    use stagecoach_journal::calendar::{execute_in_set, Write};
     let dir = setup(false);
     let path = dir.path();
     let config = path.join("stagecoach.toml");

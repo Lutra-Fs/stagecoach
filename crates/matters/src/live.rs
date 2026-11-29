@@ -3,7 +3,7 @@ use crate::{
     decide, replies, Context, Decision, KeyKind, LinkedMail, Matter, MatterKey, MatterKind, State,
 };
 use chrono::NaiveDate;
-use stagecoach_calendula::writes::{self, matter::History};
+use stagecoach_journal::calendar::{self as writes, matter::History};
 use stagecoach_types::{
     calendar::*,
     matter::{Answer, Cache, MailRef, Outcome, QuestionKind, Record},

@@ -2,10 +2,10 @@ use crate::config::{CalendarConfig, Config};
 use serde_json::Value;
 use stagecoach_calendula::{
     todo::lists::{outside_locations, ListedTodos},
-    writes::matter::History,
     Calendula,
 };
 use stagecoach_himalaya::Himalaya;
+use stagecoach_journal::calendar::matter::History;
 use stagecoach_mcp::{
     core::{Core, Ctx},
     registry::{ActInput, ChangeSet},

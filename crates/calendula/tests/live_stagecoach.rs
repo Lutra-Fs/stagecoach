@@ -15,8 +15,8 @@
 //! Optional: `STAGECOACH_CALENDULA_BINARY` (default `/opt/stagecoach/tools/bin/calendula`),
 //! `STAGECOACH_CALENDULA_ACCOUNT` (default `example`). Stops at the first unexpected outcome
 //! without cleanup, printing the test UID for manual inspection.
-use stagecoach_calendula::writes::{execute, Write};
 use stagecoach_calendula::{Calendula, Config};
+use stagecoach_journal::calendar::{execute, Write};
 use stagecoach_store::SqliteStore;
 use stagecoach_types::calendar::{
     CalendarBackend, CalendarChange, CalendarMutation, Component, Event, EventTime,
@@ -274,11 +274,11 @@ fn live_todo_create_complete_undo_and_cancel_through_stagecoach() {
 #[test]
 #[ignore = "coordinator runs against stagecoach-test-todos"]
 fn live_matter_intake_link_complete_and_undo() {
+    use stagecoach_journal::testing::FakeMail;
     use stagecoach_mcp::{
         core::{Core, Ctx},
         registry::ActInput,
     };
-    use stagecoach_mover::testing::FakeMail;
     use stagecoach_types::matter::State;
     use stagecoach_types::{Kind, MailKey, Message, Store, Verdict, VerdictBody};
     let calendar = "stagecoach-test-todos";

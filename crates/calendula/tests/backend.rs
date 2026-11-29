@@ -557,7 +557,7 @@ fn write_read(row: serde_json::Value, confirmed: bool) -> serde_json::Value {
 
 #[test]
 fn durable_writes_confirm_text_and_all_day_inputs_and_allow_followup() {
-    use stagecoach_calendula::writes::{execute, Write};
+    use stagecoach_journal::calendar::{execute, Write};
     use stagecoach_types::Store;
     for confirmed in [false, true] {
         let execute = if confirmed {
@@ -691,7 +691,7 @@ fn durable_writes_confirm_text_and_all_day_inputs_and_allow_followup() {
 
 #[test]
 fn unsupported_write_inputs_refuse_without_remote_mutation_or_calendar_block() {
-    use stagecoach_calendula::writes::{execute, Write};
+    use stagecoach_journal::calendar::{execute, Write};
     use stagecoach_types::Store;
     for confirmed in [false, true] {
         let execute = if confirmed {
@@ -776,7 +776,7 @@ fn unsupported_write_inputs_refuse_without_remote_mutation_or_calendar_block() {
 
 #[test]
 fn second_preflight_errors_reject_intents_and_release_undo_reservations() {
-    use stagecoach_calendula::writes::{execute, Write};
+    use stagecoach_journal::calendar::{execute, Write};
     use stagecoach_types::Store;
     // Undo-create deletes; undo-update overwrites. Both run a second preflight.
     for operation in ["update", "delete", "undo_create", "undo_update"] {
@@ -916,7 +916,7 @@ fn second_preflight_errors_reject_intents_and_release_undo_reservations() {
 
 #[test]
 fn durable_command_and_readback_uncertainty_still_blocks_further_writes() {
-    use stagecoach_calendula::writes::{execute, Write};
+    use stagecoach_journal::calendar::{execute, Write};
     use stagecoach_types::Store;
     for operation in ["create", "update", "delete"] {
         for failed_readback in [false, true] {
@@ -962,7 +962,8 @@ fn durable_command_and_readback_uncertainty_still_blocks_further_writes() {
 
 #[test]
 fn confirmed_attendee_writes_use_conditional_adapter_and_never_offer_undo() {
-    use stagecoach_calendula::{source, writes::Write};
+    use stagecoach_calendula::source;
+    use stagecoach_journal::calendar::Write;
     for operation in ["create", "update", "delete"] {
         let (backend, runner) = adapter();
         runner.reply(read(row()));
@@ -1055,9 +1056,9 @@ fn confirmed_source_preserves_attendee_parameters_and_rejects_hidden_guests_or_i
 fn execute_confirmed(
     backend: &dyn stagecoach_types::calendar::CalendarBackend,
     store: &dyn stagecoach_types::Store,
-    write: stagecoach_calendula::writes::Write,
+    write: stagecoach_journal::calendar::Write,
 ) -> Result<stagecoach_types::calendar::CalendarChange, stagecoach_types::calendar::CalendarError> {
-    stagecoach_calendula::writes::execute_in_set(backend, store, write, true, None)
+    stagecoach_journal::calendar::execute_in_set(backend, store, write, true, None)
 }
 
 #[test]
@@ -1183,7 +1184,7 @@ fn new_todo() -> Event {
 
 #[test]
 fn accepted_todo_create_records_the_verified_object_on_the_third_read() {
-    use stagecoach_calendula::writes::{execute, Write};
+    use stagecoach_journal::calendar::{execute, Write};
     use stagecoach_types::Store;
     let (backend, runner) = adapter();
     let store = stagecoach_store::SqliteStore::in_memory().unwrap();
@@ -1224,7 +1225,7 @@ fn accepted_todo_create_missing_then_read_without_revision_keeps_receipt() {
 
 #[test]
 fn accepted_todo_create_still_absent_after_four_reads_keeps_receipt() {
-    use stagecoach_calendula::writes::{execute, Write};
+    use stagecoach_journal::calendar::{execute, Write};
     use stagecoach_types::Store;
     let (backend, runner) = adapter();
     let store = stagecoach_store::SqliteStore::in_memory().unwrap();
@@ -1307,7 +1308,7 @@ fn todo_writes_use_the_item_command_family() {
 fn a_default_z_spelled_completion_applies_and_offers_undo() {
     // Finding 1 (review probe): completing with the default `Z` timestamp must read back
     // as applied through the real serialization round trip, not become Unconfirmed.
-    use stagecoach_calendula::writes::{execute, Write};
+    use stagecoach_journal::calendar::{execute, Write};
     use stagecoach_types::{calendar::Component, Store};
     let (backend, runner) = adapter();
     let store = stagecoach_store::SqliteStore::in_memory().unwrap();

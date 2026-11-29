@@ -18,7 +18,7 @@ testing = []
 
 [dev-dependencies]
 stagecoach-store.workspace = true
-stagecoach-mover = { path = "../mover", features = ["testing"] }
+stagecoach-journal = { path = "../journal", features = ["testing"] }
 tempfile = "3"
 stagecoach-matters = { path = "../matters" }
 stagecoach-sync = { path = "../sync" }

@@ -2237,9 +2237,9 @@ dependencies = [
  "ical",
  "serde",
  "serde_json",
+ "stagecoach-journal",
  "stagecoach-matters",
  "stagecoach-mcp",
- "stagecoach-mover",
  "stagecoach-process",
  "stagecoach-store",
  "stagecoach-sync",
@@ -2255,10 +2255,10 @@ dependencies = [
  "serde_json",
  "stagecoach-calendula",
  "stagecoach-himalaya",
+ "stagecoach-journal",
  "stagecoach-judge",
  "stagecoach-matters",
  "stagecoach-mcp",
- "stagecoach-mover",
  "stagecoach-notify",
  "stagecoach-store",
  "stagecoach-sync",
@@ -2279,6 +2279,21 @@ dependencies = [
  "sha2 0.10.9",
  "stagecoach-process",
  "stagecoach-types",
+]
+
+[[package]]
+name = "stagecoach-journal"
+version = "0.0.1"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "stagecoach-calendula",
+ "stagecoach-store",
+ "stagecoach-types",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2307,7 +2322,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stagecoach-calendula",
- "stagecoach-mover",
+ "stagecoach-journal",
  "stagecoach-store",
  "stagecoach-types",
  "tempfile",
@@ -2335,8 +2350,8 @@ dependencies = [
  "sha2 0.10.9",
  "stagecoach-calendula",
  "stagecoach-himalaya",
+ "stagecoach-journal",
  "stagecoach-matters",
- "stagecoach-mover",
  "stagecoach-sandbox",
  "stagecoach-store",
  "stagecoach-sync",
@@ -2346,18 +2361,6 @@ dependencies = [
  "tokio",
  "tower",
  "url",
-]
-
-[[package]]
-name = "stagecoach-mover"
-version = "0.0.1"
-dependencies = [
- "chrono",
- "rusqlite",
- "stagecoach-store",
- "stagecoach-types",
- "tempfile",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2408,8 +2411,8 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "stagecoach-calendula",
+ "stagecoach-journal",
  "stagecoach-matters",
- "stagecoach-mover",
  "stagecoach-store",
  "stagecoach-types",
 ]

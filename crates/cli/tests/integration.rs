@@ -1,5 +1,5 @@
 use stagecoach_cli::{run_sync, DisabledScorer, UnconfiguredJudge};
-use stagecoach_mover::{
+use stagecoach_journal::{
     testing::{FakeMail, MoveFault},
     Mover,
 };

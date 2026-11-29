@@ -3,10 +3,10 @@
 //! through the real handlers; no raw markers are needed (`body_next` already marks a clip).
 mod support;
 use serde_json::{json, Value};
+use stagecoach_journal::testing::FakeMail;
+use stagecoach_journal::testing::MoveFault;
 use stagecoach_mcp::core::{Core, Ctx};
 use stagecoach_mcp::{output, run};
-use stagecoach_mover::testing::FakeMail;
-use stagecoach_mover::testing::MoveFault;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::calendar::{Attendee, CalendarError};
 use std::panic::{catch_unwind, AssertUnwindSafe};

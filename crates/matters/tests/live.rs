@@ -1,14 +1,12 @@
 use serde_json::json;
-use stagecoach_calendula::{
-    testing::FakeCalendar,
-    writes::{execute_in_set, Write},
-};
+use stagecoach_calendula::testing::FakeCalendar;
+use stagecoach_journal::calendar::{execute_in_set, Write};
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_matters::{
     briefing,
     live::{IntakeOutcome, Session, DELETED, REPLIED},
     State,
 };
-use stagecoach_mover::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::{calendar::*, matter::Answer, *};
 
@@ -856,7 +854,7 @@ fn mixed_set_phone_edit_preserves_briefing_link_across_restart() {
     let m = fixture("one", None);
     let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let mail = FakeMail::new([m.clone()]);
-    stagecoach_mover::Mover::new(&mail, &s, Vec::<String>::new())
+    stagecoach_journal::Mover::new(&mail, &s, Vec::<String>::new())
         .with_set(Some("mixed"), None)
         .move_mail(&m.envelope.key, INBOX, ARCHIVE, "sync")
         .unwrap();

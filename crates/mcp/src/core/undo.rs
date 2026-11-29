@@ -1,6 +1,6 @@
 use super::{failed, Ctx};
 use crate::{confirmation::MailWorkflow, registry::FunctionError};
-use stagecoach_mover::Mover;
+use stagecoach_journal::Mover;
 use stagecoach_types::{self as core, calendar::Component};
 
 /// One undo walk. The set's records are replayed backwards: whatever was done is reversed,

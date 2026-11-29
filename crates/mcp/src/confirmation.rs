@@ -96,7 +96,7 @@ pub(crate) enum PendingAction {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalendarConfirmation {
-    pub calendar_write: stagecoach_calendula::writes::Write,
+    pub calendar_write: stagecoach_journal::calendar::Write,
     pub before: Option<stagecoach_types::calendar::Event>,
     pub proposed: Option<stagecoach_types::calendar::Event>,
     pub operation: String,

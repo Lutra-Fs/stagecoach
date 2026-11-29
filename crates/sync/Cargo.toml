@@ -12,7 +12,7 @@ rand = "0.8"
 serde = { workspace = true }
 stagecoach-types.workspace = true
 stagecoach-calendula = { path = "../calendula" }
-stagecoach-mover = { path = "../mover" }
+stagecoach-journal = { path = "../journal" }
 
 [dev-dependencies]
-stagecoach-mover = { path = "../mover", features = ["testing"] }
+stagecoach-journal = { path = "../journal", features = ["testing"] }

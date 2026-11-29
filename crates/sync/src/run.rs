@@ -27,11 +27,11 @@ impl From<anyhow_free::StoreError> for ActError {
     }
 }
 
-impl From<stagecoach_mover::MoveError> for ActError {
-    fn from(error: stagecoach_mover::MoveError) -> Self {
+impl From<stagecoach_journal::MoveError> for ActError {
+    fn from(error: stagecoach_journal::MoveError) -> Self {
         match error {
-            stagecoach_mover::MoveError::Backend(error) => error.into(),
-            stagecoach_mover::MoveError::Store(error) => error.into(),
+            stagecoach_journal::MoveError::Backend(error) => error.into(),
+            stagecoach_journal::MoveError::Store(error) => error.into(),
         }
     }
 }
@@ -42,7 +42,7 @@ pub struct Deps<'a> {
     pub judge: &'a dyn Judge,
     pub scorer: &'a dyn Scorer,
     pub notify: &'a dyn Notify,
-    pub mover: stagecoach_mover::Mover<'a>,
+    pub mover: stagecoach_journal::Mover<'a>,
 }
 
 pub struct Config {

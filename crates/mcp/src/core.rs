@@ -2,7 +2,7 @@
 use crate::{confirmation::MailWorkflow, registry::*};
 use serde::Serialize;
 use serde_json::Value;
-use stagecoach_mover::Mover;
+use stagecoach_journal::Mover;
 use stagecoach_types::{self as core, calendar::Component, MailBackend, Store};
 use std::sync::Mutex;
 
@@ -551,11 +551,11 @@ fn offset(cursor: Option<&str>) -> Result<usize, FunctionError> {
         .map_err(|_| FunctionError::InvalidArguments)
 }
 enum Authorization {
-    Refused(stagecoach_mover::MoveOutcome),
+    Refused(stagecoach_journal::MoveOutcome),
     Failed,
 }
-impl From<stagecoach_mover::MoveError> for Authorization {
-    fn from(_: stagecoach_mover::MoveError) -> Self {
+impl From<stagecoach_journal::MoveError> for Authorization {
+    fn from(_: stagecoach_journal::MoveError) -> Self {
         Self::Failed
     }
 }
@@ -588,9 +588,9 @@ fn move_batch(
         let mut authorize = || {
             let at = mail
                 .find(from, &key)
-                .map_err(stagecoach_mover::MoveError::from)?;
+                .map_err(stagecoach_journal::MoveError::from)?;
             let reason = if let Some(at) = &at {
-                let message = mail.read(at).map_err(stagecoach_mover::MoveError::from)?;
+                let message = mail.read(at).map_err(stagecoach_journal::MoveError::from)?;
                 if message.envelope.key != key || message.envelope.at != *at {
                     Some("Mail identity changed; refresh the plan.")
                 } else if from.eq_ignore_ascii_case(core::INBOX) && message.envelope.flagged {
@@ -612,8 +612,8 @@ fn move_batch(
                         Some(&ctx.set_id),
                         label.as_deref(),
                     )
-                    .map_err(stagecoach_mover::MoveError::from)?;
-                return Err(Authorization::Refused(stagecoach_mover::MoveOutcome {
+                    .map_err(stagecoach_journal::MoveError::from)?;
+                return Err(Authorization::Refused(stagecoach_journal::MoveOutcome {
                     move_id: Some(id),
                     state: core::MoveState::Rejected,
                     reason: Some(reason.into()),

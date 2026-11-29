@@ -1,11 +1,11 @@
 mod support;
 use serde_json::json;
+use stagecoach_journal::testing::{FakeMail, MoveFault};
 use stagecoach_mcp::{
     core::Core,
     registry::{ActInput, ChangesInput, StatusInput},
     run,
 };
-use stagecoach_mover::testing::{FakeMail, MoveFault};
 use stagecoach_store::SqliteStore;
 use stagecoach_types::*;
 use std::sync::Arc;

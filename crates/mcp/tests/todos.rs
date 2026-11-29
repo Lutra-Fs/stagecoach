@@ -1,12 +1,12 @@
 //! Lane X: to-dos share the calendar write path and are viewed separately.
 mod support;
 use serde_json::json;
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{
     core::{Core, Ctx},
     registry::{ActInput, ChangesInput},
     run,
 };
-use stagecoach_mover::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::{
     calendar::{Calendar, Component, Event, EventTime},
@@ -1562,7 +1562,7 @@ fn matter_set_undo_cancels_the_todo_and_mail_set_undo_restores_the_message() {
     let backend = two_calendars();
     let first = message(1);
     let mail = FakeMail::new([first.clone()]);
-    let mover = stagecoach_mover::Mover::new(&mail, &store, Vec::<String>::new())
+    let mover = stagecoach_journal::Mover::new(&mail, &store, Vec::<String>::new())
         .with_set(Some("automatic"), None);
     mover
         .move_mail(&first.envelope.key, "Inbox", "Archive", "sync")

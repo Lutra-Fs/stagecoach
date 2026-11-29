@@ -1,7 +1,7 @@
 use rmcp::ServerHandler;
 mod support;
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{core::Core, registry, server::McpServer};
-use stagecoach_mover::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;

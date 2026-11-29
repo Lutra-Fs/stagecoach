@@ -1,12 +1,12 @@
 mod common;
 mod support;
 use serde_json::{json, Value};
+use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{
     auth::{AuthError, SubjectVerification, TokenVerifier, Verification},
     core::Core,
     server::router,
 };
-use stagecoach_mover::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;
@@ -352,7 +352,7 @@ async fn legacy_elicitation_confirms_or_discards_without_mrtr() {
 #[tokio::test]
 async fn uncertain_run_is_an_http_tool_error_even_when_script_returns() {
     let (url, mail, _, task) = start().await;
-    mail.script(stagecoach_mover::testing::MoveFault::ServiceAfter);
+    mail.script(stagecoach_journal::testing::MoveFault::ServiceAfter);
     let r=modern(&url,"tools/call",json!({"name":"run","arguments":{"source":"await mail.act({action:'archive',keys:['1@fixture'],folder:'Inbox'}); return 'done';"}}),json!({}),"owner").await;
     assert_eq!(r["result"]["isError"], true);
     assert_eq!(r["result"]["structuredContent"]["result"], "done");
@@ -436,7 +436,7 @@ async fn oversized_pending_set_can_confirm_one_item_and_discard_the_other() {
 #[tokio::test]
 async fn direct_uncertain_writes_are_errors_with_actionable_summaries() {
     let (url, mail, core, task) = start().await;
-    mail.script(stagecoach_mover::testing::MoveFault::ServiceAfter);
+    mail.script(stagecoach_journal::testing::MoveFault::ServiceAfter);
     let moved = modern(&url, "tools/call", json!({"name":"act","arguments":{"action":"archive","keys":["1@fixture"],"folder":"Inbox"}}), json!({}), "owner").await;
     let x = ctx();
     let pending = core.send(draft(), &x).unwrap();
