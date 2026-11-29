@@ -165,7 +165,7 @@ pub fn validate_with(raw: &str, event: &Event, confirmed: bool) -> Result<(), Ca
     }
     Ok(())
 }
-fn unescape(value: &str) -> String {
+pub(crate) fn unescape(value: &str) -> String {
     let mut out = String::new();
     let mut chars = value.chars();
     while let Some(c) = chars.next() {

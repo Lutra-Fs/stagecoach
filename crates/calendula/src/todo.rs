@@ -1,6 +1,6 @@
 //! VTODO parsing from raw iCalendar sources, read through the component-agnostic item API.
 pub mod lists;
-use crate::{nonempty, time};
+use crate::{nonempty, source::unescape, time};
 use stagecoach_types::calendar::{
     Attendee, CalendarError, CalendarPerson, Component, Event, EventTime,
 };
@@ -508,25 +508,6 @@ fn naive_from(date: &str, clock: &str) -> Option<chrono::NaiveDateTime> {
         clock.get(4..6)?.parse().ok()?,
     );
     date.and_hms_opt(h, m, s)
-}
-
-fn unescape(value: &str) -> String {
-    let mut out = String::new();
-    let mut chars = value.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(if next == 'n' || next == 'N' {
-                    '\n'
-                } else {
-                    next
-                });
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
