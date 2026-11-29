@@ -29,7 +29,7 @@ impl History {
                 continue;
             }
             if let Some(event) = read.todos.get(&proposal.event.uid) {
-                if reconcile_proposal(change, event) && !dry {
+                if reconcile_proposal(change, event, read.complete) && !dry {
                     store.confirm_matter_step(change)?;
                 }
             }

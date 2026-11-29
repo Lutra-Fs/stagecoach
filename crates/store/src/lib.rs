@@ -160,6 +160,16 @@ fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
 fn decode<T: DeserializeOwned>(value: String) -> Result<T> {
     serde_json::from_str(&value).map_err(err)
 }
+// Older census recovery could attach a reversal to an attendee receipt. Interpret
+// those receipts exactly as a newly verified invitation, including on read-only opens.
+fn decode_calendar(value: String) -> Result<calendar::CalendarChange> {
+    let mut change: calendar::CalendarChange = decode(value)?;
+    if change.involves_attendees() {
+        change.undo = None;
+    }
+    Ok(change)
+}
+
 /// One global sequence for every protective change row, taken inside the same transaction as
 /// the insert. `changes()` returns rows newest-first by it: that is the order they were made,
 /// which is the order an undo walk reverses (wall-clock seconds cannot order a set whose
@@ -345,7 +355,7 @@ impl SqliteStore {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .map_err(err)?;
-        let intent: calendar::CalendarChange = decode(raw)?;
+        let intent: calendar::CalendarChange = decode_calendar(raw)?;
         if finished
             && !(reconcile
                 && !intent.rejected
@@ -398,7 +408,7 @@ impl SqliteStore {
                     |r| r.get(0),
                 )
                 .map_err(err)?;
-            let mut original: calendar::CalendarChange = decode(raw)?;
+            let mut original: calendar::CalendarChange = decode_calendar(raw)?;
             if original.undone_by.is_some() {
                 return Err(err("calendar change already undone"));
             }
@@ -589,7 +599,7 @@ impl Store for SqliteStore {
             let (kind, body) = r.map_err(err)?;
             match kind.as_str() {
                 "move" => decode(body).map(ChangeRecord::Move),
-                "calendar" => decode(body).map(ChangeRecord::Calendar),
+                "calendar" => decode_calendar(body).map(ChangeRecord::Calendar),
                 _ => decode(body).map(ChangeRecord::Outbox),
             }
         })
@@ -707,7 +717,7 @@ impl Store for SqliteStore {
                     r.get(0)
                 })
                 .map_err(err)?;
-            let original: calendar::CalendarChange = decode(raw)?;
+            let original: calendar::CalendarChange = decode_calendar(raw)?;
             let reserved: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM calendar_changes WHERE reverses=?)",
@@ -762,7 +772,7 @@ impl Store for SqliteStore {
             })
             .optional()
             .map_err(err)?
-            .map(decode)
+            .map(decode_calendar)
             .transpose()
     }
     fn calendar_changes(&self) -> Result<Vec<calendar::CalendarChange>> {
@@ -771,7 +781,7 @@ impl Store for SqliteStore {
             .prepare("SELECT body FROM calendar_changes ORDER BY id")
             .map_err(err)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
-        rows.map(|r| decode(r.map_err(err)?)).collect()
+        rows.map(|r| decode_calendar(r.map_err(err)?)).collect()
     }
     fn get_setting(&self, key: &str) -> Result<Option<String>> {
         self.db()?

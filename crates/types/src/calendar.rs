@@ -231,6 +231,13 @@ pub struct CalendarChange {
 }
 
 impl CalendarChange {
+    pub fn involves_attendees(&self) -> bool {
+        self.before
+            .iter()
+            .chain(&self.proposed)
+            .any(|s| !s.event.attendees.is_empty())
+    }
+
     pub fn unverified_error(&self) -> CalendarError {
         let uid = self
             .proposed

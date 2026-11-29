@@ -983,12 +983,7 @@ fn write(
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
     let preview = writes::preview(backend, store, write.clone()).map_err(calendar_error)?;
-    if preview
-        .before
-        .iter()
-        .chain(preview.proposed.iter())
-        .any(|s| !s.event.attendees.is_empty())
-    {
+    if preview.involves_attendees() {
         return workflow
             .pending_calendar(
                 &ctx.subject,

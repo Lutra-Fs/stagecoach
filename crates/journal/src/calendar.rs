@@ -399,12 +399,7 @@ pub fn execute_locked(
 }
 
 fn attach_undo(change: &mut CalendarChange, result: &CalendarMutation) {
-    if change
-        .before
-        .iter()
-        .chain(change.proposed.iter())
-        .any(|s| !s.event.attendees.is_empty())
-    {
+    if change.involves_attendees() {
         // Confirmed attendee writes remain irreversible even when a later census verifies them.
         change.undo = None;
         return;
@@ -430,8 +425,28 @@ fn attach_undo(change: &mut CalendarChange, result: &CalendarMutation) {
 }
 
 /// Resolve a previously journalled matter step from the exact proposed calendar source.
-pub fn reconcile_proposal(change: &mut CalendarChange, event: &Event) -> bool {
+pub fn reconcile_proposal(
+    change: &mut CalendarChange,
+    event: &Event,
+    complete_census: bool,
+) -> bool {
     if change.rejected || matches!(change.mutation, Some(CalendarMutation::Applied { .. })) {
+        return false;
+    }
+    let original_id = change.before.as_ref().map(|s| s.event.id.as_str());
+    let receipt_id = match &change.mutation {
+        Some(CalendarMutation::Queued { object_id })
+        | Some(CalendarMutation::Unconfirmed {
+            object_id: Some(object_id),
+        }) => Some(object_id.as_str()),
+        _ => None,
+    };
+    // An update stays on its original resource. A create without a server ID relies
+    // on census uniqueness, which an unreadable object could otherwise invalidate.
+    if original_id.is_some_and(|id| event.id != id)
+        || receipt_id.is_some_and(|id| event.id != id)
+        || (original_id.is_none() && receipt_id.is_none() && !complete_census)
+    {
         return false;
     }
     let result = match &change.proposed {
@@ -441,13 +456,6 @@ pub fn reconcile_proposal(change: &mut CalendarChange, event: &Event) -> bool {
                     .revision
                     .as_deref()
                     .is_some_and(|r| validate_revision(r).is_ok())
-                && match &change.mutation {
-                    Some(CalendarMutation::Queued { object_id })
-                    | Some(CalendarMutation::Unconfirmed {
-                        object_id: Some(object_id),
-                    }) => &event.id == object_id,
-                    _ => true,
-                }
                 && event.uid == proposed.event.uid
                 && event
                     .source

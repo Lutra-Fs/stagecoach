@@ -2237,7 +2237,9 @@ fn interrupted_scope_change_keeps_the_previous_briefing_until_retry() {
 #[test]
 fn a_reconciled_attendee_todo_remains_irreversible() {
     let calendar = calendar();
-    let store = SqliteStore::in_memory().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("calendar.db");
+    let store = SqliteStore::open(&path).unwrap();
     let mut proposal = stagecoach_matters::live::mail_todo(
         "invited".into(),
         "action".into(),
@@ -2279,6 +2281,40 @@ fn a_reconciled_attendee_todo_remains_irreversible() {
         reconciled.undo.is_none(),
         "an invitation cannot be unsent by undo"
     );
+    drop(store);
+
+    // Older versions attached a reversal when the same queued receipt was settled.
+    let old_undo = CalendarUndo::Created {
+        calendar: "action".into(),
+        id: "invite.ics".into(),
+        revision: "verified".into(),
+    };
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE calendar_changes SET body=json_set(body,'$.undo',json(?)) WHERE id=?",
+        rusqlite::params![serde_json::to_string(&old_undo).unwrap(), receipt.id],
+    )
+    .unwrap();
+    let reopened = SqliteStore::open_read_only(&path).unwrap();
+    assert!(reopened
+        .calendar_change(receipt.id)
+        .unwrap()
+        .unwrap()
+        .undo
+        .is_none());
+    assert!(reopened.calendar_changes().unwrap()[0].undo.is_none());
+    assert!(
+        matches!(reopened.changes(Some("invitation"), "owner").unwrap().as_slice(),
+        [ChangeRecord::Calendar(change)] if change.undo.is_none())
+    );
+    let persisted: String = db
+        .query_row(
+            "SELECT json_type(body,'$.undo') FROM calendar_changes WHERE id=?",
+            [receipt.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted, "object");
 }
 
 #[test]
@@ -2314,4 +2350,87 @@ fn completion_resolves_duplicate_uids_from_one_read_of_each_configured_list() {
         ("live.ics", Some("current"))
     );
     assert_eq!(&*backend.todo_reads.borrow(), &["action", "waiting"]);
+}
+
+#[test]
+fn recovery_of_an_unknown_create_waits_for_a_complete_census() {
+    let mut calendar = calendar();
+    let store = SqliteStore::in_memory().unwrap();
+    let todo = stagecoach_matters::live::mail_todo(
+        "ambiguous".into(),
+        "action".into(),
+        "Follow up".into(),
+        String::new(),
+        None,
+    );
+    calendar
+        .next_mutation
+        .replace(Some(Ok(CalendarMutation::Unconfirmed { object_id: None })));
+    let receipt = execute_in_set(&calendar, &store, Write::Create(todo), Some("original")).unwrap();
+    let proposal = receipt.proposed.unwrap();
+    let mut observed = proposal.event;
+    observed.revision = Some("server".into());
+    observed.id = "visible.ics".into();
+    observed.source = Some(proposal.source);
+    calendar.events.borrow_mut().push(observed);
+    calendar.unreadable_todos.push("unreadable.ics".into());
+    drop(session(&calendar, &store, "scan", false));
+    assert!(matches!(
+        store.calendar_change(receipt.id).unwrap().unwrap().mutation,
+        Some(CalendarMutation::Unconfirmed { .. })
+    ));
+    calendar.unreadable_todos.clear();
+    drop(session(&calendar, &store, "scan", false));
+    assert!(matches!(
+        store.calendar_change(receipt.id).unwrap().unwrap().mutation,
+        Some(CalendarMutation::Applied { .. })
+    ));
+}
+
+#[test]
+fn recovery_of_an_update_requires_the_original_resource_id() {
+    let calendar = calendar();
+    let store = SqliteStore::in_memory().unwrap();
+    let todo = stagecoach_matters::live::mail_todo(
+        "edited".into(),
+        "action".into(),
+        "Follow up".into(),
+        String::new(),
+        None,
+    );
+    execute_in_set(&calendar, &store, Write::Create(todo), Some("original")).unwrap();
+    let mut updated = calendar.events.borrow()[0].clone();
+    let original_id = updated.id.clone();
+    let revision = updated.revision.clone().unwrap();
+    updated.title = "Updated".into();
+    calendar
+        .next_mutation
+        .replace(Some(Ok(CalendarMutation::Unconfirmed { object_id: None })));
+    let receipt = execute_in_set(
+        &calendar,
+        &store,
+        Write::Update {
+            event: updated,
+            revision,
+        },
+        Some("edit"),
+    )
+    .unwrap();
+    let proposal = receipt.proposed.unwrap();
+    let mut observed = proposal.event;
+    observed.id = "replacement.ics".into();
+    observed.revision = Some("server".into());
+    observed.source = Some(proposal.source);
+    *calendar.events.borrow_mut() = vec![observed];
+    drop(session(&calendar, &store, "scan", false));
+    assert!(matches!(
+        store.calendar_change(receipt.id).unwrap().unwrap().mutation,
+        Some(CalendarMutation::Unconfirmed { .. })
+    ));
+    calendar.events.borrow_mut()[0].id = original_id;
+    drop(session(&calendar, &store, "scan", false));
+    assert!(matches!(
+        store.calendar_change(receipt.id).unwrap().unwrap().mutation,
+        Some(CalendarMutation::Applied { .. })
+    ));
 }
