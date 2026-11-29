@@ -257,8 +257,8 @@ fn completion_content(body: &str) -> Result<String, JudgeError> {
         )
     };
     let response: Value = serde_json::from_str(body).map_err(|_| failure())?;
-    if response.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(failure());
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+        return Err(crate::http::configuration_error(error).unwrap_or_else(failure));
     }
     response
         .get("choices")

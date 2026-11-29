@@ -105,11 +105,31 @@ impl Client {
                 token = key(key_path)?;
                 continue;
             }
-            if status == 429 && budget.retries < 2 {
-                std::thread::sleep(budget.delay(response.header("Retry-After")));
-                continue;
+            if status == 429 {
+                let retry_after = response.header("Retry-After").map(str::to_owned);
+                // Error envelopes are small. Unreadable, oversized or unknown bodies retain
+                // ordinary rate-limit handling; provider text never enters a diagnostic.
+                let envelope = serde_json::from_reader::<_, serde_json::Value>(
+                    response.into_reader().take(65_536),
+                )
+                .ok();
+                if let Some(error) = envelope
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(configuration_error)
+                {
+                    return Err(error);
+                }
+                if budget.retries < 2 {
+                    std::thread::sleep(budget.delay(retry_after.as_deref()));
+                    continue;
+                }
+                return Err(status_error(
+                    status,
+                    "check credentials, quota or service health",
+                ));
             }
-            if status == 401 || status == 403 || status == 429 || status >= 500 {
+            if status == 401 || status == 403 || status >= 500 {
                 return Err(status_error(
                     status,
                     "check credentials, quota or service health",
@@ -134,6 +154,26 @@ impl Client {
         }
     }
 }
+/// Classify explicit provider codes without guessing from human-readable messages.
+pub(crate) fn configuration_error(error: &serde_json::Value) -> Option<JudgeError> {
+    for field in ["code", "type"] {
+        let message = match error[field].as_str() {
+            Some("insufficient_quota") => {
+                "endpoint quota exhausted; check billing or quota before retrying"
+            }
+            Some("invalid_api_key") => {
+                "endpoint rejected the API key; check the configured key file"
+            }
+            Some("model_not_found") => {
+                "endpoint could not find the requested model; check model configuration"
+            }
+            _ => continue,
+        };
+        return Some(JudgeError::Configuration(message.into()));
+    }
+    None
+}
+
 pub(crate) fn status_error(status: u16, advice: &str) -> JudgeError {
     let message = format!("endpoint returned HTTP {status}; {advice}");
     if status < 500 && !matches!(status, 408 | 429) {

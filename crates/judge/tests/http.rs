@@ -436,6 +436,25 @@ fn http_service_errors_do_not_echo_response_or_key() {
     }
 }
 #[test]
+fn explicit_provider_configuration_errors_stop_without_retry_or_echoing_the_body() {
+    for (status, field, code) in [
+        (429, "code", "insufficient_quota"),
+        (200, "type", "insufficient_quota"),
+        (200, "code", "invalid_api_key"),
+        (200, "code", "model_not_found"),
+    ] {
+        let mut error = json!({"message":"private fixture content"});
+        error[field] = json!(code);
+        let server = Server::new(vec![step(status, json!({"error":error}).to_string())]);
+        let fixture = Fixture::new(&server.url);
+        let error = fixture.judge().judge(&mail(), &[]).unwrap_err();
+        assert!(matches!(error, JudgeError::Configuration(_)));
+        assert!(!error.to_string().contains("private fixture content"));
+        assert_eq!(server.finish().len(), 1);
+    }
+}
+
+#[test]
 fn rate_limit_retries_can_recover() {
     let mut limited = step(429, "limited");
     limited.headers = "Retry-After: 0\r\n".into();
