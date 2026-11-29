@@ -13,14 +13,6 @@ fn from_token<T: serde::de::DeserializeOwned>(v: String) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(v)).map_err(err)
 }
 
-pub(super) fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
-        params![table, column],
-        |r| r.get(0),
-    )
-    .map_err(err)
-}
 pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
     let exists = |name| {
         db.query_row(
@@ -35,7 +27,7 @@ pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
     }
     // Older read-only stores have no cache column. Project NULL so every row
     // follows the same decoding path without upgrading the database.
-    let cache_column = if has_column(db, "matters", "cache")? {
+    let cache_column = if super::schema::has_column(db, "matters", "cache")? {
         "cache"
     } else {
         "NULL"
