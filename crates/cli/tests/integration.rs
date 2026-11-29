@@ -1788,9 +1788,9 @@ fn failed_sync_preserves_recovery_notice_until_a_successful_run() {
     let mail = FakeMail::new([message(1)]);
     let judge = FlakyJudge(Cell::new(true));
     let alerts = Alerts::default();
-    let run = |cfg: Config| {
+    let run = |mail: &FakeMail, cfg: Config| {
         let mut report = run_sync(
-            &mail,
+            mail,
             &store,
             &judge,
             &DisabledScorer,
@@ -1802,24 +1802,29 @@ fn failed_sync_preserves_recovery_notice_until_a_successful_run() {
         stagecoach_cli::output::record_run(&store, &mut report, &alerts).unwrap();
         (report.consecutive_service_failures, report.exit_code())
     };
-    assert_eq!(run(cfg()), (1, 0));
-    assert_eq!(run(cfg()), (2, 0));
+    assert_eq!(run(&mail, cfg()), (1, 0));
+    assert_eq!(run(&mail, cfg()), (2, 0));
     assert!(alerts.0.borrow().is_empty());
-    assert_eq!(run(cfg()), (3, 1));
+    assert_eq!(run(&mail, cfg()), (3, 1));
+    assert_eq!(run(&FakeMail::new([]), cfg()), (3, 0));
+    assert_eq!(alerts.0.borrow().as_slice(), &["Sync service failure"]);
     judge.0.set(false);
     assert_eq!(
-        run(Config {
-            failure_ratio: 2.0,
-            ..cfg()
-        }),
-        (0, 1)
+        run(
+            &mail,
+            Config {
+                failure_ratio: 2.0,
+                ..cfg()
+            }
+        ),
+        (3, 1)
     );
     assert_eq!(
         alerts.0.borrow().as_slice(),
         &["Sync service failure", "Sync failed"]
     );
-    assert_eq!(run(cfg()), (0, 0));
-    assert_eq!(run(cfg()), (0, 0));
+    assert_eq!(run(&mail, cfg()), (0, 0));
+    assert_eq!(run(&mail, cfg()), (0, 0));
     assert_eq!(
         alerts.0.borrow().as_slice(),
         &[
@@ -1843,7 +1848,7 @@ fn concurrent_summary_updates_do_not_lose_or_duplicate_alerts() {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     let mut report = stagecoach_sync::run::Report {
-                        classifier_outage: true,
+                        classifier: stagecoach_sync::run::ClassifierObservation::Outage,
                         service_failure: Some("timeout".into()),
                         failures: 1,
                         ..Default::default()

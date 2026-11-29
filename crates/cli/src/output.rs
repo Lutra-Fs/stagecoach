@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use stagecoach_sync::run::Report;
+use stagecoach_sync::run::{ClassifierObservation, Report};
 use stagecoach_types::*;
 
 pub fn status(store: &dyn Store) -> Result<Value, String> {
@@ -48,7 +48,7 @@ pub fn record_run(
         .unwrap_or_default();
     let mut pending = previous.classifier_recovery_pending;
     let mut notice = None;
-    if report.classifier_outage {
+    if report.classifier == ClassifierObservation::Outage {
         let count = previous
             .consecutive_service_failures
             .checked_add(1)
@@ -62,6 +62,11 @@ pub fn record_run(
             notice = Some(("Sync service failure".to_owned(), message));
             pending = true;
         }
+    } else if matches!(
+        report.classifier,
+        ClassifierObservation::Skipped | ClassifierObservation::ConfigurationError
+    ) {
+        report.consecutive_service_failures = previous.consecutive_service_failures;
     } else if pending && report.exit_code() == 0 {
         notice = Some((
             "Sync classifier recovered".to_owned(),

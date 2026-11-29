@@ -29,7 +29,10 @@ fn diagnostic_wording_does_not_select_the_outage_policy() {
         f.judge.failure.replace(Some(failure));
         let report = f.run(false);
         assert_eq!(report.service_failure.as_deref(), Some(message));
-        assert_eq!(report.classifier_outage, outage);
+        assert_eq!(
+            report.classifier == stagecoach_sync::run::ClassifierObservation::Outage,
+            outage
+        );
         assert_eq!(f.store.writes.get(), 0);
     }
 }

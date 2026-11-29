@@ -115,6 +115,16 @@ pub struct Timings {
     pub total_ms: f64,
 }
 
+/// Last classification outcome observed during this run.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ClassifierObservation {
+    #[default]
+    Skipped,
+    Responded,
+    ConfigurationError,
+    Outage,
+}
+
 #[derive(Debug, Default)]
 pub struct Report {
     pub matter_plan: Vec<String>,
@@ -129,7 +139,7 @@ pub struct Report {
     /// Mail failures encountered in this run, including a Judge-returned Unjudgeable.
     pub unjudgeable: usize,
     pub service_failure: Option<String>,
-    pub classifier_outage: bool,
+    pub classifier: ClassifierObservation,
     pub consecutive_service_failures: u64,
     pub deferred_todo_creates: usize,
     pub planned_moves: usize,
@@ -146,7 +156,8 @@ pub struct Report {
 
 impl Report {
     pub fn classifier_warning(&self) -> bool {
-        self.classifier_outage && self.consecutive_service_failures % 3 != 0
+        self.classifier == ClassifierObservation::Outage
+            && self.consecutive_service_failures % 3 != 0
     }
 
     pub fn warnings(&self) -> Vec<String> {
@@ -322,14 +333,15 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             report.timings.judge.record(start);
             match result {
                 Err(JudgeError::Configuration(e)) => {
+                    report.classifier = ClassifierObservation::ConfigurationError;
                     report.service(e);
                     return Ok(());
                 }
                 Err(JudgeError::Service(e)) => {
+                    report.classifier = ClassifierObservation::Outage;
                     if dry_run {
                         report.service(e);
                     } else {
-                        report.classifier_outage = true;
                         report.service_failure = Some(e);
                         report.failures += 1;
                     }
@@ -337,6 +349,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 }
                 Err(JudgeError::Mail(error)) | Ok(VerdictBody::Unjudgeable { error, .. }) => {
                     report.failures += 1;
+                    report.classifier = ClassifierObservation::Responded;
                     report.unjudgeable += 1;
                     let previous = verdicts
                         .get(&mail.key)
@@ -356,6 +369,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                     }
                 }
                 Ok(body) => {
+                    report.classifier = ClassifierObservation::Responded;
                     report.judged += 1;
                     body
                 }
