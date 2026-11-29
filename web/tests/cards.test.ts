@@ -191,6 +191,15 @@ test("a pending send shows the whole message and confirms with the card token; e
   assert.match(root.textContent!, /Confirmation is not available here/);
 });
 
+test("a closed set allows only discard with the original token", async () => {
+  show({ ...f.pendingFixture, confirmation_available: false, editable: false });
+  assert.equal(button("Send"), undefined);
+  assert.equal(button("Edit"), undefined);
+  answer = () => ({ structuredContent: { ...f.pendingFixture, state: "discarded" } });
+  await click("Discard");
+  assert.deepEqual(calls[0].arguments, { pending_id: "pending-1", card_token: "test-card-token", action: "discard" });
+});
+
 test("an uncertain outcome warns and offers nothing to repeat", () => {
   show(f.uncertainFixture);
   assert.match(root.querySelector(".notice")!.textContent!, /uncertain/);

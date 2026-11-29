@@ -283,8 +283,8 @@ impl Core {
         .apply(
             &ctx.subject,
             parse(args)?,
-            chrono::Utc::now().timestamp(),
-            |write, set| crate::calendar::confirm(self.calendar.as_ref(), &*s.1, write, set),
+            || chrono::Utc::now().timestamp(),
+            self.calendar.as_ref(),
         )
     }
     pub fn changes(&self, input: ChangesInput, ctx: &Ctx) -> Result<Value, FunctionError> {
@@ -302,7 +302,8 @@ impl Core {
                     r.subject == ctx.subject && Some(r.set_id.as_str()) == input.set_id.as_deref()
                 })
                 .ok_or(FunctionError::InvalidArguments)?;
-            let item = MailWorkflow::show_record(&row, chrono::Utc::now().timestamp())?;
+            let closed = failed(stagecoach_mover::set_is_closed(&*s.1, &row.set_id))?;
+            let item = MailWorkflow::show_record(&row, chrono::Utc::now().timestamp(), closed)?;
             return Ok(ChangesOutput::Set(ChangeSet {
                 set_id: row.set_id,
                 incomplete: item.incomplete,
@@ -1055,9 +1056,10 @@ fn change_set(
     }
     // Judge expiry after the mail lookups, so a slow lookup cannot show an expired send as pending.
     let now = chrono::Utc::now().timestamp();
+    let closed = !outbox.is_empty() && failed(stagecoach_mover::set_is_closed(store, set))?;
     let items = outbox
         .iter()
-        .map(|r| MailWorkflow::show_record(r, now))
+        .map(|r| MailWorkflow::show_record(r, now, closed))
         .collect::<Result<Vec<_>, _>>()?;
     let incomplete = records
         .iter()

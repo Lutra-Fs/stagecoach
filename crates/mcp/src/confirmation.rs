@@ -343,11 +343,16 @@ impl MailWorkflow<'_> {
     }
     pub fn show(&self, subject: &str, id: &str, now: i64) -> Result<PendingOutput, FunctionError> {
         let row = self.get(subject, id)?;
-        Self::show_record(&row, now)
+        Self::show_record(
+            &row,
+            now,
+            db(stagecoach_mover::set_is_closed(self.store, &row.set_id))?,
+        )
     }
     pub(crate) fn show_record(
         row: &OutboxRecord,
         now: i64,
+        closed: bool,
     ) -> Result<PendingOutput, FunctionError> {
         let stored = OutboxState::parse(&row.state).ok_or(FunctionError::OperationFailed)?;
         let state = match stored {
@@ -381,7 +386,7 @@ impl MailWorkflow<'_> {
         let mut output = PendingOutput {
             pending_id: row.id.clone(), set_id: row.set_id.clone(),
             kind: OutboxKind::Draft, state, expires_at: row.expires,
-            confirmation_available: state == ItemState::Pending,
+            confirmation_available: state == ItemState::Pending && !closed,
             incomplete: stored.is_uncertain(),
             instructions: "Use changes({set_id}) to review. Confirmations expire in 15 minutes and cannot be replayed.".into(),
             subject: String::new(), to: String::new(), body: String::new(),
@@ -391,7 +396,7 @@ impl MailWorkflow<'_> {
             PendingAction::Mail(d) => {
                 if row.kind != "draft" {
                     output.kind = OutboxKind::Mail;
-                    output.editable = Some(true);
+                    output.editable = Some(!closed);
                 }
                 output.subject = d.subject;
                 output.to = d.to;
@@ -435,11 +440,8 @@ impl MailWorkflow<'_> {
         &self,
         subject: &str,
         input: ApplyInput,
-        now: i64,
-        calendar: impl FnOnce(
-            stagecoach_calendula::writes::Write,
-            &str,
-        ) -> Result<crate::calendar::CalendarChangeOutput, FunctionError>,
+        clock: impl Fn() -> i64,
+        calendar: Option<&crate::calendar::Backend>,
     ) -> Result<PendingOutput, FunctionError> {
         if input.body.as_ref().is_some_and(|b| b.len() > 65536)
             || (!matches!(input.action, ApplyAction::Edit) && input.body.is_some())
@@ -460,6 +462,7 @@ impl MailWorkflow<'_> {
                     ))
                 }
             }
+            let now = clock();
             let replacement = self.pending_row(subject, &row.set_id, sealed.action, now)?;
             db_said(self.store.replace_pending_mail(
                 &row.id,
@@ -469,7 +472,22 @@ impl MailWorkflow<'_> {
             ))?;
             return self.show(subject, &replacement.id, now);
         }
-        let claim = if matches!(input.action, ApplyAction::Confirm) {
+        // Acquire the backend before the operation guard, as for other calendar writes.
+        // Keep the guard from the durable claim through the external call and its receipt.
+        let confirming = matches!(input.action, ApplyAction::Confirm);
+        let backend = if confirming && matches!(sealed.action, PendingAction::Calendar(_)) {
+            Some(
+                calendar
+                    .ok_or(FunctionError::CalendarUnavailable)?
+                    .lock()
+                    .map_err(|_| FunctionError::CalendarFailed)?,
+            )
+        } else {
+            None
+        };
+        let _guard = confirming.then(|| db(self.store.lock())).transpose()?;
+        let now = clock();
+        let claim = if confirming {
             OutboxState::Sending
         } else {
             OutboxState::Discarded
@@ -484,21 +502,26 @@ impl MailWorkflow<'_> {
             return Err(FunctionError::OperationFailed);
         }
         let mut immediate_result = None;
-        if matches!(input.action, ApplyAction::Confirm) {
+        if confirming {
             // The committed claim precedes every remote submission. A crash cannot replay it.
             let (state, durable_result) = match sealed.action {
-                PendingAction::Mail(d) => {
-                    let _lock = db(self.store.lock())?;
-                    (
-                        if self.writer.send(&MailComposition::from(&d)).is_ok() {
-                            OutboxState::Confirmed
-                        } else {
-                            OutboxState::Unverified
-                        },
-                        None,
-                    )
-                }
-                PendingAction::Calendar(c) => match calendar(c.calendar_write, &row.set_id) {
+                PendingAction::Mail(d) => (
+                    if self.writer.send(&MailComposition::from(&d)).is_ok() {
+                        OutboxState::Confirmed
+                    } else {
+                        OutboxState::Unverified
+                    },
+                    None,
+                ),
+                PendingAction::Calendar(c) => match crate::calendar::confirm_locked(
+                    backend
+                        .as_deref()
+                        .ok_or(FunctionError::CalendarUnavailable)?
+                        .as_ref(),
+                    self.store,
+                    c.calendar_write,
+                    &row.set_id,
+                ) {
                     Ok(v) => (
                         if v.incomplete {
                             OutboxState::Unverified

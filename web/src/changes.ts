@@ -163,14 +163,19 @@ function item(v: View, data: Data, refresh: () => Promise<void>): void {
     return;
   }
   if (!v.full) return void v.expand(v.actions(), () => item(new View(root, v.bridge, data), data, refresh));
-  v.add(root, "p", [t("This cannot be undone."), data.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((data.expires_at * 1000 - Date.now()) / 60000))) : ""].filter(Boolean).join(" "), "meta");
   const token = data.card_token ?? data.card_tokens?.[data.pending_id];
-  if (!token || !data.confirmation_available) return void v.add(root, "p", t("Confirmation is not available here."), "meta");
+  if (!token) return void v.add(root, "p", t("Confirmation is not available here."), "meta");
   const apply = async (action: string, body?: string) => {
     const r = await v.call("apply", { pending_id: data.pending_id, card_token: token, action, ...(body === undefined ? {} : { body }) });
     await refresh();
     v.failure(r);
   };
+  if (!data.confirmation_available) {
+    v.add(root, "p", t("Confirmation is not available here."), "meta");
+    v.button(v.actions(), t("Discard"), () => apply("discard"));
+    return;
+  }
+  v.add(root, "p", [t("This cannot be undone."), data.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((data.expires_at * 1000 - Date.now()) / 60000))) : ""].filter(Boolean).join(" "), "meta");
   const bar = v.actions();
   v.button(bar, t(data.kind === "event" ? "Confirm" : "Send"), () => apply("confirm"), "primary");
   v.button(bar, t("Discard"), () => apply("discard"));

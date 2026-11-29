@@ -129,6 +129,12 @@ fn closing_a_set_blocks_existing_send_tokens_but_allows_discard() {
         json!({"pending_id":second,"card_token":second_token,"action":"edit","body":"replacement"}),
         &owner,
     ).is_err());
+    let (preview, token) = client
+        .confirmation_preview(&owner.subject, &second)
+        .unwrap();
+    assert_eq!(token, second_token);
+    assert_eq!(preview["confirmation_available"], false);
+    assert_eq!(preview["editable"], false);
     assert!(confirm(&second, &second_token).is_err());
     assert_eq!(mail.sent().len(), 1);
     assert_eq!(
@@ -218,8 +224,8 @@ fn crash_after_claim_stays_sending_without_replay() {
 #[test]
 fn confirmation_reason_is_returned_once_and_never_written_to_storage() {
     use stagecoach_mcp::{
+        calendar::Backend,
         confirmation::{ApplyAction, ApplyInput, CalendarConfirmation, MailWorkflow},
-        registry::FunctionError,
     };
     use stagecoach_types::Store;
     let store = stagecoach_mover::MemStore::new();
@@ -243,6 +249,11 @@ fn confirmation_reason_is_returned_once_and_never_written_to_storage() {
         .unwrap();
     let id = pending.pending_id.as_str();
     let (_, token) = workflow.confirmation_preview("owner", id, 101).unwrap();
+    let fake = calendar();
+    *fake.next_mutation.borrow_mut() = Some(Err(
+        stagecoach_types::calendar::CalendarError::Conflict("changed".into()),
+    ));
+    let backend: Backend = std::sync::Mutex::new(Box::new(fake));
     let result = workflow
         .apply(
             "owner",
@@ -252,8 +263,8 @@ fn confirmation_reason_is_returned_once_and_never_written_to_storage() {
                 card_token: token,
                 body: None,
             },
-            102,
-            |_, _| Err(FunctionError::CalendarConflict),
+            || 102,
+            Some(&backend),
         )
         .unwrap();
     let result = serde_json::to_value(result).unwrap();

@@ -115,11 +115,7 @@ pub fn apply_groups(
     let mut simulated = std::collections::HashMap::new();
     for (message, verdict, owner) in pending {
         let owner = owner.as_deref().unwrap_or(set);
-        if store
-            .outbox(&format!("set-{owner}"))
-            .map_err(|e| e.to_string())?
-            .is_some()
-        {
+        if stagecoach_mover::set_is_closed(store, owner).map_err(|e| e.to_string())? {
             if !dry {
                 store
                     .finish_matter_mail(&message.envelope.key)

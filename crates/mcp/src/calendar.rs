@@ -1007,17 +1007,13 @@ fn write(
         .map(public_change)
         .map(CalendarWriteOutput::Applied)
 }
-pub(crate) fn confirm(
-    backend: Option<&Backend>,
+pub(crate) fn confirm_locked(
+    backend: &dyn CalendarBackend,
     store: &dyn Store,
     write: Write,
     set_id: &str,
 ) -> Result<CalendarChangeOutput, FunctionError> {
-    let b = backend
-        .ok_or(FunctionError::CalendarUnavailable)?
-        .lock()
-        .map_err(|_| FunctionError::CalendarFailed)?;
-    writes::execute_in_set(&**b, store, write, true, Some(set_id))
+    writes::execute_locked(backend, store, write, true, Some(set_id))
         .map_err(calendar_error)
         .map(public_change)
 }

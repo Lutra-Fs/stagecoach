@@ -123,6 +123,38 @@ fn attendee_writes_in_run_are_pending_until_apply_then_not_undoable() {
     assert!(!shown.to_string().contains("BEGIN:VCALENDAR"));
 }
 #[test]
+fn a_missing_calendar_backend_keeps_the_invitation_available_for_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let core = || {
+        Core::new(
+            FakeMail::default(),
+            SqliteStore::open(&path).unwrap(),
+            vec![],
+        )
+    };
+    let ready = core().with_calendar(Box::new(calendar()), "UTC".into());
+    let mut invite = event();
+    invite.attendees.push(Attendee {
+        address: "mailto:guest@example.test".into(),
+        status: None,
+    });
+    let owner = ctx();
+    let preview = ready
+        .calendar("calendar.create", json!({"event":invite}), &owner)
+        .unwrap();
+    let id = preview["pending_id"].as_str().unwrap();
+    let token = ready.confirmation_preview(&owner.subject, id).unwrap().1;
+    let confirm = json!({"pending_id":id,"card_token":token,"action":"confirm"});
+    assert!(core().apply(confirm.clone(), &owner).is_err());
+    assert_eq!(
+        ready.confirmation_preview(&owner.subject, id).unwrap().1,
+        token
+    );
+    assert_eq!(ready.apply(confirm, &owner).unwrap()["state"], "confirmed");
+}
+
+#[test]
 fn queued_calendar_write_blocks_further_mutation() {
     let b = calendar();
     *b.next_mutation.borrow_mut() = Some(Ok(CalendarMutation::Queued {

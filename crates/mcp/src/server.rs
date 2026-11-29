@@ -190,7 +190,7 @@ impl ServerHandler for McpServer {
                 registry::ChangesOutput::Recent(_) => &[],
             }
             .iter()
-            .filter(|i| i.state == registry::ItemState::Pending);
+            .filter(|i| i.confirmation_available);
             // Continuations must name an unchanged pending row belonging to this exact set.
             let mut confirmation = None;
             if let Some(state) = request.request_state.as_deref() {

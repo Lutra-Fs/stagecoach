@@ -1342,6 +1342,16 @@ mod calendar_tests {
     }
 }
 
+fn closure_id(set_id: &str) -> String {
+    format!("set-{set_id}")
+}
+
+pub fn set_is_closed(store: &dyn Store, set_id: &str) -> Result<bool> {
+    Ok(store
+        .outbox(&closure_id(set_id))?
+        .is_some_and(|row| row.kind == "set" && row.set_id == set_id))
+}
+
 /// Close a change set: an undo walk is about to read it to undo it, so from now on no new
 /// confirmable outbox row may join it (see `insert_outbox`). The mark is a `kind='set'`
 /// outbox row — durable protective state in the same table, hidden from `changes()` — and
@@ -1349,7 +1359,7 @@ mod calendar_tests {
 /// is in that snapshot and gets discarded.
 pub fn close_set(store: &dyn Store, set_id: &str, subject: &str, at: i64) -> Result<()> {
     store.insert_outbox(&OutboxRecord {
-        id: format!("set-{set_id}"),
+        id: closure_id(set_id),
         set_id: set_id.into(),
         subject: subject.into(),
         kind: "set".into(),
