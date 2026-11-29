@@ -1418,6 +1418,52 @@ mod matter_schema_tests {
     }
 
     #[test]
+    fn judgment_publication_retries_the_writer_before_reading_its_snapshot() {
+        // Release the competing WAL writer precisely when publication asks SQLite to wait.
+        thread_local! { static WRITER: std::cell::RefCell<Option<Connection>> = const { std::cell::RefCell::new(None) }; }
+        fn release_writer(_: i32) -> bool {
+            WRITER.with(|writer| {
+                writer
+                    .borrow_mut()
+                    .take()
+                    .is_some_and(|db| db.execute_batch("COMMIT").is_ok())
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let store = SqliteStore::open(&path).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO settings VALUES ('writer','committed')")
+            .unwrap();
+        WRITER.with(|slot| slot.replace(Some(writer)));
+        store
+            .db()
+            .unwrap()
+            .busy_handler(Some(release_writer))
+            .unwrap();
+        let verdict = Verdict {
+            key: MailKey("test-mail".into()),
+            body: VerdictBody::Unjudgeable {
+                error: "test".into(),
+                fail_count: 1,
+                retry_after: 1,
+            },
+            model: "test".into(),
+            policy: "test".into(),
+            at: 0,
+            score: None,
+        };
+        store.publish_judgment(&verdict, None).unwrap();
+        assert_eq!(
+            store.get_setting("writer").unwrap().as_deref(),
+            Some("committed")
+        );
+        assert_eq!(store.verdict(&verdict.key).unwrap(), Some(verdict));
+    }
+
+    #[test]
     fn fresh_store_creates_all_matter_tables() {
         let store = SqliteStore::open(":memory:").unwrap();
         let db = store.db().unwrap();
