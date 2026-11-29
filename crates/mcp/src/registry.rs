@@ -768,10 +768,11 @@ fn entry<I: JsonSchema, O: JsonSchema + DeserializeOwned + Serialize + CallOutpu
     }
 }
 /// One capability table serves both tools and code mode.
+pub(crate) static FUNCTIONS: std::sync::LazyLock<Vec<Function>> =
+    std::sync::LazyLock::new(build_functions);
+
 pub fn functions() -> Vec<Function> {
-    static FUNCTIONS: std::sync::LazyLock<Vec<Function>> =
-        std::sync::LazyLock::new(build_functions);
-    FUNCTIONS.clone()
+    FUNCTIONS.to_vec()
 }
 fn build_functions() -> Vec<Function> {
     use crate::calendar::*;
@@ -796,16 +797,18 @@ fn build_functions() -> Vec<Function> {
         entry::<DeleteInput,CalendarWriteOutput>("calendar.delete","Conditional delete with strong expected_revision. Attendees require confirmation.",Reversible,None,|c,v,x|c.calendar_write("calendar.delete",v,x).map(CallResult::Calendar)),
     ]
 }
+pub(crate) static TOOLS: std::sync::LazyLock<Vec<Function>> =
+    std::sync::LazyLock::new(build_registry);
+
 pub fn registry() -> Vec<Function> {
-    static TOOLS: std::sync::LazyLock<Vec<Function>> = std::sync::LazyLock::new(build_registry);
-    TOOLS.clone()
+    TOOLS.to_vec()
 }
 fn build_registry() -> Vec<Function> {
-    let all = functions();
-    let description = crate::run::description(&all);
-    let mut tools: Vec<_> = all
-        .into_iter()
+    let description = crate::run::description(&FUNCTIONS);
+    let mut tools: Vec<_> = FUNCTIONS
+        .iter()
         .filter(|f| ["status", "search", "read", "act", "agenda", "changes"].contains(&f.name))
+        .cloned()
         .collect();
     tools.push(entry::<crate::run::RunInput, crate::run::RunOutput>(
         "query",

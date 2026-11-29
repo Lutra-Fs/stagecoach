@@ -49,10 +49,7 @@ pub fn execute(core: Arc<Core>, source: &str, ctx: &Ctx, read_only: bool) -> Run
     let mut host = HostApi::new();
     let incomplete = Rc::new(Cell::new(false));
     let mut help = serde_json::Map::new();
-    for f in registry::functions()
-        .into_iter()
-        .filter(|f| exposed(f, read_only))
-    {
+    for f in registry::FUNCTIONS.iter().filter(|f| exposed(f, read_only)) {
         let full_name = name(f.name);
         help.insert(
             full_name.clone(),

@@ -99,7 +99,7 @@ impl ServerHandler for McpServer {
         info
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        registry::registry()
+        registry::TOOLS
             .iter()
             .find(|f| f.name == name)
             .map(|f| f.tool())
@@ -112,7 +112,7 @@ impl ServerHandler for McpServer {
         let mut result = ListToolsResult::default();
         result.ttl_ms = Some(3600000);
         result.cache_scope = Some(CacheScope::Public);
-        result.tools = registry::registry().iter().map(|f| f.tool()).collect();
+        result.tools = registry::TOOLS.iter().map(|f| f.tool()).collect();
         Ok(result)
     }
     async fn call_tool(
@@ -120,10 +120,7 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let Some(function) = registry::registry()
-            .into_iter()
-            .find(|f| f.name == request.name)
-        else {
+        let Some(function) = registry::TOOLS.iter().find(|f| f.name == request.name) else {
             return Ok(tool_error("unknown tool; call tools/list"));
         };
         let subject = context
@@ -163,7 +160,6 @@ impl ServerHandler for McpServer {
         let core = self.dispatcher.clone();
         let callctx = ctx.clone();
         let tool_name = function.name;
-        let outcome_function = function.clone();
         let result =
             tokio::task::spawn_blocking(move || (function.handler)(&core, args, &callctx)).await;
         let mut value = match result {
@@ -301,7 +297,7 @@ impl ServerHandler for McpServer {
                 }
             }
         }
-        let mut output = outcome_function
+        let mut output = function
             .outcome_scoped(&original_args, value, &output_scope)
             .map_err(|_| ErrorData::invalid_params("invalid output cursor", None))?;
         output.ok &= confirmed_ok;
