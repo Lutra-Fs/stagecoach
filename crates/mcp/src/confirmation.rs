@@ -353,11 +353,7 @@ impl MailWorkflow<'_> {
     }
     pub fn show(&self, subject: &str, id: &str, now: i64) -> Result<PendingOutput, FunctionError> {
         let row = self.get(subject, id)?;
-        Self::show_record(
-            &row,
-            now,
-            db(stagecoach_store::set_is_closed(self.store, &row.set_id))?,
-        )
+        Self::show_record(&row, now, db(self.store.set_is_closed(&row.set_id))?)
     }
     pub(crate) fn show_record(
         row: &OutboxRecord,

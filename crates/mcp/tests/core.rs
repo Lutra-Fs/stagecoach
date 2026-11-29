@@ -1540,6 +1540,12 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
             }
             Ok(rows)
         }
+        fn close_set(&self, set: &str, subject: &str, at: i64) -> Result<()> {
+            self.inner.close_set(set, subject, at)
+        }
+        fn set_is_closed(&self, set: &str) -> Result<bool> {
+            self.inner.set_is_closed(set)
+        }
         fn insert_outbox(&self, record: &stagecoach_types::OutboxRecord) -> Result<()> {
             self.inner.insert_outbox(record)
         }

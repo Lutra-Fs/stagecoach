@@ -327,7 +327,7 @@ impl Core {
                     r.subject == ctx.subject && Some(r.set_id.as_str()) == input.set_id.as_deref()
                 })
                 .ok_or(FunctionError::InvalidArguments)?;
-            let closed = failed(stagecoach_store::set_is_closed(&*s.1, &row.set_id))?;
+            let closed = failed(s.1.set_is_closed(&row.set_id))?;
             let item = MailWorkflow::show_record(&row, chrono::Utc::now().timestamp(), closed)?;
             return Ok(ChangesOutput::Set(ChangeSet {
                 set_id: row.set_id,
@@ -1044,7 +1044,7 @@ fn recent_sets(store: &dyn Store, subject: &str) -> Result<RecentSets, FunctionE
         let closed = match availability.entry(&row.set_id) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                *entry.insert(failed(stagecoach_store::set_is_closed(store, &row.set_id))?)
+                *entry.insert(failed(store.set_is_closed(&row.set_id))?)
             }
         };
         if !closed {
@@ -1096,7 +1096,7 @@ fn change_set(
     }
     // Judge expiry after the mail lookups, so a slow lookup cannot show an expired send as pending.
     let now = chrono::Utc::now().timestamp();
-    let closed = !outbox.is_empty() && failed(stagecoach_store::set_is_closed(store, set))?;
+    let closed = !outbox.is_empty() && failed(store.set_is_closed(set))?;
     let items = outbox
         .iter()
         .map(|r| MailWorkflow::show_record(r, now, closed))

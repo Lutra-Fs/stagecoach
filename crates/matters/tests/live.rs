@@ -1180,7 +1180,7 @@ fn a_closed_set_refuses_new_metadata_and_calendar_requests() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "one", false);
     intake(&mut run, &fixture("one", None), Kind::UserAction);
-    stagecoach_store::close_set(&s, "one", "cli", 0).unwrap();
+    s.close_set("one", "cli", 0).unwrap();
     let mut sent = fixture("sent", Some("one"));
     sent.envelope.at.folder = "Sent".into();
     assert!(run.apply_sent(vec![sent]).is_err());

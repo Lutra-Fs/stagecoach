@@ -62,6 +62,9 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
         DROP INDEX pending_matter_inputs;
         ALTER TABLE verdicts DROP COLUMN matter_input;
         ALTER TABLE verdicts DROP COLUMN matter_set;
+        CREATE TABLE closed_sets(set_id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL, closed_at INTEGER NOT NULL);
+        INSERT INTO closed_sets(set_id,actor,closed_at) SELECT set_id,subject,at FROM outbox WHERE kind='set';
+        DELETE FROM outbox WHERE kind='set';
         PRAGMA user_version=2;
     ",
     )

@@ -657,3 +657,57 @@ fn offline_upgrade_preserves_corrections_and_hands_off() {
     );
     assert!(copy.is_hands_off(&key()).unwrap());
 }
+
+#[test]
+fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("v1");
+    let target = dir.path().join("v2");
+    let old = SqliteStore::open(&source).unwrap();
+    let pending = OutboxRecord {
+        id: "pending".into(),
+        set_id: "closed".into(),
+        subject: "owner".into(),
+        kind: "mail".into(),
+        state: "pending".into(),
+        payload: "private draft".into(),
+        token_hash: Some(vec![3]),
+        backend_id: None,
+        result: None,
+        at: 0,
+        expires: 7,
+    };
+    old.insert_outbox(&pending).unwrap();
+    old.close_set("closed", "owner", 2).unwrap();
+    crate::db_upgrade(&source, &target).unwrap();
+    let copy = SqliteStore::open(&target).unwrap();
+    assert!(copy.set_is_closed("closed").unwrap());
+    assert!(!copy
+        .claim_outbox("pending", "owner", &[3], 3, "sending")
+        .unwrap());
+    assert!(!copy
+        .claim_outbox("pending", "other", &[3], 3, "discarded")
+        .unwrap());
+    assert!(copy
+        .claim_outbox("pending", "owner", &[3], 3, "discarded")
+        .unwrap());
+    assert_eq!(old.outbox("pending").unwrap().unwrap().state, "pending");
+    copy.close_set("next", "owner", 5).unwrap();
+    copy.close_set("next", "owner", 6).unwrap();
+    let db = copy.db().unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM outbox WHERE kind='set'", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT closed_at FROM closed_sets WHERE set_id='next'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        5
+    );
+}

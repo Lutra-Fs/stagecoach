@@ -68,6 +68,8 @@ pub(super) fn check_version(db: &Connection) -> Result<Layout> {
     if version == 2 {
         db.prepare("SELECT id, key, message, verdict, set_id FROM deferred_matter_mails LIMIT 0")
             .map_err(|_| err("invalid version 2 matter queue; inspect the original backup"))?;
+        db.prepare("SELECT set_id,actor,closed_at FROM closed_sets LIMIT 0")
+            .map_err(|_| err("invalid version 2 closure registry; inspect the original backup"))?;
         return Ok(Layout::QueueV2);
     }
     Ok(Layout::OrderedV1)
@@ -136,6 +138,17 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<Layout> {
 }
 
 impl Layout {
+    pub(super) fn install_views(self, db: &Connection) -> Result<()> {
+        if self == Layout::OrderedV1 {
+            db.execute_batch(
+                "CREATE TEMP VIEW closed_sets AS
+                SELECT set_id,subject AS actor,at AS closed_at FROM main.outbox WHERE kind='set'",
+            )
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_input_sql(self) -> &'static str {
         match self {
             Layout::OrderedV1 => {

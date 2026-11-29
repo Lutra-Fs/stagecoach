@@ -86,12 +86,7 @@ pub(super) fn walk(
     // confirmable replacement after this walk. Rows that committed earlier are in the
     // snapshot below and get discarded by it. Durable, so it holds across processes.
     let lock = failed(store.lock())?;
-    failed(stagecoach_store::close_set(
-        store,
-        set_id,
-        &ctx.subject,
-        chrono::Utc::now().timestamp(),
-    ))?;
+    failed(store.close_set(set_id, &ctx.subject, chrono::Utc::now().timestamp()))?;
     let rows = failed(store.changes(Some(set_id), &ctx.subject))?;
     drop(lock);
     let mut scope_mode = None;

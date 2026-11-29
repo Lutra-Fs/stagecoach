@@ -6,6 +6,7 @@ use stagecoach_mcp::{
     registry::ChangesInput,
 };
 use stagecoach_store::SqliteStore;
+use stagecoach_types::Store;
 use std::sync::{Arc, Barrier};
 use support::*;
 fn prepare(c: &Core, x: &Ctx) -> (String, String) {
@@ -117,7 +118,7 @@ fn closing_a_set_blocks_existing_send_tokens_but_allows_discard() {
     let store = SqliteStore::open(&path).unwrap();
     let (first, first_token) = prepare(&client, &owner);
     let (second, second_token) = prepare(&client, &owner);
-    assert!(stagecoach_store::close_set(&store, &owner.set_id, "other", 1).is_err());
+    assert!(store.close_set(&owner.set_id, "other", 1).is_err());
     let confirm = |id: &str, token: &str| {
         client.apply(
             json!({"pending_id":id,"card_token":token,"action":"confirm"}),
@@ -125,7 +126,7 @@ fn closing_a_set_blocks_existing_send_tokens_but_allows_discard() {
         )
     };
     assert_eq!(confirm(&first, &first_token).unwrap()["state"], "confirmed");
-    stagecoach_store::close_set(&store, &owner.set_id, &owner.subject, 2).unwrap();
+    store.close_set(&owner.set_id, &owner.subject, 2).unwrap();
     assert!(client.apply(
         json!({"pending_id":second,"card_token":second_token,"action":"edit","body":"replacement"}),
         &owner,

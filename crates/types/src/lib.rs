@@ -446,6 +446,9 @@ pub trait Store {
         subject: &str,
     ) -> anyhow_free::Result<Vec<ChangeRecord>>;
 
+    /// Seal this set before taking the undo snapshot, subject to pending-item ownership.
+    fn close_set(&self, set: &str, subject: &str, at: i64) -> anyhow_free::Result<()>;
+    fn set_is_closed(&self, set: &str) -> anyhow_free::Result<bool>;
     fn insert_outbox(&self, record: &OutboxRecord) -> anyhow_free::Result<()>;
     /// Consume a valid mail edit token and insert its replacement in the same open set atomically.
     fn replace_pending_mail(

@@ -105,24 +105,26 @@ fn decode_calendar(value: String) -> Result<calendar::CalendarChange> {
     Ok(change)
 }
 
-/// One global sequence for every protective change row, taken inside the same transaction as
-/// the insert. `changes()` returns rows newest-first by it: that is the order they were made,
-/// which is the order an undo walk reverses (wall-clock seconds cannot order a set whose
-/// writes share a second, and row ids are not comparable across tables).
+fn is_closed(db: &Connection, set: Option<&str>) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM closed_sets WHERE set_id=?)",
+        [set],
+        |r| r.get(0),
+    )
+    .map_err(err)
+}
+
 fn require_open_set(tx: &rusqlite::Transaction, set: Option<&str>) -> Result<()> {
-    let closed: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=? AND kind='set')",
-            [set],
-            |r| r.get(0),
-        )
-        .map_err(err)?;
-    if closed {
+    if is_closed(tx, set)? {
         return Err(err("this change set was closed for undo"));
     }
     Ok(())
 }
 
+/// One global sequence for every protective change row, taken inside the same transaction as
+/// the insert. `changes()` returns rows newest-first by it: that is the order they were made,
+/// which is the order an undo walk reverses (wall-clock seconds cannot order a set whose
+/// writes share a second, and row ids are not comparable across tables).
 fn next_seq(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
     let next: i64 = tx
         .query_row("SELECT next FROM change_seq WHERE slot=0", [], |r| r.get(0))
@@ -176,6 +178,7 @@ impl SqliteStore {
             .map_err(err)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
         let layout = schema::check_version(&db)?;
+        layout.install_views(&db)?;
         Ok(Self {
             layout,
             db: Mutex::new(db),
@@ -215,6 +218,7 @@ impl SqliteStore {
         db.pragma_update(None, "synchronous", "FULL").map_err(err)?;
         let tx = write_transaction(&mut db)?;
         let layout = schema::initialize(&tx)?;
+        layout.install_views(&tx)?;
         tx.commit().map_err(err)?;
 
         Ok(Self {
@@ -372,43 +376,18 @@ fn insert_outbox_row(tx: &rusqlite::Transaction<'_>, r: &OutboxRecord) -> Result
     if matches!(
         OutboxState::parse(&r.state),
         Some(OutboxState::Pending | OutboxState::Saving)
-    ) {
-        let closed: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND kind='set')",
-                [&r.set_id],
-                |row| row.get(0),
-            )
-            .map_err(err)?;
-        if closed {
-            return Err(err(format!(
-                "an undo of change set {} has run; prepare new items in a new set",
-                r.set_id
-            )));
-        }
+    ) && is_closed(tx, Some(&r.set_id))?
+    {
+        return Err(err(format!(
+            "an undo of change set {} has run; prepare new items in a new set",
+            r.set_id
+        )));
     }
     if r.kind == "set" {
-        // Closing a set invalidates all its pending confirmations. A subject
-        // may only do that when it owns the outbox rows the walk will affect.
-        let foreign: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2 AND kind<>'set' AND state='pending')",
-                params![r.set_id, r.subject],
-                |row| row.get(0),
-            ).map_err(err)?;
-        if foreign {
-            return Err(err(
-                "cannot close a set containing another owner's pending confirmation",
-            ));
-        }
+        return Err(err("use close_set to seal a change set"));
     }
-    // The closure marker is idempotent: undoing a set twice writes it once.
-    let sql = if r.kind == "set" {
-        "INSERT OR IGNORE INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
-    } else {
-        "INSERT INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
-    };
     tx.execute(
-        sql,
+        "INSERT INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         params![
             r.id,
             r.set_id,
@@ -540,7 +519,7 @@ impl Store for SqliteStore {
           UNION ALL SELECT 'outbox',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) FROM outbox WHERE subject=?2 AND kind<>'set'
         ), recent AS (SELECT set_id FROM records GROUP BY set_id ORDER BY MAX(seq) DESC, set_id DESC LIMIT 20)
         SELECT kind,body FROM records WHERE (?1 IS NOT NULL AND set_id=?1) OR (?1 IS NULL AND set_id IN (SELECT set_id FROM recent)) OR (?1 IS NULL AND kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch()
-          AND NOT EXISTS (SELECT 1 FROM outbox closed WHERE closed.set_id=records.set_id AND closed.kind='set')
+          AND NOT EXISTS (SELECT 1 FROM closed_sets closed WHERE closed.set_id=records.set_id)
           ORDER BY at DESC,id DESC LIMIT 20)) ORDER BY seq DESC").map_err(err)?;
         let rows = stmt
             .query_map(params![set_id, subject], |r| {
@@ -556,6 +535,41 @@ impl Store for SqliteStore {
             }
         })
         .collect()
+    }
+    fn close_set(&self, set: &str, subject: &str, at: i64) -> Result<()> {
+        let mut db = self.db()?;
+        let tx = write_transaction(&mut db)?;
+        let foreign: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2 AND kind<>'set' AND state='pending')",
+            params![set, subject], |r| r.get(0)).map_err(err)?;
+        if foreign {
+            return Err(err(
+                "cannot close a set containing another owner's pending confirmation",
+            ));
+        }
+        if !is_closed(&tx, Some(set))? {
+            match self.layout {
+                Layout::QueueV2 => {
+                    tx.execute(
+                        "INSERT INTO closed_sets(set_id,actor,closed_at) VALUES(?,?,?)",
+                        params![set, subject, at],
+                    )
+                    .map_err(err)?;
+                }
+                Layout::OrderedV1 => {
+                    tx.execute(
+                        "INSERT INTO outbox(id,set_id,subject,kind,state,payload,expires,at,seq)
+                        VALUES('set-' || ?1,?1,?2,'set','discarded','',0,?3,?4)",
+                        params![set, subject, at, next_seq(&tx)?],
+                    )
+                    .map_err(err)?;
+                }
+            }
+        }
+        tx.commit().map_err(err)
+    }
+    fn set_is_closed(&self, set: &str) -> Result<bool> {
+        is_closed(&*self.db()?, Some(set))
     }
     fn insert_outbox(&self, r: &OutboxRecord) -> Result<()> {
         let mut db = self.db()?;
@@ -626,7 +640,7 @@ impl Store for SqliteStore {
                 "UPDATE outbox AS item SET state=?1,token_hash=NULL
             WHERE id=?2 AND subject=?3 AND token_hash=?4 AND expires>?5 AND state='pending'
             AND (?1<>'sending' OR NOT EXISTS (
-                SELECT 1 FROM outbox closed WHERE closed.set_id=item.set_id AND closed.kind='set'
+                SELECT 1 FROM closed_sets closed WHERE closed.set_id=item.set_id
             ))",
                 params![target.as_str(), id, subject, token_hash, now],
             )
@@ -1114,37 +1128,6 @@ mod calendar_tests {
         );
         assert!(store.finish_calendar(&reverse).is_err());
     }
-}
-
-fn closure_id(set_id: &str) -> String {
-    format!("set-{set_id}")
-}
-
-pub fn set_is_closed(store: &dyn Store, set_id: &str) -> Result<bool> {
-    Ok(store
-        .outbox(&closure_id(set_id))?
-        .is_some_and(|row| row.kind == "set" && row.set_id == set_id))
-}
-
-/// Close a change set: an undo walk is about to read it to undo it, so from now on no new
-/// confirmable outbox row may join it (see `insert_outbox`). The mark is a `kind='set'`
-/// outbox row — durable protective state in the same table, hidden from `changes()` — and
-/// it is written *before* the walk's snapshot, so any pending row that committed earlier
-/// is in that snapshot and gets discarded.
-pub fn close_set(store: &dyn Store, set_id: &str, subject: &str, at: i64) -> Result<()> {
-    store.insert_outbox(&OutboxRecord {
-        id: closure_id(set_id),
-        set_id: set_id.into(),
-        subject: subject.into(),
-        kind: "set".into(),
-        state: OutboxState::Discarded.as_str().into(),
-        payload: String::new(),
-        backend_id: None,
-        token_hash: None,
-        expires: 0,
-        result: None,
-        at,
-    })
 }
 
 fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRecord> {
