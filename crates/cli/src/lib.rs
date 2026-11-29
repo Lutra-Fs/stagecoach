@@ -3,7 +3,8 @@ pub mod matters;
 pub mod serve;
 mod sync;
 
-pub use sync::{run_sync, sync_matters, DisabledScorer, UnconfiguredJudge};
+pub use stagecoach_sync::run_sync;
+pub use sync::{sync_matters, DisabledScorer, UnconfiguredJudge};
 
 pub mod output;
 pub mod undo;
