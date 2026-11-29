@@ -103,6 +103,42 @@ fn expiry_discard_wrong_token_and_uncertain_submission_never_replay() {
     }
 }
 #[test]
+fn closing_a_set_blocks_existing_send_tokens_but_allows_discard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mail = Arc::new(FakeMail::default());
+    let owner = ctx();
+    let client = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::open(&path).unwrap(),
+        vec![],
+    );
+    let store = SqliteStore::open(&path).unwrap();
+    let (first, first_token) = prepare(&client, &owner);
+    let (second, second_token) = prepare(&client, &owner);
+    assert!(stagecoach_mover::close_set(&store, &owner.set_id, "other", 1).is_err());
+    let confirm = |id: &str, token: &str| {
+        client.apply(
+            json!({"pending_id":id,"card_token":token,"action":"confirm"}),
+            &owner,
+        )
+    };
+    assert_eq!(confirm(&first, &first_token).unwrap()["state"], "confirmed");
+    stagecoach_mover::close_set(&store, &owner.set_id, &owner.subject, 2).unwrap();
+    assert!(confirm(&second, &second_token).is_err());
+    assert_eq!(mail.sent().len(), 1);
+    assert_eq!(
+        client
+            .apply(
+                json!({"pending_id":second,"card_token":second_token,"action":"discard"}),
+                &owner
+            )
+            .unwrap()["state"],
+        "discarded"
+    );
+}
+
+#[test]
 fn concurrent_connections_claim_before_send_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");

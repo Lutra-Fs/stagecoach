@@ -655,6 +655,20 @@ impl Store for SqliteStore {
                 )));
             }
         }
+        if r.kind == "set" {
+            // Closing a set invalidates all its pending confirmations. A subject
+            // may only do that when it owns the outbox rows the walk will affect.
+            let foreign: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2 AND kind<>'set' AND state='pending')",
+                params![r.set_id, r.subject],
+                |row| row.get(0),
+            ).map_err(err)?;
+            if foreign {
+                return Err(err(
+                    "cannot close a set containing another owner's pending confirmation",
+                ));
+            }
+        }
         // The closure marker is idempotent: undoing a set twice writes it once.
         let sql = if r.kind == "set" {
             "INSERT OR IGNORE INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
@@ -705,8 +719,18 @@ impl Store for SqliteStore {
         state: &str,
     ) -> Result<bool> {
         let target = OutboxTransition::claim(state)?;
-        Ok(self.db()?.execute("UPDATE outbox SET state=?,token_hash=NULL WHERE id=? AND subject=? AND token_hash=? AND expires>? AND state='pending'",
-            params![target.as_str(),id,subject,token_hash,now]).map_err(err)? == 1)
+        Ok(self
+            .db()?
+            .execute(
+                "UPDATE outbox AS item SET state=?1,token_hash=NULL
+            WHERE id=?2 AND subject=?3 AND token_hash=?4 AND expires>?5 AND state='pending'
+            AND (?1<>'sending' OR NOT EXISTS (
+                SELECT 1 FROM outbox closed WHERE closed.set_id=item.set_id AND closed.kind='set'
+            ))",
+                params![target.as_str(), id, subject, token_hash, now],
+            )
+            .map_err(err)?
+            == 1)
     }
     fn finish_outbox(
         &self,
