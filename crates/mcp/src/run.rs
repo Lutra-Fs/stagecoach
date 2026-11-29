@@ -48,29 +48,26 @@ pub fn call(
 pub fn execute(core: Arc<Core>, source: &str, ctx: &Ctx, read_only: bool) -> RunOutput {
     let mut host = HostApi::new();
     let incomplete = Rc::new(Cell::new(false));
-    let functions = registry::functions();
-    let help:Value=functions.iter().filter(|f| f.name != "agenda" && (!read_only || f.effect == Effect::Read)).map(|f|(name(f.name),json!({"description":f.description,"input":f.input_schema,"output":f.output_schema,"example":example(f.name)}))).collect::<serde_json::Map<_,_>>().into();
-    host.insert(
-        "help".into(),
-        Rc::new(move |v| {
-            let key = v
-                .as_str()
-                .or_else(|| v["name"].as_str())
-                .ok_or("help expects a function name")?;
-            help.get(key)
-                .cloned()
-                .ok_or_else(|| "unknown function; use the catalog in run".into())
-        }),
-    );
-    for f in functions
+    let mut help = serde_json::Map::new();
+    for f in registry::functions()
         .into_iter()
-        .filter(|f| f.name != "agenda" && (!read_only || f.effect == Effect::Read))
+        .filter(|f| exposed(f, read_only))
     {
+        let full_name = name(f.name);
+        help.insert(
+            full_name.clone(),
+            json!({
+                "description": f.description,
+                "input": f.input_schema,
+                "output": f.output_schema,
+                "example": example(f.name),
+            }),
+        );
         let core = core.clone();
         let ctx = ctx.clone();
         let incomplete = incomplete.clone();
         host.insert(
-            name(f.name),
+            full_name,
             Rc::new(move |args| {
                 if f.effect == Effect::Read {
                     return (f.handler)(&core, args, &ctx)
@@ -93,6 +90,18 @@ pub fn execute(core: Arc<Core>, source: &str, ctx: &Ctx, read_only: bool) -> Run
             }),
         );
     }
+    host.insert(
+        "help".into(),
+        Rc::new(move |v| {
+            let key = v
+                .as_str()
+                .or_else(|| v["name"].as_str())
+                .ok_or("help expects a function name")?;
+            help.get(key)
+                .cloned()
+                .ok_or_else(|| "unknown function; use the catalog in run".into())
+        }),
+    );
     let outcome = Sandbox::run(
         source,
         &host,
@@ -203,10 +212,14 @@ fn ts(v: &Value) -> String {
         _ => "Json".into(),
     }
 }
+fn exposed(function: &Function, read_only: bool) -> bool {
+    function.name != "agenda" && (!read_only || function.effect == Effect::Read)
+}
+
 pub fn description(functions: &[Function]) -> String {
     let mut defs = BTreeMap::new();
     let mut namespaces: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for f in functions.iter().filter(|f| f.name != "agenda") {
+    for f in functions.iter().filter(|f| exposed(f, false)) {
         for s in [&f.input_schema, &f.output_schema] {
             if let Some(d) = s["$defs"].as_object() {
                 for (k, v) in d {
