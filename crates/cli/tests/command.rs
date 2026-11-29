@@ -401,6 +401,24 @@ fn writable_cli_moves_then_undo_protects_against_next_sync() {
 }
 
 #[test]
+fn classifier_http_status_controls_immediate_failure_or_outage_counting() {
+    for (status, exit, streak) in [(403, 1, 0), (404, 1, 0), (408, 0, 1), (503, 0, 1)] {
+        let dir = setup(false);
+        let server = Server::new(vec![(status, json!({"error":"fixture"}))]);
+        configure_classifier(dir.path(), &server.url, true);
+        let report = value(command(dir.path(), &["sync", "--json"]), exit);
+        assert_eq!(
+            report["consecutive_service_failures"], streak,
+            "HTTP {status}"
+        );
+        assert!(report["service_failure"].is_string());
+        assert_eq!(report["unjudgeable"], 0);
+        assert_eq!(report["executed"], 0);
+        assert_eq!(server.finish().len(), 1);
+    }
+}
+
+#[test]
 fn classifier_alerts_every_third_run_and_recovers_once() {
     let dir = setup(false);
     let mut replies = vec![(503, json!({"error":"outage"})); 6];

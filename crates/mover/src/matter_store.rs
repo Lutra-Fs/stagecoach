@@ -335,6 +335,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stored_question_formats_preserve_occurrence_and_allowed_answers() {
+        let store = super::super::SqliteStore::in_memory().unwrap();
+        let db = store.db().unwrap();
+        let deleted = "The to-do was deleted: not doing it, or deleted by mistake?";
+        for (raw, id, answers) in [
+            (
+                deleted.to_owned(),
+                format!("m:{deleted}"),
+                vec![Answer::Cancel, Answer::Restore],
+            ),
+            (
+                "Imported wording".into(),
+                "m:Imported wording".into(),
+                vec![Answer::Wait, Answer::KeepOpen],
+            ),
+            (
+                serde_json::json!({"id":"previous","text":deleted,"answers":["cancel"]})
+                    .to_string(),
+                "previous".into(),
+                vec![Answer::Cancel],
+            ),
+        ] {
+            db.execute("INSERT OR REPLACE INTO matters(uid,calendar,kind,state,open_question) VALUES ('m','Tasks','user_action','open',?)", [&raw]).unwrap();
+            let question = read(&db).unwrap().pop().unwrap().question.unwrap();
+            assert_eq!(question.id, id);
+            assert_eq!(question.answers, answers);
+        }
+    }
+
+    #[test]
     fn reads_matter_rows_before_and_after_the_cache_column_was_added() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
