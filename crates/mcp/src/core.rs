@@ -689,10 +689,6 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
         core::ChangeRecord::Move(m) => Some(m),
         _ => None,
     });
-    let calendar = records.iter().filter_map(|r| match r {
-        core::ChangeRecord::Calendar(c) => Some(c),
-        _ => None,
-    });
     let outbox = records.iter().filter_map(|r| match r {
         core::ChangeRecord::Outbox(r) => Some(r),
         _ => None,
@@ -815,7 +811,10 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
         }
         return Some(format!("{n} mails moved: {}", parts.join(", ")));
     }
-    for c in calendar.clone() {
+    if let Some(c) = records.iter().find_map(|r| match r {
+        core::ChangeRecord::Calendar(c) => Some(c),
+        _ => None,
+    }) {
         let title = || {
             c.proposed
                 .as_ref()
