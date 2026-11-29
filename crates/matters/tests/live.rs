@@ -2236,3 +2236,49 @@ fn interrupted_scope_change_keeps_the_previous_briefing_until_retry() {
     assert_eq!(after["user_action"][0]["title"], "New school title");
     assert!(after.get("frozen").is_none());
 }
+
+#[test]
+fn a_reconciled_attendee_todo_remains_irreversible() {
+    let calendar = calendar();
+    let store = SqliteStore::in_memory().unwrap();
+    let mut proposal = stagecoach_calendula::todo::mail_todo(
+        "invited".into(),
+        "action".into(),
+        "Invited".into(),
+        String::new(),
+        None,
+    );
+    proposal.attendees.push(Attendee {
+        address: "mailto:guest@example.test".into(),
+        status: None,
+    });
+    calendar
+        .next_mutation
+        .replace(Some(Ok(CalendarMutation::Queued {
+            object_id: "invite.ics".into(),
+        })));
+    let receipt = execute_in_set(
+        &calendar,
+        &store,
+        Write::Create(proposal),
+        true,
+        Some("invitation"),
+    )
+    .unwrap();
+    let snapshot = receipt.proposed.unwrap();
+    let mut observed = snapshot.event;
+    observed.id = "invite.ics".into();
+    observed.revision = Some("verified".into());
+    observed.source = Some(snapshot.source);
+    calendar.events.borrow_mut().push(observed);
+    drop(session(&calendar, &store, "census", false));
+    let reconciled = store.calendar_change(receipt.id).unwrap().unwrap();
+    assert!(matches!(
+        reconciled.mutation,
+        Some(CalendarMutation::Applied { .. })
+    ));
+    assert!(
+        reconciled.undo.is_none(),
+        "an invitation cannot be unsent by undo"
+    );
+}

@@ -356,11 +356,6 @@ fn execute_step_locked(
     matter: Option<MatterStep>,
 ) -> Result<CalendarChange, CalendarError> {
     let (write, mut change) = prepare(backend, &**store, write, confirmed)?;
-    let irreversible = change
-        .before
-        .iter()
-        .chain(change.proposed.iter())
-        .any(|s| !s.event.attendees.is_empty());
     change.set_id = set_id.map(str::to_owned);
     if let Some(step) = matter {
         change.matter_edit = true;
@@ -387,15 +382,22 @@ fn execute_step_locked(
         }
     };
     attach_undo(&mut change, &result);
-    if irreversible {
-        change.undo = None;
-    }
     change.mutation = Some(result);
     storage(store.finish_calendar(&change))?;
     Ok(change)
 }
 
 fn attach_undo(change: &mut CalendarChange, result: &CalendarMutation) {
+    if change
+        .before
+        .iter()
+        .chain(change.proposed.iter())
+        .any(|s| !s.event.attendees.is_empty())
+    {
+        // Confirmed attendee writes remain irreversible even when a later census verifies them.
+        change.undo = None;
+        return;
+    }
     if let CalendarMutation::Applied { object_id, event } = result {
         change.undo = match (change.before.clone(), event) {
             (None, Some(event)) => event
