@@ -415,7 +415,7 @@ impl Store for SqliteStore {
         change: &calendar::CalendarChange,
         settled: &[i64],
     ) -> Result<calendar::CalendarChange> {
-        matter_store::commit(&mut *self.db()?, uid, record, change, settled)
+        matter_store::commit(&mut *self.db()?, self.layout, uid, record, change, settled)
     }
     fn matter_deliveries(&self) -> Result<Vec<matter::Delivery>> {
         matter_store::deliveries(&*self.db()?)
@@ -463,6 +463,9 @@ impl Store for SqliteStore {
             }
         }
         tx.commit().map_err(err)
+    }
+    fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> Result<bool> {
+        matter_store::has_sent_receipt(self, uid, key)
     }
     fn handoff_matter_mail(&self, key: &MailKey) -> Result<()> {
         self.db()?

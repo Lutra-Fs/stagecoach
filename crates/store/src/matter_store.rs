@@ -1,4 +1,4 @@
-use super::{decode, encode, err, write_transaction, Result};
+use super::{decode, encode, err, write_transaction, Layout, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use stagecoach_types::{matter::*, MailKey};
 
@@ -126,25 +126,103 @@ impl super::SqliteStore {
 
     pub fn imported_event(&self, event_id: &str) -> Result<bool> {
         use stagecoach_types::Store;
-        Ok(self.get_setting(&import_key(event_id))?.is_some())
+        match self.layout {
+            Layout::OrderedV1 => Ok(self.get_setting(&import_key(event_id))?.is_some()),
+            Layout::QueueV2 => self
+                .db()?
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM matter_imports WHERE event_id=?)",
+                    [event_id],
+                    |r| r.get(0),
+                )
+                .map_err(err),
+        }
     }
 
     /// Keep the receipt with the metadata so retry cannot resurrect an answered question.
     pub fn save_imported_matter(&self, event_id: &str, record: &Record) -> Result<()> {
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
-        tx.execute(
-            "INSERT INTO settings(key,value) VALUES(?,?)",
-            params![import_key(event_id), record.matter.uid],
-        )
+        match self.layout {
+            Layout::OrderedV1 => tx.execute(
+                "INSERT INTO settings(key,value) VALUES(?,?)",
+                params![import_key(event_id), record.matter.uid],
+            ),
+            Layout::QueueV2 => tx.execute(
+                "INSERT INTO matter_imports(event_id,uid) VALUES(?,?)",
+                params![event_id, record.matter.uid],
+            ),
+        }
         .map_err(err)?;
         save_in(&tx, record)?;
         tx.commit().map_err(err)
     }
 }
 
+const IMPORT_PREFIX: &str = "matters.imported.event.";
+const SENT_PREFIX: &str = "matters.sent.applied.";
+
+fn sent_receipt(uid: &str, key: &str) -> String {
+    format!("{SENT_PREFIX}{}:{uid}{key}", uid.len())
+}
+
+pub(super) fn has_sent_receipt(
+    store: &super::SqliteStore,
+    uid: &str,
+    key: &MailKey,
+) -> Result<bool> {
+    use stagecoach_types::Store;
+    match store.layout {
+        Layout::OrderedV1 => Ok(store.get_setting(&sent_receipt(uid, &key.0))?.is_some()),
+        Layout::QueueV2 => store
+            .db()?
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM matter_sent_receipts WHERE uid=? AND mail_key=?)",
+                params![uid, key.0],
+                |r| r.get(0),
+            )
+            .map_err(err),
+    }
+}
+
+/// Translate length-prefixed keys using UTF-8 byte offsets, as written by v1.
+pub(super) fn migrate_receipts(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch("CREATE TABLE matter_imports(event_id TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL);
+        CREATE TABLE matter_sent_receipts(uid TEXT NOT NULL, mail_key TEXT NOT NULL, PRIMARY KEY(uid,mail_key));").map_err(err)?;
+    tx.execute("INSERT INTO matter_imports SELECT substr(key,length(?1)+1),value FROM settings WHERE key GLOB ?1 || '*'",
+        [IMPORT_PREFIX]).map_err(err)?;
+    let mut stmt = tx
+        .prepare("SELECT substr(key,length(?1)+1), value FROM settings WHERE key GLOB ?1 || '*'")
+        .map_err(err)?;
+    let mut rows = stmt.query([SENT_PREFIX]).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let encoded: String = row.get(0).map_err(err)?;
+        let value: String = row.get(1).map_err(err)?;
+        let (uid, key) = encoded
+            .split_once(':')
+            .and_then(|(len, tail)| tail.split_at_checked(len.parse().ok()?))
+            .ok_or_else(|| err("invalid v1 sent receipt key; inspect the original backup"))?;
+        if value != "applied" {
+            return Err(err(
+                "invalid v1 sent receipt value; inspect the original backup",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO matter_sent_receipts VALUES(?,?)",
+            params![uid, key],
+        )
+        .map_err(err)?;
+    }
+    tx.execute(
+        "DELETE FROM settings WHERE key GLOB ?1 || '*' OR key GLOB ?2 || '*'",
+        params![IMPORT_PREFIX, SENT_PREFIX],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
 fn import_key(event_id: &str) -> String {
-    format!("matters.imported.event.{event_id}")
+    format!("{IMPORT_PREFIX}{event_id}")
 }
 
 pub(super) fn save(db: &mut Connection, record: &Record) -> Result<()> {
@@ -220,6 +298,7 @@ use stagecoach_types::calendar::CalendarChange;
 
 pub(super) fn commit(
     db: &mut Connection,
+    layout: Layout,
     uid: &str,
     record: Option<&Record>,
     change: &CalendarChange,
@@ -271,9 +350,17 @@ pub(super) fn commit(
             .last()
             .filter(|m| m.folder.as_deref() == Some("Sent"))
         {
-            let key = stagecoach_types::matter::sent_receipt(uid, &mail.key);
-            tx.execute("INSERT OR IGNORE INTO settings VALUES(?, 'applied')", [key])
-                .map_err(err)?;
+            match layout {
+                Layout::OrderedV1 => tx.execute(
+                    "INSERT OR IGNORE INTO settings VALUES(?, 'applied')",
+                    [sent_receipt(uid, &mail.key)],
+                ),
+                Layout::QueueV2 => tx.execute(
+                    "INSERT OR IGNORE INTO matter_sent_receipts(uid,mail_key) VALUES(?,?)",
+                    params![uid, mail.key],
+                ),
+            }
+            .map_err(err)?;
         }
         save_in(&tx, record)?;
         let result = insert_change(&tx, change)?;

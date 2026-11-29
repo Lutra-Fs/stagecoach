@@ -1436,10 +1436,9 @@ fn sent_own_id_and_parent_must_agree_before_consumption() {
         } else {
             assert!(r.question.is_none());
             assert_eq!(r.matter.mails.len(), 1);
-            assert!(s
-                .get_setting(&matter::sent_receipt(&r.matter.uid, "S"))
-                .unwrap()
-                .is_none());
+            assert!(!s
+                .has_sent_receipt(&r.matter.uid, &MailKey("S".into()))
+                .unwrap());
         }
     }
 }

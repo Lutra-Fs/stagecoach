@@ -72,6 +72,7 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
     ",
     )
     .map_err(err)?;
+    super::matter_store::migrate_receipts(&tx)?;
     // A successful copy must be consumable without looking up the original mail.
     {
         let mut pending = tx

@@ -74,6 +74,10 @@ pub(super) fn check_version(db: &Connection) -> Result<Layout> {
             .map_err(|_| {
                 err("invalid version 2 correction evidence; inspect the original backup")
             })?;
+        db.prepare("SELECT event_id,uid FROM matter_imports LIMIT 0")
+            .map_err(err)?;
+        db.prepare("SELECT uid,mail_key FROM matter_sent_receipts LIMIT 0")
+            .map_err(err)?;
         return Ok(Layout::QueueV2);
     }
     Ok(Layout::OrderedV1)

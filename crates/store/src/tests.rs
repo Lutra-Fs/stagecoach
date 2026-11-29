@@ -728,3 +728,34 @@ fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
         5
     );
 }
+
+#[test]
+fn upgrade_preserves_import_and_sent_receipts_with_unicode_and_delimiters() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("v1");
+    let dst = dir.path().join("v2");
+    let old = SqliteStore::open(&src).unwrap();
+    old.put_setting("matters.sent.applied.4:收:a:b.", "applied")
+        .unwrap();
+    old.put_setting("matters.imported.event.导入.1", "收:")
+        .unwrap();
+    old.put_setting("matters.imported.eventual", "keep")
+        .unwrap();
+    crate::db_upgrade(&src, &dst).unwrap();
+    for store in [&old, &SqliteStore::open_read_only(&dst).unwrap()] {
+        assert!(store
+            .has_sent_receipt("收:", &MailKey("a:b.".into()))
+            .unwrap());
+        assert!(!store
+            .has_sent_receipt("收", &MailKey(":a:b.".into()))
+            .unwrap());
+        assert!(store.imported_event("导入.1").unwrap());
+        assert_eq!(
+            store
+                .get_setting("matters.imported.eventual")
+                .unwrap()
+                .as_deref(),
+            Some("keep")
+        );
+    }
+}

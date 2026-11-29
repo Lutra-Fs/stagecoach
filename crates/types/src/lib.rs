@@ -400,6 +400,7 @@ pub trait Store {
     fn matter_inputs(&self) -> anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>> {
         Err(anyhow_free::StoreError("matter storage unavailable".into()))
     }
+    fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> anyhow_free::Result<bool>;
     fn handoff_matter_mail(&self, _: &MailKey) -> anyhow_free::Result<()> {
         Err(anyhow_free::StoreError("matter storage unavailable".into()))
     }

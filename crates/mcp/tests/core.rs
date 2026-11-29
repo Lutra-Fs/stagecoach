@@ -1540,6 +1540,9 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
             }
             Ok(rows)
         }
+        fn has_sent_receipt(&self, uid: &str, key: &stagecoach_types::MailKey) -> Result<bool> {
+            self.inner.has_sent_receipt(uid, key)
+        }
         fn close_set(&self, set: &str, subject: &str, at: i64) -> Result<()> {
             self.inner.close_set(set, subject, at)
         }

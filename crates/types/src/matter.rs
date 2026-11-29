@@ -206,9 +206,7 @@ pub struct Cache {
     pub mails: Vec<MailRef>,
     pub outcomes: Vec<Outcome>,
 }
-pub fn sent_receipt(uid: &str, key: &str) -> String {
-    format!("matters.sent.applied.{}:{uid}{key}", uid.len())
-}
+
 impl<Q> Record<Q> {
     pub fn map_question<T>(self, map: impl FnOnce(Q) -> T) -> Record<T> {
         Record {

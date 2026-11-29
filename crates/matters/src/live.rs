@@ -172,11 +172,7 @@ impl<'a> Session<'a> {
             let Some(uid) = matches.first() else { continue };
             let mut r = self.records[uid].clone();
             if self.unresolved.contains(uid)
-                || self
-                    .store
-                    .get_setting(&stagecoach_types::matter::sent_receipt(uid, &env.key.0))
-                    .map_err(fail)?
-                    .is_some()
+                || self.store.has_sent_receipt(uid, &env.key).map_err(fail)?
             {
                 continue;
             }

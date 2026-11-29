@@ -117,6 +117,13 @@ impl Store for Mem {
         self.inner.outbox(id)
     }
 
+    fn has_sent_receipt(
+        &self,
+        uid: &str,
+        key: &stagecoach_types::MailKey,
+    ) -> stagecoach_types::anyhow_free::Result<bool> {
+        self.inner.has_sent_receipt(uid, key)
+    }
     fn close_set(
         &self,
         set: &str,
