@@ -94,7 +94,6 @@ test("every string has a Chinese translation and views render in it", () => {
   for (const [name, data] of Object.entries({ ...all, read: undefined, moves: f.moveFixture })) {
     if (!data) continue;
     const text = chrome(data).replace(/Archive|INBOX/g, "");
-    if (name === "week" || name === "agenda") continue; // day headings come from Intl
     assert.equal(text.match(fixed), null, `${name}: ${text}`);
   }
 });
