@@ -51,6 +51,39 @@ pub(crate) fn undoable(row: &core::ChangeRecord) -> bool {
         }
     }
 }
+fn resolve_undo_scope(
+    calendar: Option<&crate::calendar::Backend>,
+    lists: &crate::calendar::Lists,
+    roles: Option<(&str, &str)>,
+    matter: bool,
+) -> Result<Vec<String>, FunctionError> {
+    let (action, waiting) = roles.ok_or_else(|| {
+        FunctionError::CalendarRefused(
+            "configure both matter lists before undoing this change".into(),
+        )
+    })?;
+    let backend = calendar
+        .ok_or(FunctionError::CalendarUnavailable)?
+        .lock()
+        .map_err(|_| FunctionError::CalendarFailed)?;
+    let calendars = backend
+        .calendars()
+        .map_err(|_| FunctionError::CalendarFailed)?;
+    if !matter && action == waiting {
+        Ok(vec![stagecoach_matters::live::resolve_list(
+            &calendars, action,
+        )
+        .map_err(FunctionError::CalendarRefused)?])
+    } else {
+        Ok(lists
+            .groups
+            .resolve(&calendars, action, waiting)
+            .map_err(FunctionError::CalendarRefused)?
+            .into_keys()
+            .collect())
+    }
+}
+
 pub(super) fn walk(
     calendar: Option<&crate::calendar::Backend>,
     lists: &crate::calendar::Lists,
@@ -78,54 +111,31 @@ pub(super) fn walk(
     ))?;
     let rows = failed(store.changes(Some(set_id), &ctx.subject))?;
     drop(lock);
-    let todo_targets: Vec<_> = rows
-        .iter()
-        .filter_map(|r| match r {
-            core::ChangeRecord::Calendar(c)
-                if c.undone_by.is_none()
-                    && c.undo.is_some()
-                    && (c.operation == "matter"
-                        || c.before
-                            .iter()
-                            .chain(&c.proposed)
-                            .any(|s| s.event.component == core::calendar::Component::Todo)) =>
-            {
-                Some(&c.calendar)
-            }
-            _ => None,
-        })
-        .collect();
-    if !todo_targets.is_empty() {
-        let (action, waiting) = roles.ok_or_else(|| {
-            FunctionError::CalendarRefused(
-                "configure both matter lists before undoing this change".into(),
-            )
-        })?;
-        let backend = calendar
-            .ok_or(FunctionError::CalendarUnavailable)?
-            .lock()
-            .map_err(|_| FunctionError::CalendarFailed)?;
-        let calendars = backend
-            .calendars()
-            .map_err(|_| FunctionError::CalendarFailed)?;
-        let matter = rows.iter().any(|r| matches!(r, core::ChangeRecord::Calendar(c) if c.matter_edit || c.operation == "matter"));
-        let scope: Vec<String> = if !matter && action == waiting {
-            vec![stagecoach_matters::live::resolve_list(&calendars, action)
-                .map_err(FunctionError::CalendarRefused)?]
-        } else {
-            lists
-                .groups
-                .resolve(&calendars, action, waiting)
-                .map_err(FunctionError::CalendarRefused)?
-                .into_keys()
-                .collect()
-        };
-        if todo_targets.iter().any(|id| !scope.contains(id)) {
+    let mut scope_mode = None;
+    let mut todo_scope = Vec::new();
+    let mut check_todo_scope = |c: &core::calendar::CalendarChange| {
+        if c.undo.is_none()
+            || (c.operation != "matter"
+                && !c
+                    .before
+                    .iter()
+                    .chain(&c.proposed)
+                    .any(|snapshot| snapshot.event.component == Component::Todo))
+        {
+            return Ok(());
+        }
+        let matter = c.matter_edit || c.operation == "matter";
+        if scope_mode != Some(matter) {
+            todo_scope = resolve_undo_scope(calendar, lists, roles, matter)?;
+            scope_mode = Some(matter);
+        }
+        if !todo_scope.contains(&c.calendar) {
             return Err(FunctionError::CalendarRefused(
                 "matter set contains a to-do outside the configured lists".into(),
             ));
         }
-    }
+        Ok(())
+    };
     if rows.iter().filter(|row| undoable(row)).count() > core::SET_CAPACITY {
         return Err(FunctionError::InvalidArguments);
     }
@@ -187,6 +197,11 @@ pub(super) fn walk(
                     }
                 } else if c.undone_by.is_some() {
                     Ok(())
+                } else if let Err(error) = check_todo_scope(&c) {
+                    if index == 0 {
+                        return Err(error);
+                    }
+                    Err(error.to_string())
                 } else if matches!(c.undo, Some(core::calendar::CalendarUndo::Matter { .. })) {
                     let (action, waiting) = roles.ok_or(FunctionError::CalendarUnavailable)?;
                     let backend = calendar

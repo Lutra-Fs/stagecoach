@@ -1,27 +1,5 @@
 use super::*;
 
-pub fn correct_set(
-    backend: &dyn CalendarBackend,
-    store: &dyn Store,
-    action: &str,
-    waiting: &str,
-    groups: &ListGroups,
-    original_set: &str,
-    correction_set: &str,
-) -> Result<()> {
-    let mut session = Session::census(
-        backend,
-        store,
-        action,
-        waiting,
-        groups,
-        correction_set,
-        true,
-        false,
-    )?;
-    session.correct_set(original_set)
-}
-
 /// Correct consecutive matter actions at this point in an ordered undo walk.
 /// Linked calendar writes belong to their metadata receipt. An unrelated row is a barrier.
 pub fn correct_run(
@@ -101,37 +79,15 @@ pub fn correct_run(
 }
 
 impl Session<'_> {
-    /// The census and the correction share the session's operation lock. All edits for a
-    /// matter collapse to its first snapshot, including multiple asks in the same run.
-    fn correct_set(&mut self, original_set: &str) -> Result<()> {
-        let changes = self.store.calendar_changes().map_err(fail)?;
-        let mut receipts = BTreeMap::<String, Vec<&CalendarChange>>::new();
-        for change in &changes {
-            if change.set_id.as_deref() == Some(original_set) && change.undone_by.is_none() {
-                if let Some(CalendarUndo::Matter { uid, .. }) = &change.undo {
-                    receipts.entry(uid.clone()).or_default().push(change);
-                }
-            }
-        }
-        let mut refused = Vec::new();
-        for (uid, rows) in receipts {
-            if let Err(error) = self.correct(&uid, &rows, &changes) {
-                refused.push(format!("{uid}: {error}"));
-            }
-        }
-        if refused.is_empty() {
-            Ok(())
-        } else {
-            Err(refused.join("\n"))
-        }
-    }
-
     fn correct(
         &mut self,
         uid: &str,
         rows: &[&CalendarChange],
         changes: &[CalendarChange],
     ) -> Result<()> {
+        if rows.iter().any(|r| !self.roles.contains_key(&r.calendar)) {
+            return Err("matter set contains a to-do outside the configured lists".into());
+        }
         let first = rows[0];
         let Some(CalendarUndo::Matter { previous, .. }) = &first.undo else {
             unreachable!()

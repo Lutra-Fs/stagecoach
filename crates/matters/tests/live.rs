@@ -59,14 +59,15 @@ fn session<'a>(b: &'a FakeCalendar, s: &'a MemStore, set: &'a str, dry: bool) ->
     Session::open(b, s, "action", "waiting", set, dry).unwrap()
 }
 fn correct(b: &FakeCalendar, s: &dyn Store, set: &str) -> Result<(), String> {
-    stagecoach_matters::live::correct_set(
+    let rows = s.changes(Some(set), "owner").unwrap();
+    stagecoach_matters::live::correct_run(
         b,
         s,
         "action",
         "waiting",
         &Default::default(),
-        set,
         "undo",
+        &rows,
     )
 }
 #[test]
@@ -82,6 +83,21 @@ fn dry_run_links_to_its_planned_create_and_leaves_every_store_empty() {
     assert!(s.calendar_changes().unwrap().is_empty());
     assert!(b.events.borrow().is_empty());
 }
+#[test]
+fn undo_censuses_both_lists_once_for_consecutive_independent_matters() {
+    let (backend, store) = (calendar(), MemStore::new());
+    let mut run = session(&backend, &store, "two", false);
+    for key in ["first", "second"] {
+        assert!(intake(&mut run, &fixture(key, None), Kind::UserAction));
+    }
+    drop(run);
+    assert_eq!(store.matters().unwrap().len(), 2);
+    backend.todo_reads.borrow_mut().clear();
+    correct(&backend, &store, "two").unwrap();
+    assert_eq!(&*backend.todo_reads.borrow(), &["action", "waiting"]);
+    assert!(store.matters().unwrap().is_empty());
+}
+
 #[test]
 fn intake_links_reopens_and_corrects_a_whole_set_once() {
     let (b, s) = (calendar(), MemStore::new());

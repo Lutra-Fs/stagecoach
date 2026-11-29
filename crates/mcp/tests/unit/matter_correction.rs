@@ -125,6 +125,36 @@ fn undo_corrects_interleaved_matter_histories_in_reverse_order() {
 }
 
 #[test]
+fn newer_uncertain_move_stops_undo_before_an_older_calendar_requires_configuration() {
+    let backend = calendar();
+    let store = MemStore::new();
+    let set = "mixed-no-calendar";
+    let (message, verdict) = mail(1, None, Kind::UserAction);
+    store.publish_matter_mail(&message, &verdict, set).unwrap();
+    sync(&backend, &store, set);
+    let pending = store
+        .begin_move(
+            &stagecoach_types::MailKey("newer".into()),
+            "Inbox",
+            "Archive",
+            "fixture",
+            0,
+            None,
+            Some(set),
+            None,
+        )
+        .unwrap();
+    store
+        .finish_move(pending, stagecoach_types::MoveState::Unverified)
+        .unwrap();
+    let core = Core::new(FakeMail::default(), store, vec![]);
+    let result = undo(&core, set);
+    assert_eq!(result["incomplete"], true);
+    assert!(result["undo_note"].as_str().unwrap().contains("newer"));
+    assert_eq!(core.state.lock().unwrap().1.matters().unwrap().len(), 1);
+}
+
+#[test]
 fn public_transfer_correction_refuses_phone_move_or_edit_before_writing() {
     for moved in [false, true] {
         let b = calendar();
