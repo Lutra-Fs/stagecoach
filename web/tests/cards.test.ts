@@ -283,6 +283,18 @@ test("an event confirmation says what it will do and needs the snapshots that op
   assert.match(root.textContent!, /Room 2/);
   assert.ok(root.textContent!.includes("alex@example.test") && !root.textContent!.includes("mailto:"));
   assert.ok(button("Confirm"));
+
+  for (const [operation, before, proposed] of [
+    ["create", false, true], ["update", true, true], ["delete", true, false],
+    ["rsvp", true, false], ["unknown", true, true],
+  ] as const) {
+    for (const hasBefore of [false, true]) {
+      for (const hasProposed of [false, true]) {
+        show({ view: "changes", ...pending, operation, before: hasBefore && ev, proposed: hasProposed && ev });
+        assert.equal(Boolean(button("Confirm")), (!before || hasBefore) && (!proposed || hasProposed), operation);
+      }
+    }
+  }
 });
 
 test("an unfinished archive still removes what moved and offers undo for it", async () => {

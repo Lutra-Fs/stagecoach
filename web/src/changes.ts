@@ -1,11 +1,12 @@
 import { items, View, Notice, uncertain, type Data, type Bridge } from "./ui";
 import type { Key } from "./i18n";
-/** What a waiting calendar change will do, said before it is confirmed. */
-const PROPOSALS: Record<string, Key> = {
-  create: "Add this event", update: "Change this event", delete: "Delete this event", rsvp: "Answer this invitation",
+/** Each confirmation names the action and requires the snapshots the action changes. */
+const PROPOSALS: Record<string, { label: Key; needs: ("before" | "proposed")[] }> = {
+  create: { label: "Add this event", needs: ["proposed"] },
+  update: { label: "Change this event", needs: ["before", "proposed"] },
+  delete: { label: "Delete this event", needs: ["before"] },
+  rsvp: { label: "Answer this invitation", needs: ["before"] },
 };
-/** Which event snapshots a confirmation must show: the old one, the new one, or both. */
-const NEEDS: Record<string, ("before" | "proposed")[]> = { create: ["proposed"], update: ["before", "proposed"], delete: ["before"], rsvp: ["before"] };
 const OPERATIONS: Record<string, Key> = {
   create: "created", update: "updated", delete: "deleted", rsvp: "updated",
   matter: "Matter updated", undo_matter: "Matter restored",
@@ -106,9 +107,11 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
 function item(v: View, data: Data, refresh: () => Promise<void>): void {
   const t = v.t, root = v.root, head = v.heading(data.subject || t(data.kind === "event" ? "Calendar change" : "Draft"));
   v.state(head, data.state);
-  const event = data.kind === "event", needs = event ? NEEDS[data.operation] ?? ["before", "proposed"] : [];
+  const event = data.kind === "event";
+  const proposal = Object.hasOwn(PROPOSALS, data.operation) ? PROPOSALS[data.operation] : undefined;
+  const needs = event ? proposal?.needs ?? ["before", "proposed"] : [];
   const todo = (data.proposed ?? data.before)?.component === "todo";
-  if (event && PROPOSALS[data.operation]) v.add(root, "p", t(todo ? "Change this to-do" : PROPOSALS[data.operation]), "subject");
+  if (event && proposal) v.add(root, "p", t(todo ? "Change this to-do" : proposal.label), "subject");
   const invited = (data.proposed ?? data.before)?.attendees?.length ?? 0;
   if (event && invited) v.add(root, "p", t("Invitations go to {0} people.", invited), "meta");
   if (data.result?.error) v.say(String(data.result.error), true);
