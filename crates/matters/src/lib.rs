@@ -209,15 +209,6 @@ fn create(
 
 const REPLY_QUESTION: &str = "You replied: is this step done?";
 
-fn turn_question(id: String, text: String) -> stagecoach_types::matter::Question {
-    use stagecoach_types::matter::{Answer, Question};
-    Question {
-        id,
-        text,
-        answers: vec![Answer::Wait, Answer::KeepOpen],
-    }
-}
-
 fn latest_ask(matter: &Matter) -> Option<DateTime<chrono::FixedOffset>> {
     matter
         .mails

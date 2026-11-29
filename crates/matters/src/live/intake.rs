@@ -264,7 +264,7 @@ impl Session<'_> {
                 }
                 if let Some(q) = ask {
                     summary.push_str(&format!(" — {q}"));
-                    r.question = Some(crate::turn_question(id(), q));
+                    r.question = Some(QuestionKind::TurnChange.question(id(), q));
                 }
                 r.matter.keys.extend(link.new_keys);
                 (r, link.mail, edit)

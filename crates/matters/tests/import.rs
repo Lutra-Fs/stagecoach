@@ -133,7 +133,7 @@ fn imports_open_and_snoozed_by_link_and_live_group_with_legacy_metadata() {
     assert_eq!(r.matter.mails[0].ask.as_deref(), Some("Pay"));
     assert_eq!(r.matter.mails[1].key.0, "old:2");
     assert_eq!(r.details().mails.len(), 2);
-    assert_eq!(r.question.as_ref().unwrap().text, REPLY_QUESTION);
+    assert_eq!(r.question.as_ref().unwrap().prompt.text, REPLY_QUESTION);
     assert_eq!(r.mem_pointer.as_deref(), Some("memory-7"));
     assert_eq!(before, *f.calendar.events.borrow());
 }
@@ -285,7 +285,7 @@ fn reads_committed_wal_rows_and_uses_phone_status_and_question_premise() {
         assert_eq!(r.cache.source, Some(format!("source of {}", r.matter.uid)));
         if expected_state == State::Open {
             assert_eq!(
-                r.question.as_ref().unwrap().answers,
+                r.question.as_ref().unwrap().prompt.answers,
                 [Answer::Wait, Answer::KeepOpen]
             );
         } else {
@@ -391,7 +391,14 @@ fn merges_missing_metadata_into_the_bound_matter_and_keeps_owner_edits_on_retry(
         INSERT INTO event_mails VALUES('legacy','item','msg@example','step','legacy',NULL,'t');",
         )
         .unwrap();
-    let mut existing = f.run(true).records.remove(0);
+    let mut existing = f
+        .run(true)
+        .records
+        .remove(0)
+        .map_question(|prompt| StoredQuestion {
+            kind: QuestionKind::TurnChange,
+            prompt,
+        });
     existing.matter.uid = "stable".into();
     existing.cache.version = "earlier change".into();
     existing.matter.keys.clear();
@@ -413,7 +420,7 @@ fn merges_missing_metadata_into_the_bound_matter_and_keeps_owner_edits_on_retry(
     assert_eq!(merged.matter.keys.len(), 1);
     assert_eq!(merged.matter.mails[0].ask.as_deref(), Some("step"));
     assert_eq!(merged.mem_pointer, existing.mem_pointer);
-    assert_eq!(merged.question.as_ref().unwrap().text, NEWS_QUESTION);
+    assert_eq!(merged.question.as_ref().unwrap().prompt.text, NEWS_QUESTION);
     merged.question = None;
     f.store.save_matter(&merged).unwrap();
     assert!(f.run(false).records.is_empty());
@@ -430,9 +437,13 @@ fn preserves_existing_question_and_defers_changed_or_previously_rebound_todos() 
     f.source
         .execute("UPDATE events SET question=?", [NEWS_QUESTION])
         .unwrap();
-    for mut r in f.run(true).records {
+    for row in f.run(true).records {
+        let mut r = row.map_question(|prompt| StoredQuestion {
+            kind: QuestionKind::TurnChange,
+            prompt,
+        });
         match r.matter.uid.as_str() {
-            "present" => r.question.as_mut().unwrap().text = "Current question".into(),
+            "present" => r.question.as_mut().unwrap().prompt.text = "Current question".into(),
             "changed" => r.cache.todo.as_mut().unwrap().revision = Some("older".into()),
             _ => r.cache.todo.as_mut().unwrap().uid = "replacement".into(),
         }

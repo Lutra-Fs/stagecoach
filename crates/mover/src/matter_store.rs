@@ -101,17 +101,7 @@ pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
                     decode(raw)
                 } else {
                     // M1 stored the question as text. An imported unknown stays open for review.
-                    let answers =
-                        if raw == "The to-do was deleted: not doing it, or deleted by mistake?" {
-                            vec![Answer::Cancel, Answer::Restore]
-                        } else {
-                            vec![Answer::Wait, Answer::KeepOpen]
-                        };
-                    Ok(Question {
-                        id: format!("{uid}:{raw}"),
-                        text: raw,
-                        answers,
-                    })
+                    Ok(QuestionKind::from_legacy_text(&raw).question(format!("{uid}:{raw}"), raw))
                 }
             })
             .transpose()?;
@@ -337,30 +327,47 @@ mod tests {
     #[test]
     fn stored_question_formats_preserve_occurrence_and_allowed_answers() {
         let store = super::super::SqliteStore::in_memory().unwrap();
-        let db = store.db().unwrap();
+        let mut db = store.db().unwrap();
         let deleted = "The to-do was deleted: not doing it, or deleted by mistake?";
-        for (raw, id, answers) in [
+        for (raw, id, kind, answers) in [
             (
                 deleted.to_owned(),
                 format!("m:{deleted}"),
+                QuestionKind::DeletedTodo,
                 vec![Answer::Cancel, Answer::Restore],
             ),
             (
                 "Imported wording".into(),
                 "m:Imported wording".into(),
+                QuestionKind::TurnChange,
                 vec![Answer::Wait, Answer::KeepOpen],
             ),
             (
                 serde_json::json!({"id":"previous","text":deleted,"answers":["cancel"]})
                     .to_string(),
                 "previous".into(),
+                QuestionKind::DeletedTodo,
                 vec![Answer::Cancel],
+            ),
+            (
+                serde_json::json!({"id":"new","kind":"turn_change","text":deleted,"answers":["keep_open"]}).to_string(),
+                "new".into(),
+                QuestionKind::TurnChange,
+                vec![Answer::KeepOpen],
             ),
         ] {
             db.execute("INSERT OR REPLACE INTO matters(uid,calendar,kind,state,open_question) VALUES ('m','Tasks','user_action','open',?)", [&raw]).unwrap();
-            let question = read(&db).unwrap().pop().unwrap().question.unwrap();
-            assert_eq!(question.id, id);
-            assert_eq!(question.answers, answers);
+            let record = read(&db).unwrap().pop().unwrap();
+            let question = record.question.as_ref().unwrap();
+            assert_eq!(question.kind, kind);
+            assert_eq!(question.prompt.id, id);
+            assert_eq!(question.prompt.answers, answers);
+
+            save(&mut db, &record).unwrap();
+            let stored: String = db.query_row("SELECT open_question FROM matters WHERE uid='m'", [], |row| row.get(0)).unwrap();
+            let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(stored["kind"], serde_json::to_value(kind).unwrap());
+            assert_eq!(read(&db).unwrap()[0].question, record.question);
         }
     }
 
@@ -378,7 +385,7 @@ mod tests {
         .unwrap();
         let before = read(&db).unwrap().pop().unwrap();
         assert!(before.cache.todo.is_none());
-        assert_eq!(before.question.unwrap().id, "one:Review?");
+        assert_eq!(before.question.unwrap().prompt.id, "one:Review?");
 
         db.execute_batch("ALTER TABLE matters ADD COLUMN cache TEXT")
             .unwrap();

@@ -10,7 +10,7 @@ use std::path::Path;
 
 #[derive(Default, Serialize)]
 pub struct Report {
-    pub records: Vec<Record>,
+    pub records: Vec<Record<Question>>,
     pub notices: Vec<Notice>,
 }
 
@@ -94,7 +94,7 @@ impl EventStore {
                     .save_imported_matter(&event_id, &record)
                     .map_err(|e| format!("save event {event_id} ({uid}): {e}; rerun to resume"))?;
             }
-            report.records.push(record);
+            report.records.push(record.map_question(|q| q.prompt));
         }
         Ok(report)
     }

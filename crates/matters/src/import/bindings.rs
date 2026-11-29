@@ -108,13 +108,14 @@ impl Bindings {
             {
                 notice(format!("legacy question for owner review: {text}"));
             } else if let Some(current) = &record.question {
-                if current.text != text {
+                if current.prompt.text != text {
                     notice(format!(
                         "kept the existing question on {owner}; legacy question: {text}"
                     ));
                 }
             } else {
-                record.question = Some(crate::turn_question(format!("import:{}", event.id), text));
+                record.question =
+                    Some(QuestionKind::TurnChange.question(format!("import:{}", event.id), text));
             }
         }
         for mail in event.mails {

@@ -71,9 +71,7 @@ impl Session<'_> {
             .map(serde_json::from_str)
             .transpose()
             .map_err(fail)?;
-        let restoring_absence = previous
-            .as_ref()
-            .is_some_and(|r| r.question.as_ref().is_some_and(is_deletion_question));
+        let restoring_absence = previous.as_ref().is_some_and(|r| r.asks_about_deletion());
         let missing = restoring_absence
             && self.absent.contains(uid)
             && current.matter.state == State::Cancelled;
@@ -200,7 +198,7 @@ impl Session<'_> {
                 .outcomes
                 .retain(|o| current.cache.outcomes.iter().any(|n| n.id == o.id));
             if let Some(q) = &mut old.question {
-                q.id = id();
+                q.prompt.id = id();
             }
         }
         let mut correction = first.clone();

@@ -14,6 +14,7 @@ fn fixture(dir: &Path) {
     let schema = include_str!("../../matters/tests/fixtures/events.sql");
     fs::write(dir.join("fixture.sql"), format!("{schema}
         INSERT INTO events(id,title,kind,created_at,updated_at,changed_at) VALUES('sample','Old','waiting','t','t','t');
+        UPDATE events SET question='这一步做完了吗？做完了我就改成等对方回复。' WHERE id='sample';
         INSERT INTO event_reminders VALUES('sample','phone','old','old','{{}}','linked','t','t');
         INSERT INTO event_keys VALUES('sample','mid:sample@test');")).unwrap();
     assert!(Command::new("python3").current_dir(dir).args(["-c",
@@ -59,6 +60,14 @@ fn command_previews_without_creating_state_then_imports_the_same_record() {
     let value: Value = serde_json::from_slice(&preview.stdout).unwrap();
     assert_eq!(value["records"][0]["matter"]["uid"], "phone");
     assert_eq!(value["records"][0]["matter"]["kind"], "user_action");
+    assert_eq!(
+        value["records"][0]["question"],
+        serde_json::json!({
+            "text": "这一步做完了吗？做完了我就改成等对方回复。",
+            "answers": ["wait", "keep_open"],
+            "id": "import:sample"
+        })
+    );
     let apply = run(dir, &["--events", "legacy.sqlite", "--json"]);
     assert!(
         apply.status.success(),

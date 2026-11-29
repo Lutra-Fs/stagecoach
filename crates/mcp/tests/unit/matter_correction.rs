@@ -126,11 +126,16 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
     s.publish_matter_mail(&first, &v, "initial").unwrap();
     sync(&b, &s, "initial");
     let missing = b.events.borrow_mut().pop().unwrap().uid;
+    drop(Session::open(&b, &s, "action", "waiting", "detect", false).unwrap());
+    let mut original = s.matters().unwrap().pop().unwrap();
+    let question = original.question.as_mut().unwrap();
+    assert_eq!(question.prompt.text, DELETED);
+    question.prompt.text = "Restore this missing task?".into();
+    s.save_matter(&original).unwrap();
     let mut run = Session::open(&b, &s, "action", "waiting", "restore", false).unwrap();
-    let original = s.matters().unwrap().pop().unwrap();
     run.answer(
         &original.matter.uid,
-        &original.question.unwrap().id,
+        &original.question.unwrap().prompt.id,
         Answer::Restore,
     )
     .unwrap();
@@ -147,7 +152,10 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
     sync(&**b, s, "reply");
     let r = s.matters().unwrap().pop().unwrap();
     assert_eq!(r.todo_uid(), missing);
-    assert_eq!(r.question.as_ref().unwrap().text, DELETED);
+    assert_eq!(
+        r.question.as_ref().unwrap().prompt.text,
+        "Restore this missing task?"
+    );
     assert!(s.matter_deliveries().unwrap().is_empty());
     assert_eq!(s.matter_inputs().unwrap().len(), 1);
     let copies = b.todos("action").unwrap().todos;
@@ -157,7 +165,11 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
     assert_eq!(copies[0].status.as_deref(), Some("CANCELLED"));
     Session::open(&**b, s, "action", "waiting", "again", false)
         .unwrap()
-        .answer(&r.matter.uid, &r.question.unwrap().id, Answer::Restore)
+        .answer(
+            &r.matter.uid,
+            &r.question.unwrap().prompt.id,
+            Answer::Restore,
+        )
         .unwrap();
     sync(&**b, s, "retry");
     let copies = b.todos("action").unwrap().todos;

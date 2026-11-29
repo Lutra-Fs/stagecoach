@@ -1693,7 +1693,7 @@ fn phone_revision_withdraws_question_from_both_agent_reads_before_sync() {
         }
         let answer = ActInput::AnswerMatter {
             uid: record.matter.uid,
-            question_id: record.question.unwrap().id,
+            question_id: record.question.unwrap().prompt.id,
             answer: stagecoach_types::matter::Answer::Wait,
         };
         assert!(core.act(answer, &ctx()).is_err());

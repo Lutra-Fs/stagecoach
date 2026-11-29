@@ -6,7 +6,7 @@ use chrono::NaiveDate;
 use stagecoach_calendula::writes::{self, matter::History};
 use stagecoach_types::{
     calendar::*,
-    matter::{Answer, Cache, MailRef, Outcome, Question, Record},
+    matter::{Answer, Cache, MailRef, Outcome, QuestionKind, Record},
     MailBackend, Message, Store, Verdict,
 };
 use std::collections::BTreeMap;
@@ -28,10 +28,6 @@ pub const DELETED: &str = "The to-do was deleted: not doing it, or deleted by mi
 pub const REPLIED: &str = crate::REPLY_QUESTION;
 fn id() -> String {
     format!("{:032x}", rand::random::<u128>())
-}
-/// Stored questions identify a deleted to-do by this exact wording.
-pub fn is_deletion_question(question: &Question) -> bool {
-    question.text == DELETED
 }
 fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -192,7 +188,7 @@ impl<'a> Session<'a> {
                 && r.matter.kind == MatterKind::UserAction
                 && r.matter.state == State::Open
             {
-                r.question = Some(crate::turn_question(id(), REPLIED.into()));
+                r.question = Some(QuestionKind::TurnChange.question(id(), REPLIED.into()));
             }
             let key = MatterKey {
                 kind: KeyKind::Mid,
@@ -229,12 +225,12 @@ impl<'a> Session<'a> {
         let q = r
             .question
             .as_ref()
-            .filter(|q| q.id == question_id && q.answers.contains(&answer))
+            .filter(|q| q.prompt.id == question_id && q.prompt.answers.contains(&answer))
             .ok_or("the question changed; refresh the agenda")?;
         if !self.in_scope(&r) {
             return Err("the to-do is outside the configured lists".into());
         }
-        let deleted = is_deletion_question(q);
+        let deleted = q.kind == QuestionKind::DeletedTodo;
         if self.unresolved.contains(uid) && (!deleted || !self.census_complete) {
             return Err("a to-do could not be read; refresh both lists before answering the deletion question".into());
         }
@@ -300,7 +296,7 @@ impl<'a> Session<'a> {
         r.cache.outcomes.push(Outcome {
             receipt: None,
             id: id(),
-            description: format!("{} — {} {answer:?}", r.matter.title, q.text),
+            description: format!("{} — {} {answer:?}", r.matter.title, q.prompt.text),
             decision: true,
             status_changed: answer != Answer::KeepOpen,
         });

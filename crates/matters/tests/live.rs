@@ -169,17 +169,24 @@ fn phone_fields_turn_and_deletion_answers_survive_a_sync() {
     let mut run = session(&b, &s, "deleted", false);
     let r = s.matters().unwrap().pop().unwrap();
     let q = r.question.unwrap();
-    assert_eq!(q.text, DELETED);
-    assert_eq!(q.answers, vec![Answer::Cancel, Answer::Restore]);
-    run.answer(&r.matter.uid, &q.id, Answer::Restore).unwrap();
+    assert_eq!(q.prompt.text, DELETED);
+    assert_eq!(q.prompt.answers, vec![Answer::Cancel, Answer::Restore]);
+    run.answer(&r.matter.uid, &q.prompt.id, Answer::Restore)
+        .unwrap();
     assert_eq!(b.events.borrow()[0].title, "Owner title");
-    assert!(run.answer(&r.matter.uid, &q.id, Answer::Cancel).is_err());
+    assert!(run
+        .answer(&r.matter.uid, &q.prompt.id, Answer::Cancel)
+        .is_err());
     drop(run);
     b.events.borrow_mut().clear();
     let mut run = session(&b, &s, "deleted-again", false);
     let r = s.matters().unwrap().pop().unwrap();
-    run.answer(&r.matter.uid, &r.question.unwrap().id, Answer::Cancel)
-        .unwrap();
+    run.answer(
+        &r.matter.uid,
+        &r.question.unwrap().prompt.id,
+        Answer::Cancel,
+    )
+    .unwrap();
     assert_eq!(s.matters().unwrap()[0].matter.state, State::Cancelled);
 }
 #[test]
@@ -191,7 +198,12 @@ fn quoted_alias_and_sent_references_ask_once_and_link_the_next_reply() {
     quote.body_text = "> 发件人：Owner <OWNER@example.test>".into();
     intake(&mut run, &quote, Kind::Reference);
     assert_eq!(
-        s.matters().unwrap()[0].question.as_ref().unwrap().text,
+        s.matters().unwrap()[0]
+            .question
+            .as_ref()
+            .unwrap()
+            .prompt
+            .text,
         REPLIED
     );
     let mut sent = fixture("sent", Some("unknown"));
@@ -205,7 +217,7 @@ fn quoted_alias_and_sent_references_ask_once_and_link_the_next_reply() {
     )
     .unwrap();
     let r = s.matters().unwrap().pop().unwrap();
-    run.answer(&r.matter.uid, &r.question.unwrap().id, Answer::Wait)
+    run.answer(&r.matter.uid, &r.question.unwrap().prompt.id, Answer::Wait)
         .unwrap();
     run.apply_sent(
         stagecoach_matters::live::read_sent(&s, &mail, false)
@@ -366,8 +378,12 @@ fn an_answer_links_a_decision_to_the_existing_memory_found_by_search() {
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     intake(&mut run, &fixture("reply", Some("first")), Kind::Waiting);
     let r = s.matters().unwrap().pop().unwrap();
-    run.answer(&r.matter.uid, &r.question.unwrap().id, Answer::KeepOpen)
-        .unwrap();
+    run.answer(
+        &r.matter.uid,
+        &r.question.unwrap().prompt.id,
+        Answer::KeepOpen,
+    )
+    .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("nmem");
     fs::write(&binary,r#"#!/usr/bin/env python3
@@ -473,7 +489,11 @@ fn reconfiguration_freezes_old_list_with_or_without_a_phone_copy() {
         assert!(run.plan[0].contains("outside"));
         for answer in [Answer::Cancel, Answer::Restore] {
             assert!(run
-                .answer(&r.matter.uid, &r.question.as_ref().unwrap().id, answer)
+                .answer(
+                    &r.matter.uid,
+                    &r.question.as_ref().unwrap().prompt.id,
+                    answer
+                )
                 .is_err());
         }
         assert!(!intake(
@@ -562,7 +582,7 @@ fn new_owner_ask_withdraws_the_old_wait_answer() {
         Some("Send the payment receipt")
     );
     assert!(run
-        .answer(&r.matter.uid, &r.question.unwrap().id, Answer::Wait)
+        .answer(&r.matter.uid, &r.question.unwrap().prompt.id, Answer::Wait)
         .is_err());
     assert_eq!(b.todos("waiting").unwrap().todos.len(), 0);
     assert_eq!(b.todos("action").unwrap().todos.len(), 1);
@@ -609,11 +629,11 @@ fn revised_phone_step_refuses_both_old_answers() {
         b.events.borrow_mut()[0].description = Some("Sign NEW contract".into());
         b.events.borrow_mut()[0].revision = Some("phone".into());
         let q = r.question.unwrap();
-        assert!(run.answer(&r.matter.uid, &q.id, answer).is_err());
+        assert!(run.answer(&r.matter.uid, &q.prompt.id, answer).is_err());
         drop(run);
         let mut run = session(&b, &s, "refresh", false);
         assert!(s.matters().unwrap()[0].question.is_none());
-        assert!(run.answer(&r.matter.uid, &q.id, answer).is_err());
+        assert!(run.answer(&r.matter.uid, &q.prompt.id, answer).is_err());
         assert_eq!(
             b.todos("action").unwrap().todos[0].description.as_deref(),
             Some("Sign NEW contract")
@@ -795,7 +815,11 @@ fn deletion_answers_reconfirm_both_lists_at_the_time_of_the_answer() {
     b.events.borrow_mut().push(old);
     for answer in [Answer::Cancel, Answer::Restore] {
         assert!(run
-            .answer(&r.matter.uid, &r.question.as_ref().unwrap().id, answer)
+            .answer(
+                &r.matter.uid,
+                &r.question.as_ref().unwrap().prompt.id,
+                answer
+            )
             .is_err());
     }
     assert_eq!(b.events.borrow().len(), 1);
@@ -1078,7 +1102,9 @@ fn older_sent_and_quoted_replies_cannot_ask_about_a_newer_step_in_either_deliver
         assert!(r.question.is_none());
         assert_eq!(r.matter.mails.len(), 4);
         if let Some(q) = stale {
-            assert!(run.answer(&r.matter.uid, &q.id, Answer::Wait).is_err());
+            assert!(run
+                .answer(&r.matter.uid, &q.prompt.id, Answer::Wait)
+                .is_err());
         }
         assert_eq!(b.todos("action").unwrap().todos.len(), 1);
         assert!(b.todos("waiting").unwrap().todos.is_empty());
@@ -1172,8 +1198,12 @@ fn memory_undo(undo_during_search: bool) {
     intake(&mut run, &fixture("wait", Some("one")), Kind::Waiting);
     let r = s.matters().unwrap().pop().unwrap();
     run.select_set("answer", 0).unwrap();
-    run.answer(&r.matter.uid, &r.question.unwrap().id, Answer::KeepOpen)
-        .unwrap();
+    run.answer(
+        &r.matter.uid,
+        &r.question.unwrap().prompt.id,
+        Answer::KeepOpen,
+    )
+    .unwrap();
     drop(run);
     let receipt = s.calendar_changes().unwrap().pop().unwrap();
     let script = dir.path().join("nmem");
@@ -1283,11 +1313,16 @@ fn deletion_requires_the_same_absence_twice_and_an_existing_question_needs_one_c
         .replace(Some(Box::new(|b| b.events.borrow_mut().clear())));
     drop(session(&b, &s, "verify", false));
     let records = s.matters().unwrap();
-    assert_eq!(records[0].question.as_ref().unwrap().text, DELETED);
+    assert_eq!(records[0].question.as_ref().unwrap().prompt.text, DELETED);
     assert!(records[1].question.is_none());
     drop(session(&b, &s, "next", false));
     assert_eq!(
-        s.matters().unwrap()[1].question.as_ref().unwrap().text,
+        s.matters().unwrap()[1]
+            .question
+            .as_ref()
+            .unwrap()
+            .prompt
+            .text,
         DELETED
     );
     b.todo_reads.borrow_mut().clear();
@@ -1391,7 +1426,7 @@ fn undo_wait_reissues_question_and_allows_a_fresh_transfer() {
     intake(&mut run, &fixture("one", None), Kind::UserAction);
     intake(&mut run, &fixture("two", Some("one")), Kind::Waiting);
     let r = s.matters().unwrap().pop().unwrap();
-    let old = r.question.unwrap().id;
+    let old = r.question.unwrap().prompt.id;
     run.select_set("answer", 0).unwrap();
     run.answer(&r.matter.uid, &old, Answer::Wait).unwrap();
     let old_destination = b.todos("waiting").unwrap().todos[0].uid.clone();
@@ -1410,7 +1445,15 @@ fn undo_wait_reissues_question_and_allows_a_fresh_transfer() {
         .collect();
     assert_eq!(active.len(), 1);
     assert_ne!(active[0].uid, r.matter.uid);
-    let fresh = s.matters().unwrap().pop().unwrap().question.unwrap().id;
+    let fresh = s
+        .matters()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .question
+        .unwrap()
+        .prompt
+        .id;
     run.answer(&r.matter.uid, &fresh, Answer::Wait).unwrap();
     let dest = b.todos("waiting").unwrap().todos;
     assert_eq!(dest.len(), 2);
@@ -1576,16 +1619,16 @@ fn interrupted_wait_answer_freezes_its_matter_until_the_copy_is_removed() {
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.answer(
             &record.matter.uid,
-            &question.id,
+            &question.prompt.id,
             Answer::Wait
         )))
         .is_err()
     );
     drop(run);
     let mut run = session(&backend, &store, "review", false);
-    for answer in question.answers {
+    for answer in question.prompt.answers {
         assert!(run
-            .answer(&record.matter.uid, &question.id, answer)
+            .answer(&record.matter.uid, &question.prompt.id, answer)
             .is_err());
     }
     let news = fixture("news", Some("first"));
@@ -1645,13 +1688,13 @@ fn grouped_census_tracks_phone_moves_and_freezes_unlisted_objects() {
     drop(open());
     let r = &s.matters().unwrap()[0];
     let stale = r.question.as_ref().unwrap();
-    assert_eq!(stale.text, DELETED);
+    assert_eq!(stale.prompt.text, DELETED);
     let mut answer_session = open();
     hidden.calendar = "personal".into();
     b.events.borrow_mut().push(hidden);
     for answer in [Answer::Cancel, Answer::Restore] {
         assert!(answer_session
-            .answer(&r.matter.uid, &stale.id, answer)
+            .answer(&r.matter.uid, &stale.prompt.id, answer)
             .is_err());
     }
     drop(answer_session);
@@ -1663,7 +1706,9 @@ fn grouped_census_tracks_phone_moves_and_freezes_unlisted_objects() {
         Kind::UserAction
     ));
     for answer in [Answer::Cancel, Answer::Restore] {
-        assert!(frozen.answer(&r.matter.uid, &stale.id, answer).is_err());
+        assert!(frozen
+            .answer(&r.matter.uid, &stale.prompt.id, answer)
+            .is_err());
     }
     drop(frozen);
     let view = briefing(&s).unwrap();
@@ -1838,7 +1883,11 @@ fn incomplete_outside_lookup_withdraws_deletion_and_allows_independent_intake() 
     assert!(s.matters().unwrap()[0].question.is_none());
     for answer in [Answer::Cancel, Answer::Restore] {
         assert!(run
-            .answer(&old.matter.uid, &old.question.as_ref().unwrap().id, answer)
+            .answer(
+                &old.matter.uid,
+                &old.question.as_ref().unwrap().prompt.id,
+                answer
+            )
             .is_err());
     }
     assert!(intake(
@@ -1922,12 +1971,12 @@ fn restore_retry_uses_a_fresh_conditional_create_and_keeps_both_receipts() {
     b.next_mutation
         .replace(Some(Ok(CalendarMutation::Unconfirmed { object_id: None })));
     assert!(run
-        .answer(&record.matter.uid, &question.id, Answer::Restore)
+        .answer(&record.matter.uid, &question.prompt.id, Answer::Restore)
         .unwrap_err()
         .contains("unverified"));
     drop(run);
     session(&b, &s, "retry", false)
-        .answer(&record.matter.uid, &question.id, Answer::Restore)
+        .answer(&record.matter.uid, &question.prompt.id, Answer::Restore)
         .unwrap();
     let create_for = |set| {
         let mut attempts =
@@ -2019,7 +2068,7 @@ fn reply_adopts_card_parent_seen_in_the_absence_confirmation_read() {
     let parent = records.iter().find(|r| r.todo_uid() == uid).unwrap();
     assert_eq!(parent.matter.mails[0].key.0, "reply");
     let other = records.iter().find(|r| r.todo_uid() != uid).unwrap();
-    assert_eq!(other.question.as_ref().unwrap().text, DELETED);
+    assert_eq!(other.question.as_ref().unwrap().prompt.text, DELETED);
 }
 
 #[test]

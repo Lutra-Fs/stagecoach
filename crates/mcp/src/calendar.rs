@@ -440,10 +440,7 @@ fn agenda(
         }
     }
     for (r, frozen) in matters.into_values().filter(|(r, _)| {
-        r.matter.state == core_types::matter::State::Open
-            && r.question
-                .as_ref()
-                .is_some_and(stagecoach_matters::live::is_deletion_question)
+        r.matter.state == core_types::matter::State::Open && r.asks_about_deletion()
     }) {
         if let Some(e) = &r.cache.todo {
             todos.push(AgendaTodo {
@@ -740,11 +737,7 @@ pub(crate) fn call(
                 };
                 records.retain_mut(|r| match live.todos.get(r.todo_uid()) {
                     Some(todo) if !live.duplicates.contains(r.todo_uid()) => {
-                        if !r.same_step(todo, roles[&todo.calendar])
-                            || r.question
-                                .as_ref()
-                                .is_some_and(stagecoach_matters::live::is_deletion_question)
-                        {
+                        if !r.same_step(todo, roles[&todo.calendar]) || r.asks_about_deletion() {
                             r.question = None;
                         }
                         r.calendar = todo.calendar.clone();

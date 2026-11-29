@@ -1,5 +1,5 @@
 use super::*;
-use stagecoach_types::matter::{Answer, Cache, Matter, MatterKind, Question, Record, State};
+use stagecoach_types::matter::{Cache, Matter, MatterKind, QuestionKind, Record, State};
 
 fn item(uid: &str, extra: &str) -> Value {
     let source = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:Review\r\nDESCRIPTION:Read terms\r\n{extra}END:VTODO\r\nEND:VCALENDAR\r\n");
@@ -43,11 +43,10 @@ fn seed(path: &Path, uid: &str, calendar: &str, row: &Value) {
             mails: vec![],
         },
         calendar: calendar.into(),
-        question: Some(Question {
-            id: "question-1".into(),
-            text: stagecoach_matters::live::REPLIED.into(),
-            answers: vec![Answer::Wait, Answer::KeepOpen],
-        }),
+        question: Some(QuestionKind::TurnChange.question(
+            "question-1".into(),
+            stagecoach_matters::live::REPLIED.into(),
+        )),
         mem_pointer: None,
         cache: Cache {
             todo: Some(todo),
