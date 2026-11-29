@@ -504,7 +504,7 @@ fn scorer_is_called_for_cached_verdict_and_fails_closed() {
             ),
         );
         let config = Config::load(Some(&dir.path().join("stagecoach.toml"))).unwrap();
-        let judge = config.judge().unwrap();
+        let judge = config.judge().unwrap().expect("fixture has a classifier");
         let store = SqliteStore::open(&config.database).unwrap();
         store
             .put_verdict(&Verdict {

@@ -1,6 +1,7 @@
 //! Synchronous inbox classification, conservative rules, and move planning.
 pub mod change_set;
 pub mod health;
+pub mod pass;
 pub mod rules;
 pub mod run;
 pub mod select;

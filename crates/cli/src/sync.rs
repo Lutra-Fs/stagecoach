@@ -1,19 +1,6 @@
 use stagecoach_sync::run::Report;
 use stagecoach_types::*;
 
-pub struct UnconfiguredJudge;
-impl Judge for UnconfiguredJudge {
-    fn judge(&self, _: &Message, _: &[Correction]) -> Result<VerdictBody, JudgeError> {
-        Err(JudgeError::Configuration("no classifier configured".into()))
-    }
-    fn model(&self) -> String {
-        "unconfigured".into()
-    }
-    fn policy_hash(&self) -> String {
-        "unconfigured".into()
-    }
-}
-
 pub struct DisabledScorer;
 impl Scorer for DisabledScorer {
     fn score(&self, _: &Message) -> Score {
@@ -55,4 +42,24 @@ pub fn sync_matters(
         dry,
         report,
     )
+}
+
+/// Construct the configured adapters once, and defer calendar setup until the mail pass succeeds.
+pub fn configured_sync(cfg: &crate::config::Config, store: &dyn Store, dry: bool) -> Report {
+    let mail = stagecoach_himalaya::Himalaya::new(cfg.backend());
+    let mut cadence = cfg.notify.clone();
+    cadence.window_seconds = 0;
+    cadence.state_file.as_mut_os_string().push(".classifier");
+    let scorer = cfg.scorer();
+    let pass = stagecoach_sync::pass::Pass {
+        mail: &mail,
+        store,
+        scorer: scorer.as_ref(),
+        notify: &stagecoach_notify::Notifier::new(cfg.notify.clone()),
+        health_notify: &stagecoach_notify::Notifier::new(cadence),
+        folders: &cfg.folders,
+    };
+    pass.execute(&cfg.sync(), cfg.judge(), dry, |report| {
+        sync_matters(cfg, store, &mail, dry, report)
+    })
 }

@@ -376,9 +376,9 @@ impl Config {
         Ok(())
     }
 
-    pub fn judge(&self) -> Result<Box<dyn stagecoach_types::Judge>, String> {
+    pub fn judge(&self) -> Result<Option<Box<dyn stagecoach_types::Judge>>, String> {
         let Some(c) = &self.classifier else {
-            return Ok(Box::new(crate::UnconfiguredJudge));
+            return Ok(None);
         };
         stagecoach_judge::LlmJudge::new(stagecoach_judge::JudgeConfig {
             base_url: c.base_url.clone(),
@@ -393,7 +393,7 @@ impl Config {
         })
         .and_then(|judge| {
             judge.validate_credentials()?;
-            Ok(Box::new(judge) as Box<dyn stagecoach_types::Judge>)
+            Ok(Some(Box::new(judge) as Box<dyn stagecoach_types::Judge>))
         })
         .map_err(|error| error.to_string())
     }

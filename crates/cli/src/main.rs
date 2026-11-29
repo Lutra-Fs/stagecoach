@@ -1,5 +1,4 @@
-use stagecoach_cli::{config::Config, matters, output, run_sync, undo};
-use stagecoach_himalaya::Himalaya;
+use stagecoach_cli::{config::Config, configured_sync, matters, output, undo};
 use stagecoach_notify::Notifier;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::Notify;
@@ -148,65 +147,7 @@ fn execute() -> Result<i32, String> {
         }
         "undo" => undo::configured(&cfg, store, &id.unwrap())?,
         _ => {
-            let notify = Notifier::new(cfg.notify.clone());
-            let mut report = match cfg.judge() {
-                Ok(judge) => run_sync(
-                    &Himalaya::new(cfg.backend()),
-                    &store,
-                    judge.as_ref(),
-                    cfg.scorer().as_ref(),
-                    &notify,
-                    &cfg.sync(),
-                    dry_run,
-                    &cfg.folders,
-                ),
-                Err(error) => {
-                    if !dry_run {
-                        notify.notify("Sync service failure", &error);
-                    }
-                    stagecoach_sync::run::Report {
-                        classifier: stagecoach_sync::run::ClassifierObservation::ConfigurationError,
-                        service_failure: Some(error.clone()),
-                        failures: 1,
-                        alerts: vec![("Sync service failure".into(), error)],
-                        ..Default::default()
-                    }
-                }
-            };
-            if cfg.matters.enabled && report.matter_set.is_some() {
-                if let Err(error) = stagecoach_cli::sync_matters(
-                    &cfg,
-                    &store,
-                    &Himalaya::new(cfg.backend()),
-                    dry_run,
-                    &mut report,
-                ) {
-                    if !dry_run {
-                        notify.notify("Matter sync failed", &error);
-                    }
-                    report.errors.push(error);
-                }
-            }
-            if cfg.classifier.is_none() && report.service_failure.is_none() {
-                report.classifier = stagecoach_sync::run::ClassifierObservation::ConfigurationError;
-                report.service_failure = Some("no classifier configured".into());
-                report.alerts.push((
-                    "Sync service failure".into(),
-                    "no classifier configured".into(),
-                ));
-            }
-            if !dry_run {
-                // Outage transitions have their own persisted cadence. Keep the
-                // ordinary per-title throttle intact for all other notifications.
-                let mut cadence = cfg.notify.clone();
-                cadence.window_seconds = 0;
-                cadence.state_file.as_mut_os_string().push(".classifier");
-                if let Err(error) = output::record_run(&store, &mut report, &Notifier::new(cadence))
-                {
-                    notify.notify("Sync summary not saved", &error);
-                    report.errors.push(error);
-                }
-            }
+            let report = configured_sync(&cfg, &store, dry_run);
             for error in &report.errors {
                 eprintln!("{error}");
             }
