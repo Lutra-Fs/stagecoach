@@ -1119,6 +1119,7 @@ fn an_events_only_calendar_keeps_events_and_skips_the_census() {
         timezone: Some("UTC".into()),
         components: Some(vec!["VEVENT".into()]),
     }];
+    b.unavailable_todo_list = Some("personal".into());
     let mut e = event();
     e.id = "e1.ics".into();
     e.uid = "e1".into();
@@ -1135,6 +1136,8 @@ fn an_events_only_calendar_keeps_events_and_skips_the_census() {
     assert_eq!(raw["events"].as_array().unwrap().len(), 1);
     assert_eq!(raw["todos"].as_array().unwrap().len(), 0);
     assert_eq!(raw["unreadable"], 0);
+    let items = c.calendar("calendar.items", json!({}), &ctx()).unwrap();
+    assert_eq!(items["items"], json!([]));
 }
 
 /// Lane XA: open to-dos without a due date are visible. Order is overdue, then by due,

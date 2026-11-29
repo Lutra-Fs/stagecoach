@@ -725,7 +725,12 @@ pub(crate) fn call(
                     unreadable = census.unreadable;
                 }
                 None => {
-                    for calendar in b.calendars().map_err(calendar_error)? {
+                    for calendar in b
+                        .calendars()
+                        .map_err(calendar_error)?
+                        .into_iter()
+                        .filter(|c| c.accepts(Component::Todo))
+                    {
                         let census = b.todos(&calendar.id).map_err(calendar_error)?;
                         rows.extend(census.todos);
                         unreadable.extend(census.unreadable);
