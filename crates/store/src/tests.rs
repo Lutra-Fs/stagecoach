@@ -656,6 +656,23 @@ fn offline_upgrade_preserves_corrections_and_hands_off() {
         store.recent_moves(10).unwrap()
     );
     assert!(copy.is_hands_off(&key()).unwrap());
+    let writer = SqliteStore::open(&target).unwrap();
+    let next = writer
+        .begin_move(&key(), INBOX, ARCHIVE, "mcp", 50, None, None, None)
+        .unwrap();
+    writer.finish_move(next, MoveState::Executed).unwrap();
+    let before = copy.recent_corrections(10).unwrap();
+    assert_eq!(
+        before.len(),
+        store.recent_corrections(10).unwrap().len() + 1
+    );
+    writer
+        .db()
+        .unwrap()
+        .execute("DELETE FROM verdicts", [])
+        .unwrap();
+    assert!(copy.verdict(&key()).unwrap().is_none());
+    assert_eq!(copy.recent_corrections(10).unwrap(), before);
 }
 
 #[test]

@@ -65,6 +65,9 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
         CREATE TABLE closed_sets(set_id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL, closed_at INTEGER NOT NULL);
         INSERT INTO closed_sets(set_id,actor,closed_at) SELECT set_id,subject,at FROM outbox WHERE kind='set';
         DELETE FROM outbox WHERE kind='set';
+        CREATE TABLE move_verdicts(move_id INTEGER PRIMARY KEY REFERENCES moves(id), body TEXT NOT NULL);
+        INSERT INTO move_verdicts SELECT m.id,v.body FROM moves m JOIN verdicts v ON v.id=m.verdict_id
+            WHERE m.via IN ('cli','mcp');
         PRAGMA user_version=2;
     ",
     )

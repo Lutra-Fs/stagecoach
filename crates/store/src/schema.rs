@@ -70,6 +70,10 @@ pub(super) fn check_version(db: &Connection) -> Result<Layout> {
             .map_err(|_| err("invalid version 2 matter queue; inspect the original backup"))?;
         db.prepare("SELECT set_id,actor,closed_at FROM closed_sets LIMIT 0")
             .map_err(|_| err("invalid version 2 closure registry; inspect the original backup"))?;
+        db.prepare("SELECT move_id,body FROM move_verdicts LIMIT 0")
+            .map_err(|_| {
+                err("invalid version 2 correction evidence; inspect the original backup")
+            })?;
         return Ok(Layout::QueueV2);
     }
     Ok(Layout::OrderedV1)
@@ -142,7 +146,9 @@ impl Layout {
         if self == Layout::OrderedV1 {
             db.execute_batch(
                 "CREATE TEMP VIEW closed_sets AS
-                SELECT set_id,subject AS actor,at AS closed_at FROM main.outbox WHERE kind='set'",
+                SELECT set_id,subject AS actor,at AS closed_at FROM main.outbox WHERE kind='set';
+                CREATE TEMP VIEW move_verdicts AS
+                SELECT m.id AS move_id,v.body FROM main.moves m JOIN main.verdicts v ON v.id=m.verdict_id",
             )
             .map_err(err)?;
         }

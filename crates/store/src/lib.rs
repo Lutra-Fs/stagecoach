@@ -843,6 +843,14 @@ impl Store for SqliteStore {
         )
         .map_err(err)?;
         let id = tx.last_insert_rowid();
+        if self.layout == Layout::QueueV2 && matches!(via, "cli" | "mcp") {
+            tx.execute(
+                "INSERT INTO move_verdicts(move_id,body)
+                SELECT m.id,v.body FROM moves m JOIN verdicts v ON v.id=m.verdict_id WHERE m.id=?",
+                [id],
+            )
+            .map_err(err)?;
+        }
         tx.commit().map_err(err)?;
         Ok(id)
     }
@@ -954,7 +962,7 @@ impl Store for SqliteStore {
         let mut stmt = db
             .prepare(
                 "SELECT m.key, m.source, m.destination, m.at, v.body, m.reverses
-            FROM moves m JOIN verdicts v ON v.id=m.verdict_id
+            FROM moves m JOIN move_verdicts v ON v.move_id=m.id
             LEFT JOIN moves original ON original.id=m.reverses
             WHERE m.state=? AND m.via IN ('cli', 'mcp')
               AND (m.reverses IS NULL OR original.via='sync')
