@@ -125,6 +125,10 @@ fn closing_a_set_blocks_existing_send_tokens_but_allows_discard() {
     };
     assert_eq!(confirm(&first, &first_token).unwrap()["state"], "confirmed");
     stagecoach_mover::close_set(&store, &owner.set_id, &owner.subject, 2).unwrap();
+    assert!(client.apply(
+        json!({"pending_id":second,"card_token":second_token,"action":"edit","body":"replacement"}),
+        &owner,
+    ).is_err());
     assert!(confirm(&second, &second_token).is_err());
     assert_eq!(mail.sent().len(), 1);
     assert_eq!(

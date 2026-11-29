@@ -109,6 +109,17 @@ impl Store for Mem {
         self.inner.insert_outbox(record)
     }
 
+    fn replace_pending_mail(
+        &self,
+        original: &str,
+        token_hash: &[u8],
+        now: i64,
+        replacement: &stagecoach_types::OutboxRecord,
+    ) -> stagecoach_types::anyhow_free::Result<()> {
+        self.inner
+            .replace_pending_mail(original, token_hash, now, replacement)
+    }
+
     fn begin_calendar(
         &self,
         change: &stagecoach_types::calendar::CalendarChange,

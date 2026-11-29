@@ -1433,7 +1433,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         reached: std::sync::Condvar,
     }
     impl Gate {
-        /// The paused thread is at the gate (its claim committed).
+        /// The paused thread is at the gate.
         fn arrive(&self) {
             *self.here.lock().unwrap() = true;
             self.reached.notify_all();
@@ -1455,9 +1455,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
             }
         }
     }
-    /// A store wrapper that pauses one named insert until the gate opens — the reviewer's
-    /// "pauses after its successful claim, before pending_action", held across the whole
-    /// undo walk rather than racing it.
+    /// Pause the edit immediately before its atomic database operation.
     struct PausingStore {
         inner: stagecoach_mover::SqliteStore,
         pause_before: Arc<std::sync::Mutex<Option<String>>>,
@@ -1481,16 +1479,26 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
             Ok(rows)
         }
         fn insert_outbox(&self, record: &stagecoach_types::OutboxRecord) -> Result<()> {
+            self.inner.insert_outbox(record)
+        }
+        fn replace_pending_mail(
+            &self,
+            original: &str,
+            token_hash: &[u8],
+            now: i64,
+            record: &stagecoach_types::OutboxRecord,
+        ) -> Result<()> {
             let pause = self.pause_before.lock().unwrap().take();
             if pause.as_deref() == Some(record.set_id.as_str())
                 && record.kind != "set"
                 && record.state == "pending"
             {
-                // Hold the edit exactly here: claim committed, replacement not yet inserted.
+                // Allow undo to close the set before the edit transaction begins.
                 self.gate.arrive();
                 self.gate.wait_open();
             }
-            self.inner.insert_outbox(record)
+            self.inner
+                .replace_pending_mail(original, token_hash, now, record)
         }
         fn outbox(&self, id: &str) -> Result<Option<stagecoach_types::OutboxRecord>> {
             self.inner.outbox(id)
@@ -1650,8 +1658,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         c.confirmation_preview("owner", &pending_id).unwrap().1
     };
 
-    // Connection A: the edit. It claims (discarding the old row) and then pauses at the
-    // gate, exactly between the claim and the replacement insert.
+    // Connection A pauses before replacing the pending send.
     let gate = Arc::new(Gate::default());
     let pause_before = Arc::new(std::sync::Mutex::new(Some(x.set_id.clone())));
     let edit_store = PausingStore {
@@ -1673,9 +1680,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         .map_err(|e| e.to_string())
     });
 
-    // Connection B: the undo of set S. The edit's claim has landed (the editor is holding
-    // at the gate), so this snapshot sees the discarded row and the walk completes while
-    // the edit is still paused — the reviewer's schedule, deterministically.
+    // Connection B closes the set and discards the original send.
     gate.wait_arrived();
     let walk = {
         let c = Core::new(

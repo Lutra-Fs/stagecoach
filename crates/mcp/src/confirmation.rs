@@ -306,6 +306,17 @@ impl MailWorkflow<'_> {
         action: PendingAction,
         now: i64,
     ) -> Result<PendingOutput, FunctionError> {
+        let row = self.pending_row(subject, set_id, action, now)?;
+        db_said(self.store.insert_outbox(&row))?;
+        self.show(subject, &row.id, now)
+    }
+    fn pending_row(
+        &self,
+        subject: &str,
+        set_id: &str,
+        action: PendingAction,
+        now: i64,
+    ) -> Result<OutboxRecord, FunctionError> {
         if subject.is_empty() {
             return Err(FunctionError::Unavailable);
         }
@@ -328,9 +339,7 @@ impl MailWorkflow<'_> {
         row.token_hash = Some(hash(&token));
         row.expires = now + 900;
         row.at = now;
-
-        db_said(self.store.insert_outbox(&row))?;
-        self.show(subject, &row.id, now)
+        Ok(row)
     }
     pub fn show(&self, subject: &str, id: &str, now: i64) -> Result<PendingOutput, FunctionError> {
         let row = self.get(subject, id)?;
@@ -451,6 +460,14 @@ impl MailWorkflow<'_> {
                     ))
                 }
             }
+            let replacement = self.pending_row(subject, &row.set_id, sealed.action, now)?;
+            db_said(self.store.replace_pending_mail(
+                &row.id,
+                &hash(&input.card_token),
+                now,
+                &replacement,
+            ))?;
+            return self.show(subject, &replacement.id, now);
         }
         let claim = if matches!(input.action, ApplyAction::Confirm) {
             OutboxState::Sending
@@ -465,9 +482,6 @@ impl MailWorkflow<'_> {
             claim.as_str(),
         ))? {
             return Err(FunctionError::OperationFailed);
-        }
-        if matches!(input.action, ApplyAction::Edit) {
-            return self.pending_action(subject, &row.set_id, sealed.action, now);
         }
         let mut immediate_result = None;
         if matches!(input.action, ApplyAction::Confirm) {

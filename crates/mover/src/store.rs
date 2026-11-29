@@ -516,6 +516,71 @@ impl SqliteStore {
     }
 }
 
+fn insert_outbox_row(tx: &rusqlite::Transaction<'_>, r: &OutboxRecord) -> Result<()> {
+    // A closed set (an undo walk has read it to undo it) accepts no new confirmable
+    // item. The check shares this insert's immediate transaction, so it cannot
+    // interleave with a walk writing the marker: whichever commits first decides —
+    // a row inserted before the marker is in the walk's snapshot (read after the
+    // marker) and gets discarded; a row inserted after the marker is refused here.
+    if matches!(
+        OutboxState::parse(&r.state),
+        Some(OutboxState::Pending | OutboxState::Saving)
+    ) {
+        let closed: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND kind='set')",
+                [&r.set_id],
+                |row| row.get(0),
+            )
+            .map_err(err)?;
+        if closed {
+            return Err(err(format!(
+                "an undo of change set {} has run; prepare new items in a new set",
+                r.set_id
+            )));
+        }
+    }
+    if r.kind == "set" {
+        // Closing a set invalidates all its pending confirmations. A subject
+        // may only do that when it owns the outbox rows the walk will affect.
+        let foreign: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2 AND kind<>'set' AND state='pending')",
+                params![r.set_id, r.subject],
+                |row| row.get(0),
+            ).map_err(err)?;
+        if foreign {
+            return Err(err(
+                "cannot close a set containing another owner's pending confirmation",
+            ));
+        }
+    }
+    // The closure marker is idempotent: undoing a set twice writes it once.
+    let sql = if r.kind == "set" {
+        "INSERT OR IGNORE INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+    } else {
+        "INSERT INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+    };
+    tx.execute(
+        sql,
+        params![
+            r.id,
+            r.set_id,
+            r.subject,
+            r.kind,
+            r.state,
+            r.payload,
+            r.backend_id,
+            r.token_hash,
+            r.expires,
+            r.result,
+            r.at,
+            next_seq(tx)?
+        ],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
 impl Store for SqliteStore {
     fn commit_matter_changes(
         &self,
@@ -632,69 +697,42 @@ impl Store for SqliteStore {
     fn insert_outbox(&self, r: &OutboxRecord) -> Result<()> {
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
-        // A closed set (an undo walk has read it to undo it) accepts no new confirmable
-        // item. The check shares this insert's immediate transaction, so it cannot
-        // interleave with a walk writing the marker: whichever commits first decides —
-        // a row inserted before the marker is in the walk's snapshot (read after the
-        // marker) and gets discarded; a row inserted after the marker is refused here.
-        if matches!(
-            OutboxState::parse(&r.state),
-            Some(OutboxState::Pending | OutboxState::Saving)
-        ) {
-            let closed: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND kind='set')",
-                    [&r.set_id],
-                    |row| row.get(0),
-                )
-                .map_err(err)?;
-            if closed {
-                return Err(err(format!(
-                    "an undo of change set {} has run; prepare new items in a new set",
-                    r.set_id
-                )));
-            }
-        }
-        if r.kind == "set" {
-            // Closing a set invalidates all its pending confirmations. A subject
-            // may only do that when it owns the outbox rows the walk will affect.
-            let foreign: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2 AND kind<>'set' AND state='pending')",
-                params![r.set_id, r.subject],
-                |row| row.get(0),
-            ).map_err(err)?;
-            if foreign {
-                return Err(err(
-                    "cannot close a set containing another owner's pending confirmation",
-                ));
-            }
-        }
-        // The closure marker is idempotent: undoing a set twice writes it once.
-        let sql = if r.kind == "set" {
-            "INSERT OR IGNORE INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
-        } else {
-            "INSERT INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
-        };
-        tx.execute(
-            sql,
-            params![
-                r.id,
-                r.set_id,
-                r.subject,
-                r.kind,
-                r.state,
-                r.payload,
-                r.backend_id,
-                r.token_hash,
-                r.expires,
-                r.result,
-                r.at,
-                next_seq(&tx)?
-            ],
-        )
-        .map_err(err)?;
+        insert_outbox_row(&tx, r)?;
         tx.commit().map_err(err)?;
         Ok(())
+    }
+    fn replace_pending_mail(
+        &self,
+        original: &str,
+        token_hash: &[u8],
+        now: i64,
+        replacement: &OutboxRecord,
+    ) -> Result<()> {
+        if replacement.kind != "send" || replacement.state != OutboxState::Pending.as_str() {
+            return Err(err("a mail edit requires a pending send"));
+        }
+        let mut db = self.db()?;
+        let tx = write_transaction(&mut db)?;
+        insert_outbox_row(&tx, replacement)?;
+        let matched = tx
+            .execute(
+                "UPDATE outbox SET state='discarded', token_hash=NULL
+             WHERE id=?1 AND kind='send' AND state='pending' AND token_hash=?2
+               AND expires>?3 AND subject=?4 AND set_id=?5 AND id<>?6",
+                params![
+                    original,
+                    token_hash,
+                    now,
+                    replacement.subject,
+                    replacement.set_id,
+                    replacement.id
+                ],
+            )
+            .map_err(err)?;
+        if matched != 1 {
+            return Err(err("confirmation changed or expired; refresh the item"));
+        }
+        tx.commit().map_err(err)
     }
     fn outbox(&self, id: &str) -> Result<Option<OutboxRecord>> {
         self.db()?
@@ -1163,6 +1201,7 @@ delegate! {
     fn save_matter(&self, record: &matter::Record) -> Result<()>;
     fn changes(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<ChangeRecord>>;
     fn insert_outbox(&self, record: &OutboxRecord) -> Result<()>;
+    fn replace_pending_mail(&self, original: &str, token_hash: &[u8], now: i64, replacement: &OutboxRecord) -> Result<()>;
     fn outbox(&self, id: &str) -> Result<Option<OutboxRecord>>;
     fn list_outbox(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<OutboxRecord>>;
     fn claim_outbox(&self, id: &str, subject: &str, token_hash: &[u8], now: i64, state: &str) -> Result<bool>;

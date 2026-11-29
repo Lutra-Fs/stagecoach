@@ -418,6 +418,14 @@ pub trait Store {
     ) -> anyhow_free::Result<Vec<ChangeRecord>>;
 
     fn insert_outbox(&self, record: &OutboxRecord) -> anyhow_free::Result<()>;
+    /// Consume a valid mail edit token and insert its replacement in the same open set atomically.
+    fn replace_pending_mail(
+        &self,
+        original: &str,
+        token_hash: &[u8],
+        now: i64,
+        replacement: &OutboxRecord,
+    ) -> anyhow_free::Result<()>;
     fn outbox(&self, id: &str) -> anyhow_free::Result<Option<OutboxRecord>>;
     fn list_outbox(
         &self,
