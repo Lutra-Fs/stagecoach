@@ -165,6 +165,7 @@ fn execute() -> Result<i32, String> {
                         notify.notify("Sync service failure", &error);
                     }
                     stagecoach_sync::run::Report {
+                        classifier: stagecoach_sync::run::ClassifierObservation::ConfigurationError,
                         service_failure: Some(error.clone()),
                         failures: 1,
                         alerts: vec![("Sync service failure".into(), error)],
@@ -187,6 +188,7 @@ fn execute() -> Result<i32, String> {
                 }
             }
             if cfg.classifier.is_none() && report.service_failure.is_none() {
+                report.classifier = stagecoach_sync::run::ClassifierObservation::ConfigurationError;
                 report.service_failure = Some("no classifier configured".into());
                 report.alerts.push((
                     "Sync service failure".into(),

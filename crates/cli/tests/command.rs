@@ -609,8 +609,13 @@ fn empty_configured_inbox_succeeds_without_contacting_classifier() {
     assert_eq!(reply["seen"], 0);
     assert_eq!(reply["judged"], 0);
     assert!(!dir.path().join("state.db").exists());
-    fs::remove_file(dir.path().join("policy.md")).unwrap();
     fs::remove_file(dir.path().join("dummy.key")).unwrap();
+    let unavailable = value(command(dir.path(), &["sync", "--dry-run", "--json"]), 1);
+    assert!(unavailable["service_failure"]
+        .as_str()
+        .unwrap()
+        .contains("API key"));
+    fs::remove_file(dir.path().join("policy.md")).unwrap();
     let status = value(command(dir.path(), &["status", "--json"]), 0);
     assert_eq!(status["classifier"], "configured");
     assert!(status["last_run"].is_null());

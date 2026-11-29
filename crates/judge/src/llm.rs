@@ -83,6 +83,12 @@ impl LlmJudge {
             schema_supported: AtomicBool::new(true),
         })
     }
+    /// Validate local credentials even when sync has no mail to classify.
+    /// Requests still reopen the file to pick up rotations.
+    pub fn validate_credentials(&self) -> Result<(), JudgeError> {
+        crate::http::key(&self.config.key_file).map(drop)
+    }
+
     pub fn from_config_file(path: impl AsRef<Path>) -> Result<Self, JudgeError> {
         let input = std::fs::read(path)
             .map_err(|_| JudgeError::Configuration("cannot read judge config file".into()))?;

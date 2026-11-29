@@ -391,7 +391,10 @@ impl Config {
             body_chars: c.body_chars,
             owner_addresses: c.owner_addresses.clone(),
         })
-        .map(|judge| Box::new(judge) as Box<dyn stagecoach_types::Judge>)
+        .and_then(|judge| {
+            judge.validate_credentials()?;
+            Ok(Box::new(judge) as Box<dyn stagecoach_types::Judge>)
+        })
         .map_err(|error| error.to_string())
     }
 
