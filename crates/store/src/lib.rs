@@ -17,6 +17,7 @@ use std::{
 
 mod matter_store;
 mod schema;
+mod sent_headers;
 mod upgrade;
 use schema::Layout;
 pub use upgrade::db_upgrade;
@@ -463,6 +464,12 @@ impl Store for SqliteStore {
             }
         }
         tx.commit().map_err(err)
+    }
+    fn sent_header(&self, key: &MailKey) -> Result<Option<Message>> {
+        sent_headers::get(self, key)
+    }
+    fn cache_sent_header(&self, header: &Message) -> Result<()> {
+        sent_headers::put(self, header)
     }
     fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> Result<bool> {
         matter_store::has_sent_receipt(self, uid, key)

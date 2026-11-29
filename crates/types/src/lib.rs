@@ -225,6 +225,9 @@ pub struct Correction {
 
 pub const CORRECTION_EXAMPLE_LIMIT: usize = 20;
 
+/// Maximum size of the Sent inventory used to correlate a reply with a matter.
+pub const SENT_PAGE_SIZE: usize = 60;
+
 /// Most changes in one change set. Undo reverses a whole set, and MCP undo accepts at most this many.
 pub const SET_CAPACITY: usize = 20;
 
@@ -400,6 +403,8 @@ pub trait Store {
     fn matter_inputs(&self) -> anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>> {
         Err(anyhow_free::StoreError("matter storage unavailable".into()))
     }
+    fn sent_header(&self, key: &MailKey) -> anyhow_free::Result<Option<Message>>;
+    fn cache_sent_header(&self, header: &Message) -> anyhow_free::Result<()>;
     fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> anyhow_free::Result<bool>;
     fn handoff_matter_mail(&self, _: &MailKey) -> anyhow_free::Result<()> {
         Err(anyhow_free::StoreError("matter storage unavailable".into()))

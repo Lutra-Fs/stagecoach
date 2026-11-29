@@ -117,6 +117,18 @@ impl Store for Mem {
         self.inner.outbox(id)
     }
 
+    fn sent_header(
+        &self,
+        key: &stagecoach_types::MailKey,
+    ) -> stagecoach_types::anyhow_free::Result<Option<stagecoach_types::Message>> {
+        self.inner.sent_header(key)
+    }
+    fn cache_sent_header(
+        &self,
+        header: &stagecoach_types::Message,
+    ) -> stagecoach_types::anyhow_free::Result<()> {
+        self.inner.cache_sent_header(header)
+    }
     fn has_sent_receipt(
         &self,
         uid: &str,

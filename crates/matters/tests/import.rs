@@ -501,3 +501,24 @@ fn failed_matter_save_rolls_back_its_receipt_and_retry_finishes() {
     assert_eq!(f.run(false).records.len(), 1);
     assert!(f.store.imported_event("one").unwrap());
 }
+
+#[test]
+fn v2_import_receipt_survives_restart_and_prevents_reimport() {
+    let mut f = Fixture::new();
+    let target = f.dir.path().join("v2");
+    stagecoach_store::db_upgrade(&f.dir.path().join("stagecoach"), &target).unwrap();
+    f.store = SqliteStore::open(&target).unwrap();
+    f.event("event.1", "open", Some("one"));
+    f.todo("one", "action");
+    f.run(false);
+    let first = f.store.matters().unwrap();
+    assert_eq!(first.len(), 1);
+    f.store = SqliteStore::open(&target).unwrap();
+    assert!(f.store.imported_event("event.1").unwrap());
+    f.question("event.1", "late import must not change this matter");
+    f.run(false);
+    assert_eq!(
+        serde_json::to_value(f.store.matters().unwrap()).unwrap(),
+        serde_json::to_value(first).unwrap()
+    );
+}

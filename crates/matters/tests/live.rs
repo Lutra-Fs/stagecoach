@@ -2458,3 +2458,32 @@ fn rejected_mail_history_leaves_room_for_a_follow_up_in_the_same_set() {
     assert_eq!(store.matters().unwrap().len(), 1);
     assert_eq!(store.calendar_changes().unwrap().len(), 2);
 }
+
+#[test]
+fn v2_sent_reply_receipt_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("v1");
+    let dest = dir.path().join("v2");
+    drop(SqliteStore::open(&src).unwrap());
+    stagecoach_store::db_upgrade(&src, &dest).unwrap();
+    let store = SqliteStore::open(&dest).unwrap();
+    let calendar = calendar();
+    let mut run = session(&calendar, &store, "first", false);
+    intake(&mut run, &fixture("original", None), Kind::UserAction);
+    let mut reply = fixture("sent", Some("original"));
+    reply.envelope.at.folder = "Sent".into();
+    let mail = FakeMail::new([reply]);
+    run.apply_sent(
+        stagecoach_matters::live::read_sent(&store, &mail, false)
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    drop(run);
+    let record = store.matters().unwrap().pop().unwrap();
+    let reader = SqliteStore::open_read_only(&dest).unwrap();
+    assert!(reader
+        .has_sent_receipt(&record.matter.uid, &MailKey("sent".into()))
+        .unwrap());
+    assert!(record.question.is_some());
+}

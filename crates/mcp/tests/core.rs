@@ -1540,6 +1540,15 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
             }
             Ok(rows)
         }
+        fn sent_header(
+            &self,
+            key: &stagecoach_types::MailKey,
+        ) -> Result<Option<stagecoach_types::Message>> {
+            self.inner.sent_header(key)
+        }
+        fn cache_sent_header(&self, header: &stagecoach_types::Message) -> Result<()> {
+            self.inner.cache_sent_header(header)
+        }
         fn has_sent_receipt(&self, uid: &str, key: &stagecoach_types::MailKey) -> Result<bool> {
             self.inner.has_sent_receipt(uid, key)
         }

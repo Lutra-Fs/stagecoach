@@ -759,3 +759,42 @@ fn upgrade_preserves_import_and_sent_receipts_with_unicode_and_delimiters() {
         );
     }
 }
+
+#[test]
+fn v2_sent_header_cache_is_bounded_and_separate_from_reply_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("v1");
+    let dst = dir.path().join("v2");
+    let old = SqliteStore::open(&src).unwrap();
+    let mut header:Message=serde_json::from_value(serde_json::json!({
+        "envelope":{"key":"old","at":{"id":"1","folder":"Sent"},"from_name":"Owner","from_addr":"owner@example.test",
+        "subject":"Reply","date":"2026-02-01","seen":true,"flagged":false,"has_attachment":false},
+        "body_text":"private body","attachments":[],"references":["thread"]})).unwrap();
+    old.put_setting(
+        "matters.sent.header.old",
+        &serde_json::to_string(&header).unwrap(),
+    )
+    .unwrap();
+    old.put_setting("matters.sent.applied.3:uidold", "applied")
+        .unwrap();
+    crate::db_upgrade(&src, &dst).unwrap();
+    let copy = SqliteStore::open(&dst).unwrap();
+    assert!(copy.cache_sent_header(&header).is_err());
+    header.body_text.clear();
+    assert_eq!(
+        copy.sent_header(&header.envelope.key).unwrap(),
+        Some(header.clone())
+    );
+    for i in 0..SENT_PAGE_SIZE * 2 {
+        header.envelope.key = MailKey(i.to_string());
+        copy.cache_sent_header(&header).unwrap();
+    }
+    assert_eq!(
+        copy.sent_header(&header.envelope.key).unwrap(),
+        Some(header)
+    );
+    assert!(copy.sent_header(&MailKey("old".into())).unwrap().is_none());
+    assert!(copy
+        .has_sent_receipt("uid", &MailKey("old".into()))
+        .unwrap());
+}
