@@ -12,6 +12,7 @@ jobs:
       - run: sh tools/check-public.sh
       - run: python3 tools/check-architecture.py
       - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
   cards:
     runs-on: ubuntu-latest
