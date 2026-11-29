@@ -1143,7 +1143,7 @@ fn status(
         waiting: vec![],
         unsure: vec![],
         unjudgeable: vec![],
-        last_run: failed(store.get_setting("last_run"))?,
+        last_run: failed(store.get_setting(stagecoach_sync::health::LAST_RUN))?,
         open_intents: failed(store.open_intents())?,
     };
     for envelope in inbox {

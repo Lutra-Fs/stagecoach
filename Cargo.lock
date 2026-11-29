@@ -2410,6 +2410,7 @@ dependencies = [
  "chrono",
  "rand 0.8.8",
  "serde",
+ "serde_json",
  "stagecoach-calendula",
  "stagecoach-journal",
  "stagecoach-matters",

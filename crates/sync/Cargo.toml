@@ -10,6 +10,7 @@ stagecoach-matters = { path="../matters" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rand = "0.8"
 serde = { workspace = true }
+serde_json.workspace = true
 stagecoach-types.workspace = true
 stagecoach-calendula = { path = "../calendula" }
 stagecoach-journal = { path = "../journal" }
