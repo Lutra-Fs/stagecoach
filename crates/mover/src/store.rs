@@ -678,7 +678,9 @@ impl Store for SqliteStore {
           UNION ALL SELECT 'calendar',set_id,at,seq,id,body FROM calendar_changes WHERE set_id IS NOT NULL
           UNION ALL SELECT 'outbox',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) FROM outbox WHERE subject=?2 AND kind<>'set'
         ), recent AS (SELECT set_id FROM records GROUP BY set_id ORDER BY MAX(seq) DESC, set_id DESC LIMIT 20)
-        SELECT kind,body FROM records WHERE (?1 IS NOT NULL AND set_id=?1) OR (?1 IS NULL AND set_id IN (SELECT set_id FROM recent)) OR (?1 IS NULL AND kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch() ORDER BY at DESC,id DESC LIMIT 20)) ORDER BY seq DESC").map_err(err)?;
+        SELECT kind,body FROM records WHERE (?1 IS NOT NULL AND set_id=?1) OR (?1 IS NULL AND set_id IN (SELECT set_id FROM recent)) OR (?1 IS NULL AND kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch()
+          AND NOT EXISTS (SELECT 1 FROM outbox closed WHERE closed.set_id=records.set_id AND closed.kind='set')
+          ORDER BY at DESC,id DESC LIMIT 20)) ORDER BY seq DESC").map_err(err)?;
         let rows = stmt
             .query_map(params![set_id, subject], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

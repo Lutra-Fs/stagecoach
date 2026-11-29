@@ -135,6 +135,12 @@ fn closing_a_set_blocks_existing_send_tokens_but_allows_discard() {
     assert_eq!(token, second_token);
     assert_eq!(preview["confirmation_available"], false);
     assert_eq!(preview["editable"], false);
+    let recent = client.changes(ChangesInput::default(), &owner).unwrap();
+    assert!(recent["pending"].as_array().unwrap().is_empty());
+    assert!(recent["sets"][0]["label"]
+        .as_str()
+        .unwrap()
+        .contains("closed for confirmation"));
     assert!(confirm(&second, &second_token).is_err());
     assert_eq!(mail.sent().len(), 1);
     assert_eq!(

@@ -684,7 +684,7 @@ struct RecentSet {
 }
 /// What one change set is, said with the typed contents of its records. One function, one place:
 /// every view that names a set reads this label. Never the set id; identities stay whole.
-fn set_label(records: &[core::ChangeRecord]) -> Option<String> {
+fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
     let moves = records.iter().filter_map(|r| match r {
         core::ChangeRecord::Move(m) => Some(m),
         _ => None,
@@ -934,6 +934,7 @@ fn set_label(records: &[core::ChangeRecord]) -> Option<String> {
                         words(subject.as_deref(), "sending")
                     }
                     _ if lapsed => words(subject.as_deref(), "waiting expired"),
+                    _ if closed => words(subject.as_deref(), "closed for confirmation"),
                     _ => words(subject.as_deref(), "waiting for confirmation"),
                 };
                 return Some(said);
@@ -960,6 +961,7 @@ fn set_label(records: &[core::ChangeRecord]) -> Option<String> {
                         event_words(title.as_deref(), "being confirmed")
                     }
                     _ if lapsed => event_words(title.as_deref(), "waiting expired"),
+                    _ if closed => event_words(title.as_deref(), "closed for confirmation"),
                     _ => event_words(title.as_deref(), "waiting for confirmation"),
                 };
                 return Some(said);
@@ -999,26 +1001,32 @@ fn recent_sets(store: &dyn Store, subject: &str) -> Result<RecentSets, FunctionE
             outbox.push(row);
         }
     }
-    for entry in sets.iter_mut() {
-        if let Some(label) = set_label(&entry.records) {
-            entry.label = Some(label);
-        }
-    }
-    // The recent list names each set; the card offers a Review action for it.
-    let pending: Vec<_> = outbox
+    let now = chrono::Utc::now().timestamp();
+    let mut availability = std::collections::HashMap::new();
+    let mut pending = Vec::new();
+    for row in outbox
         .iter()
         .rev()
-        .filter(|r| {
-            stagecoach_mover::OutboxState::parse(&r.state)
-                == Some(stagecoach_mover::OutboxState::Pending)
-                && r.expires > chrono::Utc::now().timestamp()
-        })
-        .map(|r| PendingRef {
-            pending_id: r.id.clone(),
-            set_id: r.set_id.clone(),
-            expires_at: r.expires,
-        })
-        .collect();
+        .filter(|r| r.state == stagecoach_mover::OutboxState::Pending.as_str() && r.expires > now)
+    {
+        let closed = match availability.entry(&row.set_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                *entry.insert(failed(stagecoach_mover::set_is_closed(store, &row.set_id))?)
+            }
+        };
+        if !closed {
+            pending.push(PendingRef {
+                pending_id: row.id.clone(),
+                set_id: row.set_id.clone(),
+                expires_at: row.expires,
+            });
+        }
+    }
+    for entry in &mut sets {
+        let closed = availability.get(&entry.set_id).copied().unwrap_or(false);
+        entry.label = set_label(&entry.records, closed);
+    }
     Ok(RecentSets {
         sets: sets
             .into_iter()
