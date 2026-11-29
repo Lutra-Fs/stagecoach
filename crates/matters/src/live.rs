@@ -23,7 +23,10 @@ use history::History;
 mod intake;
 pub use intake::{IntakeError, IntakeOutcome};
 mod lists;
-pub use lists::{mail_todo, outside_locations, resolve_list, ListGroups, ListedTodos};
+pub use lists::{mail_todo, resolve_list, ListGroups};
+pub(crate) use lists::{outside_locations, ListedTodos};
+mod view;
+pub use view::{calendar_projection, CalendarMatters};
 mod sent;
 pub use sent::read_sent;
 

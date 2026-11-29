@@ -295,7 +295,7 @@ fn agenda(
     backend: &dyn CalendarBackend,
     zone: &str,
     input: AgendaInput,
-    mut matters: std::collections::BTreeMap<(String, String), (core_types::matter::Record, bool)>,
+    mut matters: stagecoach_matters::live::CalendarMatters,
 ) -> Result<AgendaOutput, FunctionError> {
     let zone = time::timezone(zone).map_err(calendar_error)?;
     let (from, to) = match (input.from, input.to) {
@@ -384,18 +384,18 @@ fn agenda(
                 };
                 let identity = (todo.calendar.clone(), todo.uid.clone());
                 let matter = matters.remove(&identity);
-                let frozen = matter.as_ref().is_some_and(|(_, frozen)| *frozen);
-                if !lists && !frozen && !matter.as_ref().is_some_and(|(r, _)| r.question.is_some())
+                let frozen = matter.as_ref().is_some_and(|entry| entry.frozen);
+                if !lists
+                    && !frozen
+                    && !matter
+                        .as_ref()
+                        .is_some_and(|entry| entry.record.question.is_some())
                 {
                     continue;
                 }
                 todos.push(AgendaTodo {
                     frozen,
-                    matter: matter.map(|(r, _)| {
-                        let mut d = r.details();
-                        d.next_step = todo.description.clone();
-                        d
-                    }),
+                    matter: matter.map(|entry| entry.live_details(&todo)),
                     id: todo.id,
                     calendar: todo.calendar,
                     title: todo.title,
@@ -412,9 +412,12 @@ fn agenda(
             }
         }
     }
-    for (r, frozen) in matters.into_values().filter(|(r, _)| {
-        r.matter.state == core_types::matter::State::Open && r.asks_about_deletion()
-    }) {
+    for entry in matters.into_values() {
+        let r = entry.record;
+        if r.matter.state != core_types::matter::State::Open || !r.asks_about_deletion() {
+            continue;
+        }
+        let frozen = entry.frozen;
         if let Some(e) = &r.cache.todo {
             todos.push(AgendaTodo {
                 frozen,
@@ -685,60 +688,17 @@ pub(crate) fn call(
         };
     };
     let b = backend.lock().map_err(|_| FunctionError::CalendarFailed)?;
-    let records = || -> Result<std::collections::BTreeMap<_, _>, FunctionError> {
-        let mut joined = std::collections::BTreeMap::new();
+    let records = || {
         if !matters_enabled {
-            return Ok(joined);
+            return Ok(Default::default());
         }
-        let mut records =
-            stagecoach_matters::read_records(store).map_err(FunctionError::CalendarRefused)?;
-        let mut scope = None;
-        if !records.is_empty() {
-            if let (Some(action), Some(waiting)) = (&lists.todo, &lists.waiting) {
-                let calendars = b.calendars().map_err(calendar_error)?;
-                let roles = lists
-                    .groups
-                    .resolve(&calendars, action, waiting)
-                    .map_err(FunctionError::CalendarRefused)?;
-                let live = stagecoach_matters::live::ListedTodos::read(&**b, &roles)
-                    .map_err(calendar_error)?;
-                let missing = records
-                    .iter()
-                    .any(|r| !live.todos.contains_key(r.todo_uid()));
-                let (outside, readable) = if missing {
-                    stagecoach_matters::live::outside_locations(&**b, &calendars, &roles)
-                } else {
-                    Default::default()
-                };
-                records.retain_mut(|r| match live.todos.get(r.todo_uid()) {
-                    Some(todo) if !live.duplicates.contains(r.todo_uid()) => {
-                        if !r.same_step(todo, roles[&todo.calendar]) || r.asks_about_deletion() {
-                            r.question = None;
-                        }
-                        r.calendar = todo.calendar.clone();
-                        true
-                    }
-                    None if outside.contains_key(r.todo_uid()) => {
-                        r.calendar = outside[r.todo_uid()].clone();
-                        r.question = None;
-                        true
-                    }
-                    None => live.complete && readable && roles.contains_key(&r.calendar),
-                    _ => false,
-                });
-                scope = Some(roles);
-            }
-        }
-        for record in records {
-            let is_frozen = scope
-                .as_ref()
-                .is_some_and(|roles| !roles.contains_key(&record.calendar));
-            joined.insert(
-                (record.calendar.clone(), record.todo_uid().to_owned()),
-                (record, is_frozen),
-            );
-        }
-        Ok(joined)
+        stagecoach_matters::live::calendar_projection(
+            &**b,
+            store,
+            &lists.groups,
+            lists.todo.as_deref().zip(lists.waiting.as_deref()),
+        )
+        .map_err(calendar_error)
     };
     match name {
         "agenda" => {
@@ -778,12 +738,8 @@ pub(crate) fn call(
                     .into_iter()
                     .map(|event| {
                         let matched = records.get(&(event.calendar.clone(), event.uid.clone()));
-                        let frozen = matched.is_some_and(|(_, frozen)| *frozen);
-                        let matter = matched.map(|(r, _)| {
-                            let mut d = r.details();
-                            d.next_step = event.description.clone();
-                            d
-                        });
+                        let frozen = matched.is_some_and(|entry| entry.frozen);
+                        let matter = matched.map(|entry| entry.live_details(&event));
                         MatterItem {
                             event,
                             matter,
