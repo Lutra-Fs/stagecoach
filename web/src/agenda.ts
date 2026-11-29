@@ -1,8 +1,9 @@
 import { items, View, Notice, type Data, type Bridge } from "./ui";
 import { changes } from "./changes";
 import { mail } from "./mail";
-import type { Key } from "./i18n";
-const answerLabels: Record<string,Key> = { wait:"Move to waiting", keep_open:"Keep open", cancel:"Not doing it", restore:"Restore to-do" };
+import { questionText, type Key } from "./i18n";
+import type { MatterQuestion } from "./wire";
+const answerLabels = { wait:"Move to waiting", keep_open:"Keep open", cancel:"Not doing it", restore:"Restore to-do" } satisfies Record<MatterQuestion["answers"][number], Key>;
 const HOUR = 3600000;
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
 export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
@@ -55,10 +56,11 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
             mail(root, await v.call("read", { key:m.key, folder:m.folder }), bridge));
         }
         v.more(main, matter.mails, t("More"), undefined, draw);
-        const q = matter.question;
+        const q: MatterQuestion | null | undefined = matter.question;
         if (q) {
-          v.add(main, "p", t(q.text));
+          v.add(main, "p", questionText(q.text, t));
           for (const answer of q.answers) {
+            if (!Object.hasOwn(answerLabels, answer)) continue;
             v.button(main, t(answerLabels[answer]), async () => {
               const result = await v.call("act", { action:"answer_matter", uid:matter.uid, question_id:q.id, answer });
               if (result.incomplete || result.memory_pending) return changes(root, result, bridge);

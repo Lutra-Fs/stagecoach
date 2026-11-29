@@ -9,7 +9,7 @@
 //! classifying uncaught stack errors and for the exact global inventory.
 mod declarations;
 mod runtime;
-pub use declarations::{declarations, Declaration};
+pub use declarations::{declarations, typescript_type, Declaration};
 pub use runtime::Sandbox;
 
 use serde::{Deserialize, Serialize};

@@ -52,8 +52,8 @@ pub fn declarations(entries: &[Declaration]) -> Result<String, String> {
                 let prefix = if depth == 0 { "declare " } else { "" };
                 out.push_str(&format!(
                     "{indent}{prefix}function {name}(input: {}): Promise<{}>;\n",
-                    schema_type(&entry.input, &entry.input, 0),
-                    schema_type(&entry.output, &entry.output, 0)
+                    typescript_type(&entry.input),
+                    typescript_type(&entry.output)
                 ));
             } else {
                 let prefix = if depth == 0 { "declare " } else { "" };
@@ -118,6 +118,11 @@ fn reserved(name: &str) -> bool {
             | "public"
             | "await"
     )
+}
+
+/// Render one standalone JSON Schema as a TypeScript type, resolving local references.
+pub fn typescript_type(schema: &Value) -> String {
+    schema_type(schema, schema, 0)
 }
 
 fn schema_type(schema: &Value, root: &Value, depth: usize) -> String {

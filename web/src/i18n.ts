@@ -1,6 +1,12 @@
 // Every string a person can read. Keys are the English text; `{0}` is a placeholder.
 // `Key` makes an untranslated string a compile error.
+const questions = {
+  "The to-do was deleted: not doing it, or deleted by mistake?": "这条待办已删除。是不再处理，还是误删了？",
+  "You replied: is this step done?": "你已回复邮件。这一步完成了吗？",
+  "Is your step done? Then I'll move it to waiting.": "你的这一步完成了吗？完成后我就改为等待对方。",
+} as const;
 const zh = {
+  ...questions,
   "Mail location unknown": "邮件位置未知",
   "Matter updated": "事项已更新",
   "Matter restored": "事项已恢复",
@@ -9,9 +15,6 @@ const zh = {
   "Keep open": "继续处理",
   "Not doing it": "不再处理",
   "Restore to-do": "恢复待办",
-  "The to-do was deleted: not doing it, or deleted by mistake?": "这条待办已删除。是不再处理，还是误删了？",
-  "You replied: is this step done?": "你已回复邮件。这一步完成了吗？",
-  "Is your step done? Then I'll move it to waiting.": "你的这一步完成了吗？完成后我就改为等待对方。",
   "Needs you": "需要你处理",
   "Nothing needs you": "没有需要你处理的",
   "{0} of {1}": "{0} / {1}",
@@ -129,3 +132,9 @@ export function translator(locale?: string): T {
     (chinese ? zh[key] ?? key : key).replace(/\{(\d)\}/g, (_, i) => String(args[+i] ?? ""));
 }
 export const keys = Object.keys(zh) as Key[];
+
+
+/** Imported and older prompts are display text and may include literal placeholders. */
+export function questionText(text: string, t: T): string {
+  return Object.hasOwn(questions, text) ? t(text as keyof typeof questions) : text;
+}

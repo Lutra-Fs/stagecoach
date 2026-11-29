@@ -520,3 +520,15 @@ test("a successful matter undo shows the returned calendar correction", async ()
   await click("Undo all");
   assert.match(root.textContent!, /PermitMatter restored · Action/);
 });
+
+test("imported questions retain their exact wording in both locales", async () => {
+  for (const locale of ["en", "zh-CN"]) {
+    host.locale = locale;
+    for (const text of ["Review section {0} with the owner", "constructor"]) {
+      const fixture = structuredClone(f.matterFixture);
+      fixture.todos.items[0].matter.question.text = text;
+      await show(fixture);
+      assert.ok([...root.querySelectorAll("p")].some(p => p.textContent === text));
+    }
+  }
+});
