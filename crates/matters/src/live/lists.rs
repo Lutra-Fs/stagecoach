@@ -1,5 +1,5 @@
 use stagecoach_types::{
-    calendar::{Calendar, CalendarBackend, CalendarError, Component, Event},
+    calendar::{Calendar, CalendarBackend, CalendarError, Census, Component, Event},
     matter::MatterKind,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,10 +56,18 @@ pub fn outside_locations(
     calendars: &[Calendar],
     roles: &BTreeMap<String, MatterKind>,
 ) -> (BTreeMap<String, String>, bool) {
+    scan_outside(calendars, roles, |list| backend.todos(list))
+}
+
+pub(super) fn scan_outside(
+    calendars: &[Calendar],
+    roles: &BTreeMap<String, MatterKind>,
+    mut page: impl FnMut(&str) -> Result<Census, CalendarError>,
+) -> (BTreeMap<String, String>, bool) {
     let mut found = BTreeMap::new();
     let mut complete = true;
     for list in outside_lists(calendars, roles) {
-        match backend.todos(&list.id) {
+        match page(&list.id) {
             Ok(page) => {
                 complete &= page.unreadable.is_empty();
                 for todo in page.todos {
@@ -104,20 +112,20 @@ impl ListedTodos {
         backend: &dyn CalendarBackend,
         roles: &BTreeMap<String, MatterKind>,
     ) -> Result<Self, CalendarError> {
-        Self::read_with(backend, roles, |_| {})
+        Self::read_with(roles, |list| backend.todos(list), |_| {})
     }
 
     /// Observe physical copies in the same pass that builds the UID and ambiguity indexes.
     pub(super) fn read_with(
-        backend: &dyn CalendarBackend,
         roles: &BTreeMap<String, MatterKind>,
+        mut page: impl FnMut(&str) -> Result<Census, CalendarError>,
         mut observe: impl FnMut(&Event),
     ) -> Result<Self, CalendarError> {
         let mut todos = BTreeMap::new();
         let mut duplicates = BTreeSet::new();
         let mut complete = true;
         for list in roles.keys() {
-            let page = backend.todos(list)?;
+            let page = page(list)?;
             complete &= page.unreadable.is_empty();
             for todo in page.todos {
                 observe(&todo);

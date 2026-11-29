@@ -2244,3 +2244,51 @@ fn a_queued_todo_keeps_room_for_its_calendar_readback() {
         SET_CAPACITY - 1
     );
 }
+
+#[test]
+fn agenda_and_items_render_the_same_revision_they_used_to_validate_a_question() {
+    use stagecoach_types::matter::{Cache, Matter, MatterKind, QuestionKind, Record, State};
+    for (tool, args, rows) in [
+        ("agenda", json!({}), "todos"),
+        ("calendar.items", json!({"calendar":"cal-admin"}), "items"),
+    ] {
+        let backend = two_calendars();
+        let store = SqliteStore::in_memory().unwrap();
+        let mut event = todo("matter-read", None, None);
+        event.calendar = "cal-admin".into();
+        event.revision = Some("first".into());
+        backend.events.borrow_mut().push(event.clone());
+        store
+            .save_matter(&Record {
+                matter: Matter {
+                    uid: event.uid.clone(),
+                    title: event.title.clone(),
+                    kind: MatterKind::UserAction,
+                    state: State::Open,
+                    keys: vec![],
+                    mails: vec![],
+                },
+                calendar: event.calendar.clone(),
+                mem_pointer: None,
+                question: Some(QuestionKind::TurnChange.question("q".into(), "Review?".into())),
+                cache: Cache {
+                    todo: Some(event),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        *backend.after_todo_read.borrow_mut() = Some(Box::new(|backend| {
+            backend.events.borrow_mut()[0].revision = Some("second".into());
+        }));
+        let core = Core::new(FakeMail::default(), store, vec![])
+            .with_calendar(Box::new(backend), "UTC".into())
+            .with_todo_lists(lists().todo, lists().waiting, None)
+            .with_matters(Default::default(), vec![]);
+        let first = core.calendar(tool, args.clone(), &ctx()).unwrap();
+        assert_eq!(first[rows][0]["revision"], "first", "{tool}");
+        assert_eq!(first[rows][0]["matter"]["question"]["id"], "q", "{tool}");
+        let next = core.calendar(tool, args, &ctx()).unwrap();
+        assert_eq!(next[rows][0]["revision"], "second", "{tool}");
+        assert!(next[rows][0]["matter"]["question"].is_null());
+    }
+}

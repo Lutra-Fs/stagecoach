@@ -328,7 +328,7 @@ fn agenda(
     // Calendars the server says accept no VEVENT are not read for events, and the to-do
     // census runs only where a VTODO can live: when the backend says nothing about a
     // calendar's components, everything is read (never a silent loss).
-    for calendar in backend.calendars().map_err(calendar_error)? {
+    for calendar in matters.take_directory(backend).map_err(calendar_error)? {
         let rows = if calendar.accepts(Component::Event) {
             backend
                 .events(&calendar.id, &from, &to)
@@ -360,7 +360,9 @@ fn agenda(
         // routine is not a task list). An item that cannot be read is counted, never
         // dropped silently.
         if calendar.accepts(Component::Todo) {
-            let census = backend.todos(&calendar.id).map_err(calendar_error)?;
+            let census = matters
+                .take_todos(backend, &calendar.id)
+                .map_err(calendar_error)?;
             unreadable += census.unreadable.len();
             for todo in census.todos {
                 let open = todo
@@ -383,7 +385,7 @@ fn agenda(
                     !todo.recurring && todo.recurrence_id.is_none()
                 };
                 let identity = (todo.calendar.clone(), todo.uid.clone());
-                let matter = matters.remove(&identity);
+                let matter = matters.records.remove(&identity);
                 let frozen = matter.as_ref().is_some_and(|entry| entry.frozen);
                 if !lists
                     && !frozen
@@ -412,7 +414,7 @@ fn agenda(
             }
         }
     }
-    for entry in matters.into_values() {
+    for entry in matters.records.into_values() {
         let r = entry.record;
         if r.matter.state != core_types::matter::State::Open || !r.asks_about_deletion() {
             continue;
@@ -701,34 +703,34 @@ pub(crate) fn call(
             // The to-do census (code mode). Events keep their own bounded read,
             // `calendar.events`; there is no kind parameter to accept and then refuse.
             let i: ItemsInput = parse(args)?;
+            if let Some(list) = &i.calendar {
+                valid_name(list)?;
+            }
+            let mut snapshot = records()?;
+            let lists = match i.calendar {
+                Some(id) => vec![id],
+                None => snapshot
+                    .take_directory(&**b)
+                    .map_err(calendar_error)?
+                    .into_iter()
+                    .filter(|c| c.accepts(Component::Todo))
+                    .map(|c| c.id)
+                    .collect(),
+            };
             let mut rows = Vec::new();
             let mut unreadable = Vec::new();
-            match &i.calendar {
-                Some(calendar) => {
-                    valid_name(calendar)?;
-                    let census = b.todos(calendar).map_err(calendar_error)?;
-                    rows = census.todos;
-                    unreadable = census.unreadable;
-                }
-                None => {
-                    for calendar in b
-                        .calendars()
-                        .map_err(calendar_error)?
-                        .into_iter()
-                        .filter(|c| c.accepts(Component::Todo))
-                    {
-                        let census = b.todos(&calendar.id).map_err(calendar_error)?;
-                        rows.extend(census.todos);
-                        unreadable.extend(census.unreadable);
-                    }
-                }
+            for list in lists {
+                let page = snapshot.take_todos(&**b, &list).map_err(calendar_error)?;
+                rows.extend(page.todos);
+                unreadable.extend(page.unreadable);
             }
-            let records = records()?;
             encode(ItemsOutput {
                 items: rows
                     .into_iter()
                     .map(|event| {
-                        let matched = records.get(&(event.calendar.clone(), event.uid.clone()));
+                        let matched = snapshot
+                            .records
+                            .get(&(event.calendar.clone(), event.uid.clone()));
                         let frozen = matched.is_some_and(|entry| entry.frozen);
                         let matter = matched.map(|entry| entry.live_details(&event));
                         MatterItem {

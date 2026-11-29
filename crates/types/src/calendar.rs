@@ -263,7 +263,7 @@ pub struct BusyInterval {
     pub end: String,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum CalendarError {
     #[error("{description}; inspect receipt {receipt_id}")]
     Unverified {

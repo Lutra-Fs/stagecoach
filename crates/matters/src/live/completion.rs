@@ -34,11 +34,15 @@ pub fn completion_target(
         })
     };
     let mut open_copies = Vec::new();
-    let read = ListedTodos::read_with(backend, &roles, |event| {
-        if open_copies.len() < 2 && event.uid == bound && open(event) {
-            open_copies.push(event.clone());
-        }
-    })
+    let read = ListedTodos::read_with(
+        &roles,
+        |list| backend.todos(list),
+        |event| {
+            if open_copies.len() < 2 && event.uid == bound && open(event) {
+                open_copies.push(event.clone());
+            }
+        },
+    )
     .map_err(|e| e.to_string())?;
     if !read.complete {
         return Err("could not read every configured to-do; refresh the lists".into());
