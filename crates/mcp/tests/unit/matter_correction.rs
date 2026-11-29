@@ -155,6 +155,62 @@ fn newer_uncertain_move_stops_undo_before_an_older_calendar_requires_configurati
 }
 
 #[test]
+fn an_interrupted_older_receipt_preserves_the_reversal_of_a_complete_later_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let store = stagecoach_mover::SqliteStore::open(&path).unwrap();
+    let backend = calendar();
+    let set = "interleaved-receipts";
+    for (n, parent) in [(1, None), (2, Some(1))] {
+        let (message, verdict) = mail(n, parent, Kind::UserAction);
+        store.publish_matter_mail(&message, &verdict, set).unwrap();
+        sync(&backend, &store, set);
+    }
+    // Reproduce a concurrent outbox insert between the first write and its metadata commit.
+    let core = Core::new(FakeMail::default(), store, vec![])
+        .with_calendar(Box::new(backend), "UTC".into())
+        .with_todo_lists(Some("action".into()), Some("waiting".into()), None);
+    let mut owner = Ctx::new("owner");
+    owner.set_id = set.into();
+    let pending = core
+        .send(
+            json!({"to":"a@example.test","subject":"fixture","body":"fixture"}),
+            &owner,
+        )
+        .unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE calendar_changes SET seq=seq*2", [])
+        .unwrap();
+    db.execute(
+        "UPDATE outbox SET seq=(SELECT MIN(seq)+1 FROM calendar_changes) WHERE id=?1",
+        [pending["pending_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE change_seq SET next=(SELECT MAX(seq)+1 FROM calendar_changes)",
+        [],
+    )
+    .unwrap();
+    let result = undo(&core, set);
+    assert_eq!(result["incomplete"], true);
+    assert!(result["undo_note"].as_str().unwrap().contains("intervened"));
+    let state = core.state.lock().unwrap();
+    let remaining = state.1.matters().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].matter.mails.len(), 1);
+    assert_eq!(remaining[0].matter.mails[0].key.0, "1");
+    assert_eq!(
+        state
+            .1
+            .outbox(pending["pending_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending"
+    );
+}
+
+#[test]
 fn public_transfer_correction_refuses_phone_move_or_edit_before_writing() {
     for moved in [false, true] {
         let b = calendar();

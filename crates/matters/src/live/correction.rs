@@ -34,40 +34,40 @@ pub fn correct_run(
             break;
         }
         let mut receipts = Vec::new();
-        let mut steps = std::collections::HashSet::new();
         while let Some(ChangeRecord::Calendar(entry)) = remaining.first() {
             if entry.set_id != first.set_id {
                 break;
             }
-            if !steps.remove(&entry.id) {
-                let receipt = history
-                    .iter()
-                    .find(|c| c.id == entry.id)
-                    .ok_or("missing matter receipt")?;
-                let Some(CalendarUndo::Matter {
-                    uid: owner,
-                    steps: linked,
-                    ..
-                }) = &receipt.undo
-                else {
-                    break;
-                };
-                if owner != uid || receipt.undone_by.is_some() {
-                    break;
-                }
-                receipts.push(receipt);
-                steps.extend(
-                    linked
-                        .as_deref()
-                        .ok_or("missing matter step history; inspect the calendar")?
-                        .iter()
-                        .copied(),
-                );
+            let receipt = history
+                .iter()
+                .find(|c| c.id == entry.id)
+                .ok_or("missing matter receipt")?;
+            let Some(CalendarUndo::Matter {
+                uid: owner, steps, ..
+            }) = &receipt.undo
+            else {
+                break;
+            };
+            if owner != uid || receipt.undone_by.is_some() {
+                break;
             }
-            remaining = &remaining[1..];
-        }
-        if !steps.is_empty() {
-            return Err("another change intervened between the to-do write and its matter receipt; review the set".into());
+            // Consume a receipt only when all its steps immediately follow it in reverse order.
+            let linked = steps
+                .as_deref()
+                .ok_or("missing matter step history; inspect the calendar")?;
+            let contiguous = remaining.get(1..1 + linked.len()).is_some_and(|rows| {
+                rows.iter().zip(linked.iter().rev()).all(|(row, id)| {
+                    matches!(row, ChangeRecord::Calendar(c) if c.set_id == first.set_id && c.id == *id)
+                })
+            });
+            if !contiguous {
+                if receipts.is_empty() {
+                    return Err("another change intervened between the to-do write and its matter receipt; review the set".into());
+                }
+                break;
+            }
+            receipts.push(receipt);
+            remaining = &remaining[1 + linked.len()..];
         }
         if receipts.is_empty() {
             break;
