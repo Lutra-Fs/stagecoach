@@ -141,10 +141,11 @@ impl CalendarConfig {
 
 impl Default for HimalayaConfig {
     fn default() -> Self {
+        let backend = stagecoach_himalaya::Config::default();
         Self {
-            binary: stagecoach_himalaya::Config::default().binary,
-            account: None,
-            timeout_seconds: 90,
+            binary: backend.binary,
+            account: backend.account,
+            timeout_seconds: backend.timeout.as_secs(),
         }
     }
 }
@@ -158,7 +159,7 @@ impl Default for Config {
             notify: stagecoach_notify::Config::default(),
             folders: vec![],
             auto_move: AutoMove::default(),
-            batch_cap: 100,
+            batch_cap: stagecoach_sync::run::DEFAULT_BATCH_CAP,
             himalaya: HimalayaConfig::default(),
             mcp: None,
             calendar: None,
@@ -344,12 +345,7 @@ impl Config {
         {
             return Err("every auto_move folder must also appear in folders".into());
         }
-        let (low, high) = (self.auto_move.score_low, self.auto_move.score_high);
-        if !low.is_finite()
-            || !high.is_finite()
-            || !(0.0..=1.0).contains(&low)
-            || !(low..=1.0).contains(&high)
-        {
+        if !stagecoach_sync::rules::valid_score_thresholds(&self.auto_move) {
             return Err("configure 0 <= score_low <= score_high <= 1".into());
         }
         Ok(())

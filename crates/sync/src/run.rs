@@ -59,6 +59,8 @@ pub struct Config {
     pub oldest_unjudged_hours: u64,
 }
 
+pub const DEFAULT_BATCH_CAP: usize = 100;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -67,7 +69,7 @@ impl Default for Config {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs() as i64,
-            batch_cap: 100,
+            batch_cap: DEFAULT_BATCH_CAP,
             scorer_enabled: true,
             inbox_limit: usize::MAX,
             auto_move: AutoMove::default(),
@@ -227,10 +229,7 @@ fn classifier_configuration_error(error: &str) -> bool {
 fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Result<(), String> {
     if !cfg.failure_ratio.is_finite()
         || !(0.0..=1.0).contains(&cfg.failure_ratio)
-        || !cfg.auto_move.score_low.is_finite()
-        || !cfg.auto_move.score_high.is_finite()
-        || !(0.0..=1.0).contains(&cfg.auto_move.score_low)
-        || !(cfg.auto_move.score_low..=1.0).contains(&cfg.auto_move.score_high)
+        || !rules::valid_score_thresholds(&cfg.auto_move)
     {
         return Err(
             "invalid thresholds: use 0 <= score_low <= score_high <= 1 and failure_ratio in 0..=1"

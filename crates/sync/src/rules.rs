@@ -1,5 +1,10 @@
 use stagecoach_types::{AutoMove, Decision, Kind, Score, StayReason, VerdictBody, ARCHIVE};
 
+/// Ordered inclusive probability bounds used to authorize automatic moves.
+pub fn valid_score_thresholds(policy: &AutoMove) -> bool {
+    (0.0..=1.0).contains(&policy.score_low) && (policy.score_low..=1.0).contains(&policy.score_high)
+}
+
 pub struct Input<'a> {
     pub flagged: bool,
     pub hands_off: bool,
