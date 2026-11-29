@@ -1563,7 +1563,8 @@ fn wire_census_defers_intake_for_unknown_objects_but_allows_identified_events() 
         assert_eq!(
             session
                 .intake(&m, &v, "2026-11-25".parse().unwrap(), &[])
-                .unwrap(),
+                .unwrap()
+                == stagecoach_matters::live::IntakeOutcome::Applied,
             allow
         );
     }

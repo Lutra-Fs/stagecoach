@@ -20,6 +20,7 @@ mod edit;
 use stagecoach_calendula::todo::lists::ListedTodos;
 pub use stagecoach_calendula::todo::lists::{outside_locations, resolve_list, ListGroups};
 mod intake;
+pub use intake::{IntakeError, IntakeOutcome};
 mod sent;
 pub use sent::read_sent;
 
@@ -61,7 +62,6 @@ pub struct Session<'a> {
     pub plan: Vec<String>,
     writes: usize,
     limit: usize,
-    capacity_deferred: bool,
     census_complete: bool,
     calendars: Vec<Calendar>,
     outside: Option<(BTreeMap<String, String>, bool)>,
@@ -82,9 +82,6 @@ impl<'a> Session<'a> {
     }
     pub fn used(&self) -> usize {
         self.writes
-    }
-    pub fn capacity_deferred(&self) -> bool {
-        self.capacity_deferred
     }
     fn save(&mut self, r: Record) -> Result<()> {
         if !self.dry {

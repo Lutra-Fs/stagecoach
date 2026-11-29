@@ -238,10 +238,13 @@ impl CalendarChange {
             .or(self.before.as_ref())
             .map_or("unknown object", |s| s.event.uid.as_str());
         let set = self.set_id.as_deref().unwrap_or("(no set)");
-        CalendarError::Unverified(format!(
-            "unverified calendar write to {}/{uid} in set {set}; inspect receipt {}",
-            self.calendar, self.id
-        ))
+        CalendarError::Unverified {
+            receipt_id: self.id,
+            description: format!(
+                "unverified calendar write to {}/{uid} in set {set}",
+                self.calendar
+            ),
+        }
     }
 }
 
@@ -255,8 +258,11 @@ pub struct BusyInterval {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CalendarError {
-    #[error("{0}")]
-    Unverified(String),
+    #[error("{description}; inspect receipt {receipt_id}")]
+    Unverified {
+        receipt_id: i64,
+        description: String,
+    },
     #[error("calendar service failure: {0}")]
     Service(String),
     #[error("calendar or event not found: {0}")]

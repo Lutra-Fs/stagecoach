@@ -1,5 +1,22 @@
 use super::*;
 
+/// The disposition of one published mail. Only a capacity deferral changes its owning set.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IntakeOutcome {
+    Applied,
+    Deferred,
+    Capacity,
+    Refused(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum IntakeError {
+    #[error("{0}")]
+    Matter(String),
+    #[error(transparent)]
+    Calendar(#[from] CalendarError),
+}
+
 fn time_text(time: &EventTime) -> &str {
     match time {
         EventTime::Date(s) | EventTime::DateTime(s) => s,
@@ -13,7 +30,7 @@ impl Session<'_> {
         verdict: &Verdict,
         today: NaiveDate,
         owners: &[String],
-    ) -> Result<bool> {
+    ) -> std::result::Result<IntakeOutcome, IntakeError> {
         self.intake_mail(message, verdict, today, owners, None, false)
     }
 
@@ -24,7 +41,7 @@ impl Session<'_> {
         today: NaiveDate,
         owners: &[String],
         explicit_due: Option<EventTime>,
-    ) -> Result<bool> {
+    ) -> std::result::Result<IntakeOutcome, IntakeError> {
         self.intake_mail(message, verdict, today, owners, explicit_due, true)
     }
 
@@ -36,8 +53,7 @@ impl Session<'_> {
         owners: &[String],
         explicit_due: Option<EventTime>,
         deliberate: bool,
-    ) -> Result<bool> {
-        self.capacity_deferred = false;
+    ) -> std::result::Result<IntakeOutcome, IntakeError> {
         let models = self.models();
         let context = Context {
             today,
@@ -95,13 +111,13 @@ impl Session<'_> {
                     self.plan.push(format!(
                         "Parent {object} is outside the configured lists ({list})"
                     ));
-                    return Ok(false);
+                    return Ok(IntakeOutcome::Deferred);
                 }
                 if !*complete || !self.census_complete {
                     self.plan.push(format!(
                         "Location unresolved for parent {object}; refresh the calendars"
                     ));
-                    return Ok(false);
+                    return Ok(IntakeOutcome::Deferred);
                 }
                 continue;
             }
@@ -112,7 +128,7 @@ impl Session<'_> {
                 "Which copy of the to-do belongs to {}?",
                 message.envelope.key.0
             ));
-            return Ok(false);
+            return Ok(IntakeOutcome::Deferred);
         }
         let candidates: Vec<_> = identities
             .iter()
@@ -134,7 +150,7 @@ impl Session<'_> {
                 message.envelope.key.0,
                 matches.join(", ")
             ));
-            return Ok(false);
+            return Ok(IntakeOutcome::Deferred);
         }
         let mut existing = None;
         if let Some(todo) = candidates.first().copied().filter(|_| {
@@ -148,9 +164,11 @@ impl Session<'_> {
                     "Which to-do belongs to {}? Inspect the origin of {}.",
                     message.envelope.key.0, todo.uid
                 ));
-                return Ok(false);
+                return Ok(IntakeOutcome::Deferred);
             };
-            let (record, incoming) = self.adopt(todo, receipt, message, verdict, &context)?;
+            let (record, incoming) = self
+                .adopt(todo, receipt, message, verdict, &context)
+                .map_err(IntakeError::Matter)?;
             decision = incoming;
             existing = Some(record);
         }
@@ -159,7 +177,7 @@ impl Session<'_> {
                 "Defer {} until the configured lists are readable",
                 message.envelope.key.0
             ));
-            return Ok(false);
+            return Ok(IntakeOutcome::Deferred);
         }
 
         let key = &message.envelope.key.0;
@@ -167,7 +185,7 @@ impl Session<'_> {
         let (mut record, mail, edit) = match decision {
             Decision::Nothing => {
                 self.plan.push(format!("{key}: no change"));
-                return Ok(true);
+                return Ok(IntakeOutcome::Applied);
             }
             Decision::Create {
                 kind,
@@ -206,16 +224,14 @@ impl Session<'_> {
                 if self.unresolved.contains(&link.uid) {
                     self.plan
                         .push(format!("Defer {key} until the to-do is resolved"));
-                    return Ok(false);
+                    return Ok(IntakeOutcome::Deferred);
                 }
                 let mut r = existing
                     .clone()
                     .unwrap_or_else(|| self.records[&link.uid].clone());
-                let old = r
-                    .cache
-                    .todo
-                    .as_ref()
-                    .ok_or("matter has no to-do snapshot; refresh its calendar")?;
+                let old = r.cache.todo.as_ref().ok_or_else(|| {
+                    IntakeError::Matter("matter has no to-do snapshot; refresh its calendar".into())
+                })?;
                 let mut todo = old.clone();
                 if reopen {
                     todo.status = Some("NEEDS-ACTION".into());
@@ -242,7 +258,8 @@ impl Session<'_> {
                 }
                 let edit = if todo != *old {
                     let edit = CalendarEdit::Change(old.clone());
-                    let updated = proposed_update(old, todo, self.dry)?;
+                    let updated =
+                        proposed_update(old, todo, self.dry).map_err(IntakeError::Matter)?;
                     r.calendar = updated.calendar.clone();
                     r.cache.todo = Some(updated);
                     edit
@@ -271,14 +288,13 @@ impl Session<'_> {
             }
         };
         if self.writes + edit.cost(&record) > self.limit {
-            self.capacity_deferred = true;
             self.plan.push(format!(
                 "Defer {key} until the next sync so this run stays undoable"
             ));
-            return Ok(false);
+            return Ok(IntakeOutcome::Capacity);
         }
         if self.dry && matches!(edit, CalendarEdit::Create) {
-            writes::matter::check_create(&self.creates, record.todo_uid()).map_err(fail)?;
+            writes::matter::check_create(&self.creates, record.todo_uid())?;
         }
         attach(&mut record, message, mail);
         match self.journal(record, edit) {
@@ -287,17 +303,17 @@ impl Session<'_> {
                     self.unlinked.remove(parent.todo_uid());
                 }
             }
-            Err(error @ (CalendarError::Service(_) | CalendarError::Unverified(_))) => {
-                return Err(fail(error));
+            Err(error @ (CalendarError::Service(_) | CalendarError::Unverified { .. })) => {
+                return Err(error.into());
             }
             Err(error) => {
                 self.plan
                     .push(format!("Defer {}: {error}", message.envelope.key.0));
-                return Ok(false);
+                return Ok(IntakeOutcome::Refused(error.to_string()));
             }
         }
         self.plan.push(summary);
 
-        Ok(true)
+        Ok(IntakeOutcome::Applied)
     }
 }

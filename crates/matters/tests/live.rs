@@ -5,7 +5,7 @@ use stagecoach_calendula::{
 };
 use stagecoach_matters::{
     briefing,
-    live::{Session, DELETED, REPLIED},
+    live::{IntakeOutcome, Session, DELETED, REPLIED},
     State,
 };
 use stagecoach_mover::{testing::FakeMail, MemStore};
@@ -36,6 +36,7 @@ fn intake(run: &mut Session, m: &Message, kind: Kind) -> bool {
         &["owner@example.test".into()],
     )
     .unwrap()
+        == IntakeOutcome::Applied
 }
 fn verdict(m: &Message, kind: Kind) -> Verdict {
     Verdict {
@@ -354,9 +355,11 @@ fn stale_phone_revision_defers_the_list_move_without_creating_a_copy() {
         model: "fixture".into(),
         policy: "fixture".into(),
     };
-    assert!(!run
-        .intake(&m, &v, "2026-11-25".parse().unwrap(), &[])
-        .unwrap());
+    assert!(
+        run.intake(&m, &v, "2026-11-25".parse().unwrap(), &[])
+            .unwrap()
+            != IntakeOutcome::Applied
+    );
     assert_eq!(b.events.borrow().len(), 1);
     assert_eq!(b.events.borrow()[0].calendar, "waiting");
     assert_eq!(s.matters().unwrap()[0].cache.mails.len(), 1);
@@ -706,14 +709,16 @@ fn reply_first_adopts_phone_moved_card_and_refuses_two_candidates() {
     let mut run = session(&b, &s, "sync", false);
     let mut reply = fixture("reply", Some("first"));
     reply.references.push(MailKey("second".into()));
-    assert!(!run
-        .intake(
+    assert!(
+        run.intake(
             &reply,
             &verdict(&reply, Kind::UserAction),
             "2026-11-25".parse().unwrap(),
             &[]
         )
-        .unwrap());
+        .unwrap()
+            != IntakeOutcome::Applied
+    );
     reply.references.clear();
     intake(&mut run, &reply, Kind::UserAction);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
@@ -985,15 +990,20 @@ fn pending_create_blocks_the_same_mail_in_a_new_destination() {
     let receipts = s.calendar_changes().unwrap();
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].calendar, "waiting");
-    assert!(original.contains(&format!(
+    assert!(
+        matches!(&original, stagecoach_matters::live::IntakeError::Calendar(CalendarError::Unverified { receipt_id, .. }) if *receipt_id == receipts[0].id)
+    );
+    assert!(original.to_string().contains(&format!(
         "in set original; inspect receipt {}",
         receipts[0].id
     )));
 
     for dry in [true, false] {
         assert_eq!(
-            judge(Kind::UserAction, "replacement", dry),
-            Err(original.clone())
+            judge(Kind::UserAction, "replacement", dry)
+                .unwrap_err()
+                .to_string(),
+            original.to_string()
         );
         assert_eq!(json!(s.calendar_changes().unwrap()), json!(receipts));
         assert!(s.matters().unwrap().is_empty());
@@ -1017,6 +1027,7 @@ fn queued_create_is_linked_after_live_verification_without_resubmission() {
             &[]
         )
         .unwrap_err()
+        .to_string()
         .contains("original"));
     drop(run);
     let proposal = s.calendar_changes().unwrap()[0].proposed.clone().unwrap();
@@ -1303,13 +1314,13 @@ fn a_refused_update_replans_after_restart_and_keeps_the_phone_step() {
     let today = "2026-11-26".parse().unwrap();
     b.events.borrow_mut()[0].description = Some("phone step".into());
     b.events.borrow_mut()[0].revision = Some("new revision".into());
-    assert!(!run.intake(&m, &v, today, &[]).unwrap());
+    assert!(run.intake(&m, &v, today, &[]).unwrap() != IntakeOutcome::Applied);
     assert!(intake(&mut run, &fixture("other", None), Kind::UserAction));
     drop(run);
     drop(s);
     let s = stagecoach_mover::SqliteStore::open(&path).unwrap();
     let mut run = Session::open(&b, &s, "action", "waiting", "later", false).unwrap();
-    assert!(run.intake(&m, &v, today, &[]).unwrap());
+    assert!(run.intake(&m, &v, today, &[]).unwrap() == IntakeOutcome::Applied);
     assert_eq!(
         b.events.borrow()[0].description.as_deref(),
         Some("phone step")
@@ -1768,7 +1779,7 @@ fn an_unconfirmed_create_does_not_reserve_a_related_mail() {
                 &[],
             )
             .unwrap_err();
-        assert!(error.contains("unverified"));
+        assert!(error.to_string().contains("unverified"));
         drop(run);
         assert!(intake(
             &mut session(&b, &s, "related", false),
@@ -1850,9 +1861,9 @@ fn verified_update_keeps_later_asks_writable_and_phone_overrides_sticky() {
     observed.revision = Some("\"recovered\"".into());
     b.events.borrow_mut()[0] = observed;
     let mut run = session(&b, &s, "retry", false);
-    assert!(run.intake(&second, &v, day, &[]).unwrap());
+    assert!(run.intake(&second, &v, day, &[]).unwrap() == IntakeOutcome::Applied);
     let (third, v) = ask("third", "2026-12-02");
-    assert!(run.intake(&third, &v, day, &[]).unwrap());
+    assert!(run.intake(&third, &v, day, &[]).unwrap() == IntakeOutcome::Applied);
     drop(run);
     assert_eq!(b.events.borrow()[0].description.as_deref(), Some("third"));
     assert_eq!(
@@ -1866,9 +1877,12 @@ fn verified_update_keeps_later_asks_writable_and_phone_overrides_sticky() {
         events[0].due = None;
     }
     let (fourth, v) = ask("fourth", "2026-12-03");
-    assert!(session(&b, &s, "phone", false)
-        .intake(&fourth, &v, day, &[])
-        .unwrap());
+    assert!(
+        session(&b, &s, "phone", false)
+            .intake(&fourth, &v, day, &[])
+            .unwrap()
+            == IntakeOutcome::Applied
+    );
     assert_eq!(b.events.borrow()[0].description.as_deref(), Some("phone"));
     assert_eq!(b.events.borrow()[0].due, None);
 }
@@ -2098,6 +2112,7 @@ fn full_set_defers_before_checking_the_pending_create_in_preview_and_live() {
     assert!(session(&b, &s, "original", false)
         .intake(&mail, &verdict(&mail, Kind::Waiting), today, &[])
         .unwrap_err()
+        .to_string()
         .contains("original"));
     for n in 0..10 {
         assert!(intake(
@@ -2109,8 +2124,11 @@ fn full_set_defers_before_checking_the_pending_create_in_preview_and_live() {
     let receipts = s.calendar_changes().unwrap();
     for dry in [true, false] {
         let mut run = session(&b, &s, "full", dry);
-        assert!(!intake(&mut run, &mail, Kind::UserAction));
-        assert!(run.capacity_deferred());
+        assert_eq!(
+            run.intake(&mail, &verdict(&mail, Kind::UserAction), today, &[])
+                .unwrap(),
+            IntakeOutcome::Capacity
+        );
         assert!(run.plan.last().unwrap().contains("stays undoable"));
         assert_eq!(json!(s.calendar_changes().unwrap()), json!(receipts));
     }

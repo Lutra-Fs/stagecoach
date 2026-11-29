@@ -1,23 +1,17 @@
 use crate::run::Report;
+use stagecoach_matters::live::{IntakeError, IntakeOutcome};
 use stagecoach_types::{
     calendar::{CalendarBackend, CalendarError, CalendarMutation},
     MailBackend, MailKey, Store,
 };
 
-// Intake returns its receipt reference as text. Verify the reference against the
-// journal, then distinguish a missing object from a present but mismatched one.
+// Verify the receipt and check the external object before counting a deferred create.
 fn create_not_visible(
     calendar: &dyn CalendarBackend,
     store: &dyn Store,
     key: &MailKey,
-    error: &str,
+    id: i64,
 ) -> Result<bool, String> {
-    let Some(id) = error
-        .rsplit_once("; inspect receipt ")
-        .and_then(|(_, id)| id.parse().ok())
-    else {
-        return Ok(false);
-    };
     let Some(change) = store.calendar_change(id).map_err(|e| e.to_string())? else {
         return Ok(false);
     };
@@ -28,7 +22,6 @@ fn create_not_visible(
             .matter_origin
             .as_ref()
             .is_some_and(|origin| origin.mail == *key)
-        || change.unverified_error().to_string() != error
     {
         return Ok(false);
     }
@@ -132,34 +125,29 @@ pub fn apply_groups(
         };
         session.select_set(owner, simulated.get(owner).copied().unwrap_or(0))?;
         let today = stagecoach_matters::local_day(verdict.at, zone)?;
-        let applied = match session.intake(&message, &verdict, today, owners) {
-            Ok(applied) => {
-                // Session also returns false for normal capacity and ownership deferrals.
-                // Only a journal refusal carries this per-message diagnostic.
-                if !applied {
-                    let prefix = format!("Defer {}: ", message.envelope.key.0);
-                    if let Some(reason) = session
-                        .plan
-                        .last()
-                        .and_then(|line| line.strip_prefix(&prefix))
-                    {
-                        report.errors.push(reason.to_owned());
-                    }
-                }
-                applied
-            }
+        let outcome = match session.intake(&message, &verdict, today, owners) {
+            Ok(outcome) => outcome,
             Err(error) => {
-                if create_not_visible(calendar, store, &message.envelope.key, &error)? {
+                let deferred = match &error {
+                    IntakeError::Calendar(CalendarError::Unverified { receipt_id, .. }) => {
+                        create_not_visible(calendar, store, &message.envelope.key, *receipt_id)?
+                    }
+                    _ => false,
+                };
+                if deferred {
                     report.deferred_todo_creates += 1;
                 } else {
-                    report.errors.push(error.clone());
+                    report.errors.push(error.to_string());
                 }
                 session
                     .plan
                     .push(format!("Defer {}: {error}", message.envelope.key.0));
-                false
+                IntakeOutcome::Deferred
             }
         };
+        if let IntakeOutcome::Refused(reason) = &outcome {
+            report.errors.push(reason.clone());
+        }
         if owner != set {
             for line in &mut session.plan {
                 *line = format!("[{owner}] {line}");
@@ -168,11 +156,11 @@ pub fn apply_groups(
         report.matter_plan.append(&mut session.plan);
         if dry {
             simulated.insert(owner.to_owned(), session.used());
-        } else if applied {
+        } else if outcome == IntakeOutcome::Applied {
             store
                 .finish_matter_mail(&message.envelope.key)
                 .map_err(|e| e.to_string())?;
-        } else if session.capacity_deferred() {
+        } else if outcome == IntakeOutcome::Capacity {
             store
                 .handoff_matter_mail(&message.envelope.key)
                 .map_err(|e| e.to_string())?;

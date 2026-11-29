@@ -300,9 +300,8 @@ fn encode(value: impl Serialize) -> Result<Value, FunctionError> {
 pub(crate) fn calendar_error(error: CalendarError) -> FunctionError {
     match error {
         CalendarError::Conflict(_) => FunctionError::CalendarConflict,
-        CalendarError::Other(message) | CalendarError::Unverified(message) => {
-            FunctionError::CalendarRefused(message)
-        }
+        CalendarError::Other(message) => FunctionError::CalendarRefused(message),
+        CalendarError::Unverified { .. } => FunctionError::CalendarRefused(error.to_string()),
         _ => FunctionError::CalendarFailed,
     }
 }
@@ -654,7 +653,7 @@ pub(crate) fn mail_todo(
                     .map_err(FunctionError::CalendarRefused)?;
             }
         }
-        let applied = session
+        let outcome = session
             .intake_with_due(
                 &message,
                 &verdict,
@@ -662,11 +661,13 @@ pub(crate) fn mail_todo(
                 owners,
                 due,
             )
-            .map_err(FunctionError::CalendarRefused)?;
-        if session.capacity_deferred() {
-            return Err(FunctionError::RunCapacity);
-        }
-        return Ok(!applied);
+            .map_err(|error| FunctionError::CalendarRefused(error.to_string()))?;
+        use stagecoach_matters::live::IntakeOutcome;
+        return match outcome {
+            IntakeOutcome::Applied => Ok(false),
+            IntakeOutcome::Capacity => Err(FunctionError::RunCapacity),
+            IntakeOutcome::Deferred | IntakeOutcome::Refused(_) => Ok(true),
+        };
     }
     let calendar = resolve_list(&**b, list)?;
     let todo = stagecoach_calendula::todo::mail_todo(

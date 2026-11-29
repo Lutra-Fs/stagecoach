@@ -74,7 +74,6 @@ impl<'a> Session<'a> {
             backend,
             store,
             set: set.into(),
-            capacity_deferred: false,
             action,
             waiting,
             roles: roles.clone(),
