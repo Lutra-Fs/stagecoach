@@ -273,6 +273,14 @@ pub enum CalendarError {
     Other(String),
 }
 
+impl From<crate::anyhow_free::StoreError> for CalendarError {
+    fn from(_: crate::anyhow_free::StoreError) -> Self {
+        Self::Service(
+            "calendar protective storage failed; inspect persisted changes before retrying".into(),
+        )
+    }
+}
+
 /// Only the MCP confirmation path after a successful outbox claim may pass `confirmed=true`.
 /// Other callers must pass false, including code mode and undo.
 /// Mutation methods return Err only when no mutation was applied or queued (including

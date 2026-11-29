@@ -84,13 +84,9 @@ fn exact_tools_annotations_and_budgets() {
 #[test]
 fn only_confirmation_path_can_authorize_invitation_writes() {
     let cal = include_str!("../src/calendar.rs");
-    assert_eq!(
-        cal.split_whitespace()
-            .collect::<String>()
-            .matches("write,true,Some(set_id)")
-            .count(),
-        1
-    );
+    let (direct, confirmation) = cal.split_once("fn confirm_locked(").unwrap();
+    assert!(!direct.contains("WriteIntent::Confirmed"));
+    assert_eq!(confirmation.matches("WriteIntent::Confirmed").count(), 1);
     assert!(!include_str!("../src/run.rs").contains("execute_in_set"));
     assert!(!include_str!("../../types/src/calendar.rs").contains("fn create_confirmed"));
 }

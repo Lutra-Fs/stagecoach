@@ -4,7 +4,7 @@ impl Session<'_> {
     pub(super) fn verified_create(&self, uid: &str) -> Option<&CalendarChange> {
         self.creates.iter().rev().find(|change| {
             change.undone_by.is_none()
-                && writes::matter::applied(change).is_some_and(|event| event.uid == uid)
+                && history::applied(change).is_some_and(|event| event.uid == uid)
         })
     }
 

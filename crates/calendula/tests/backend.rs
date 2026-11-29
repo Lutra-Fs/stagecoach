@@ -1058,7 +1058,12 @@ fn execute_confirmed(
     store: &dyn stagecoach_types::Store,
     write: stagecoach_journal::calendar::Write,
 ) -> Result<stagecoach_types::calendar::CalendarChange, stagecoach_types::calendar::CalendarError> {
-    stagecoach_journal::calendar::execute_in_set(backend, store, write, true, None)
+    stagecoach_journal::calendar::execute_locked(
+        backend,
+        &stagecoach_types::OpLockGuard::acquire(store)?,
+        write,
+        stagecoach_journal::calendar::WriteIntent::Confirmed { set_id: "fixture" },
+    )
 }
 
 #[test]

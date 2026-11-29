@@ -809,14 +809,7 @@ fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
     store.finish_move(move_id, MoveState::Executed).unwrap();
     let backend = FakeCalendar::new(vec![], vec![]);
     let todo:calendar::Event=serde_json::from_value(json!({"id":"","uid":"stagecoach-matter-first","recurring":false,"sequence":0,"calendar":"Tasks","title":"Sign","attendees":[],"busy":false,"component":"todo"})).unwrap();
-    execute_in_set(
-        &backend,
-        &store,
-        Write::Create(todo),
-        false,
-        Some("partial"),
-    )
-    .unwrap();
+    execute_in_set(&backend, &store, Write::Create(todo), Some("partial")).unwrap();
     let made = backend.events.borrow()[0].clone();
     fs::write(
         path.join("item.json"),

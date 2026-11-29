@@ -1,7 +1,8 @@
 use rusqlite::{params, Connection};
 use serde_json::{json, to_value};
-use stagecoach_calendula::{testing::FakeCalendar, todo::lists::ListGroups};
+use stagecoach_calendula::testing::FakeCalendar;
 use stagecoach_matters::import::{EventStore, Report};
+use stagecoach_matters::live::ListGroups;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::{calendar::*, matter::*, Store};
 

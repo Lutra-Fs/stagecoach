@@ -128,7 +128,7 @@ impl Session<'_> {
         // A cancelled source can have been reopened or moved on the phone too.
         let mut expected = BTreeMap::new();
         for step in &steps {
-            let after = writes::matter::applied(step).ok_or("calendar change is unverified")?;
+            let after = history::applied(step).ok_or("calendar change is unverified")?;
             expected.insert(&after.uid, after);
         }
         for after in expected.values() {

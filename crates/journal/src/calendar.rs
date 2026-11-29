@@ -1,5 +1,4 @@
 //! Durable write-ahead calendar changes; interrupted calls are never replayed.
-pub mod matter;
 use stagecoach_calendula::{allow_delete, source, time, validate_revision, writable_event};
 use stagecoach_types::{calendar::*, OpLockGuard, Store};
 
@@ -18,13 +17,6 @@ pub enum Write {
         revision: String,
     },
     Undo(i64),
-}
-fn storage<T>(r: stagecoach_types::anyhow_free::Result<T>) -> Result<T, CalendarError> {
-    r.map_err(|_| {
-        CalendarError::Service(
-            "calendar protective storage failed; inspect persisted changes before retrying".into(),
-        )
-    })
 }
 fn snapshot(mut event: Event, confirmed: bool) -> Result<CalendarSnapshot, CalendarError> {
     source::allowed_with(&event, confirmed)?;
@@ -58,7 +50,7 @@ pub fn preview(
     store: &dyn Store,
     write: Write,
 ) -> Result<CalendarChange, CalendarError> {
-    let _lock = storage(store.lock())?;
+    let _lock = store.lock()?;
     prepare(backend, store, write, true).map(|(_, change)| change)
 }
 pub fn execute(
@@ -66,7 +58,7 @@ pub fn execute(
     store: &dyn Store,
     write: Write,
 ) -> Result<CalendarChange, CalendarError> {
-    execute_in_set(backend, store, write, false, None)
+    execute_in_set(backend, store, write, None)
 }
 // Follow only durable reversals of dependent operations in the same original set.
 // Never adopt the current backend ETag: an unrelated edit must still conflict.
@@ -88,7 +80,7 @@ fn restored_target(
         return Ok(None);
     };
     let mut id = event.id.clone();
-    let changes = storage(store.calendar_changes())?;
+    let changes = store.calendar_changes()?;
     for later in changes
         .iter()
         .filter(|c| c.id > original.id && c.set_id.as_ref() == Some(set) && c.reverses.is_none())
@@ -135,6 +127,19 @@ fn restored_target(
     }
     Ok(Some((id, revision)))
 }
+/// Matters follow the proposed UID even when the destination list changes.
+pub fn check_pending_create(changes: &[CalendarChange], uid: &str) -> Result<(), CalendarError> {
+    if let Some(pending) = changes.iter().find(|c| {
+        c.operation == "create"
+            && !c.rejected
+            && !matches!(c.mutation, Some(CalendarMutation::Applied { .. }))
+            && c.proposed.as_ref().is_some_and(|s| s.event.uid == uid)
+    }) {
+        return Err(pending.unverified_error());
+    }
+    Ok(())
+}
+
 fn is_matter_todo(event: &Event) -> bool {
     event.component == Component::Todo
         && ["stagecoach-matter-", "stagecoach-step-", "stagecoach-mail-"]
@@ -158,7 +163,8 @@ fn prepare(
     let mut reverses = None;
     let mut restoring = false;
     if let Write::Undo(id) = write {
-        let original = storage(store.calendar_change(id))?
+        let original = store
+            .calendar_change(id)?
             .ok_or_else(|| time::invalid("unknown calendar change"))?;
         if original.undone_by.is_some()
             || !matches!(original.mutation, Some(CalendarMutation::Applied { .. }))
@@ -225,10 +231,10 @@ fn prepare(
         Write::CopyTodo(_) | Write::Undo(_) => unreachable!(),
     }
     .clone();
-    let changes = storage(store.calendar_changes())?;
+    let changes = store.calendar_changes()?;
     if let Write::Create(event) = &write {
         if is_matter_todo(event) {
-            matter::check_create(&changes, &event.uid)?;
+            check_pending_create(&changes, &event.uid)?;
         }
     }
     if let Some(pending) = changes.iter().find(|c| {
@@ -311,58 +317,63 @@ fn prepare(
     };
     Ok((write, change))
 }
-/// `confirmed` may be true only after MCP has committed the outbox claim.
+/// Execute a direct calendar write. Attendee proposals require a claimed confirmation.
 pub fn execute_in_set(
     backend: &dyn CalendarBackend,
     store: &dyn Store,
     write: Write,
-    confirmed: bool,
     set_id: Option<&str>,
 ) -> Result<CalendarChange, CalendarError> {
-    let guard = storage(OpLockGuard::acquire(store))?;
-    execute_locked(backend, &guard, write, confirmed, set_id)
+    let guard = OpLockGuard::acquire(store)?;
+    execute_locked(backend, &guard, write, WriteIntent::Direct { set_id })
+}
+
+/// Information persisted alongside a calendar intent. Matter steps always use unconfirmed writes.
+pub enum WriteIntent<'a> {
+    Direct {
+        set_id: Option<&'a str>,
+    },
+    Confirmed {
+        set_id: &'a str,
+    },
+    Matter {
+        set_id: &'a str,
+        transfer: Option<&'a str>,
+        origin: Option<MatterOrigin>,
+    },
 }
 
 /// Apply a change under the caller's existing operation lock.
 ///
 /// ```compile_fail
-/// use stagecoach_journal::calendar::{execute_locked, Write};
+/// use stagecoach_journal::calendar::{execute_locked, Write, WriteIntent};
 /// use stagecoach_types::{calendar::CalendarBackend, Store};
 /// fn submit(backend: &dyn CalendarBackend, store: &dyn Store, write: Write) {
-///     execute_locked(backend, store, write, false, None).unwrap();
+///     execute_locked(backend, store, write, WriteIntent::Direct { set_id: None }).unwrap();
 /// }
 /// ```
 pub fn execute_locked(
     backend: &dyn CalendarBackend,
     store: &OpLockGuard<'_>,
     write: Write,
-    confirmed: bool,
-    set_id: Option<&str>,
+    intent: WriteIntent<'_>,
 ) -> Result<CalendarChange, CalendarError> {
-    execute_step_locked(backend, store, write, confirmed, set_id, None)
-}
-
-struct MatterStep<'a> {
-    transfer: Option<&'a str>,
-    origin: Option<MatterOrigin>,
-}
-
-fn execute_step_locked(
-    backend: &dyn CalendarBackend,
-    store: &OpLockGuard<'_>,
-    write: Write,
-    confirmed: bool,
-    set_id: Option<&str>,
-    matter: Option<MatterStep>,
-) -> Result<CalendarChange, CalendarError> {
+    let (set_id, confirmed) = match &intent {
+        WriteIntent::Direct { set_id } => (*set_id, false),
+        WriteIntent::Confirmed { set_id } => (Some(*set_id), true),
+        WriteIntent::Matter { set_id, .. } => (Some(*set_id), false),
+    };
     let (write, mut change) = prepare(backend, &**store, write, confirmed)?;
     change.set_id = set_id.map(str::to_owned);
-    if let Some(step) = matter {
+    if let WriteIntent::Matter {
+        transfer, origin, ..
+    } = intent
+    {
         change.matter_edit = true;
-        change.matter_origin = step.origin;
-        change.transfer_matter = step.transfer.map(str::to_owned);
+        change.matter_origin = origin;
+        change.transfer_matter = transfer.map(str::to_owned);
     }
-    change.id = storage(store.begin_calendar(&change))?;
+    change.id = store.begin_calendar(&change)?;
     let result = match write {
         Write::Create(event) => backend.create(&event, confirmed),
         Write::Update { event, revision } => backend.update(&event, &revision, confirmed),
@@ -377,13 +388,13 @@ fn execute_step_locked(
         Ok(result) => result,
         Err(error) => {
             change.rejected = true;
-            storage(store.finish_calendar(&change))?;
+            store.finish_calendar(&change)?;
             return Err(error);
         }
     };
     attach_undo(&mut change, &result);
     change.mutation = Some(result);
-    storage(store.finish_calendar(&change))?;
+    store.finish_calendar(&change)?;
     Ok(change)
 }
 
@@ -418,46 +429,41 @@ fn attach_undo(change: &mut CalendarChange, result: &CalendarMutation) {
     }
 }
 
-use stagecoach_types::matter::Record;
-
-pub fn record_matter_locked(
-    store: &OpLockGuard<'_>,
-    set: &str,
-    record: &Record,
-    previous: Option<&Record>,
-    steps: Vec<i64>,
-) -> Result<CalendarChange, CalendarError> {
-    let uid = &record.matter.uid;
-    let previous = previous
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|_| time::invalid("invalid matter snapshot"))?;
-    let change = CalendarChange {
-        matter_edit: false,
-        matter_origin: None,
-        transfer_matter: None,
-        restore_origin: None,
-        id: 0,
-        set_id: Some(set.into()),
-        calendar: record.calendar.clone(),
-        operation: "matter".into(),
-        before: None,
-        proposed: None,
-        mutation: Some(CalendarMutation::Applied {
-            object_id: uid.clone(),
-            event: record.cache.todo.clone(),
-        }),
-        undo: Some(CalendarUndo::Matter {
-            uid: uid.clone(),
-            version: record.cache.version.clone(),
-            steps: Some(steps),
-            previous,
-        }),
-        rejected: false,
-        undone_by: None,
-        reverses: None,
+/// Resolve a previously journalled matter step from the exact proposed calendar source.
+pub fn reconcile_proposal(change: &mut CalendarChange, event: &Event) -> bool {
+    if change.rejected || matches!(change.mutation, Some(CalendarMutation::Applied { .. })) {
+        return false;
+    }
+    let result = match &change.proposed {
+        Some(proposed)
+            if event.calendar == change.calendar
+                && event
+                    .revision
+                    .as_deref()
+                    .is_some_and(|r| validate_revision(r).is_ok())
+                && match &change.mutation {
+                    Some(CalendarMutation::Queued { object_id })
+                    | Some(CalendarMutation::Unconfirmed {
+                        object_id: Some(object_id),
+                    }) => &event.id == object_id,
+                    _ => true,
+                }
+                && event.uid == proposed.event.uid
+                && event
+                    .source
+                    .as_deref()
+                    .is_some_and(|raw| source::equivalent(raw, &proposed.source)) =>
+        {
+            CalendarMutation::Applied {
+                object_id: event.id.clone(),
+                event: Some(event.clone()),
+            }
+        }
+        _ => return false,
     };
-    storage(store.commit_matter(uid, Some(record), &change))
+    attach_undo(change, &result);
+    change.mutation = Some(result);
+    true
 }
 
 #[cfg(test)]

@@ -670,7 +670,7 @@ pub(crate) fn mail_todo(
         };
     }
     let calendar = resolve_list(&**b, list)?;
-    let todo = stagecoach_calendula::todo::mail_todo(
+    let todo = stagecoach_matters::live::mail_todo(
         format!("stagecoach-mail-{}", envelope.key.0),
         calendar,
         envelope.subject.clone(),
@@ -726,7 +726,7 @@ pub(crate) fn call(
                     .groups
                     .resolve(&calendars, action, waiting)
                     .map_err(FunctionError::CalendarRefused)?;
-                let live = stagecoach_calendula::todo::lists::ListedTodos::read(&**b, &roles)
+                let live = stagecoach_matters::live::ListedTodos::read(&**b, &roles)
                     .map_err(calendar_error)?;
                 let missing = records
                     .iter()
@@ -1003,7 +1003,7 @@ fn write(
             )
             .map(CalendarWriteOutput::Pending);
     }
-    writes::execute_in_set(backend, store, write, false, Some(&ctx.set_id))
+    writes::execute_in_set(backend, store, write, Some(&ctx.set_id))
         .map_err(calendar_error)
         .map(public_change)
         .map(CalendarWriteOutput::Applied)
@@ -1014,7 +1014,12 @@ pub(crate) fn confirm_locked(
     write: Write,
     set_id: &str,
 ) -> Result<CalendarChangeOutput, FunctionError> {
-    writes::execute_locked(backend, store, write, true, Some(set_id))
-        .map_err(calendar_error)
-        .map(public_change)
+    writes::execute_locked(
+        backend,
+        store,
+        write,
+        writes::WriteIntent::Confirmed { set_id },
+    )
+    .map_err(calendar_error)
+    .map(public_change)
 }

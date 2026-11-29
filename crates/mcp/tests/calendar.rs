@@ -429,14 +429,8 @@ fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
         let path = dir.path().join("db");
         let store = SqliteStore::open(&path).unwrap();
         let b = calendar();
-        let created = execute_in_set(
-            &b,
-            &store,
-            Write::Create(event()),
-            false,
-            Some("original-set"),
-        )
-        .unwrap();
+        let created =
+            execute_in_set(&b, &store, Write::Create(event()), Some("original-set")).unwrap();
         let mut e = match created.mutation.unwrap() {
             CalendarMutation::Applied { event: Some(e), .. } => e,
             _ => panic!(),
@@ -447,7 +441,6 @@ fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
             &b,
             &store,
             Write::Update { event: e, revision },
-            false,
             Some("original-set"),
         )
         .unwrap();
@@ -455,7 +448,6 @@ fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
             &b,
             &store,
             Write::Undo(update.id),
-            false,
             Some("first-undo-attempt"),
         )
         .unwrap();
@@ -470,7 +462,6 @@ fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
                 &b,
                 &store,
                 Write::Update { event: e, revision },
-                false,
                 Some("different-set"),
             )
             .unwrap();

@@ -81,7 +81,7 @@ impl Session<'_> {
         for receipt in self
             .creates
             .iter()
-            .filter(|c| writes::matter::applied(c).is_some())
+            .filter(|c| history::applied(c).is_some())
         {
             let Some(proposal) = &receipt.proposed else {
                 continue;
@@ -199,8 +199,7 @@ impl Session<'_> {
                 let due = explicit_due.or(due);
                 let when = due.as_ref().map(time_text).unwrap_or("undated");
                 summary = format!("{key}: create {title} in {calendar} ({when}) — {description}");
-                let todo =
-                    stagecoach_calendula::todo::mail_todo(uid, calendar, title, description, due);
+                let todo = mail_todo(uid, calendar, title, description, due);
                 (
                     adopt::new_record(todo, kind, keys),
                     mail,
@@ -294,7 +293,7 @@ impl Session<'_> {
             return Ok(IntakeOutcome::Capacity);
         }
         if self.dry && matches!(edit, CalendarEdit::Create) {
-            writes::matter::check_create(&self.creates, record.todo_uid())?;
+            stagecoach_journal::calendar::check_pending_create(&self.creates, record.todo_uid())?;
         }
         attach(&mut record, message, mail);
         match self.journal(record, edit) {

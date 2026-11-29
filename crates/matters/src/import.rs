@@ -1,9 +1,9 @@
 //! Bind legacy events to a snapshot of existing to-dos without calendar mutations.
 mod bindings;
 mod source;
+use crate::live::{outside_locations, ListGroups, ListedTodos};
 use bindings::Bindings;
 use serde::Serialize;
-use stagecoach_calendula::todo::lists::{outside_locations, ListGroups, ListedTodos};
 use stagecoach_store::SqliteStore;
 use stagecoach_types::{calendar::CalendarBackend, matter::*, Store};
 use std::path::Path;

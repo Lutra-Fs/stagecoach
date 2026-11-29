@@ -1,46 +1,9 @@
 //! VTODO parsing from raw iCalendar sources, read through the component-agnostic item API.
-pub mod lists;
 use crate::{nonempty, source::unescape, time};
 use stagecoach_types::calendar::{
     Attendee, CalendarError, CalendarPerson, Component, Event, EventTime,
 };
 use std::io::Cursor;
-
-/// New mail-linked VTODO, before the conditional create assigns its resource id.
-pub fn mail_todo(
-    uid: String,
-    calendar: String,
-    title: String,
-    description: String,
-    due: Option<EventTime>,
-) -> Event {
-    Event {
-        id: String::new(),
-        uid,
-        recurrence_id: None,
-        recurring: false,
-        component: Component::Todo,
-        timezone: None,
-        organizer: None,
-        sequence: 0,
-        status: None,
-        transparency: None,
-        calendar,
-        title,
-        start: None,
-        end: None,
-        due,
-        completed: None,
-        priority: None,
-        location: None,
-        description: Some(description),
-        attendees: vec![],
-        recurrence: None,
-        revision: None,
-        source: None,
-        busy: false,
-    }
-}
 
 /// An iCalendar DATE-TIME value (RFC 5545 3.3.5) as an RFC 3339 string with an explicit
 /// offset — the form the typed contract carries everywhere. A TZID parameter resolves a

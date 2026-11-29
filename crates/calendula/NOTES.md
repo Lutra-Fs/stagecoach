@@ -134,13 +134,10 @@ UTF-8 supplied by a server.
 
 ## Durable changes and undo
 
-`writes::execute` holds the shared Store lock across authorization, whole-object
-read, durable intent, mutation and verification. Schema v5 adds a protective
-`calendar_changes` table to the existing SQLite database (FULL synchronous/WAL).
-Snapshots explicitly serialize private source separately from Event, whose
-source remains skipped in JSON and schemas. The four documented Store methods
-begin/finish/read/list calendar changes fail closed on stores without support.
-This table belongs in the same protective database backup as moves and undo marks.
+The calendar journal holds the store's operation lock across authorization, the
+whole-object read, durable intent, mutation and verification. The store owns the
+`calendar_changes` table in the same SQLite backup as moves and undo marks.
+Snapshots serialize private source separately from the public Event projection.
 
 - Create is confirmed only after receipt-id read-back, a strong ETag and complete
   source equality (allowing only line endings/folding). Undo is gated deletion.
@@ -160,26 +157,18 @@ This table belongs in the same protective database backup as moves and undo mark
   undo reservation, preserving the original service/refusal/conflict error.
   Queued/uncertain reversals keep it reserved.
 
-An interrupted call leaves a durable intent; queued receipts, unknown command
-outcomes and failed/mismatched read-backs remain not-yet-confirmed. They have no
-undo and block further writes to that calendar. `calendar.changes` exposes their
-ids and state without private snapshots. There is deliberately no automatic
-replay or promotion from a later matching read: without a write revision receipt,
-that cannot establish ownership of intervening changes. Operator inspection of
-the server and protective log is required for those outcomes. Queued-provider
-reconciliation is not advertised; the production adapter only selects CalDAV.
+Interrupted calls leave durable intents. The journal never replays a remote write.
+A matter census can settle a VTODO proposal when its calendar, UID, strong
+revision, source and any known server object ID match. Duplicates are ambiguous.
+Other unresolved outcomes require inspection of the remote object and the local
+receipt. Change views omit private snapshots.
 
-MCP registers create/update/remove/undo as conditional own-event operations. Writes
-with current or proposed attendees prepare a durable single-use confirmation outside
-run, including attendee removal and invitation deletion. `CalendarBackend` adds
-explicit default-unsupported create_confirmed/update_confirmed/delete_confirmed methods;
-only the confirmed callback invokes them. The adapter keeps revision and source guards
-on both paths. `writes::preview` performs preflight without an intent or remote write;
-`execute_confirmed` rechecks under the shared Store lock and never supplies undo for
-attendee actions. Run refuses these actions before creating a pending item.
-Deletion is named `calendar.remove` in both MCP and code mode because the frozen
-sandbox declaration generator rejects the reserved identifier `calendar.delete`.
-This is a naming adaptation only; delete and undo semantics are unchanged.
+Writes with current or proposed attendees use a single-use confirmation outside
+run, including attendee removal and invitation deletion. Journal preview checks
+the proposal without a remote write. After the outbox claim, execution rechecks
+under the operation lock. An attendee write remains irreversible when a later
+census verifies it. The backend enforces the same revision and source checks on
+direct and confirmed writes.
 The existing run change set retains returned durable change ids and per-change
 undo instructions, including partial and uncertain outcomes. Agenda's editing
 flag remains false because the card has no calendar editor wired to these tools.

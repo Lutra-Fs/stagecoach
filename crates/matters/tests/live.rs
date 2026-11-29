@@ -371,7 +371,7 @@ fn legacy_card_todo_is_adopted_without_changing_its_uid_or_owner_fields() {
     // Make a VTODO with the identity used by the pre-matter card action.
     let mut old:Event=serde_json::from_value(json!({"id":"","uid":"stagecoach-mail-first","recurrence_id":null,"recurring":false,"component":"todo","timezone":null,"organizer":null,"sequence":0,"status":null,"transparency":null,"calendar":"waiting","title":"Owner title","description":"Leave this note","attendees":[],"busy":false})).unwrap();
     old.priority = Some(4);
-    execute_in_set(&b, &s, Write::Create(old), false, Some("old-card")).unwrap();
+    execute_in_set(&b, &s, Write::Create(old), Some("old-card")).unwrap();
     assert!(intake(
         &mut session(&b, &s, "new", false),
         &source,
@@ -701,7 +701,7 @@ fn reply_first_adopts_phone_moved_card_and_refuses_two_candidates() {
     let mut second = old.clone();
     second.uid = "stagecoach-mail-second".into();
     for item in [old, second] {
-        execute_in_set(&b, &s, Write::Create(item), false, Some("card")).unwrap();
+        execute_in_set(&b, &s, Write::Create(item), Some("card")).unwrap();
     }
     b.events.borrow_mut()[0].calendar = "action".into();
     b.events.borrow_mut()[0].id = "phone.ics".into();
@@ -921,7 +921,6 @@ fn transfer_and_undo_use_no_deletes_even_if_phone_removes_a_copy() {
             id: old.id,
             revision: old.revision.unwrap()
         },
-        false,
         Some("delete")
     )
     .is_err());
@@ -1517,7 +1516,6 @@ fn completion_reversal_withdraws_delivered_and_suppresses_pending_memory() {
                 event: todo,
                 revision,
             },
-            false,
             Some("complete"),
         )
         .unwrap();
@@ -1548,7 +1546,7 @@ esac
             s.finish_matter_delivery(&delivery, "test", "closed")
                 .unwrap();
         }
-        execute_in_set(&b, &s, Write::Undo(receipt.id), false, Some("undo")).unwrap();
+        execute_in_set(&b, &s, Write::Undo(receipt.id), Some("undo")).unwrap();
         session(&b, &s, "reopen", false).memories(&cfg).unwrap();
         let r = s.matters().unwrap().pop().unwrap();
         assert_eq!(r.matter.state, State::Open);
@@ -1796,7 +1794,7 @@ fn an_unconfirmed_create_does_not_reserve_a_related_mail() {
 fn completed_card_parent_reopens_for_a_distinct_ask() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let old: Event = serde_json::from_value(json!({"id":"","uid":"stagecoach-mail-parent","recurring":false,"component":"todo","sequence":0,"calendar":"action","title":"Owner title","description":"Owner step","attendees":[],"busy":false})).unwrap();
-    execute_in_set(&b, &s, Write::Create(old), false, Some("card")).unwrap();
+    execute_in_set(&b, &s, Write::Create(old), Some("card")).unwrap();
     let mut completed = b.events.borrow()[0].clone();
     completed.status = Some("COMPLETED".into());
     completed.completed = Some("2026-11-25T09:00:00Z".into());
@@ -1807,7 +1805,6 @@ fn completed_card_parent_reopens_for_a_distinct_ask() {
             revision: completed.revision.clone().unwrap(),
             event: completed,
         },
-        false,
         Some("phone"),
     )
     .unwrap();
@@ -1938,7 +1935,7 @@ fn outside_card_parent_defers_reply_until_original_returns() {
     });
     let uid = "stagecoach-mail-parent";
     let old:Event = serde_json::from_value(json!({"id":"","uid":uid,"recurring":false,"sequence":0,"component":"todo","calendar":"action","title":"Card to-do","attendees":[],"busy":false})).unwrap();
-    execute_in_set(&b, &s, Write::Create(old), false, Some("card")).unwrap();
+    execute_in_set(&b, &s, Write::Create(old), Some("card")).unwrap();
     b.events.borrow_mut()[0].calendar = "personal".into();
     let reply = fixture("reply", Some("parent"));
     for incomplete in [false, true] {
@@ -2047,7 +2044,7 @@ fn card_parent(b: &FakeCalendar, s: &SqliteStore, list: &str) {
         "attendees": [], "busy": false
     }))
     .unwrap();
-    execute_in_set(b, s, Write::Create(event), false, Some("card")).unwrap();
+    execute_in_set(b, s, Write::Create(event), Some("card")).unwrap();
 }
 
 #[test]
@@ -2241,7 +2238,7 @@ fn interrupted_scope_change_keeps_the_previous_briefing_until_retry() {
 fn a_reconciled_attendee_todo_remains_irreversible() {
     let calendar = calendar();
     let store = SqliteStore::in_memory().unwrap();
-    let mut proposal = stagecoach_calendula::todo::mail_todo(
+    let mut proposal = stagecoach_matters::live::mail_todo(
         "invited".into(),
         "action".into(),
         "Invited".into(),
@@ -2257,12 +2254,13 @@ fn a_reconciled_attendee_todo_remains_irreversible() {
         .replace(Some(Ok(CalendarMutation::Queued {
             object_id: "invite.ics".into(),
         })));
-    let receipt = execute_in_set(
+    let receipt = stagecoach_journal::calendar::execute_locked(
         &calendar,
-        &store,
+        &OpLockGuard::acquire(&store).unwrap(),
         Write::Create(proposal),
-        true,
-        Some("invitation"),
+        stagecoach_journal::calendar::WriteIntent::Confirmed {
+            set_id: "invitation",
+        },
     )
     .unwrap();
     let snapshot = receipt.proposed.unwrap();
@@ -2281,4 +2279,39 @@ fn a_reconciled_attendee_todo_remains_irreversible() {
         reconciled.undo.is_none(),
         "an invitation cannot be unsent by undo"
     );
+}
+
+#[test]
+fn completion_resolves_duplicate_uids_from_one_read_of_each_configured_list() {
+    use stagecoach_matters::live::{completion_target, mail_todo, ListGroups};
+    let backend = calendar();
+    let store = SqliteStore::in_memory().unwrap();
+    let mut active = mail_todo(
+        "step".into(),
+        "waiting".into(),
+        "Waiting".into(),
+        String::new(),
+        None,
+    );
+    active.id = "live.ics".into();
+    active.revision = Some("current".into());
+    let mut retired = active.clone();
+    retired.calendar = "action".into();
+    retired.id = "retired.ics".into();
+    retired.status = Some("CANCELLED".into());
+    backend.events.borrow_mut().extend([retired, active]);
+    let target = completion_target(
+        "step",
+        &backend,
+        &store,
+        &ListGroups::default(),
+        Some("action"),
+        Some("waiting"),
+    )
+    .unwrap();
+    assert_eq!(
+        (target.id.as_str(), target.revision.as_deref()),
+        ("live.ics", Some("current"))
+    );
+    assert_eq!(&*backend.todo_reads.borrow(), &["action", "waiting"]);
 }

@@ -334,7 +334,7 @@ fn public_adoption_transfer_undo_keeps_the_parent_for_the_next_reply() {
     let parent = "stagecoach-mail-1";
     let event = serde_json::from_value(json!({"id":"","uid":parent,"recurring":false,"sequence":0,"component":"todo","calendar":"waiting","title":"Original","attendees":[],"busy":false})).unwrap();
     use stagecoach_journal::calendar::{execute_in_set, Write};
-    execute_in_set(&b, &s, Write::Create(event), false, Some("card")).unwrap();
+    execute_in_set(&b, &s, Write::Create(event), Some("card")).unwrap();
     let (m, v) = mail(2, Some(1), Kind::UserAction);
     s.publish_matter_mail(&m, &v, "adopt").unwrap();
     sync(&b, &s, "adopt");

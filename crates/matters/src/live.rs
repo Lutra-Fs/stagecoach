@@ -3,7 +3,6 @@ use crate::{
     decide, replies, Context, Decision, KeyKind, LinkedMail, Matter, MatterKey, MatterKind, State,
 };
 use chrono::NaiveDate;
-use stagecoach_journal::calendar::{self as writes, matter::History};
 use stagecoach_types::{
     calendar::*,
     matter::{Answer, Cache, MailRef, Outcome, QuestionKind, Record},
@@ -14,13 +13,17 @@ use std::collections::BTreeMap;
 mod adopt;
 pub(crate) use adopt::new_record;
 mod census;
+mod completion;
+pub use completion::completion_target;
 mod correction;
 pub use correction::correct_run;
 mod edit;
-use stagecoach_calendula::todo::lists::ListedTodos;
-pub use stagecoach_calendula::todo::lists::{outside_locations, resolve_list, ListGroups};
+mod history;
+use history::History;
 mod intake;
 pub use intake::{IntakeError, IntakeOutcome};
+mod lists;
+pub use lists::{mail_todo, outside_locations, resolve_list, ListGroups, ListedTodos};
 mod sent;
 pub use sent::read_sent;
 
@@ -106,7 +109,7 @@ impl<'a> Session<'a> {
                 CalendarEdit::Create => self.apply_edit(&mut record, None)?,
                 CalendarEdit::Change(old) => self.apply_edit(&mut record, Some(old))?,
             };
-            writes::record_matter_locked(
+            edit::record_matter_locked(
                 &self.store,
                 &self.set,
                 &record,

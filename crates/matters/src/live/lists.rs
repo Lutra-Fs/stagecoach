@@ -104,6 +104,15 @@ impl ListedTodos {
         backend: &dyn CalendarBackend,
         roles: &BTreeMap<String, MatterKind>,
     ) -> Result<Self, CalendarError> {
+        Self::read_with(backend, roles, |_| {})
+    }
+
+    /// Observe physical copies in the same pass that builds the UID and ambiguity indexes.
+    pub(super) fn read_with(
+        backend: &dyn CalendarBackend,
+        roles: &BTreeMap<String, MatterKind>,
+        mut observe: impl FnMut(&Event),
+    ) -> Result<Self, CalendarError> {
         let mut todos = BTreeMap::new();
         let mut duplicates = BTreeSet::new();
         let mut complete = true;
@@ -111,6 +120,7 @@ impl ListedTodos {
             let page = backend.todos(list)?;
             complete &= page.unreadable.is_empty();
             for todo in page.todos {
+                observe(&todo);
                 let uid = todo.uid.clone();
                 if todos.insert(uid.clone(), todo).is_some() {
                     duplicates.insert(uid);
@@ -122,5 +132,41 @@ impl ListedTodos {
             duplicates,
             complete,
         })
+    }
+}
+
+/// New mail-linked VTODO, before the conditional create assigns its resource id.
+pub fn mail_todo(
+    uid: String,
+    calendar: String,
+    title: String,
+    description: String,
+    due: Option<stagecoach_types::calendar::EventTime>,
+) -> Event {
+    Event {
+        id: String::new(),
+        uid,
+        recurrence_id: None,
+        recurring: false,
+        component: Component::Todo,
+        timezone: None,
+        organizer: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        calendar,
+        title,
+        start: None,
+        end: None,
+        due,
+        completed: None,
+        priority: None,
+        location: None,
+        description: Some(description),
+        attendees: vec![],
+        recurrence: None,
+        revision: None,
+        source: None,
+        busy: false,
     }
 }
