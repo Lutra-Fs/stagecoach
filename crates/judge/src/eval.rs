@@ -175,7 +175,9 @@ pub fn run(
         let (verdict, failure, service_failed) = match judge.judge(&case.message, &[]) {
             Ok(v) => (Some(v), None, false),
             Err(JudgeError::Mail(error)) => (None, Some(format!("mail: {error}")), false),
-            Err(JudgeError::Service(error)) => (None, Some(format!("service: {error}")), true),
+            Err(JudgeError::Service(error) | JudgeError::Configuration(error)) => {
+                (None, Some(format!("service: {error}")), true)
+            }
         };
         let p = Prediction {
             id: case.id,

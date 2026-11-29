@@ -12,7 +12,9 @@ use std::{
 
 pub(crate) fn key(path: &Path) -> Result<String, JudgeError> {
     let fail = || {
-        JudgeError::Service("cannot read API key: use an owned regular file with mode 0600".into())
+        JudgeError::Configuration(
+            "cannot read API key: use an owned regular file with mode 0600".into(),
+        )
     };
     if path.as_os_str().as_bytes().is_empty() {
         return Err(fail());
@@ -108,9 +110,10 @@ impl Client {
                 continue;
             }
             if status == 401 || status == 403 || status == 429 || status >= 500 {
-                return Err(JudgeError::Service(format!(
-                    "endpoint returned HTTP {status}; check credentials, quota or service health"
-                )));
+                return Err(status_error(
+                    status,
+                    "check credentials, quota or service health",
+                ));
             }
             let mut body = String::new();
             response
@@ -123,12 +126,20 @@ impl Client {
                     )
                 })?;
             if body.len() > 2_097_152 {
-                return Err(JudgeError::Service(
+                return Err(JudgeError::Configuration(
                     "endpoint response exceeds 2 MiB; check endpoint configuration".into(),
                 ));
             }
             return Ok(Reply { status, body });
         }
+    }
+}
+pub(crate) fn status_error(status: u16, advice: &str) -> JudgeError {
+    let message = format!("endpoint returned HTTP {status}; {advice}");
+    if status < 500 && !matches!(status, 408 | 429) {
+        JudgeError::Configuration(message)
+    } else {
+        JudgeError::Service(message)
     }
 }
 fn retry_delay(header: Option<&str>, retry: u32) -> Duration {

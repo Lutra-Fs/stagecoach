@@ -5,7 +5,9 @@ use stagecoach_types::*;
 #[test]
 fn service_outage_marks_nothing_and_leaves_notification_to_run_summary() {
     let f = Fixture::new(8);
-    f.judge.service.set(true);
+    f.judge
+        .failure
+        .replace(Some(JudgeError::Service("classifier down".into())));
     let r = f.run(false);
     assert_eq!(f.judge.calls.borrow().len(), 1);
     assert_eq!(r.judged, 0);
@@ -16,6 +18,22 @@ fn service_outage_marks_nothing_and_leaves_notification_to_run_summary() {
     assert!(f.notify.0.borrow().is_empty());
     assert!(f.mail.moves.calls.borrow().is_empty());
 }
+#[test]
+fn diagnostic_wording_does_not_select_the_outage_policy() {
+    let message = "no classifier configured";
+    for (failure, outage) in [
+        (JudgeError::Service(message.into()), true),
+        (JudgeError::Configuration(message.into()), false),
+    ] {
+        let f = Fixture::new(1);
+        f.judge.failure.replace(Some(failure));
+        let report = f.run(false);
+        assert_eq!(report.service_failure.as_deref(), Some(message));
+        assert_eq!(report.classifier_outage, outage);
+        assert_eq!(f.store.writes.get(), 0);
+    }
+}
+
 #[test]
 fn poison_mail_does_not_block_good_mail_and_waits_for_retry() {
     let mut f = Fixture::new(4);
@@ -113,7 +131,9 @@ fn dry_run_plans_new_verdicts_without_any_writes() {
 #[test]
 fn dry_run_reports_failure_without_notification() {
     let f = Fixture::new(1);
-    f.judge.service.set(true);
+    f.judge
+        .failure
+        .replace(Some(JudgeError::Service("classifier down".into())));
     let r = f.run(true);
     assert_eq!(r.alerts.len(), 1);
     assert!(f.notify.0.borrow().is_empty());

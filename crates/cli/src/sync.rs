@@ -4,7 +4,7 @@ use stagecoach_types::*;
 pub struct UnconfiguredJudge;
 impl Judge for UnconfiguredJudge {
     fn judge(&self, _: &Message, _: &[Correction]) -> Result<VerdictBody, JudgeError> {
-        Err(JudgeError::Service("no classifier configured".into()))
+        Err(JudgeError::Configuration("no classifier configured".into()))
     }
     fn model(&self) -> String {
         "unconfigured".into()

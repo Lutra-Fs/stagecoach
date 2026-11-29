@@ -361,7 +361,7 @@ impl MailBackend for Mail {
 pub struct Classifier {
     pub calls: RefCell<Vec<MailKey>>,
     pub poison: RefCell<HashSet<MailKey>>,
-    pub service: Cell<bool>,
+    pub failure: RefCell<Option<JudgeError>>,
     pub policy: RefCell<String>,
     pub model: RefCell<String>,
     pub service_after: Cell<Option<usize>>,
@@ -369,11 +369,12 @@ pub struct Classifier {
 impl Judge for Classifier {
     fn judge(&self, m: &Message, _: &[Correction]) -> std::result::Result<VerdictBody, JudgeError> {
         self.calls.borrow_mut().push(m.envelope.key.clone());
-        if self.service.get()
-            || self
-                .service_after
-                .get()
-                .is_some_and(|n| self.calls.borrow().len() > n)
+        if let Some(error) = self.failure.borrow_mut().take() {
+            Err(error)
+        } else if self
+            .service_after
+            .get()
+            .is_some_and(|n| self.calls.borrow().len() > n)
         {
             Err(JudgeError::Service("classifier down".into()))
         } else if self.poison.borrow().contains(&m.envelope.key) {

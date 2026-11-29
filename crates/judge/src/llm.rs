@@ -54,15 +54,15 @@ impl LlmJudge {
             || config.body_chars == 0
             || !(config.base_url.starts_with("http://") || config.base_url.starts_with("https://"))
         {
-            return Err(JudgeError::Service("invalid judge configuration: set an HTTP(S) API prefix, model, positive timeout and body limit".into()));
+            return Err(JudgeError::Configuration("invalid judge configuration: set an HTTP(S) API prefix, model, positive timeout and body limit".into()));
         }
         let policy = std::fs::read_to_string(&config.policy_file).map_err(|_| {
-            JudgeError::Service(
+            JudgeError::Configuration(
                 "cannot read policy file; configure a readable UTF-8 Markdown file".into(),
             )
         })?;
         if policy.trim().is_empty() {
-            return Err(JudgeError::Service(
+            return Err(JudgeError::Configuration(
                 "policy file is empty; supply classification rules".into(),
             ));
         }
@@ -85,9 +85,11 @@ impl LlmJudge {
     }
     pub fn from_config_file(path: impl AsRef<Path>) -> Result<Self, JudgeError> {
         let input = std::fs::read(path)
-            .map_err(|_| JudgeError::Service("cannot read judge config file".into()))?;
+            .map_err(|_| JudgeError::Configuration("cannot read judge config file".into()))?;
         let config = serde_json::from_slice(&input).map_err(|_| {
-            JudgeError::Service("invalid judge config JSON; check field names and types".into())
+            JudgeError::Configuration(
+                "invalid judge config JSON; check field names and types".into(),
+            )
         })?;
         Self::new(config)
     }
@@ -213,10 +215,10 @@ impl Judge for LlmJudge {
                 }
             }
             if !(200..300).contains(&reply.status) {
-                return Err(JudgeError::Service(format!(
-                    "endpoint returned HTTP {}; check model and API configuration",
-                    reply.status
-                )));
+                return Err(crate::http::status_error(
+                    reply.status,
+                    "check model and API configuration",
+                ));
             }
             let content = completion_content(&reply.body)?;
             match self.validate(&content, unread) {

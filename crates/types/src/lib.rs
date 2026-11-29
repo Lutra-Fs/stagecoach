@@ -198,7 +198,10 @@ pub struct Verdict {
 
 #[derive(Debug, thiserror::Error)]
 pub enum JudgeError {
-    /// 401, 429 after backoff, 5xx, network, missing key. Stop judging this run, mark no mail, alert.
+    /// Local configuration or a request the endpoint refuses. Report immediately.
+    #[error("classifier service failure: {0}")]
+    Configuration(String),
+    /// An unavailable service. Writable sync tracks consecutive outages.
     #[error("classifier service failure: {0}")]
     Service(String),
     /// The mail itself could not be judged (invalid output twice). Becomes an `Unjudgeable` verdict.

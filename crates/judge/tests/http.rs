@@ -426,7 +426,10 @@ fn http_service_errors_do_not_echo_response_or_key() {
         let s = Server::new(steps);
         let f = Fixture::new(&s.url);
         let err = f.judge().judge(&mail(), &[]).unwrap_err();
-        assert!(matches!(err, JudgeError::Service(_)));
+        match status {
+            401 | 403 => assert!(matches!(err, JudgeError::Configuration(_))),
+            _ => assert!(matches!(err, JudgeError::Service(_))),
+        }
         assert!(!err.to_string().contains("stub-token"));
         assert!(!err.to_string().contains("sensitive"));
         assert_eq!(s.finish().len(), count);
@@ -464,7 +467,7 @@ fn key_permissions_missing_empty_and_symlink_are_service_errors() {
             .unwrap();
         assert!(matches!(
             f.judge().judge(&mail(), &[]),
-            Err(JudgeError::Service(_))
+            Err(JudgeError::Configuration(_))
         ));
     }
     std::fs::set_permissions(&f.config.key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -472,18 +475,18 @@ fn key_permissions_missing_empty_and_symlink_are_service_errors() {
         std::fs::write(&f.config.key_file, value).unwrap();
         assert!(matches!(
             f.judge().judge(&mail(), &[]),
-            Err(JudgeError::Service(_))
+            Err(JudgeError::Configuration(_))
         ));
     }
     std::fs::remove_file(&f.config.key_file).unwrap();
     assert!(matches!(
         f.judge().judge(&mail(), &[]),
-        Err(JudgeError::Service(_))
+        Err(JudgeError::Configuration(_))
     ));
     std::os::unix::fs::symlink(&f.config.policy_file, &f.config.key_file).unwrap();
     assert!(matches!(
         f.judge().judge(&mail(), &[]),
-        Err(JudgeError::Service(_))
+        Err(JudgeError::Configuration(_))
     ));
     assert!(f.dir.path().exists());
 }
@@ -780,7 +783,7 @@ fn redirects_are_not_followed() {
     let fixture = Fixture::new(&server.url);
     assert!(matches!(
         fixture.judge().judge(&mail(), &[]),
-        Err(JudgeError::Service(_))
+        Err(JudgeError::Configuration(_))
     ));
     assert_eq!(server.finish().len(), 1);
     assert_eq!(
@@ -794,17 +797,19 @@ fn oversized_or_incomplete_response_is_service_failure() {
     let oversized = step(200, "x".repeat(2_097_153));
     let mut incomplete = step(200, "short");
     incomplete.declared_length = Some(100);
-    for response in [oversized, incomplete] {
+    for (response, configuration) in [(oversized, true), (incomplete, false)] {
         let server = Server::new(vec![response]);
         let fixture = Fixture::new(&server.url);
         let error = fixture.judge().judge(&mail(), &[]).unwrap_err();
-        assert!(matches!(error, JudgeError::Service(_)));
-        assert!(
-            error.to_string().contains("exceeds 2 MiB")
-                || error
-                    .to_string()
-                    .contains("could not read endpoint response")
-        );
+        if configuration {
+            assert!(matches!(error, JudgeError::Configuration(_)));
+            assert!(error.to_string().contains("exceeds 2 MiB"));
+        } else {
+            assert!(matches!(error, JudgeError::Service(_)));
+            assert!(error
+                .to_string()
+                .contains("could not read endpoint response"));
+        }
         assert_eq!(server.finish().len(), 1);
     }
 }
@@ -820,7 +825,7 @@ fn rotation_budget_spans_schema_fallback_and_validation() {
     let fixture = Fixture::new(&server.url);
     assert!(matches!(
         fixture.judge().judge(&mail(), &[]),
-        Err(JudgeError::Service(_))
+        Err(JudgeError::Configuration(_))
     ));
     assert_eq!(server.finish().len(), 4);
 }

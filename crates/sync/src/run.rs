@@ -212,20 +212,6 @@ pub fn sync(deps: Deps<'_>, cfg: &Config, dry_run: bool) -> Report {
     report
 }
 
-// The built-in judge uses Service for configuration and remote failures alike.
-fn classifier_configuration_error(error: &str) -> bool {
-    match error {
-        "no classifier configured"
-        | "cannot read API key: use an owned regular file with mode 0600"
-        | "endpoint response exceeds 2 MiB; check endpoint configuration" => true,
-        _ => error
-            .strip_prefix("endpoint returned HTTP ")
-            .and_then(|rest| rest.split_once(';'))
-            .and_then(|(code, _)| code.parse::<u16>().ok())
-            .is_some_and(|code| code < 500 && !matches!(code, 408 | 429)),
-    }
-}
-
 fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Result<(), String> {
     if !cfg.failure_ratio.is_finite()
         || !(0.0..=1.0).contains(&cfg.failure_ratio)
@@ -335,8 +321,12 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             let result = deps.judge.judge(&message, &examples);
             report.timings.judge.record(start);
             match result {
+                Err(JudgeError::Configuration(e)) => {
+                    report.service(e);
+                    return Ok(());
+                }
                 Err(JudgeError::Service(e)) => {
-                    if dry_run || classifier_configuration_error(&e) {
+                    if dry_run {
                         report.service(e);
                     } else {
                         report.classifier_outage = true;
