@@ -2238,3 +2238,31 @@ fn a_run_cannot_reverse_two_full_sets() {
         .contains("run permits at most"));
     assert_eq!(mail.list(ARCHIVE, usize::MAX).unwrap().len(), SET_CAPACITY);
 }
+
+#[test]
+fn an_undo_of_another_sets_outbox_spends_only_the_items_it_changes() {
+    let mail = Arc::new(FakeMail::default());
+    let core = Arc::new(Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
+    let source = ctx();
+    core.send(draft(), &source).unwrap();
+    core.draft(draft(), &source).unwrap();
+    let script = format!(
+        "await mail.act({{action:'undo',set_id:{}}});
+         for (let i=0; i<{}; i++) await mail.draft({});",
+        json!(source.set_id),
+        SET_CAPACITY - 1,
+        draft(),
+    );
+    let run = run::execute(core, &script, &ctx(), false);
+    assert!(run
+        .error
+        .expect("discard and draft deletion both spent a slot")
+        .message
+        .contains("run permits at most"));
+    assert_eq!(mail.list("Drafts", 100).unwrap().len(), SET_CAPACITY - 2);
+    assert_eq!(mail.list("Trash", 100).unwrap().len(), 1);
+}

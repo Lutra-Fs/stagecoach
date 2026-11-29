@@ -611,9 +611,9 @@ pub(crate) fn mail_todo(
             false,
         )
         .map_err(FunctionError::CalendarRefused)?;
-        if ctx.subject != "cli" {
+        if ctx.subject != "cli" || ctx.outbox_undo_writes() > 0 {
             session
-                .select_set(&ctx.set_id, &ctx.subject, 0)
+                .select_set(&ctx.set_id, &ctx.subject, ctx.outbox_undo_writes())
                 .map_err(FunctionError::CalendarRefused)?;
         }
         let outcome = session

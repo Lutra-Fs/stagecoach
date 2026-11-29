@@ -46,6 +46,7 @@ pub fn call(
     Ok(execute(core.clone(), &input.source, ctx, read_only))
 }
 pub fn execute(core: Arc<Core>, source: &str, ctx: &Ctx, read_only: bool) -> RunOutput {
+    let ctx = ctx.for_run();
     let mut host = HostApi::new();
     let incomplete = Rc::new(Cell::new(false));
     let mut help = serde_json::Map::new();

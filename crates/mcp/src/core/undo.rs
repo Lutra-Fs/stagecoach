@@ -254,10 +254,10 @@ pub(super) fn walk(
                 let attempt = match state {
                     // Prepared but not done: discarding it is the reversal.
                     Some(stagecoach_types::OutboxState::Pending) => {
-                        Some(workflow.discard_pending(&ctx.subject, &r.id).is_ok())
+                        Some(workflow.discard_pending(ctx, &r.id).is_ok())
                     }
                     Some(stagecoach_types::OutboxState::Saved) if r.kind == "draft" => {
-                        Some(workflow.undo_draft(&ctx.subject, &r.id).is_ok())
+                        Some(workflow.undo_draft(ctx, &r.id).is_ok())
                     }
                     _ => None,
                 };

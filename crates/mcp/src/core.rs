@@ -4,7 +4,10 @@ use serde::Serialize;
 use serde_json::Value;
 use stagecoach_journal::Mover;
 use stagecoach_types::{self as core, calendar::Component, MailBackend, Store};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 
 pub(crate) mod undo;
 
@@ -12,13 +15,33 @@ pub(crate) mod undo;
 pub struct Ctx {
     pub subject: String,
     pub set_id: String,
+    // Discarded confirmations and deleted drafts are updated in their source set.
+    // They have no row in the current run's journal.
+    outbox_undo_writes: Option<Arc<AtomicUsize>>,
 }
 impl Ctx {
     pub fn new(subject: impl Into<String>) -> Self {
         Self {
             subject: subject.into(),
             set_id: crate::confirmation::new_id(),
+            outbox_undo_writes: None,
         }
+    }
+    pub(crate) fn for_run(&self) -> Self {
+        Self {
+            outbox_undo_writes: Some(Arc::new(AtomicUsize::new(0))),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn count_outbox_undo(&self) {
+        if let Some(count) = &self.outbox_undo_writes {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn outbox_undo_writes(&self) -> usize {
+        self.outbox_undo_writes
+            .as_ref()
+            .map_or(0, |c| c.load(Ordering::Relaxed))
     }
 }
 pub struct Core {
@@ -343,7 +366,7 @@ impl Core {
         ) {
             return Err(FunctionError::OperationFailed);
         }
-        Ok(core::remaining_set_capacity(&rows))
+        Ok(core::remaining_set_capacity(&rows).saturating_sub(ctx.outbox_undo_writes()))
     }
     pub fn act(&self, input: ActInput, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.act_receipt(input, ctx).and_then(ChangeSet::into_value)

@@ -226,15 +226,19 @@ impl MailWorkflow<'_> {
             .filter(|r| r.subject == subject && !subject.is_empty())
             .ok_or(FunctionError::OperationFailed)
     }
-    pub fn undo_draft(&self, subject: &str, id: &str) -> Result<PendingOutput, FunctionError> {
+    pub(crate) fn undo_draft(
+        &self,
+        ctx: &crate::core::Ctx,
+        id: &str,
+    ) -> Result<PendingOutput, FunctionError> {
         let _lock = db(self.store.lock())?;
-        let row = self.get(subject, id)?;
+        let row = self.get(&ctx.subject, id)?;
         if row.kind != "draft" {
             return Err(FunctionError::OperationFailed);
         }
         // Already deleted is a no-op undo, not a failure.
         if row.state == OutboxState::Deleted.as_str() {
-            return self.show(subject, id, chrono::Utc::now().timestamp());
+            return self.show(&ctx.subject, id, chrono::Utc::now().timestamp());
         }
         if row.state != OutboxState::Saved.as_str() {
             return Err(FunctionError::OperationFailed);
@@ -251,6 +255,7 @@ impl MailWorkflow<'_> {
             None,
             None,
         ))?;
+        ctx.count_outbox_undo();
         db(self.writer.delete_draft(&saved))?;
         db(self.store.finish_outbox(
             id,
@@ -259,15 +264,19 @@ impl MailWorkflow<'_> {
             None,
             None,
         ))?;
-        self.show(subject, id, chrono::Utc::now().timestamp())
+        self.show(&ctx.subject, id, chrono::Utc::now().timestamp())
     }
     /// Discard a still-pending row because its set is being undone: what was prepared is
     /// not done, so removing it *is* the reversal. No token is needed (this is the owner's
     /// undo, not a confirmation); a row whose confirmation already left is not pending and
     /// is refused by the compare-and-set.
-    pub fn discard_pending(&self, subject: &str, id: &str) -> Result<(), FunctionError> {
+    pub(crate) fn discard_pending(
+        &self,
+        ctx: &crate::core::Ctx,
+        id: &str,
+    ) -> Result<(), FunctionError> {
         let _lock = db(self.store.lock())?;
-        let row = self.get(subject, id)?;
+        let row = self.get(&ctx.subject, id)?;
         if row.state != OutboxState::Pending.as_str() {
             return Err(FunctionError::OperationFailed);
         }
@@ -278,6 +287,7 @@ impl MailWorkflow<'_> {
             None,
             None,
         ))?;
+        ctx.count_outbox_undo();
         Ok(())
     }
     pub fn pending(
