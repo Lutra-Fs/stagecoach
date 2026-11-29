@@ -27,14 +27,7 @@ pub struct Core {
     calendar_timezone: String,
     auto_move: core::AutoMove,
     scorer_enabled: bool,
-    /// [calendar] todo_list: where mail becomes a to-do. None disables the action.
-    todo_list: Option<String>,
-    /// [calendar] waiting_list: where waiting mail becomes a to-do. Falls back to todo_list.
-    waiting_list: Option<String>,
-    groups: stagecoach_matters::live::ListGroups,
-    /// [calendar] mail_link: template with {key} and {folder}, written into the to-do's
-    /// description. None omits the link.
-    mail_link: Option<String>,
+    lists: crate::calendar::Lists,
     matters: Option<stagecoach_matters::mem::Config>,
     owner_addresses: Vec<String>,
 }
@@ -68,10 +61,7 @@ impl Core {
             calendar_timezone: "UTC".into(),
             auto_move: Default::default(),
             scorer_enabled: false,
-            todo_list: None,
-            waiting_list: None,
-            groups: Default::default(),
-            mail_link: None,
+            lists: Default::default(),
             matters: None,
             owner_addresses: Vec::new(),
         }
@@ -83,7 +73,7 @@ impl Core {
     /// `[calendar] todo_list` names a list. One definition, used by every surface that
     /// shows the action (`status`, `read`).
     pub fn todo_available(&self) -> bool {
-        self.calendar.is_some() && self.todo_list.is_some()
+        self.calendar.is_some() && self.lists.todo.is_some()
     }
     pub fn with_policy(mut self, policy: core::AutoMove, scorer_enabled: bool) -> Self {
         self.auto_move = policy;
@@ -91,7 +81,7 @@ impl Core {
         self
     }
     pub fn with_list_groups(mut self, groups: stagecoach_matters::live::ListGroups) -> Self {
-        self.groups = groups;
+        self.lists.groups = groups;
         self
     }
 
@@ -122,9 +112,9 @@ impl Core {
         waiting_list: Option<String>,
         mail_link: Option<String>,
     ) -> Self {
-        self.todo_list = todo_list.filter(|n| !n.trim().is_empty());
-        self.waiting_list = waiting_list.filter(|n| !n.trim().is_empty());
-        self.mail_link = mail_link.filter(|t| !t.trim().is_empty());
+        self.lists.todo = todo_list.filter(|n| !n.trim().is_empty());
+        self.lists.waiting = waiting_list.filter(|n| !n.trim().is_empty());
+        self.lists.mail_link = mail_link.filter(|t| !t.trim().is_empty());
         self
     }
     pub fn status(&self, input: StatusInput) -> Result<Value, FunctionError> {
@@ -209,12 +199,7 @@ impl Core {
             name,
             args,
             self.matters.is_some(),
-            &crate::calendar::Lists {
-                groups: self.groups.clone(),
-                todo: self.todo_list.clone(),
-                waiting: self.waiting_list.clone(),
-                mail_link: self.mail_link.clone(),
-            },
+            &self.lists,
         )
     }
     pub(crate) fn calendar_write(
@@ -453,9 +438,9 @@ impl Core {
                 let mut session = stagecoach_matters::live::Session::open_groups(
                     &**backend,
                     store,
-                    self.todo_list.as_deref().unwrap_or_default(),
-                    self.waiting_list.as_deref().unwrap_or_default(),
-                    &self.groups,
+                    self.lists.todo.as_deref().unwrap_or_default(),
+                    self.lists.waiting.as_deref().unwrap_or_default(),
+                    &self.lists.groups,
                     &ctx.set_id,
                     false,
                 )
@@ -468,12 +453,6 @@ impl Core {
                 memory_pending = mem.nmem.is_some();
             }
             ActInput::Todo { key, folder, due } => {
-                let lists = crate::calendar::Lists {
-                    groups: self.groups.clone(),
-                    todo: self.todo_list.clone(),
-                    waiting: self.waiting_list.clone(),
-                    mail_link: self.mail_link.clone(),
-                };
                 let created = crate::calendar::mail_todo(
                     self.calendar.as_ref(),
                     &MailWorkflow {
@@ -481,7 +460,7 @@ impl Core {
                         writer: mail,
                     },
                     crate::calendar::MailTodo { key, folder, due },
-                    &lists,
+                    &self.lists,
                     self.matters
                         .as_ref()
                         .map(|_| self.owner_addresses.as_slice()),
@@ -518,10 +497,11 @@ impl Core {
             ActInput::Undo { set_id } => {
                 let walked = undo_walk(
                     self.calendar.as_ref(),
-                    self.todo_list
+                    self.lists
+                        .todo
                         .as_deref()
-                        .map(|action| (action, self.waiting_list.as_deref().unwrap_or(action))),
-                    &self.groups,
+                        .map(|action| (action, self.lists.waiting.as_deref().unwrap_or(action))),
+                    &self.lists.groups,
                     mail,
                     store,
                     &self.folders,
