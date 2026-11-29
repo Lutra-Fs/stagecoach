@@ -121,6 +121,55 @@ async fn modern_discovery_cache_headers_stateless_and_errors_are_tool_results() 
     task.abort();
 }
 #[tokio::test]
+async fn an_outstanding_form_can_decline_a_pending_item_after_set_closure() {
+    let (url, mail, core, task) = start().await;
+    let owner = ctx();
+    let original = core.send(draft(), &owner).unwrap();
+    let mut request = json!({"name":"changes","arguments":{"set_id":owner.set_id,"pending_id":original["pending_id"]}});
+    let caps = json!({"elicitation":{"form":{}}});
+    let prompt = modern(&url, "tools/call", request.clone(), caps.clone(), "owner").await;
+    assert_eq!(prompt["result"]["resultType"], "input_required");
+
+    let later = core.send(draft(), &owner).unwrap();
+    let id = later["pending_id"].as_str().unwrap();
+    let token = core.confirmation_preview("owner", id).unwrap().1;
+    mail.fail_send();
+    core.apply(
+        json!({"pending_id":id,"card_token":token,"action":"confirm"}),
+        &owner,
+    )
+    .unwrap();
+    let undo = core
+        .act(
+            stagecoach_mcp::registry::ActInput::Undo {
+                set_id: owner.set_id.clone(),
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(undo["incomplete"], true);
+    let closed = modern(&url, "tools/call", request.clone(), caps.clone(), "owner").await;
+    assert_eq!(
+        closed["result"]["structuredContent"]["items"]["items"][0]["confirmation_available"],
+        false
+    );
+    request["requestState"] = prompt["result"]["requestState"].clone();
+    request["inputResponses"] = json!({"confirm":{"action":"accept","content":{"confirm":true}}});
+    assert_eq!(
+        modern(&url, "tools/call", request.clone(), caps.clone(), "owner").await["result"]
+            ["isError"],
+        true
+    );
+    request["inputResponses"] = json!({"confirm":{"action":"decline"}});
+    let result = modern(&url, "tools/call", request, caps, "owner").await;
+    assert_eq!(
+        result["result"]["structuredContent"]["items"]["items"][0]["state"],
+        "discarded"
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn mrtr_is_content_subject_and_set_bound_and_single_use() {
     let (url, mail, core, task) = start().await;
     let x = ctx();
