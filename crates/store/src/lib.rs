@@ -17,6 +17,9 @@ use std::{
 
 mod matter_store;
 mod schema;
+mod upgrade;
+use schema::Layout;
+pub use upgrade::db_upgrade;
 #[cfg(test)]
 mod tests;
 
@@ -156,6 +159,7 @@ enum Lock {
 /// SQLite state with a sibling `.lock` file. Do not delete or replace that file
 /// while any process is using this store.
 pub struct SqliteStore {
+    layout: Layout,
     db: Mutex<Connection>,
     lock: Lock,
     mem_lock: Lock,
@@ -171,8 +175,9 @@ impl SqliteStore {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(err)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
-        schema::check_version(&db)?;
+        let layout = schema::check_version(&db)?;
         Ok(Self {
+            layout,
             db: Mutex::new(db),
             mem_lock: Lock::Memory(Arc::new(Gate::default())),
             lock: Lock::Memory(Arc::new(Gate::default())),
@@ -209,10 +214,11 @@ impl SqliteStore {
         db.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
         db.pragma_update(None, "synchronous", "FULL").map_err(err)?;
         let tx = write_transaction(&mut db)?;
-        schema::initialize(&tx)?;
+        let layout = schema::initialize(&tx)?;
         tx.commit().map_err(err)?;
 
         Ok(Self {
+            layout,
             db: Mutex::new(db),
             mem_lock: match &lock {
                 Lock::File(path) => Lock::File(path.with_extension("mem.lock")),
@@ -452,27 +458,37 @@ impl Store for SqliteStore {
         let input = input.filter(|_| matches!(verdict.body, VerdictBody::Judged { .. }));
         let set = input.map(|(_, set)| set);
         require_open_set(&tx, set)?;
-        tx.execute(
-            "UPDATE verdicts SET matter_input=NULL WHERE key=? AND matter_input IS NOT NULL",
-            [&verdict.key.0],
-        )
-        .map_err(err)?;
-        tx.execute(
-            "INSERT INTO verdicts(key,body,matter_input,matter_set) VALUES(?,?,?,?)",
-            params![
-                verdict.key.0,
-                encode(verdict)?,
-                input.map(|(mail, _)| encode(mail)).transpose()?,
-                set
-            ],
-        )
-        .map_err(err)?;
+        let key = &verdict.key.0;
+        let body = encode(verdict)?;
+        let message = input.map(|(mail, _)| encode(mail)).transpose()?;
+        tx.execute(self.layout.finish_input_sql(), [key])
+            .map_err(err)?;
+        match self.layout {
+            Layout::OrderedV1 => {
+                tx.execute(
+                    "INSERT INTO verdicts(key,body,matter_input,matter_set) VALUES(?,?,?,?)",
+                    params![key, body, message, set],
+                )
+                .map_err(err)?;
+            }
+            Layout::QueueV2 => {
+                tx.execute(
+                    "INSERT INTO verdicts(key,body) VALUES(?,?)",
+                    params![key, body],
+                )
+                .map_err(err)?;
+                if let Some(message) = message {
+                    tx.execute("INSERT INTO deferred_matter_mails(key,message,verdict,set_id) VALUES(?,?,?,?)",
+                        params![key, message, body, set]).map_err(err)?;
+                }
+            }
+        }
         tx.commit().map_err(err)
     }
     fn handoff_matter_mail(&self, key: &MailKey) -> Result<()> {
         self.db()?
             .execute(
-                "UPDATE verdicts SET matter_set=NULL WHERE key=? AND matter_input IS NOT NULL",
+                match self.layout { Layout::OrderedV1 => "UPDATE verdicts SET matter_set=NULL WHERE key=? AND matter_input IS NOT NULL", Layout::QueueV2 => "UPDATE deferred_matter_mails SET set_id=NULL WHERE key=?" },
                 [&key.0],
             )
             .map_err(err)?;
@@ -480,14 +496,14 @@ impl Store for SqliteStore {
     }
     fn matter_inputs(&self) -> Result<Vec<(Message, Verdict, Option<String>)>> {
         let db = self.db()?;
-        if !schema::has_column(&db, "verdicts", "matter_input")? {
-            return Ok(vec![]);
-        }
-        let mut stmt = db
-            .prepare(
-                if schema::has_column(&db,"verdicts","matter_set")? {"SELECT matter_input,body,matter_set FROM verdicts WHERE matter_input IS NOT NULL ORDER BY id"} else {"SELECT matter_input,body,NULL FROM verdicts WHERE matter_input IS NOT NULL ORDER BY id"},
-            )
-            .map_err(err)?;
+        let query = match self.layout {
+            Layout::QueueV2 => "SELECT message,verdict,set_id FROM deferred_matter_mails ORDER BY id",
+            Layout::OrderedV1 if !schema::has_column(&db, "verdicts", "matter_input")? => return Ok(vec![]),
+            Layout::OrderedV1 if schema::has_column(&db, "verdicts", "matter_set")? =>
+                "SELECT matter_input,body,matter_set FROM verdicts WHERE matter_input IS NOT NULL ORDER BY id",
+            Layout::OrderedV1 => "SELECT matter_input,body,NULL FROM verdicts WHERE matter_input IS NOT NULL ORDER BY id",
+        };
+        let mut stmt = db.prepare(query).map_err(err)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .map_err(err)?;
@@ -499,10 +515,7 @@ impl Store for SqliteStore {
     }
     fn finish_matter_mail(&self, key: &MailKey) -> Result<()> {
         self.db()?
-            .execute(
-                "UPDATE verdicts SET matter_input=NULL WHERE key=? AND matter_input IS NOT NULL",
-                [&key.0],
-            )
+            .execute(self.layout.finish_input_sql(), [&key.0])
             .map_err(err)?;
         Ok(())
     }

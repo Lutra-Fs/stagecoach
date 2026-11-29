@@ -29,7 +29,13 @@ INSERT INTO change_seq (slot, next) VALUES (0, 1);
 PRAGMA user_version=1;
 ";
 
-pub(super) fn check_version(db: &Connection) -> Result<()> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Layout {
+    OrderedV1,
+    QueueV2,
+}
+
+pub(super) fn check_version(db: &Connection) -> Result<Layout> {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(err)?;
@@ -40,7 +46,7 @@ pub(super) fn check_version(db: &Connection) -> Result<()> {
             |r| r.get(0),
         )
         .map_err(err)?;
-    if version != 1 || legacy {
+    if !matches!(version, 1 | 2) || legacy {
         return Err(err(format!(
             "unsupported database schema version {version}; recreate the database"
         )));
@@ -59,7 +65,12 @@ pub(super) fn check_version(db: &Connection) -> Result<()> {
             "database predates ordered change sets; recreate the database",
         ));
     }
-    Ok(())
+    if version == 2 {
+        db.prepare("SELECT id, key, message, verdict, set_id FROM deferred_matter_mails LIMIT 0")
+            .map_err(|_| err("invalid version 2 matter queue; inspect the original backup"))?;
+        return Ok(Layout::QueueV2);
+    }
+    Ok(Layout::OrderedV1)
 }
 
 pub(super) fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
@@ -70,7 +81,7 @@ pub(super) fn has_column(db: &Connection, table: &str, column: &str) -> Result<b
     )
     .map_err(err)
 }
-pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
+pub(super) fn initialize(tx: &Transaction<'_>) -> Result<Layout> {
     let version: i64 = tx
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(err)?;
@@ -81,10 +92,14 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
             |r| r.get(0),
         )
         .map_err(err)?;
-    if version == 0 && empty {
+    let layout = if version == 0 && empty {
         tx.execute_batch(ORDERED_V1_SCHEMA).map_err(err)?;
+        Layout::OrderedV1
     } else {
-        check_version(tx)?;
+        check_version(tx)?
+    };
+    if layout == Layout::QueueV2 {
+        return Ok(layout);
     }
     tx.execute_batch(
         "
@@ -117,5 +132,16 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
         }
     }
     tx.execute_batch("CREATE INDEX IF NOT EXISTS pending_matter_inputs ON verdicts(id) WHERE matter_input IS NOT NULL").map_err(err)?;
-    Ok(())
+    Ok(layout)
+}
+
+impl Layout {
+    pub(super) fn finish_input_sql(self) -> &'static str {
+        match self {
+            Layout::OrderedV1 => {
+                "UPDATE verdicts SET matter_input=NULL WHERE key=? AND matter_input IS NOT NULL"
+            }
+            Layout::QueueV2 => "DELETE FROM deferred_matter_mails WHERE key=?",
+        }
+    }
 }

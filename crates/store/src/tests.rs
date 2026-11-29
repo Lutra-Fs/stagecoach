@@ -596,3 +596,64 @@ fn connection_uses_required_durability_and_timeout() {
         "wal"
     );
 }
+
+#[test]
+fn offline_upgrade_refuses_overwrite_and_rejects_a_poisoned_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.db");
+    let target = dir.path().join("target.db");
+    let store = SqliteStore::open(&source).unwrap();
+    store.put_setting("keep", "evidence").unwrap();
+    std::fs::write(&target, b"existing").unwrap();
+    assert!(crate::db_upgrade(&source, &target).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+    std::fs::remove_file(&target).unwrap();
+    let db = store.db().unwrap();
+    db.execute(
+        "INSERT INTO verdicts(key,body,matter_input) VALUES('key','{}','bad')",
+        [],
+    )
+    .unwrap();
+    assert!(crate::db_upgrade(&source, &target).is_err());
+    assert!(!target.exists());
+    assert_eq!(
+        db.query_row("SELECT matter_input FROM verdicts", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "bad"
+    );
+}
+
+#[test]
+fn offline_upgrade_requires_ordered_protective_history() {
+    for damage in ["DROP TABLE moves", "DELETE FROM change_seq"] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("v1");
+        let target = dir.path().join("v2");
+        let store = SqliteStore::open(&source).unwrap();
+        store.db().unwrap().execute_batch(damage).unwrap();
+        assert!(crate::db_upgrade(&source, &target).is_err(), "{damage}");
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn offline_upgrade_preserves_corrections_and_hands_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("v1");
+    let target = dir.path().join("v2");
+    let store = SqliteStore::open(&source).unwrap();
+    store_contract(&store);
+    assert!(!store.recent_corrections(10).unwrap().is_empty());
+    crate::db_upgrade(&source, &target).unwrap();
+    let copy = SqliteStore::open_read_only(&target).unwrap();
+    assert_eq!(
+        copy.recent_corrections(10).unwrap(),
+        store.recent_corrections(10).unwrap()
+    );
+    assert_eq!(
+        copy.recent_moves(10).unwrap(),
+        store.recent_moves(10).unwrap()
+    );
+    assert!(copy.is_hands_off(&key()).unwrap());
+}

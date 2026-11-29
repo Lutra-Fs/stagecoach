@@ -1229,10 +1229,19 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
 
 #[test]
 fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
+    recover_published_inputs(false);
+}
+
+#[test]
+fn upgraded_queue_survives_restart_with_no_original_mail() {
+    recover_published_inputs(true);
+}
+
+fn recover_published_inputs(upgrade: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let publisher = SqliteStore::open(&path).unwrap();
-    let consumer = SqliteStore::open(&path).unwrap();
+    let mut consumer = SqliteStore::open(&path).unwrap();
     let cal = stagecoach_calendula::testing::FakeCalendar::new(
         ["Tasks", "Waiting"]
             .map(|id| calendar::Calendar {
@@ -1256,6 +1265,38 @@ fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
             score: None,
         };
         publisher.publish_matter_mail(&m, &v, "A").unwrap();
+    }
+    if upgrade {
+        let output_path = dir.path().join("upgraded.db");
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_stagecoach"))
+            .arg("db-upgrade")
+            .arg(&path)
+            .arg(&output_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let invalid = std::process::Command::new(env!("CARGO_BIN_EXE_stagecoach"))
+            .current_dir(dir.path())
+            .arg("db-upgrade")
+            .arg(&path)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(!invalid.status.success());
+        assert!(!dir.path().join("--json").exists());
+        for name in ["db-journal", "db-wal", "db.lock"] {
+            assert!(stagecoach_store::db_upgrade(&path, &dir.path().join(name)).is_err());
+        }
+        let target = SqliteStore::open_read_only(&output_path).unwrap();
+        assert_eq!(
+            target.matter_inputs().unwrap(),
+            publisher.matter_inputs().unwrap()
+        );
+        consumer = SqliteStore::open(&output_path).unwrap();
     }
     drop(publisher);
     let apply = |set: &str| {
