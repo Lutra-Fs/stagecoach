@@ -187,6 +187,22 @@ async fn apps_tokens_are_only_metadata_and_capabilities_are_per_request() {
     assert_eq!(mail.sent().len(), 1);
     task.abort();
 }
+fn first_sse_message(body: &str, version: &str, id: i64) -> Value {
+    let data = body
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .find_map(|line| line.strip_prefix("data:"))
+        .expect("first SSE event must have a data field");
+    assert!(
+        !data.trim().is_empty(),
+        "{version} request {id}: empty first SSE event"
+    );
+    let message: Value = serde_json::from_str(data).unwrap();
+    assert_eq!(message["jsonrpc"], "2.0");
+    assert_eq!(message["id"], id);
+    message
+}
+
 #[tokio::test]
 async fn legacy_versions_initialize_and_reuse_transport_sessions() {
     for version in ["2025-11-25", "2025-06-18"] {
@@ -207,15 +223,7 @@ async fn legacy_versions_initialize_and_reuse_transport_sessions() {
             .unwrap()
             .to_owned();
         let body = response.text().await.unwrap();
-        let data = body
-            .lines()
-            .take_while(|line| !line.is_empty())
-            .find_map(|line| line.strip_prefix("data:"))
-            .expect("first SSE event must have a data field");
-        assert!(!data.trim().is_empty(), "{version}: empty first SSE event");
-        let message: Value = serde_json::from_str(data).unwrap();
-        assert_eq!(message["jsonrpc"], "2.0");
-        assert_eq!(message["id"], 1);
+        let message = first_sse_message(&body, version, 1);
         assert_eq!(message["result"]["protocolVersion"], version);
         let response = base()
             .header("Mcp-Session-Id", &session)
@@ -224,7 +232,16 @@ async fn legacy_versions_initialize_and_reuse_transport_sessions() {
             .await
             .unwrap();
         assert!(response.status().is_success());
-        let response=base().header("Mcp-Session-Id",&session).json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"status","arguments":{}}})).send().await.unwrap();
+        let response = base()
+            .header("Mcp-Session-Id", &session)
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let message = first_sse_message(&response.text().await.unwrap(), version, 2);
+        assert!(message["result"]["tools"].is_array(), "{message}");
+        let response=base().header("Mcp-Session-Id",&session).json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"status","arguments":{}}})).send().await.unwrap();
         assert!(response.status().is_success());
         let body = response.text().await.unwrap();
         assert!(body.contains("structuredContent"), "{body}");
