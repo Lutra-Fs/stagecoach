@@ -258,6 +258,40 @@ mod tests {
     }
 
     #[test]
+    fn private_outbox_rows_stop_cli_set_undo_before_it_reverses_mail() {
+        for (kind, state) in [("mail", "unverified"), ("draft", "saved")] {
+            let mail = FakeMail::new([message(1)]);
+            let store = SqliteStore::in_memory().unwrap();
+            let key = message(1).envelope.key;
+            let mover =
+                Mover::new(&mail, &store, Vec::<String>::new()).with_set(Some("mixed"), None);
+            mover.move_mail(&key, INBOX, ARCHIVE, "sync").unwrap();
+            store
+                .insert_outbox(&OutboxRecord {
+                    id: "private-item".into(),
+                    set_id: "mixed".into(),
+                    subject: "owner".into(),
+                    kind: kind.into(),
+                    state: state.into(),
+                    payload: "{}".into(),
+                    backend_id: None,
+                    token_hash: None,
+                    expires: 0,
+                    result: None,
+                    at: 2,
+                })
+                .unwrap();
+            assert!(
+                execute(&mail, &store, &[], &Target::Set("mixed".into())).is_err(),
+                "{state}"
+            );
+            assert!(!store.set_is_closed("mixed").unwrap());
+            assert!(mail.find(ARCHIVE, &key).unwrap().is_some());
+            assert_eq!(store.recent_moves(10).unwrap().len(), 1);
+        }
+    }
+
+    #[test]
     fn mail_set_undo_seals_the_source_before_another_writer_can_append() {
         let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::new([message(1)]);

@@ -708,6 +708,34 @@ fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
     assert!(copy
         .claim_outbox("pending", "owner", &[3], 3, "discarded")
         .unwrap());
+    // Closure is idempotent for the owner. An existing seal never authorizes a
+    // partial snapshot for a different subject, even once the item is discarded.
+    for db in [&old, &copy] {
+        for (kind, state) in [
+            ("mail", "sending"),
+            ("mail", "confirmed"),
+            ("mail", "unverified"),
+            ("mail", "rejected"),
+            ("mail", "discarded"),
+            ("draft", "saving"),
+            ("draft", "saved"),
+            ("draft", "deleting"),
+            ("draft", "deleted"),
+        ] {
+            db.insert_outbox(&OutboxRecord {
+                id: state.into(),
+                set_id: state.into(),
+                kind: kind.into(),
+                state: state.into(),
+                ..pending.clone()
+            })
+            .unwrap();
+            assert!(db.close_set(state, "other", 3).is_err(), "{state}");
+            assert!(!db.set_is_closed(state).unwrap());
+            db.close_set(state, "owner", 4).unwrap();
+            assert!(db.close_set(state, "other", 5).is_err(), "{state}");
+        }
+    }
     assert_eq!(old.outbox("pending").unwrap().unwrap().state, "pending");
     copy.close_set("next", "owner", 5).unwrap();
     copy.close_set("next", "owner", 6).unwrap();

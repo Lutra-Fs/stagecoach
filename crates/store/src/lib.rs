@@ -550,11 +550,11 @@ impl Store for SqliteStore {
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
         let foreign: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2 AND kind<>'set' AND state='pending')",
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2 AND kind<>'set')",
             params![set, subject], |r| r.get(0)).map_err(err)?;
         if foreign {
             return Err(err(
-                "cannot close a set containing another owner's pending confirmation",
+                "cannot undo a set containing another owner's outbox items; use the identity that created them",
             ));
         }
         if !is_closed(&tx, Some(set))? {

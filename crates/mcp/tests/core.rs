@@ -2,7 +2,7 @@ mod support;
 use serde_json::json;
 use stagecoach_journal::testing::{FakeMail, MoveFault};
 use stagecoach_mcp::{
-    core::Core,
+    core::{Core, Ctx},
     registry::{ActInput, ChangesInput, StatusInput},
     run,
 };
@@ -349,6 +349,19 @@ fn one_run_groups_draft_and_dependent_move_and_undo_restores_before_deletion() {
         .unwrap();
     assert_eq!(changes["items"].as_array().unwrap().len(), 1);
     assert_eq!(changes["changes"].as_array().unwrap().len(), 1);
+    assert!(c
+        .act(
+            ActInput::Undo {
+                set_id: x.set_id.clone()
+            },
+            &Ctx::new("other")
+        )
+        .is_err());
+    assert!(mail
+        .find("Archive", &MailKey("draft-1@fixture".into()))
+        .unwrap()
+        .is_some());
+    assert!(mail.deleted().is_empty());
     let undo = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
     assert_eq!(undo["incomplete"], false);
     assert!(mail
