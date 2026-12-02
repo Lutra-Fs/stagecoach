@@ -39,30 +39,42 @@ impl McpServer {
     /// page, deferred row or actionable shell alike. A card token proves the person saw *this*
     /// item here; pending rows of other sets never ride along, and a row whose confirmation
     /// this call consumed (or that is no longer pending) gets no token.
-    fn card_tokens_for(
+    async fn card_tokens_for(
         &self,
         output: crate::output::Outcome,
         tool: &str,
-        subject: &str,
-    ) -> CallToolResult {
+        subject: String,
+    ) -> Result<CallToolResult, ErrorData> {
         use crate::output::{Recover, View};
-        let rows: Vec<&str> = match &output.view {
+        let rows: Vec<String> = match &output.view {
             View::Changes { data } => data
                 .items
                 .items
                 .iter()
                 .filter_map(Recover::pending_id)
+                .map(str::to_owned)
                 .collect(),
-            View::Row { pending_id, .. } => pending_id.as_deref().into_iter().collect(),
+            View::Row { pending_id, .. } => pending_id.iter().cloned().collect(),
             _ => Vec::new(),
         };
-        let mut tokens = serde_json::Map::new();
-        for id in rows {
-            if let Ok((_, token)) = self.dispatcher.confirmation_preview(subject, id) {
-                tokens.insert(id.into(), json!(token));
-            }
-        }
         let mut result = render_result(output, tool);
+        if rows.is_empty() {
+            return Ok(result);
+        }
+        let core = self.dispatcher.clone();
+        let tokens = tokio::task::spawn_blocking(move || {
+            let mut tokens = serde_json::Map::new();
+            for id in rows {
+                if let Ok((_, token)) = core.confirmation_preview(&subject, &id) {
+                    tokens.insert(id, json!(token));
+                }
+            }
+            tokens
+        })
+        .await
+        .map_err(|_| {
+            ErrorData::internal_error("confirmation lookup interrupted; refresh changes", None)
+        })?;
         if !tokens.is_empty() {
             result.meta = Some(
                 json!({"card_tokens":tokens})
@@ -72,7 +84,7 @@ impl McpServer {
                     .into(),
             );
         }
-        result
+        Ok(result)
     }
 }
 
@@ -136,7 +148,7 @@ impl ServerHandler for McpServer {
             if let Ok(Some(crate::output::Resolution::Output(output))) =
                 crate::output::resolve(function.name, &args, &output_scope)
             {
-                let result = self.card_tokens_for(output, function.name, &subject);
+                let result = self.card_tokens_for(output, function.name, subject).await?;
                 return Ok(result.into());
             }
         }
@@ -213,8 +225,20 @@ impl ServerHandler for McpServer {
             } else if !apps && elicit {
                 if let Some(item) = pending.find(|p| p.confirmation_available) {
                     let id = item.pending_id.as_str();
-                    if let Ok((preview, token)) = self.dispatcher.confirmation_preview(&subject, id)
-                    {
+                    let core = self.dispatcher.clone();
+                    let owner = subject.clone();
+                    let pending_id = id.to_owned();
+                    let preview = tokio::task::spawn_blocking(move || {
+                        core.confirmation_preview(&owner, &pending_id)
+                    })
+                    .await
+                    .map_err(|_| {
+                        ErrorData::internal_error(
+                            "confirmation lookup interrupted; refresh changes",
+                            None,
+                        )
+                    })?;
+                    if let Ok((preview, token)) = preview {
                         let params:ElicitRequestParams=serde_json::from_value(json!({"mode":"form","message":format!("Confirm this exact action? It cannot be undone.\n{}",preview),"requestedSchema":{"type":"object","properties":{"confirm":{"type":"boolean","title":"Confirm this action"}},"required":["confirm"]}})).map_err(|_|ErrorData::internal_error("invalid confirmation",None))?;
                         if modern {
                             let mut requests = std::collections::BTreeMap::new();
@@ -255,33 +279,28 @@ impl ServerHandler for McpServer {
             }
             if let Some((id, token, action)) = confirmation {
                 let core = self.dispatcher.clone();
-                let applyctx = ctx.clone();
                 let input = json!({"pending_id":id,"card_token":token,"action":action});
-                let immediate =
-                    match tokio::task::spawn_blocking(move || core.apply_receipt(input, &applyctx))
-                        .await
-                    {
-                        Ok(Ok(v)) => v,
+                let mut refresh = original_args.clone();
+                refresh.as_object_mut().unwrap().remove("_page");
+                let refresh = registry::parse(refresh)
+                    .map_err(|_| ErrorData::invalid_params("invalid changes arguments", None))?;
+                let result = tokio::task::spawn_blocking(move || {
+                    let immediate = core.apply_receipt(input, &ctx)?;
+                    let refreshed = core.changes_receipt(refresh, &ctx);
+                    Ok::<_, registry::FunctionError>((immediate, refreshed))
+                })
+                .await;
+                let (immediate, refreshed) =
+                    match result {
+                        Ok(Ok(pair)) => pair,
                         Ok(Err(e)) => return Ok(tool_error(&e.to_string())),
                         Err(_) => return Ok(tool_error(
                             "confirmation interrupted; inspect changes; never replay submission",
                         )),
                     };
                 confirmed_ok = registry::CallOutput::call_ok(&immediate);
-                *changes = self
-                    .dispatcher
-                    .changes_receipt(
-                        registry::parse({
-                            let mut a = original_args.clone();
-                            a.as_object_mut().unwrap().remove("_page");
-                            a
-                        })
-                        .map_err(|_| {
-                            ErrorData::invalid_params("invalid changes arguments", None)
-                        })?,
-                        &ctx,
-                    )
-                    .map_err(|_| ErrorData::internal_error("refresh changes", None))?;
+                *changes =
+                    refreshed.map_err(|_| ErrorData::internal_error("refresh changes", None))?;
                 if let registry::ChangesOutput::Set(set) = changes {
                     if let Some(item) = set
                         .items
@@ -301,7 +320,7 @@ impl ServerHandler for McpServer {
         // Tokens accompany exactly the pending rows this response carries; a confirmation
         // consumed one of them, so its token is spent and must not be re-issued.
         let result = if apps {
-            self.card_tokens_for(output, tool_name, &subject)
+            self.card_tokens_for(output, tool_name, subject).await?
         } else {
             render_result(output, tool_name)
         };
@@ -517,4 +536,60 @@ fn apps_like(context: &RequestContext<RoleServer>) -> bool {
         .as_ref()
         .and_then(|c| c.extensions.as_ref())
         .is_some_and(|e| e.contains_key("io.modelcontextprotocol/ui"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::output::{Outcome, PageInfo, View};
+
+    #[test]
+    fn card_confirmation_yields_while_blocking_workers_are_busy() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let core = Arc::new(Core::new(
+                stagecoach_journal::testing::FakeMail::default(),
+                stagecoach_store::SqliteStore::in_memory().unwrap(),
+                vec![],
+            ));
+            let ctx = Ctx::new("owner");
+            let pending = core
+                .send(
+                    json!({"to":"a@example.test","subject":"Test","body":"Body"}),
+                    &ctx,
+                )
+                .unwrap();
+            let id = pending["pending_id"].as_str().unwrap();
+            let output = Outcome {
+                ok: true,
+                seq: 1,
+                page: PageInfo::default(),
+                view: View::Row {
+                    value: pending.clone(),
+                    pending_id: Some(id.into()),
+                },
+            };
+            let server = McpServer::new(core);
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (started, busy) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            busy.await.unwrap();
+            let lookup = server.card_tokens_for(output, "changes", ctx.subject);
+            tokio::pin!(lookup);
+            tokio::select! {
+                biased;
+                _ = &mut lookup => panic!("card lookup ran while the blocking pool was occupied"),
+                _ = std::future::ready(()) => release.send(()).unwrap(),
+            }
+            let result = lookup.await.unwrap();
+            assert!(result.meta.unwrap()["card_tokens"][id].is_string());
+            worker.await.unwrap();
+        });
+    }
 }
