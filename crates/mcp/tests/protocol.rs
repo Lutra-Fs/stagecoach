@@ -207,7 +207,16 @@ async fn legacy_versions_initialize_and_reuse_transport_sessions() {
             .unwrap()
             .to_owned();
         let body = response.text().await.unwrap();
-        assert!(body.contains(version), "{body}");
+        let data = body
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| line.strip_prefix("data:"))
+            .expect("first SSE event must have a data field");
+        assert!(!data.trim().is_empty(), "{version}: empty first SSE event");
+        let message: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(message["jsonrpc"], "2.0");
+        assert_eq!(message["id"], 1);
+        assert_eq!(message["result"]["protocolVersion"], version);
         let response = base()
             .header("Mcp-Session-Id", &session)
             .json(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
