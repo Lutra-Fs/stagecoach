@@ -63,7 +63,7 @@ stagecoach status --config ~/.config/stagecoach/stagecoach.toml
 stagecoach undo 42 --config ~/.config/stagecoach/stagecoach.toml
 ```
 
-Writable sync requires both `[classifier]` and `allow_writes = true`; refusal occurs before opening a writable database or contacting any service. An explicit `undo` remains available with automatic writes disabled. It records the reversal and protects that message from future automatic moves. Use a recent move id from `status`.
+Writable sync requires both `[classifier]` and `allow_writes = true`; refusal occurs before opening a writable database or contacting any service. An explicit `undo` remains available with automatic writes disabled. It records the reversal and protects that message from future automatic moves. Use a recent move id from `status`. A set ID uses the same reverse walk as MCP `act`, including mixed mail/calendar records, confirmation ownership and capacity checks. Set undo JSON is the MCP change-set receipt plus `undo_of`; repeating an already reversed set or naming an empty set succeeds with an empty receipt. Single-move undo retains its move outcome format.
 
 `status` opens local state read-only. It includes current unjudgeable verdicts, errors and retry times, open intents, recent moves, and a bounded summary of the last completed writable sync, including failures. The separate CLI `moves` command has been removed. “Configured” describes the configuration; status does not probe service health. Add `--json` to any command for one JSON object on stdout; diagnostics go to stderr. Command failures exit nonzero. A failed scorer is reported as an alert and a conservative stay decision, without failing an otherwise successful sync.
 

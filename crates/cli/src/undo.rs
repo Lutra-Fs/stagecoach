@@ -34,7 +34,7 @@ pub fn execute(
     mail: &dyn MailBackend,
     store: &dyn Store,
     folders: &[String],
-    target: &Target,
+    id: i64,
 ) -> Result<(Value, i32), String> {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -43,85 +43,24 @@ pub fn execute(
     let (set_id, label) = stagecoach_sync::change_set::new("Undo", at);
     let mover =
         Mover::new(mail, store, folders.iter().cloned()).with_set(Some(&set_id), Some(&label));
-    let source_set = match target {
-        Target::Move(id) => {
-            let result = mover.undo(*id, "cli").map_err(|error| error.to_string())?;
-            let mut value = outcome(&result);
-            value["set_id"] = json!(result.move_id.map(|_| &set_id));
-            return Ok((value, i32::from(result.state != MoveState::Executed)));
-        }
-        Target::Set(id) => id,
-    };
-    let rows = store
-        .changes(Some(source_set), "cli")
-        .map_err(|error| error.to_string())?;
-    if rows.is_empty() {
-        return Err(format!(
-            "change set {source_set} was not found; inspect status for move set IDs"
-        ));
-    }
-    // A caller of the mail-only API can retry a mixed set through the full walk.
-    if rows.iter().any(|r| !matches!(r, ChangeRecord::Move(_))) {
-        return Err(
-            "this set contains non-mail changes; use MCP act with its set_id to undo it".into(),
-        );
-    }
-    let rows = stagecoach_journal::undo_snapshot(store, source_set, "cli", at)
+    let result = mover.undo(id, "cli").map_err(|error| error.to_string())?;
+    let mut value = outcome(&result);
+    value["set_id"] = json!(result.move_id.map(|_| &set_id));
+    Ok((value, i32::from(result.state != MoveState::Executed)))
+}
+
+/// Every set uses Core's single reverse walk and the same receipt representation.
+pub fn execute_set(core: &stagecoach_mcp::core::Core, set: &str) -> Result<(Value, i32), String> {
+    let receipt = core
+        .act_receipt(
+            stagecoach_mcp::registry::ActInput::Undo { set_id: set.into() },
+            &stagecoach_mcp::core::Ctx::for_cli(),
+        )
         .map_err(|e| e.to_string())?;
-    let mut moves = Vec::new();
-    for row in rows {
-        match row {
-            ChangeRecord::Move(row) => moves.push(row),
-            _ => {
-                return Err(
-                    "this set contains non-mail changes; use MCP act with its set_id to undo it"
-                        .into(),
-                )
-            }
-        }
-    }
-    let mut changes = Vec::new();
-    let mut incomplete = false;
-    let mut error = None;
-    for row in moves {
-        match row.undo_slot() {
-            UndoSlot::Free | UndoSlot::Spent => continue,
-            UndoSlot::Reserved => {
-                incomplete = true;
-                error = Some(
-                    "set has an unresolved move; reconcile it before retrying undo".to_owned(),
-                );
-                break;
-            }
-            UndoSlot::Reversible => {}
-        }
-        match mover.undo(row.id, "cli") {
-            Ok(result) => {
-                incomplete = result.state != MoveState::Executed;
-                changes.push(result);
-                // Earlier moves may depend on this reversal; never walk past a failed undo.
-                if incomplete {
-                    break;
-                }
-            }
-            Err(problem) => {
-                incomplete = true;
-                error = Some(problem.to_string());
-                break;
-            }
-        }
-    }
-    // Even an uncertain failure may have persisted an intent before returning an error.
-    let durable = !store
-        .changes(Some(&set_id), "cli")
-        .map_err(|error| error.to_string())?
-        .is_empty();
-    let changes: Vec<_> = changes.iter().map(outcome).collect();
-    Ok((
-        json!({"set_id": durable.then_some(set_id), "undo_of": source_set,
-        "changes": changes, "incomplete": incomplete, "error": error}),
-        i32::from(incomplete),
-    ))
+    let code = i32::from(receipt.incomplete);
+    let mut result = receipt.into_value().map_err(|e| e.to_string())?;
+    result["undo_of"] = json!(set);
+    Ok((result, code))
 }
 
 #[cfg(test)]
@@ -129,6 +68,26 @@ mod tests {
     use super::*;
     use stagecoach_journal::testing::{FakeMail, MoveFault};
     use stagecoach_store::SqliteStore;
+
+    fn fixture(
+        messages: Vec<Message>,
+    ) -> (
+        tempfile::TempDir,
+        FakeMail,
+        SqliteStore,
+        stagecoach_mcp::core::Core,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mail = FakeMail::new(messages);
+        let store = SqliteStore::open(&path).unwrap();
+        let core = stagecoach_mcp::core::Core::new(
+            mail.clone(),
+            SqliteStore::open(&path).unwrap(),
+            vec!["Work".into()],
+        );
+        (dir, mail, store, core)
+    }
 
     fn message(id: usize) -> Message {
         Message {
@@ -167,16 +126,14 @@ mod tests {
 
     #[test]
     fn set_restores_both_messages_and_replay_writes_nothing() {
-        let mail = FakeMail::new([message(1), message(2)]);
-        let store = SqliteStore::in_memory().unwrap();
+        let (_dir, mail, store, core) = fixture(vec![message(1), message(2)]);
         let mover = Mover::new(&mail, &store, Vec::<String>::new()).with_set(Some("source"), None);
         for id in 1..=2 {
             mover
                 .move_mail(&message(id).envelope.key, INBOX, ARCHIVE, "sync")
                 .unwrap();
         }
-        let target = "source".parse::<Target>().unwrap();
-        let (result, code) = execute(&mail, &store, &[], &target).unwrap();
+        let (result, code) = execute_set(&core, "source").unwrap();
         assert_eq!(code, 0);
         assert_eq!(result["changes"].as_array().unwrap().len(), 2);
         assert_eq!(
@@ -186,23 +143,29 @@ mod tests {
                 .len(),
             2
         );
+        assert!(store
+            .changes(result["set_id"].as_str(), "cli")
+            .unwrap()
+            .iter()
+            .all(|r| matches!(r, ChangeRecord::Move(m) if m.via == "cli")));
+        let text = crate::output::human("undo", &result);
+        assert!(!text.contains("move null"));
         for id in 1..=2 {
             assert!(mail
                 .find(INBOX, &message(id).envelope.key)
                 .unwrap()
                 .is_some());
         }
-        let (replay, code) = execute(&mail, &store, &[], &target).unwrap();
+        let (replay, code) = execute_set(&core, "source").unwrap();
         assert_eq!(code, 0);
-        assert!(replay["set_id"].is_null());
+        assert!(replay["changes"].as_array().unwrap().is_empty());
         assert_eq!(store.recent_moves(10).unwrap().len(), 4);
     }
 
     #[test]
     fn dependent_undo_stops_on_failure_and_can_be_retried() {
-        let mail = FakeMail::new([message(1)]);
-        let store = SqliteStore::in_memory().unwrap();
-        let folders = vec!["Work".into()];
+        let (_dir, mail, store, core) = fixture(vec![message(1)]);
+        let folders = vec!["Work".to_owned()];
         let mover = Mover::new(&mail, &store, folders.clone()).with_set(Some("chain"), None);
         let key = message(1).envelope.key;
         let first = mover
@@ -212,12 +175,11 @@ mod tests {
             .unwrap();
         mover.move_mail(&key, ARCHIVE, "Work", "sync").unwrap();
         mail.script(MoveFault::Noop);
-        let target = Target::Set("chain".into());
-        let (failed, code) = execute(&mail, &store, &folders, &target).unwrap();
+        let (failed, code) = execute_set(&core, "chain").unwrap();
         assert_eq!(code, 1);
         assert_eq!(failed["changes"].as_array().unwrap().len(), 1);
         assert!(store.get_move(first).unwrap().unwrap().undone_by.is_none());
-        let (done, code) = execute(&mail, &store, &folders, &target).unwrap();
+        let (done, code) = execute_set(&core, "chain").unwrap();
         assert_eq!(code, 0);
         assert_eq!(done["changes"].as_array().unwrap().len(), 2);
         assert!(mail.find(INBOX, &key).unwrap().is_some());
@@ -225,8 +187,7 @@ mod tests {
 
     #[test]
     fn an_unverified_reversal_stops_the_cli_before_an_older_move() {
-        let mail = FakeMail::new([message(1), message(2)]);
-        let store = SqliteStore::in_memory().unwrap();
+        let (_dir, mail, store, core) = fixture(vec![message(1), message(2)]);
         let mover = Mover::new(&mail, &store, Vec::<String>::new());
         let original = mover
             .move_mail(&message(1).envelope.key, INBOX, ARCHIVE, "cli")
@@ -250,18 +211,21 @@ mod tests {
             )
             .unwrap();
         store.finish_move(reverse, MoveState::Unverified).unwrap();
-        let (report, code) = execute(&mail, &store, &[], &Target::Set("mixed".into())).unwrap();
+        let (report, code) = execute_set(&core, "mixed").unwrap();
         assert_eq!(code, 1);
         assert_eq!(report["changes"], json!([]));
-        assert!(report["set_id"].is_null());
+        assert!(report["undo_note"].is_string());
+        assert_eq!(
+            store.get_move(reverse).unwrap().unwrap().state,
+            MoveState::Unverified
+        );
         assert_eq!(mail.list(ARCHIVE, 10).unwrap().len(), 2);
     }
 
     #[test]
     fn private_outbox_rows_stop_cli_set_undo_before_it_reverses_mail() {
         for (kind, state) in [("mail", "unverified"), ("draft", "saved")] {
-            let mail = FakeMail::new([message(1)]);
-            let store = SqliteStore::in_memory().unwrap();
+            let (_dir, mail, store, core) = fixture(vec![message(1)]);
             let key = message(1).envelope.key;
             let mover =
                 Mover::new(&mail, &store, Vec::<String>::new()).with_set(Some("mixed"), None);
@@ -281,10 +245,7 @@ mod tests {
                     at: 2,
                 })
                 .unwrap();
-            assert!(
-                execute(&mail, &store, &[], &Target::Set("mixed".into())).is_err(),
-                "{state}"
-            );
+            assert!(execute_set(&core, "mixed").is_err(), "{state}");
             assert!(!store.set_is_closed("mixed").unwrap());
             assert!(mail.find(ARCHIVE, &key).unwrap().is_some());
             assert_eq!(store.recent_moves(10).unwrap().len(), 1);
@@ -293,12 +254,11 @@ mod tests {
 
     #[test]
     fn mail_set_undo_seals_the_source_before_another_writer_can_append() {
-        let store = SqliteStore::in_memory().unwrap();
-        let mail = FakeMail::new([message(1)]);
+        let (_dir, mail, store, core) = fixture(vec![message(1)]);
         let key = message(1).envelope.key;
         let mover = Mover::new(&mail, &store, Vec::<String>::new()).with_set(Some("source"), None);
         mover.move_mail(&key, INBOX, ARCHIVE, "sync").unwrap();
-        let (_, code) = execute(&mail, &store, &[], &Target::Set("source".into())).unwrap();
+        let (_, code) = execute_set(&core, "source").unwrap();
         assert_eq!(code, 0);
         assert!(store.set_is_closed("source").unwrap());
         assert!(store
@@ -307,14 +267,48 @@ mod tests {
         assert!(store
             .record_rejected(&key, INBOX, ARCHIVE, "cli", 8, Some("source"), None)
             .is_err());
-        assert!(execute(&mail, &store, &[], &Target::Set("never-created".into())).is_err());
-        assert!(!store.set_is_closed("never-created").unwrap());
+        assert_eq!(execute_set(&core, "never-created").unwrap().1, 0);
+        assert!(store.set_is_closed("never-created").unwrap());
     }
 
     #[test]
-    fn rejected_sets_are_noops_and_unknown_sets_report_an_error() {
-        let mail = FakeMail::new([]);
-        let store = SqliteStore::in_memory().unwrap();
+    fn cli_and_mcp_reject_the_same_oversized_set_before_reversing_anything() {
+        let (_dir, _mail, store, core) = fixture(vec![]);
+        for i in 0..=SET_CAPACITY {
+            let id = store
+                .begin_move(
+                    &message(i).envelope.key,
+                    INBOX,
+                    ARCHIVE,
+                    "sync",
+                    1,
+                    None,
+                    Some("oversized"),
+                    None,
+                )
+                .unwrap();
+            store.finish_move(id, MoveState::Executed).unwrap();
+        }
+        assert!(execute_set(&core, "oversized").is_err());
+        assert!(core
+            .act_receipt(
+                stagecoach_mcp::registry::ActInput::Undo {
+                    set_id: "oversized".into()
+                },
+                &stagecoach_mcp::core::Ctx::new("cli")
+            )
+            .is_err());
+        assert_eq!(store.recent_moves(100).unwrap().len(), SET_CAPACITY + 1);
+        assert!(store
+            .recent_moves(100)
+            .unwrap()
+            .iter()
+            .all(|m| m.undone_by.is_none()));
+    }
+
+    #[test]
+    fn rejected_and_unknown_sets_are_noops_like_mcp() {
+        let (_dir, _mail, store, core) = fixture(vec![]);
         store
             .record_rejected(
                 &message(1).envelope.key,
@@ -326,50 +320,26 @@ mod tests {
                 None,
             )
             .unwrap();
-        let (result, code) = execute(&mail, &store, &[], &Target::Set("rejected".into())).unwrap();
+        let (result, code) = execute_set(&core, "rejected").unwrap();
         assert_eq!(code, 0);
-        assert!(result["set_id"].is_null());
-        assert!(execute(&mail, &store, &[], &Target::Set("missing".into())).is_err());
+        assert!(result["changes"].as_array().unwrap().is_empty());
+        assert_eq!(execute_set(&core, "missing").unwrap().1, 0);
         assert_eq!(store.recent_moves(10).unwrap().len(), 1);
     }
 }
 
-/// Matter sets can interleave calendar changes and moves. Use the same reverse walk as act.
 pub fn configured(
     cfg: &crate::config::Config,
     store: stagecoach_store::SqliteStore,
     target: &Target,
 ) -> Result<(Value, i32), String> {
-    if let Target::Set(set) = target {
-        let rows = store.changes(Some(set), "cli").map_err(|e| e.to_string())?;
-        if set.starts_with("matters-local-")
-            || rows.iter().any(|r| {
-                matches!(r, ChangeRecord::Calendar(_))
-                    || matches!(r, ChangeRecord::Outbox(row) if row.kind == "event")
-            })
-        {
-            cfg.calendar
-                .as_ref()
-                .ok_or("configure the original calendar before undoing this matter set")?;
-            let receipt = cfg
-                .build_core(store)?
-                .act_receipt(
-                    stagecoach_mcp::registry::ActInput::Undo {
-                        set_id: set.clone(),
-                    },
-                    &stagecoach_mcp::core::Ctx::new("cli"),
-                )
-                .map_err(|e| e.to_string())?;
-            let code = i32::from(receipt.incomplete);
-            let mut result = receipt.into_value().map_err(|e| e.to_string())?;
-            result["undo_of"] = json!(set);
-            return Ok((result, code));
-        }
+    match target {
+        Target::Set(set) => execute_set(&cfg.build_core(store)?, set),
+        Target::Move(id) => execute(
+            &stagecoach_himalaya::Himalaya::new(cfg.backend()),
+            &store,
+            &cfg.folders,
+            *id,
+        ),
     }
-    execute(
-        &stagecoach_himalaya::Himalaya::new(cfg.backend()),
-        &store,
-        &cfg.folders,
-        target,
-    )
 }

@@ -38,9 +38,9 @@ struct State {
     fail_send: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct FakeMail {
-    state: Mutex<State>,
+    state: std::sync::Arc<Mutex<State>>,
 }
 impl FakeMail {
     pub fn fail_list(&self, folder: &str) {

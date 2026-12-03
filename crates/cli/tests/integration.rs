@@ -1111,9 +1111,16 @@ fn cli_undo_creates_a_distinct_durable_set() {
 
 #[test]
 fn cli_set_undo_walks_dependent_moves_newest_first_and_retries_partial_failure() {
-    use stagecoach_cli::undo::{execute, Target};
+    use stagecoach_cli::undo::execute_set;
     let mail = FakeMail::new([message(1)]);
-    let store = SqliteStore::in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let core = stagecoach_mcp::core::Core::new(
+        mail.clone(),
+        SqliteStore::open(&path).unwrap(),
+        vec!["Finance".into()],
+    );
     let mover = Mover::new(&mail, &store, ["Finance"]).with_set(Some("chain"), None);
     let first = mover
         .move_mail(&message(1).envelope.key, INBOX, ARCHIVE, "sync")
@@ -1126,12 +1133,11 @@ fn cli_set_undo_walks_dependent_moves_newest_first_and_retries_partial_failure()
         .move_id
         .unwrap();
     mail.script(MoveFault::Noop);
-    let target = Target::Set("chain".into());
-    let (failed, code) = execute(&mail, &store, &["Finance".into()], &target).unwrap();
+    let (failed, code) = execute_set(&core, "chain").unwrap();
     assert_eq!(code, 1);
     assert_eq!(failed["changes"].as_array().unwrap().len(), 1);
     assert!(store.get_move(first).unwrap().unwrap().undone_by.is_none());
-    let (done, code) = execute(&mail, &store, &["Finance".into()], &target).unwrap();
+    let (done, code) = execute_set(&core, "chain").unwrap();
     assert_eq!(code, 0);
     assert_eq!(done["changes"].as_array().unwrap().len(), 2);
     assert!(mail

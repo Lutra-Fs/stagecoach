@@ -12,7 +12,15 @@ use std::sync::{
 pub(crate) mod undo;
 
 #[derive(Clone, Default)]
+enum Origin {
+    Cli,
+    #[default]
+    Mcp,
+}
+
+#[derive(Clone, Default)]
 pub struct Ctx {
+    origin: Origin,
     pub subject: String,
     pub set_id: String,
     // Discarded confirmations and deleted drafts are updated in their source set.
@@ -22,9 +30,22 @@ pub struct Ctx {
 impl Ctx {
     pub fn new(subject: impl Into<String>) -> Self {
         Self {
+            origin: Origin::Mcp,
             subject: subject.into(),
             set_id: crate::confirmation::new_id(),
             outbox_undo_writes: None,
+        }
+    }
+    pub fn for_cli() -> Self {
+        Self {
+            origin: Origin::Cli,
+            ..Self::new("cli")
+        }
+    }
+    fn via(&self) -> &'static str {
+        match self.origin {
+            Origin::Cli => "cli",
+            Origin::Mcp => "mcp",
         }
     }
     pub(crate) fn for_run(&self) -> Self {

@@ -146,7 +146,7 @@ pub(super) fn walk(
                 core::UndoSlot::Reversible => {
                     let mover = Mover::new(mail, store, folders.iter().cloned())
                         .with_set(Some(&ctx.set_id), None);
-                    match mover.undo(m.id, "mcp") {
+                    match mover.undo(m.id, ctx.via()) {
                         Ok(o) if o.state == core::MoveState::Executed => Ok(()),
                         _ => Err(format!("mail {} could not be moved back", m.key.0)),
                     }

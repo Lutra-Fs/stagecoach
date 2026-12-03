@@ -19,7 +19,7 @@ pub fn undo(
     folders: &[String],
     id: i64,
 ) -> Result<(Value, i32), String> {
-    crate::undo::execute(mail, store, folders, &crate::undo::Target::Move(id))
+    crate::undo::execute(mail, store, folders, id)
 }
 
 pub fn sync(report: &Report) -> Value {
@@ -107,7 +107,15 @@ pub fn human(command: &str, value: &Value) -> String {
                 value["undo_of"], value["incomplete"]
             );
             for change in value["changes"].as_array().unwrap() {
-                text.push_str(&human("undo", change));
+                text.push_str(&format!(
+                    "move {}: {}{}\n",
+                    change["id"],
+                    change["state"].as_str().unwrap_or("unknown"),
+                    change["reason"]
+                        .as_str()
+                        .map(|r| format!(" — {r}"))
+                        .unwrap_or_default()
+                ));
             }
             for change in value["calendar"].as_array().into_iter().flatten() {
                 text.push_str(&format!(
@@ -118,10 +126,7 @@ pub fn human(command: &str, value: &Value) -> String {
                     change["state"].as_str().unwrap_or("unknown")
                 ));
             }
-            for note in ["undo_note", "error"]
-                .iter()
-                .filter_map(|field| value[field].as_str())
-            {
+            if let Some(note) = value["undo_note"].as_str() {
                 text.push_str(&format!("{note}\n"));
             }
             text

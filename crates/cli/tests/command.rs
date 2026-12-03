@@ -720,9 +720,9 @@ fn cli_undo_accepts_automatic_set_id_and_restores_both_messages() {
     }
     assert_eq!(store.changes(Some(reverse_set), "cli").unwrap().len(), 2);
     let replay = value(command(dir.path(), &["undo", set, "--json"]), 0);
-    assert!(replay["set_id"].is_null());
+    assert!(replay["changes"].as_array().unwrap().is_empty());
     assert_eq!(store.recent_moves(10).unwrap().len(), 4);
-    assert!(!command(dir.path(), &["undo", "missing-set", "--json"])
+    assert!(command(dir.path(), &["undo", "missing-set", "--json"])
         .status
         .success());
 }
