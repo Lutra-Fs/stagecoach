@@ -937,3 +937,45 @@ fn offline_upgrade_recovers_pending_messages_after_cache_deletion() {
         vec![(message, v, Some("source-set".into()))]
     );
 }
+
+/// The typed outbox states: transitions are checked in one place, and the states that can
+/// never be stored are refused by the store itself.
+#[test]
+fn outbox_transitions_are_typed_and_checked_in_one_place() {
+    use super::{outbox_transition, OutboxState};
+    // Every allowed transition passes; everything else is refused.
+    for (from, to, allowed) in [
+        (OutboxState::Saving, OutboxState::Saved, true),
+        (OutboxState::Saving, OutboxState::Unverified, true),
+        (OutboxState::Saved, OutboxState::Deleting, true),
+        (OutboxState::Deleting, OutboxState::Deleted, true),
+        (OutboxState::Deleting, OutboxState::Unverified, true),
+        (OutboxState::Pending, OutboxState::Discarded, true),
+        (OutboxState::Pending, OutboxState::Sending, true),
+        (OutboxState::Sending, OutboxState::Confirmed, true),
+        (OutboxState::Sending, OutboxState::Unverified, true),
+        (OutboxState::Sending, OutboxState::Rejected, true),
+        (OutboxState::Saved, OutboxState::Saved, false),
+        (OutboxState::Deleted, OutboxState::Pending, false),
+        (OutboxState::Confirmed, OutboxState::Discarded, false),
+        (OutboxState::Discarded, OutboxState::Pending, false),
+    ] {
+        let result = outbox_transition(from.as_str(), to.as_str());
+        assert_eq!(result.is_ok(), allowed, "{from:?} -> {to:?}");
+    }
+    // A claim may only take a pending row to sending or discarded.
+    assert!(outbox_transition("pending", "sending").is_ok());
+    assert!(outbox_transition("pending", "discarded").is_ok());
+    for state in ["pending", "confirmed", "saved", "expired", "nonsense"] {
+        assert!(outbox_transition("pending", state).is_err(), "{state}");
+    }
+    // The helpers say what the walk and the views need.
+    assert!(OutboxState::Unverified.is_uncertain());
+    assert!(!OutboxState::Pending.is_uncertain());
+    assert!(OutboxState::Confirmed.is_final());
+    assert!(!OutboxState::Pending.is_final());
+    assert!(OutboxState::Sending.is_submitted());
+    assert!(!OutboxState::Discarded.is_submitted());
+    assert_eq!(OutboxState::parse("saved"), Some(OutboxState::Saved));
+    assert_eq!(OutboxState::parse("expired"), None);
+}

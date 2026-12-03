@@ -1454,48 +1454,6 @@ fn an_interrupted_mixed_kind_undo_resumes_after_reopen() {
     assert!(mail.sent().is_empty());
 }
 
-/// The typed outbox states: transitions are checked in one place, and the states that can
-/// never be stored are refused by the store itself.
-#[test]
-fn outbox_transitions_are_typed_and_checked_in_one_place() {
-    use stagecoach_store::{OutboxState, OutboxTransition};
-    // Every allowed transition passes; everything else is refused.
-    for (from, to, allowed) in [
-        (OutboxState::Saving, OutboxState::Saved, true),
-        (OutboxState::Saving, OutboxState::Unverified, true),
-        (OutboxState::Saved, OutboxState::Deleting, true),
-        (OutboxState::Deleting, OutboxState::Deleted, true),
-        (OutboxState::Deleting, OutboxState::Unverified, true),
-        (OutboxState::Pending, OutboxState::Discarded, true),
-        (OutboxState::Pending, OutboxState::Sending, true),
-        (OutboxState::Sending, OutboxState::Confirmed, true),
-        (OutboxState::Sending, OutboxState::Unverified, true),
-        (OutboxState::Sending, OutboxState::Rejected, true),
-        (OutboxState::Saved, OutboxState::Saved, false),
-        (OutboxState::Deleted, OutboxState::Pending, false),
-        (OutboxState::Confirmed, OutboxState::Discarded, false),
-        (OutboxState::Discarded, OutboxState::Pending, false),
-    ] {
-        let result = OutboxTransition::finish(from.as_str(), to.as_str());
-        assert_eq!(result.is_ok(), allowed, "{from:?} -> {to:?}");
-    }
-    // A claim may only take a pending row to sending or discarded.
-    assert!(OutboxTransition::claim("sending").is_ok());
-    assert!(OutboxTransition::claim("discarded").is_ok());
-    for state in ["pending", "confirmed", "saved", "expired", "nonsense"] {
-        assert!(OutboxTransition::claim(state).is_err(), "{state}");
-    }
-    // The helpers say what the walk and the views need.
-    assert!(OutboxState::Unverified.is_uncertain());
-    assert!(!OutboxState::Pending.is_uncertain());
-    assert!(OutboxState::Confirmed.is_final());
-    assert!(!OutboxState::Pending.is_final());
-    assert!(OutboxState::Sending.is_submitted());
-    assert!(!OutboxState::Discarded.is_submitted());
-    assert_eq!(OutboxState::parse("saved"), Some(OutboxState::Saved));
-    assert_eq!(OutboxState::parse("expired"), None);
-}
-
 /// Review round 2, P1: an edit paused between its claim and its replacement insert must not
 /// be able to land a fresh confirmable send in a set that an undo walk has since reported
 /// undone. Two Core instances share one SQLite database; a barrier holds the edit at the
