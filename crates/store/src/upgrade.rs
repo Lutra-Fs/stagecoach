@@ -4,6 +4,7 @@ use fs2::FileExt;
 use rusqlite::{backup::Backup, params, Connection, OpenFlags, Transaction};
 use stagecoach_types::Message;
 mod legacy;
+mod normalize;
 use std::{fs::File, path::Path};
 
 /// Create a private, consistent v2 copy. Operators switch configuration separately
@@ -91,6 +92,7 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
     .map_err(err)?;
     migrate_receipts(&tx)?;
     migrate_sent_headers(&tx)?;
+    normalize::run(&tx)?;
     // A successful copy must be consumable without looking up the original mail.
     {
         let mut pending = tx

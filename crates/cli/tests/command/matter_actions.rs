@@ -56,7 +56,12 @@ fn seed(path: &Path, uid: &str, calendar: &str, row: &Value) {
     };
     SqliteStore::open(path.join("state.db"))
         .unwrap()
-        .save_matter(&record)
+        .publish_matter_census(
+            &[record],
+            &["School".to_owned(), "Waiting".to_owned()]
+                .into_iter()
+                .collect(),
+        )
         .unwrap();
 }
 

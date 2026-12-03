@@ -2281,18 +2281,6 @@ fn a_reconciled_attendee_todo_remains_irreversible() {
     );
     drop(store);
 
-    // Older versions attached a reversal when the same queued receipt was settled.
-    let old_undo = CalendarUndo::Created {
-        calendar: "action".into(),
-        id: "invite.ics".into(),
-        revision: "verified".into(),
-    };
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute(
-        "UPDATE calendar_changes SET body=json_set(body,'$.undo',json(?)) WHERE id=?",
-        rusqlite::params![serde_json::to_string(&old_undo).unwrap(), receipt.id],
-    )
-    .unwrap();
     let reopened = SqliteStore::open_read_only(&path).unwrap();
     assert!(reopened
         .calendar_change(receipt.id)
@@ -2305,14 +2293,6 @@ fn a_reconciled_attendee_todo_remains_irreversible() {
         matches!(reopened.changes(Some("invitation"), "owner").unwrap().as_slice(),
         [ChangeRecord::Calendar(change)] if change.undo.is_none())
     );
-    let persisted: String = db
-        .query_row(
-            "SELECT json_type(body,'$.undo') FROM calendar_changes WHERE id=?",
-            [receipt.id],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(persisted, "object");
 }
 
 #[test]

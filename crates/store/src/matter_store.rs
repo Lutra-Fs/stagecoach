@@ -70,14 +70,7 @@ pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
         let question = row
             .get::<_, Option<String>>(4)
             .map_err(err)?
-            .map(|raw| {
-                if raw.starts_with('{') {
-                    decode(raw)
-                } else {
-                    // M1 stored the question as text. An imported unknown stays open for review.
-                    Ok(QuestionKind::from_legacy_text(&raw).question(format!("{uid}:{raw}"), raw))
-                }
-            })
+            .map(decode)
             .transpose()?;
         records.push(Record {
             matter: Matter {
@@ -169,7 +162,8 @@ pub(super) fn census(db: &mut Connection) -> Result<MatterCensus> {
     let calendars = raw
         .map(|raw| serde_json::from_str(&raw))
         .transpose()
-        .map_err(|e| err(format!("cannot read matter list scope: {e}")))?;
+        .map_err(|e| err(format!("cannot read matter list scope: {e}")))?
+        .unwrap_or_default();
     let records = read(&tx)?;
     tx.commit().map_err(err)?;
     Ok(MatterCensus { records, calendars })
@@ -363,53 +357,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stored_question_formats_preserve_occurrence_and_allowed_answers() {
-        let store = super::super::SqliteStore::in_memory().unwrap();
-        let mut db = store.db().unwrap();
-        let deleted = "The to-do was deleted: not doing it, or deleted by mistake?";
-        for (raw, id, kind, answers) in [
-            (
-                deleted.to_owned(),
-                format!("m:{deleted}"),
-                QuestionKind::DeletedTodo,
-                vec![Answer::Cancel, Answer::Restore],
-            ),
-            (
-                "Imported wording".into(),
-                "m:Imported wording".into(),
-                QuestionKind::TurnChange,
-                vec![Answer::Wait, Answer::KeepOpen],
-            ),
-            (
-                serde_json::json!({"id":"previous","text":deleted,"answers":["cancel"]})
-                    .to_string(),
-                "previous".into(),
-                QuestionKind::DeletedTodo,
-                vec![Answer::Cancel],
-            ),
-            (
-                serde_json::json!({"id":"new","kind":"turn_change","text":deleted,"answers":["keep_open"]}).to_string(),
-                "new".into(),
-                QuestionKind::TurnChange,
-                vec![Answer::KeepOpen],
-            ),
-        ] {
-            db.execute("INSERT OR REPLACE INTO matters(uid,calendar,kind,state,open_question) VALUES ('m','Tasks','user_action','open',?)", [&raw]).unwrap();
-            let record = read(&db).unwrap().pop().unwrap();
-            let question = record.question.as_ref().unwrap();
-            assert_eq!(question.kind, kind);
-            assert_eq!(question.prompt.id, id);
-            assert_eq!(question.prompt.answers, answers);
-
-            save(&mut db, &record).unwrap();
-            let stored: String = db.query_row("SELECT open_question FROM matters WHERE uid='m'", [], |row| row.get(0)).unwrap();
-            let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
-            assert_eq!(stored["kind"], serde_json::to_value(kind).unwrap());
-            assert_eq!(read(&db).unwrap()[0].question, record.question);
-        }
-    }
-
-    #[test]
     fn reads_empty_cache_and_refuses_corrupt_cache() {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
@@ -417,13 +364,13 @@ mod tests {
             CREATE TABLE matters(uid, calendar, kind, state, open_question, mem_pointer, cache);
             CREATE TABLE matter_keys(uid, key);
             CREATE TABLE matter_mails(uid, mail_key, message_id, ask, sender_domain, sent_at);
-            INSERT INTO matters VALUES ('one','Tasks','user_action','open','Review?',NULL,NULL);
+            INSERT INTO matters VALUES ('one','Tasks','user_action','open',NULL,NULL,NULL);
         ",
         )
         .unwrap();
         let before = read(&db).unwrap().pop().unwrap();
         assert!(before.cache.todo.is_none());
-        assert_eq!(before.question.unwrap().prompt.id, "one:Review?");
+        assert!(before.question.is_none());
 
         assert!(read(&db).unwrap()[0].cache.todo.is_none());
         db.execute("UPDATE matters SET cache = 'invalid'", [])

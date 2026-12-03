@@ -1362,17 +1362,24 @@ fn recover_published_inputs(upgrade: bool) {
         .publish_matter_mail(&old, &verdict, "local-legacy-mail")
         .unwrap();
     apply("current-matter");
-    assert!(consumer
-        .changes(Some("local-legacy-mail"), "cli")
-        .unwrap()
-        .is_empty());
     assert_eq!(
         consumer
-            .changes(Some("current-matter"), "cli")
+            .changes(Some("local-legacy-mail"), "cli")
             .unwrap()
             .len(),
         2
     );
+    assert!(consumer
+        .changes(Some("current-matter"), "cli")
+        .unwrap()
+        .is_empty());
+    consumer.close_set("local-legacy-mail", "cli", 1).unwrap();
+    let closed = message(13);
+    let mut verdict = verdict;
+    verdict.key = closed.envelope.key.clone();
+    assert!(consumer
+        .publish_matter_mail(&closed, &verdict, "local-legacy-mail")
+        .is_err());
 }
 
 #[test]

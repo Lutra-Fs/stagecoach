@@ -53,7 +53,7 @@ export const recentFixture = {
   sets: page([
     { set_id: "moves:01JD5Q", label: "3 mails archived", at: 1794800000 },
     { set_id: "cal:01JD4A", label: "Review with Alex added", at: 1794700000 },
-    "draft:01JD3Z",
+    { set_id: "draft:01JD3Z", label: null, at: null },
   ]),
   pending: page([{ pending_id: "pending-1", set_id: "draft-1", expires_at: Math.floor(Date.now() / 1000) + 600 }]),
   instructions: "",

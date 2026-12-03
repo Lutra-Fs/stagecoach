@@ -100,14 +100,6 @@ pub enum QuestionKind {
 }
 
 impl QuestionKind {
-    /// Only records written before kinds were stored use wording as a discriminator.
-    pub fn from_legacy_text(text: &str) -> Self {
-        match text {
-            "The to-do was deleted: not doing it, or deleted by mistake?" => Self::DeletedTodo,
-            _ => Self::TurnChange,
-        }
-    }
-
     pub fn question(self, id: String, text: String) -> StoredQuestion {
         let answers = match self {
             Self::TurnChange => vec![Answer::Wait, Answer::KeepOpen],
@@ -122,30 +114,10 @@ impl QuestionKind {
 
 /// Durable form shared by the matter store and undo snapshots.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(from = "QuestionInput")]
 pub struct StoredQuestion {
     pub kind: QuestionKind,
     #[serde(flatten)]
     pub prompt: Question,
-}
-
-#[derive(Deserialize)]
-struct QuestionInput {
-    kind: Option<QuestionKind>,
-    #[serde(flatten)]
-    prompt: Question,
-}
-
-impl From<QuestionInput> for StoredQuestion {
-    fn from(input: QuestionInput) -> Self {
-        let kind = input
-            .kind
-            .unwrap_or_else(|| QuestionKind::from_legacy_text(&input.prompt.text));
-        Self {
-            kind,
-            prompt: input.prompt,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -168,8 +140,7 @@ pub struct Outcome {
 /// Offline view of the records and the configured calendars from the same census.
 pub struct MatterCensus {
     pub records: Vec<Record>,
-    /// Older databases may have no recorded scope.
-    pub calendars: Option<std::collections::BTreeSet<String>>,
+    pub calendars: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,17 +230,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn old_undo_snapshots_keep_question_identity_and_allowed_answers() {
+    fn snapshots_require_an_explicit_supported_question_kind() {
         let mut snapshot = json!({
             "matter":{"uid":"task","title":"Review","kind":"waiting","state":"open","keys":[],"mails":[]},
             "calendar":"Tasks","mem_pointer":null,"cache":{"todo":null,"mails":[],"outcomes":[]},
             "question":{"id":"before","text":"The to-do was deleted: not doing it, or deleted by mistake?","answers":["restore"]}
         });
+        assert!(serde_json::from_value::<Record>(snapshot.clone()).is_err());
+        snapshot["question"]["kind"] = json!("deleted_todo");
         let previous: Record = serde_json::from_value(snapshot.clone()).unwrap();
         assert!(previous.asks_about_deletion());
         assert_eq!(
-            serde_json::to_value(previous.details()).unwrap()["question"],
-            snapshot["question"]
+            previous.question.unwrap().prompt.answers,
+            vec![Answer::Restore]
         );
         snapshot["question"]["kind"] = json!("unsupported");
         assert!(serde_json::from_value::<Record>(snapshot).is_err());

@@ -181,8 +181,7 @@ pub enum CalendarUndo {
     Matter {
         uid: String,
         version: String,
-        #[serde(default)]
-        steps: Option<Vec<i64>>,
+        steps: Vec<i64>,
         previous: Option<String>,
     },
     Created {

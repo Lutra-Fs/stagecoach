@@ -290,18 +290,7 @@ pub fn briefing(store: &dyn stagecoach_types::Store) -> Result<serde_json::Value
         let mut row = serde_json::to_value(record.details()).map_err(|e| e.to_string())?;
         row["title"] = serde_json::json!(record.matter.title);
         row["due"] = serde_json::json!(record.cache.todo.as_ref().and_then(|e| e.due.as_ref()));
-        // In older snapshots an observed move outside changed the record's
-        // calendar while preserving the last in-scope to-do for restoration.
-        let outside = scope.as_ref().map_or_else(
-            || {
-                record
-                    .cache
-                    .todo
-                    .as_ref()
-                    .is_some_and(|t| t.calendar != record.calendar)
-            },
-            |lists| !lists.contains(&record.calendar),
-        );
+        let outside = !scope.contains(&record.calendar);
         if outside {
             row["frozen"] = true.into();
             row["calendar"] = record.calendar.into();

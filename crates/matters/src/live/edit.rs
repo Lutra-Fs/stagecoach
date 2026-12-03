@@ -118,7 +118,7 @@ pub(super) fn record_matter_locked(
         undo: Some(CalendarUndo::Matter {
             uid: uid.clone(),
             version: record.cache.version.clone(),
-            steps: Some(steps),
+            steps,
             previous,
         }),
         rejected: false,

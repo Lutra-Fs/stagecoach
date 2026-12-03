@@ -52,9 +52,7 @@ pub fn correct_run(
                 break;
             }
             // Consume a receipt only when all its steps immediately follow it in reverse order.
-            let linked = steps
-                .as_deref()
-                .ok_or("missing matter step history; inspect the calendar")?;
+            let linked = steps;
             let contiguous = remaining.get(1..1 + linked.len()).is_some_and(|rows| {
                 rows.iter().zip(linked.iter().rev()).all(|(row, id)| {
                     matches!(row, ChangeRecord::Calendar(c) if c.set_id == first.set_id && c.id == *id)
@@ -266,7 +264,7 @@ fn calendar_steps<'a>(
         let Some(CalendarUndo::Matter {
             version,
             previous,
-            steps: Some(ids),
+            steps: ids,
             ..
         }) = &row.undo
         else {

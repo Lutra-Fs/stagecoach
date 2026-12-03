@@ -12,7 +12,7 @@ const OPERATIONS: Record<string, Key> = {
   matter: "Matter updated", undo_matter: "Matter restored",
   restore_delete: "restored", restore_update: "restored", undo_create: "undone",
 };
-/** What a change set is, in words. A set is either `{set_id, label?, at?}` or a bare id from an older server. */
+/** What a change set is, in words. Sets carry their durable id, display label and timestamp. */
 const kind = (id: string): Key => id.startsWith("moves") ? "Mail moves" : id.startsWith("cal") ? "Calendar change" : id.startsWith("draft") ? "Draft" : "Change";
 /** Recent change sets, one change set, or one item waiting for confirmation. */
 export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
@@ -21,7 +21,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
   const minutes = (epoch: number) => Math.max(0, Math.ceil((epoch * 1000 - Date.now()) / 60000));
 
   if (data.sets) {
-    const waiting = items(data.pending), sets = items(data.sets) as (string | Data)[];
+    const waiting = items(data.pending), sets = items(data.sets);
     v.heading(sets.length || waiting.length ? t("Recent changes") : t("No recent changes"));
     for (const p of waiting) {
       const row = v.add(root, "article", "", "row");
@@ -31,10 +31,10 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
       v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary");
     }
     for (const set of v.full ? sets : sets.slice(0, 4)) {
-      const id = typeof set === "string" ? set : set.set_id, row = v.add(root, "article", "", "row");
+      const id = set.set_id, row = v.add(root, "article", "", "row");
       const main = v.add(row, "div", "", "grow");
-      v.add(main, "span", (typeof set !== "string" && set.label) || t(kind(id)), "subject");
-      if (typeof set !== "string" && set.at) v.add(main, "p", v.when(set.at), "meta");
+      v.add(main, "span", set.label || t(kind(id)), "subject");
+      if (set.at) v.add(main, "p", v.when(set.at), "meta");
       if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }));
     }
     if (v.full) {

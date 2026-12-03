@@ -116,13 +116,6 @@ pub fn apply_groups(
             }
             continue;
         }
-        // Round-two pending rows named the automatic mail set. New matter receipts
-        // belong to the consuming matter set when the original run predates separation.
-        let owner = if owner.starts_with("local-") {
-            set
-        } else {
-            owner
-        };
         session.select_set(owner, "cli", simulated.get(owner).copied().unwrap_or(0))?;
         let today = stagecoach_matters::local_day(verdict.at, zone)?;
         let outcome = match session.intake(&message, &verdict, today, owners) {

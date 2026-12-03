@@ -109,9 +109,7 @@ fn transfer_copies(
     let committed: BTreeSet<_> = changes
         .iter()
         .filter_map(|c| match &c.undo {
-            Some(CalendarUndo::Matter {
-                steps: Some(ids), ..
-            }) => Some(ids),
+            Some(CalendarUndo::Matter { steps: ids, .. }) => Some(ids),
             _ => None,
         })
         .flatten()
