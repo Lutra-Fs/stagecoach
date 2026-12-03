@@ -41,6 +41,7 @@ impl EventStore {
         let _lock = store.lock().map_err(|e| e.to_string())?;
         let lists = calendar.calendars().map_err(|e| e.to_string())?;
         let roles = groups.resolve(&lists, action, waiting)?;
+        let calendars = roles.keys().cloned().collect();
         let census = ListedTodos::read(calendar, &roles).map_err(|e| e.to_string())?;
         let mut bindings = Bindings::new(store.matters().map_err(|e| e.to_string())?);
         let mut outside = None;
@@ -91,7 +92,7 @@ impl EventStore {
             bindings.merge(&mut record, event, notice);
             if !dry {
                 store
-                    .save_imported_matter(&event_id, &record)
+                    .save_imported_matter(&event_id, &record, &calendars)
                     .map_err(|e| format!("save event {event_id} ({uid}): {e}; rerun to resume"))?;
             }
             report.records.push(record.map_question(|q| q.prompt));

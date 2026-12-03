@@ -521,3 +521,70 @@ fn v2_import_receipt_survives_restart_and_prevents_reimport() {
         serde_json::to_value(first).unwrap()
     );
 }
+
+#[test]
+fn imported_questions_are_visible_before_sync_for_missing_empty_or_partial_scope() {
+    for scope in [None, Some("[]"), Some(r#"["action"]"#)] {
+        let f = Fixture::new();
+        if let Some(scope) = scope {
+            f.store.put_setting("matters.list_scope", scope).unwrap();
+        }
+        f.event("a", "open", Some("a"));
+        f.event("w", "open", Some("w"));
+        f.todo("a", "school");
+        f.todo("w", "waiting");
+        f.question("a", REPLY_QUESTION);
+        let before = f.store.matter_census().unwrap().calendars;
+        f.run(true);
+        assert_eq!(f.store.matter_census().unwrap().calendars, before);
+        assert!(f.store.matters().unwrap().is_empty());
+        let report = f.run(false);
+        let view = stagecoach_matters::briefing(&f.store).unwrap();
+        assert!(view.get("frozen").is_none());
+        for (bucket, uid) in [("user_action", "a"), ("waiting", "w")] {
+            assert_eq!(view[bucket].as_array().unwrap().len(), 1);
+            let expected = report.records.iter().find(|r| r.matter.uid == uid).unwrap();
+            if uid == "a" {
+                assert_eq!(
+                    view[bucket][0]["question"]["id"],
+                    expected.question.as_ref().unwrap().id
+                );
+            } else {
+                assert!(view[bucket][0]["question"].is_null());
+            }
+        }
+        assert_eq!(
+            f.store.matter_census().unwrap().calendars,
+            ["action", "school", "waiting"].map(str::to_owned).into()
+        );
+    }
+}
+
+#[test]
+fn failed_scope_publication_rolls_back_import_and_receipt() {
+    let f = Fixture::new();
+    f.event("a", "open", Some("a"));
+    f.todo("a", "action");
+    let db = Connection::open(f.dir.path().join("stagecoach")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_scope BEFORE INSERT ON settings
+        WHEN NEW.key='matters.list_scope' BEGIN SELECT RAISE(ABORT, 'scope unavailable'); END;",
+    )
+    .unwrap();
+    let result = EventStore::read(&f.dir.path().join("events"))
+        .unwrap()
+        .import(
+            &f.calendar,
+            &f.store,
+            "action",
+            "waiting",
+            &ListGroups::default(),
+            false,
+        );
+    assert!(result.err().unwrap().contains("scope unavailable"));
+    assert!(f.store.matters().unwrap().is_empty());
+    assert!(!f.store.imported_event("a").unwrap());
+    assert!(f.store.matter_census().unwrap().calendars.is_empty());
+    db.execute_batch("DROP TRIGGER fail_scope").unwrap();
+    assert_eq!(f.run(false).records.len(), 1);
+}
