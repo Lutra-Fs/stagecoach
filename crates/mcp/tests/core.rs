@@ -1504,6 +1504,83 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         after_snapshot: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
     impl stagecoach_types::Store for PausingStore {
+        fn matter_deliveries(
+            &self,
+        ) -> stagecoach_types::anyhow_free::Result<Vec<matter::Delivery>> {
+            self.inner.matter_deliveries()
+        }
+        fn claim_matter_delivery(
+            &self,
+            id: &str,
+            space: &str,
+        ) -> stagecoach_types::anyhow_free::Result<bool> {
+            self.inner.claim_matter_delivery(id, space)
+        }
+        fn finish_matter_delivery(
+            &self,
+            delivery: &matter::Delivery,
+            space: &str,
+            pointer: &str,
+        ) -> stagecoach_types::anyhow_free::Result<()> {
+            self.inner.finish_matter_delivery(delivery, space, pointer)
+        }
+        fn publish_judgment(
+            &self,
+            verdict: &Verdict,
+            input: Option<(&Message, &str)>,
+        ) -> stagecoach_types::anyhow_free::Result<()> {
+            self.inner.publish_judgment(verdict, input)
+        }
+        fn matter_mail_location(
+            &self,
+            key: &MailKey,
+        ) -> stagecoach_types::anyhow_free::Result<Option<MoveRecord>> {
+            self.inner.matter_mail_location(key)
+        }
+        fn matter_inputs(
+            &self,
+        ) -> stagecoach_types::anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>>
+        {
+            self.inner.matter_inputs()
+        }
+        fn handoff_matter_mail(&self, key: &MailKey) -> stagecoach_types::anyhow_free::Result<()> {
+            self.inner.handoff_matter_mail(key)
+        }
+        fn finish_matter_mail(&self, key: &MailKey) -> stagecoach_types::anyhow_free::Result<()> {
+            self.inner.finish_matter_mail(key)
+        }
+        fn commit_matter_changes(
+            &self,
+            uid: &str,
+            record: Option<&matter::Record>,
+            change: &calendar::CalendarChange,
+            settled: &[i64],
+        ) -> stagecoach_types::anyhow_free::Result<calendar::CalendarChange> {
+            self.inner
+                .commit_matter_changes(uid, record, change, settled)
+        }
+        fn matters(&self) -> stagecoach_types::anyhow_free::Result<Vec<matter::Record>> {
+            self.inner.matters()
+        }
+        fn matter_census(&self) -> stagecoach_types::anyhow_free::Result<matter::MatterCensus> {
+            self.inner.matter_census()
+        }
+        fn publish_matter_census(
+            &self,
+            records: &[matter::Record],
+            calendars: &std::collections::BTreeSet<String>,
+        ) -> stagecoach_types::anyhow_free::Result<()> {
+            self.inner.publish_matter_census(records, calendars)
+        }
+        fn confirm_matter_step(
+            &self,
+            change: &calendar::CalendarChange,
+        ) -> stagecoach_types::anyhow_free::Result<()> {
+            self.inner.confirm_matter_step(change)
+        }
+        fn mem_lock(&self) -> stagecoach_types::anyhow_free::Result<Box<dyn Send>> {
+            self.inner.mem_lock()
+        }
         fn changes(
             &self,
             set_id: Option<&str>,

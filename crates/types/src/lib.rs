@@ -360,22 +360,14 @@ impl<'a> std::ops::Deref for OpLockGuard<'a> {
 
 /// Local observations, queued matter inputs and protective history. See README for retention.
 pub trait Store {
-    fn matter_deliveries(&self) -> anyhow_free::Result<Vec<matter::Delivery>> {
-        Ok(vec![])
-    }
-    fn claim_matter_delivery(&self, _id: &str, _space: &str) -> anyhow_free::Result<bool> {
-        Ok(false)
-    }
+    fn matter_deliveries(&self) -> anyhow_free::Result<Vec<matter::Delivery>>;
+    fn claim_matter_delivery(&self, id: &str, space: &str) -> anyhow_free::Result<bool>;
     fn finish_matter_delivery(
         &self,
-        _delivery: &matter::Delivery,
-        _space: &str,
-        _pointer: &str,
-    ) -> anyhow_free::Result<()> {
-        Err(anyhow_free::StoreError(
-            "matter delivery unavailable".into(),
-        ))
-    }
+        delivery: &matter::Delivery,
+        space: &str,
+        pointer: &str,
+    ) -> anyhow_free::Result<()>;
     fn publish_matter_mail(
         &self,
         mail: &Message,
@@ -388,30 +380,14 @@ pub trait Store {
         &self,
         verdict: &Verdict,
         input: Option<(&Message, &str)>,
-    ) -> anyhow_free::Result<()> {
-        if input.is_none() {
-            return self.put_verdict(verdict);
-        }
-        Err(anyhow_free::StoreError("matter storage unavailable".into()))
-    }
-    fn matter_mail_location(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>> {
-        Ok(self
-            .recent_moves(usize::MAX)?
-            .into_iter()
-            .find(|m| &m.key == key && m.state != MoveState::Rejected))
-    }
-    fn matter_inputs(&self) -> anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>> {
-        Err(anyhow_free::StoreError("matter storage unavailable".into()))
-    }
+    ) -> anyhow_free::Result<()>;
+    fn matter_mail_location(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>>;
+    fn matter_inputs(&self) -> anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>>;
     fn sent_header(&self, key: &MailKey) -> anyhow_free::Result<Option<Message>>;
     fn cache_sent_header(&self, header: &Message) -> anyhow_free::Result<()>;
     fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> anyhow_free::Result<bool>;
-    fn handoff_matter_mail(&self, _: &MailKey) -> anyhow_free::Result<()> {
-        Err(anyhow_free::StoreError("matter storage unavailable".into()))
-    }
-    fn finish_matter_mail(&self, _: &MailKey) -> anyhow_free::Result<()> {
-        Err(anyhow_free::StoreError("matter storage unavailable".into()))
-    }
+    fn handoff_matter_mail(&self, key: &MailKey) -> anyhow_free::Result<()>;
+    fn finish_matter_mail(&self, key: &MailKey) -> anyhow_free::Result<()>;
     fn commit_matter(
         &self,
         uid: &str,
@@ -423,27 +399,19 @@ pub trait Store {
     /// Settle all receipts for one correction in the same transaction as the restored binding.
     fn commit_matter_changes(
         &self,
-        _uid: &str,
-        _record: Option<&matter::Record>,
-        _change: &calendar::CalendarChange,
-        _settled: &[i64],
-    ) -> anyhow_free::Result<calendar::CalendarChange> {
-        Err(anyhow_free::StoreError("matter storage unavailable".into()))
-    }
-    fn matters(&self) -> anyhow_free::Result<Vec<matter::Record>> {
-        Err(anyhow_free::StoreError("matter storage unavailable".into()))
-    }
-    fn matter_census(&self) -> anyhow_free::Result<matter::MatterCensus> {
-        Err(anyhow_free::StoreError("matter storage unavailable".into()))
-    }
+        uid: &str,
+        record: Option<&matter::Record>,
+        change: &calendar::CalendarChange,
+        settled: &[i64],
+    ) -> anyhow_free::Result<calendar::CalendarChange>;
+    fn matters(&self) -> anyhow_free::Result<Vec<matter::Record>>;
+    fn matter_census(&self) -> anyhow_free::Result<matter::MatterCensus>;
     /// Publish observed records and their calendar scope as one offline snapshot.
     fn publish_matter_census(
         &self,
-        _records: &[matter::Record],
-        _calendars: &std::collections::BTreeSet<String>,
-    ) -> anyhow_free::Result<()> {
-        Err(anyhow_free::StoreError("matter storage unavailable".into()))
-    }
+        records: &[matter::Record],
+        calendars: &std::collections::BTreeSet<String>,
+    ) -> anyhow_free::Result<()>;
     /// Protective changes, newest creation sequence first. None selects the 20 most recent sets.
     /// Outbox rows are visible only to their creating subject.
     fn changes(
@@ -496,9 +464,7 @@ pub trait Store {
     /// the original undone in the same transaction. Never expose these private records.
     fn finish_calendar(&self, _change: &calendar::CalendarChange) -> anyhow_free::Result<()>;
     /// A matter intent may establish the outcome of a previously uncertain calendar write.
-    fn confirm_matter_step(&self, change: &calendar::CalendarChange) -> anyhow_free::Result<()> {
-        self.finish_calendar(change)
-    }
+    fn confirm_matter_step(&self, change: &calendar::CalendarChange) -> anyhow_free::Result<()>;
     fn calendar_change(&self, _id: i64) -> anyhow_free::Result<Option<calendar::CalendarChange>>;
     /// All protective calendar records, including interrupted intents, in id order.
     fn calendar_changes(&self) -> anyhow_free::Result<Vec<calendar::CalendarChange>>;
@@ -559,11 +525,7 @@ pub trait Store {
 
     /// Exclusive, non-reentrant lock shared by verdict publication, sync's act phase and MCP writes.
     /// Callers hold it through authorization, intent, mutation and verification. Held until the guard drops.
-    fn mem_lock(&self) -> anyhow_free::Result<Box<dyn Send>> {
-        Err(anyhow_free::StoreError(
-            "memory delivery lock unavailable".into(),
-        ))
-    }
+    fn mem_lock(&self) -> anyhow_free::Result<Box<dyn Send>>;
     fn lock(&self) -> anyhow_free::Result<Box<dyn Send>>;
 }
 
