@@ -243,6 +243,40 @@ impl Config {
         Ok(config)
     }
 
+    /// Assemble the same capabilities for hosted MCP and local commands.
+    pub fn build_core(
+        &self,
+        store: stagecoach_store::SqliteStore,
+    ) -> Result<stagecoach_mcp::core::Core, String> {
+        self.validate()?;
+        let mut core = stagecoach_mcp::core::Core::new(
+            stagecoach_himalaya::Himalaya::new(self.backend()),
+            store,
+            self.folders.clone(),
+        )
+        .with_policy(self.auto_move.clone(), self.scorer.is_some());
+        if self.matters.enabled {
+            core = core
+                .with_list_groups(self.matters.groups.clone())
+                .with_matters(
+                    self.mem.clone(),
+                    self.classifier
+                        .as_ref()
+                        .map(|c| c.owner_addresses.clone())
+                        .unwrap_or_default(),
+                );
+        }
+        if let Some(calendar) = &self.calendar {
+            let lists = calendar.lists();
+            let backend = stagecoach_calendula::Calendula::new(calendar.backend())
+                .map_err(|e| e.to_string())?;
+            core = core
+                .with_calendar(Box::new(backend), calendar.timezone.clone())
+                .with_todo_lists(lists.todo, lists.waiting, lists.mail_link);
+        }
+        Ok(core)
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.mem.nmem.is_some() && self.mem.space.trim().is_empty() {
             return Err("configure an explicit [mem] space".into());

@@ -348,13 +348,11 @@ pub fn configured(
                     || matches!(r, ChangeRecord::Outbox(row) if row.kind == "event")
             })
         {
-            let calendar = cfg
-                .calendar
+            cfg.calendar
                 .as_ref()
                 .ok_or("configure the original calendar before undoing this matter set")?;
-            let backend = stagecoach_calendula::Calendula::new(calendar.backend())
-                .map_err(|e| e.to_string())?;
-            let receipt = crate::matters::configured_core(cfg, calendar, backend, store)
+            let receipt = cfg
+                .build_core(store)?
                 .act_receipt(
                     stagecoach_mcp::registry::ActInput::Undo {
                         set_id: set.clone(),
