@@ -27,11 +27,8 @@ fn err(e: impl std::fmt::Display) -> StoreError {
     StoreError(e.to_string())
 }
 /// Validate both token claims (from Pending) and subsequent committed steps.
-fn outbox_transition(expected: &str, state: &str) -> Result<(OutboxState, OutboxState)> {
+fn outbox_transition(from: OutboxState, to: OutboxState) -> Result<(OutboxState, OutboxState)> {
     use OutboxState::*;
-    let from = OutboxState::parse(expected)
-        .ok_or_else(|| err("unknown outbox state; inspect the stored receipt before retrying"))?;
-    let to = OutboxState::parse(state).ok_or_else(|| err("invalid outbox target state"))?;
     if !matches!(
         (from, to),
         (Saving, Saved)
@@ -337,18 +334,13 @@ fn insert_outbox_row(tx: &rusqlite::Transaction<'_>, r: &OutboxRecord) -> Result
     // interleave with a walk writing the marker: whichever commits first decides —
     // a row inserted before the marker is in the walk's snapshot (read after the
     // marker) and gets discarded; a row inserted after the marker is refused here.
-    if matches!(
-        OutboxState::parse(&r.state),
-        Some(OutboxState::Pending | OutboxState::Saving)
-    ) && is_closed(tx, Some(&r.set_id))?
+    if matches!(r.state, OutboxState::Pending | OutboxState::Saving)
+        && is_closed(tx, Some(&r.set_id))?
     {
         return Err(err(format!(
             "an undo of change set {} has run; prepare new items in a new set",
             r.set_id
         )));
-    }
-    if r.kind == "set" {
-        return Err(err("use close_set to seal a change set"));
     }
     tx.execute(
         "INSERT INTO outbox VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -356,8 +348,8 @@ fn insert_outbox_row(tx: &rusqlite::Transaction<'_>, r: &OutboxRecord) -> Result
             r.id,
             r.set_id,
             r.subject,
-            r.kind,
-            r.state,
+            r.kind.as_str(),
+            r.state.as_str(),
             r.payload,
             r.backend_id,
             r.token_hash,
@@ -536,7 +528,9 @@ impl Store for SqliteStore {
         now: i64,
         replacement: &OutboxRecord,
     ) -> Result<()> {
-        if replacement.kind != "send" || replacement.state != OutboxState::Pending.as_str() {
+        if replacement.kind != stagecoach_types::OutboxKind::Send
+            || replacement.state != OutboxState::Pending
+        {
             return Err(err("a mail edit requires a pending send"));
         }
         let mut db = self.db()?;
@@ -582,9 +576,9 @@ impl Store for SqliteStore {
         subject: &str,
         token_hash: &[u8],
         now: i64,
-        state: &str,
+        state: stagecoach_types::OutboxState,
     ) -> Result<bool> {
-        let (_, target) = outbox_transition("pending", state)?;
+        let (_, target) = outbox_transition(OutboxState::Pending, state)?;
         Ok(self
             .db()?
             .execute(
@@ -601,8 +595,8 @@ impl Store for SqliteStore {
     fn finish_outbox(
         &self,
         id: &str,
-        expected: &str,
-        state: &str,
+        expected: stagecoach_types::OutboxState,
+        state: stagecoach_types::OutboxState,
         backend_id: Option<&str>,
         result: Option<&str>,
     ) -> Result<()> {
@@ -1091,12 +1085,23 @@ mod calendar_tests {
 }
 
 fn outbox_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRecord> {
+    let invalid = |column| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid persisted outbox kind or state; inspect the receipt before retrying",
+            )),
+        )
+    };
     Ok(OutboxRecord {
         id: r.get(0)?,
         set_id: r.get(1)?,
         subject: r.get(2)?,
-        kind: r.get(3)?,
-        state: r.get(4)?,
+        kind: stagecoach_types::OutboxKind::parse(&r.get::<_, String>(3)?)
+            .ok_or_else(|| invalid(3))?,
+        state: OutboxState::parse(&r.get::<_, String>(4)?).ok_or_else(|| invalid(4))?,
         payload: r.get(5)?,
         backend_id: r.get(6)?,
         token_hash: r.get(7)?,

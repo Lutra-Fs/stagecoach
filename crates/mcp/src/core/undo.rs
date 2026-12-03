@@ -233,13 +233,15 @@ pub(super) fn walk(
                 }
             }
             core::ChangeRecord::Outbox(r) => {
-                let state = stagecoach_types::OutboxState::parse(&r.state);
+                let state = r.state;
                 let attempt = match state {
                     // Prepared but not done: discarding it is the reversal.
-                    Some(stagecoach_types::OutboxState::Pending) => {
+                    stagecoach_types::OutboxState::Pending => {
                         Some(workflow.discard_pending(ctx, &r.id).is_ok())
                     }
-                    Some(stagecoach_types::OutboxState::Saved) if r.kind == "draft" => {
+                    stagecoach_types::OutboxState::Saved
+                        if r.kind == stagecoach_types::OutboxKind::Draft =>
+                    {
                         Some(workflow.undo_draft(ctx, &r.id).is_ok())
                     }
                     _ => None,
@@ -254,7 +256,7 @@ pub(super) fn walk(
                         Some(now) if now.state != r.state => {
                             outbox_settled(&now, &mut irreversible)
                         }
-                        _ if r.kind == "draft" => {
+                        _ if r.kind == stagecoach_types::OutboxKind::Draft => {
                             Err(format!("the draft {} could not be deleted", r.id))
                         }
                         _ => Err(format!("the send {} could not be discarded", r.id)),
@@ -274,9 +276,9 @@ pub(super) fn walk(
 /// walk because a person must look.
 fn outbox_settled(r: &core::OutboxRecord, irreversible: &mut Vec<String>) -> Result<(), String> {
     use stagecoach_types::OutboxState as S;
-    match S::parse(&r.state) {
-        Some(S::Deleted | S::Discarded | S::Rejected) => Ok(()),
-        Some(S::Confirmed) => {
+    match r.state {
+        S::Deleted | S::Discarded | S::Rejected => Ok(()),
+        S::Confirmed => {
             irreversible.push(match crate::confirmation::sealed_contents(r) {
                 Some(crate::confirmation::Sealed::Send(d)) if !d.subject.is_empty() => {
                     format!("“{}” was sent and cannot be unsent", d.subject)
@@ -285,7 +287,7 @@ fn outbox_settled(r: &core::OutboxRecord, irreversible: &mut Vec<String>) -> Res
             });
             Ok(())
         }
-        Some(s) if s.is_submitted() => Err(format!("the send {} may already have gone out", r.id)),
+        s if s.is_submitted() => Err(format!("the send {} may already have gone out", r.id)),
         _ => Err(format!("the item {} has an unverified outcome", r.id)),
     }
 }

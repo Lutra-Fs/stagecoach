@@ -935,8 +935,7 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
         // the row's outcome; unreadable payloads fall back to plain words, never an id.
         let contents = crate::confirmation::sealed_contents(r);
         let now = chrono::Utc::now().timestamp();
-        let lapsed = core::OutboxState::parse(&r.state) == Some(core::OutboxState::Pending)
-            && r.expires <= now;
+        let lapsed = r.state == core::OutboxState::Pending && r.expires <= now;
         let words = |subject: Option<&str>, verb: &str| {
             subject
                 .filter(|s| !s.is_empty())
@@ -956,70 +955,61 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
                 .map(|e| e.title.clone())
                 .unwrap_or_default()
         };
-        match r.kind.as_str() {
+        match r.kind {
             // A draft saved for the person: named by its own subject.
-            "draft" => {
+            stagecoach_types::OutboxKind::Draft => {
                 let subject = match &contents {
                     Some(crate::confirmation::Sealed::Draft(d)) => Some(d.subject.clone()),
                     _ => None,
                 };
                 // An in-progress state (save or delete committed, backend answer never came)
                 // never claims the draft exists — or is gone.
-                return Some(
-                    match core::OutboxState::parse(&r.state).unwrap_or(core::OutboxState::Saving) {
-                        core::OutboxState::Saved => words(subject.as_deref(), "saved"),
-                        core::OutboxState::Deleted => words(subject.as_deref(), "deleted"),
-                        core::OutboxState::Deleting => words(subject.as_deref(), "being deleted"),
-                        core::OutboxState::Saving => words(subject.as_deref(), "being saved"),
-                        _ => words(subject.as_deref(), "saved, outcome unverified"),
-                    },
-                );
+                return Some(match r.state {
+                    core::OutboxState::Saved => words(subject.as_deref(), "saved"),
+                    core::OutboxState::Deleted => words(subject.as_deref(), "deleted"),
+                    core::OutboxState::Deleting => words(subject.as_deref(), "being deleted"),
+                    core::OutboxState::Saving => words(subject.as_deref(), "being saved"),
+                    _ => words(subject.as_deref(), "saved, outcome unverified"),
+                });
             }
-            "send" => {
+            stagecoach_types::OutboxKind::Send => {
                 let subject = match &contents {
                     Some(crate::confirmation::Sealed::Send(d)) => Some(d.subject.clone()),
                     _ => None,
                 };
-                let said = match core::OutboxState::parse(&r.state) {
-                    Some(core::OutboxState::Confirmed) => words(subject.as_deref(), "sent"),
-                    Some(core::OutboxState::Unverified) => {
+                let said = match r.state {
+                    core::OutboxState::Confirmed => words(subject.as_deref(), "sent"),
+                    core::OutboxState::Unverified => {
                         words(subject.as_deref(), "sent, outcome unverified")
                     }
-                    Some(core::OutboxState::Discarded) => words(subject.as_deref(), "discarded"),
-                    Some(core::OutboxState::Rejected) => words(subject.as_deref(), "refused"),
-                    Some(core::OutboxState::Sending) => words(subject.as_deref(), "sending"),
+                    core::OutboxState::Discarded => words(subject.as_deref(), "discarded"),
+                    core::OutboxState::Rejected => words(subject.as_deref(), "refused"),
+                    core::OutboxState::Sending => words(subject.as_deref(), "sending"),
                     _ if lapsed => words(subject.as_deref(), "waiting expired"),
                     _ if closed => words(subject.as_deref(), "closed for confirmation"),
                     _ => words(subject.as_deref(), "waiting for confirmation"),
                 };
                 return Some(said);
             }
-            "event" => {
+            stagecoach_types::OutboxKind::Event => {
                 let title = match &contents {
                     Some(crate::confirmation::Sealed::Event(p)) => Some(title(p)),
                     _ => None,
                 };
-                let said = match core::OutboxState::parse(&r.state) {
-                    Some(core::OutboxState::Confirmed) => {
-                        event_words(title.as_deref(), "confirmed")
-                    }
-                    Some(core::OutboxState::Unverified) => {
+                let said = match r.state {
+                    core::OutboxState::Confirmed => event_words(title.as_deref(), "confirmed"),
+                    core::OutboxState::Unverified => {
                         event_words(title.as_deref(), "confirmed, outcome unverified")
                     }
-                    Some(core::OutboxState::Discarded) => {
-                        event_words(title.as_deref(), "discarded")
-                    }
-                    Some(core::OutboxState::Rejected) => event_words(title.as_deref(), "refused"),
-                    Some(core::OutboxState::Sending) => {
-                        event_words(title.as_deref(), "being confirmed")
-                    }
+                    core::OutboxState::Discarded => event_words(title.as_deref(), "discarded"),
+                    core::OutboxState::Rejected => event_words(title.as_deref(), "refused"),
+                    core::OutboxState::Sending => event_words(title.as_deref(), "being confirmed"),
                     _ if lapsed => event_words(title.as_deref(), "waiting expired"),
                     _ if closed => event_words(title.as_deref(), "closed for confirmation"),
                     _ => event_words(title.as_deref(), "waiting for confirmation"),
                 };
                 return Some(said);
             }
-            _ => (),
         }
     }
     None
@@ -1060,7 +1050,7 @@ fn recent_sets(store: &dyn Store, subject: &str) -> Result<RecentSets, FunctionE
     for row in outbox
         .iter()
         .rev()
-        .filter(|r| r.state == core::OutboxState::Pending.as_str() && r.expires > now)
+        .filter(|r| r.state == core::OutboxState::Pending && r.expires > now)
     {
         let closed = match availability.entry(&row.set_id) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),

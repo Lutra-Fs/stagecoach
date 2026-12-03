@@ -3,7 +3,8 @@ use super::{calendar, MoveRecord, MoveState, OutboxRecord, SET_CAPACITY};
 
 /// The typed outbox states. Stored as these strings (never `Expired`: a lapsed pending row
 /// reads as expired without a write). The store validates transitions before persisting them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OutboxState {
     /// Prepared and waiting for the person; still confirmable until `expires`.
     Pending,
@@ -71,6 +72,31 @@ impl OutboxState {
         matches!(self, Self::Confirmed | Self::Unverified | Self::Sending)
     }
 }
+/// Persisted operation kind; set closure is a separate record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxKind {
+    Draft,
+    Send,
+    Event,
+}
+impl OutboxKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Send => "send",
+            Self::Event => "event",
+        }
+    }
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "draft" => Some(Self::Draft),
+            "send" => Some(Self::Send),
+            "event" => Some(Self::Event),
+            _ => None,
+        }
+    }
+}
 /// Unified protective change view, ordered by a single durable creation sequence.
 #[derive(Debug, Clone)]
 pub enum ChangeRecord {
@@ -95,10 +121,10 @@ impl ChangeRecord {
         match self {
             Self::Move(m) => m.undo_slot(),
             Self::Calendar(c) => c.undo_slot(),
-            Self::Outbox(row) => match OutboxState::parse(&row.state) {
-                Some(OutboxState::Pending) => UndoSlot::Reversible,
-                Some(OutboxState::Saved) if row.kind == "draft" => UndoSlot::Reversible,
-                Some(OutboxState::Saving) if row.kind == "draft" => UndoSlot::Reserved,
+            Self::Outbox(row) => match row.state {
+                OutboxState::Pending => UndoSlot::Reversible,
+                OutboxState::Saved if row.kind == OutboxKind::Draft => UndoSlot::Reversible,
+                OutboxState::Saving if row.kind == OutboxKind::Draft => UndoSlot::Reserved,
                 _ => UndoSlot::Free,
             },
         }

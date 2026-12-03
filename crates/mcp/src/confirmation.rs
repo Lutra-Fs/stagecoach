@@ -129,15 +129,15 @@ pub(crate) enum Sealed {
     Event(CalendarConfirmation),
 }
 pub(crate) fn sealed_contents(row: &OutboxRecord) -> Option<Sealed> {
-    if row.kind == "draft" {
+    if row.kind == stagecoach_types::OutboxKind::Draft {
         return serde_json::from_str::<MailDraft>(&row.payload)
             .ok()
             .map(Sealed::Draft);
     }
     let sealed: SealedAction = serde_json::from_str(&row.payload).ok()?;
-    match (sealed.action, row.kind.as_str()) {
-        (PendingAction::Mail(d), "send") => Some(Sealed::Send(d)),
-        (PendingAction::Calendar(c), "event") => Some(Sealed::Event(c)),
+    match (sealed.action, row.kind) {
+        (PendingAction::Mail(d), stagecoach_types::OutboxKind::Send) => Some(Sealed::Send(d)),
+        (PendingAction::Calendar(c), stagecoach_types::OutboxKind::Event) => Some(Sealed::Event(c)),
         _ => None,
     }
 }
@@ -178,10 +178,10 @@ impl MailWorkflow<'_> {
     ) -> Result<PendingOutput, FunctionError> {
         let draft = self.authoritative(draft)?;
         let _lock = db(self.store.lock())?;
-        let mut row = self.row(
+        let row = self.row(
             subject,
             set_id,
-            "draft",
+            stagecoach_types::OutboxKind::Draft,
             OutboxState::Saving,
             serde_json::to_string(&draft).unwrap(),
         );
@@ -190,12 +190,11 @@ impl MailWorkflow<'_> {
             let backend = db(serde_json::to_string(&saved))?;
             db(self.store.finish_outbox(
                 &row.id,
-                OutboxState::Saving.as_str(),
-                OutboxState::Saved.as_str(),
+                OutboxState::Saving,
+                OutboxState::Saved,
                 Some(&backend),
                 None,
             ))?;
-            row.state = OutboxState::Saved.as_str().into();
         }
         self.show(subject, &row.id, chrono::Utc::now().timestamp())
     }
@@ -203,7 +202,7 @@ impl MailWorkflow<'_> {
         &self,
         subject: &str,
         set_id: &str,
-        kind: &str,
+        kind: stagecoach_types::OutboxKind,
         state: OutboxState,
         payload: String,
     ) -> OutboxRecord {
@@ -211,8 +210,8 @@ impl MailWorkflow<'_> {
             id: new_id(),
             set_id: set_id.into(),
             subject: subject.into(),
-            kind: kind.into(),
-            state: state.as_str().into(),
+            kind,
+            state,
             payload,
             backend_id: None,
             token_hash: None,
@@ -233,14 +232,14 @@ impl MailWorkflow<'_> {
     ) -> Result<PendingOutput, FunctionError> {
         let _lock = db(self.store.lock())?;
         let row = self.get(&ctx.subject, id)?;
-        if row.kind != "draft" {
+        if row.kind != stagecoach_types::OutboxKind::Draft {
             return Err(FunctionError::OperationFailed);
         }
         // Already deleted is a no-op undo, not a failure.
-        if row.state == OutboxState::Deleted.as_str() {
+        if row.state == OutboxState::Deleted {
             return self.show(&ctx.subject, id, chrono::Utc::now().timestamp());
         }
-        if row.state != OutboxState::Saved.as_str() {
+        if row.state != OutboxState::Saved {
             return Err(FunctionError::OperationFailed);
         }
         let saved: SavedDraft = db(serde_json::from_str(
@@ -248,22 +247,14 @@ impl MailWorkflow<'_> {
                 .as_deref()
                 .ok_or(FunctionError::OperationFailed)?,
         ))?;
-        db(self.store.finish_outbox(
-            id,
-            OutboxState::Saved.as_str(),
-            OutboxState::Deleting.as_str(),
-            None,
-            None,
-        ))?;
+        db(self
+            .store
+            .finish_outbox(id, OutboxState::Saved, OutboxState::Deleting, None, None))?;
         ctx.count_outbox_undo();
         db(self.writer.delete_draft(&saved))?;
-        db(self.store.finish_outbox(
-            id,
-            OutboxState::Deleting.as_str(),
-            OutboxState::Deleted.as_str(),
-            None,
-            None,
-        ))?;
+        db(self
+            .store
+            .finish_outbox(id, OutboxState::Deleting, OutboxState::Deleted, None, None))?;
         self.show(&ctx.subject, id, chrono::Utc::now().timestamp())
     }
     /// Discard a still-pending row because its set is being undone: what was prepared is
@@ -277,16 +268,12 @@ impl MailWorkflow<'_> {
     ) -> Result<(), FunctionError> {
         let _lock = db(self.store.lock())?;
         let row = self.get(&ctx.subject, id)?;
-        if row.state != OutboxState::Pending.as_str() {
+        if row.state != OutboxState::Pending {
             return Err(FunctionError::OperationFailed);
         }
-        db(self.store.finish_outbox(
-            id,
-            OutboxState::Pending.as_str(),
-            OutboxState::Discarded.as_str(),
-            None,
-            None,
-        ))?;
+        db(self
+            .store
+            .finish_outbox(id, OutboxState::Pending, OutboxState::Discarded, None, None))?;
         ctx.count_outbox_undo();
         Ok(())
     }
@@ -332,9 +319,9 @@ impl MailWorkflow<'_> {
         }
         let token = new_id();
         let kind = if matches!(action, PendingAction::Mail(_)) {
-            "send"
+            stagecoach_types::OutboxKind::Send
         } else {
-            "event"
+            stagecoach_types::OutboxKind::Event
         };
         let mut row = self.row(
             subject,
@@ -360,7 +347,7 @@ impl MailWorkflow<'_> {
         now: i64,
         closed: bool,
     ) -> Result<PendingOutput, FunctionError> {
-        let stored = OutboxState::parse(&row.state).ok_or(FunctionError::OperationFailed)?;
+        let stored = row.state;
         let state = match stored {
             OutboxState::Pending if row.expires <= now => ItemState::Expired,
             OutboxState::Pending => ItemState::Pending,
@@ -384,7 +371,7 @@ impl MailWorkflow<'_> {
         if let Some(map) = result.as_mut().and_then(Value::as_object_mut) {
             map.remove("error");
         }
-        let action = if row.kind == "draft" {
+        let action = if row.kind == stagecoach_types::OutboxKind::Draft {
             PendingAction::Mail(db(serde_json::from_str(&row.payload))?)
         } else {
             db(serde_json::from_str::<SealedAction>(&row.payload))?.action
@@ -400,7 +387,7 @@ impl MailWorkflow<'_> {
         };
         match action {
             PendingAction::Mail(d) => {
-                if row.kind != "draft" {
+                if row.kind != stagecoach_types::OutboxKind::Draft {
                     output.kind = OutboxKind::Mail;
                     output.editable = Some(!closed);
                 }
@@ -433,7 +420,7 @@ impl MailWorkflow<'_> {
         now: i64,
     ) -> Result<(Value, String), FunctionError> {
         let row = self.get(subject, id)?;
-        if row.state != OutboxState::Pending.as_str() || row.expires <= now {
+        if row.state != OutboxState::Pending || row.expires <= now {
             return Err(FunctionError::OperationFailed);
         }
         let sealed: SealedAction = db(serde_json::from_str(&row.payload))?;
@@ -500,13 +487,10 @@ impl MailWorkflow<'_> {
         } else {
             OutboxState::Discarded
         };
-        if !db(self.store.claim_outbox(
-            &row.id,
-            subject,
-            &hash(&input.card_token),
-            now,
-            claim.as_str(),
-        ))? {
+        if !db(self
+            .store
+            .claim_outbox(&row.id, subject, &hash(&input.card_token), now, claim))?
+        {
             return Err(FunctionError::OperationFailed);
         }
         let mut immediate_result = None;
@@ -557,8 +541,8 @@ impl MailWorkflow<'_> {
             let result = durable_result.map(|v| v.to_string());
             db(self.store.finish_outbox(
                 &row.id,
-                OutboxState::Sending.as_str(),
-                state.as_str(),
+                OutboxState::Sending,
+                state,
                 None,
                 result.as_deref(),
             ))?;

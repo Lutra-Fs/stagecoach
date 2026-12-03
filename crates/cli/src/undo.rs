@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn private_outbox_rows_stop_cli_set_undo_before_it_reverses_mail() {
-        for (kind, state) in [("mail", "unverified"), ("draft", "saved")] {
+        for (kind, state) in [("send", "unverified"), ("draft", "saved")] {
             let (_dir, mail, store, core) = fixture(vec![message(1)]);
             let key = message(1).envelope.key;
             let mover =
@@ -235,8 +235,8 @@ mod tests {
                     id: "private-item".into(),
                     set_id: "mixed".into(),
                     subject: "owner".into(),
-                    kind: kind.into(),
-                    state: state.into(),
+                    kind: stagecoach_types::OutboxKind::parse(kind).unwrap(),
+                    state: stagecoach_types::OutboxState::parse(state).unwrap(),
                     payload: "{}".into(),
                     backend_id: None,
                     token_hash: None,

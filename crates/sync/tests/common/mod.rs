@@ -159,8 +159,8 @@ impl Store for Mem {
     fn finish_outbox(
         &self,
         id: &str,
-        expected: &str,
-        state: &str,
+        expected: stagecoach_types::OutboxState,
+        state: stagecoach_types::OutboxState,
         backend_id: Option<&str>,
         result: Option<&str>,
     ) -> stagecoach_types::anyhow_free::Result<()> {
@@ -174,7 +174,7 @@ impl Store for Mem {
         subject: &str,
         token_hash: &[u8],
         now: i64,
-        state: &str,
+        state: stagecoach_types::OutboxState,
     ) -> stagecoach_types::anyhow_free::Result<bool> {
         self.inner.claim_outbox(id, subject, token_hash, now, state)
     }

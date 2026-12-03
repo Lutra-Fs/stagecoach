@@ -1624,8 +1624,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         ) -> Result<()> {
             let pause = self.pause_before.lock().unwrap().take();
             if pause.as_deref() == Some(record.set_id.as_str())
-                && record.kind != "set"
-                && record.state == "pending"
+                && record.state == stagecoach_types::OutboxState::Pending
             {
                 // Allow undo to close the set before the edit transaction begins.
                 self.gate.arrive();
@@ -1650,15 +1649,15 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
             subject: &str,
             token_hash: &[u8],
             now: i64,
-            state: &str,
+            state: stagecoach_types::OutboxState,
         ) -> Result<bool> {
             self.inner.claim_outbox(id, subject, token_hash, now, state)
         }
         fn finish_outbox(
             &self,
             id: &str,
-            expected: &str,
-            state: &str,
+            expected: stagecoach_types::OutboxState,
+            state: stagecoach_types::OutboxState,
             backend_id: Option<&str>,
             result: Option<&str>,
         ) -> Result<()> {

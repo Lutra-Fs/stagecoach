@@ -207,7 +207,7 @@ fn an_interrupted_older_receipt_preserves_the_reversal_of_a_complete_later_edit(
             .unwrap()
             .unwrap()
             .state,
-        "pending"
+        stagecoach_types::OutboxState::Pending
     );
 }
 

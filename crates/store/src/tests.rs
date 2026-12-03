@@ -537,12 +537,12 @@ fn an_earlier_version_one_shape_is_refused_not_misread() {
 #[test]
 fn outbox_states_are_stored_only_through_the_typed_transitions() {
     let store = SqliteStore::in_memory().unwrap();
-    let row = |state: &str| OutboxRecord {
-        id: format!("id-{state}"),
+    let row = |state: OutboxState| OutboxRecord {
+        id: format!("id-{}", state.as_str()),
         set_id: "set".into(),
         subject: "owner".into(),
-        kind: "send".into(),
-        state: state.into(),
+        kind: stagecoach_types::OutboxKind::Send,
+        state,
         payload: "{}".into(),
         backend_id: None,
         token_hash: None,
@@ -550,24 +550,49 @@ fn outbox_states_are_stored_only_through_the_typed_transitions() {
         result: None,
         at: 0,
     };
-    // A state the type cannot represent cannot be stored at all.
-    assert!(store.insert_outbox(&row("expired")).is_err());
-    assert!(store.insert_outbox(&row("nonsense")).is_err());
-    store.insert_outbox(&row("pending")).unwrap();
-    // Finishing with a state the type cannot parse is refused before any write.
-    assert!(store
-        .finish_outbox("id-pending", "pending", "expired", None, None)
-        .is_err());
+    store.insert_outbox(&row(OutboxState::Pending)).unwrap();
+    // Simulate corruption outside normal CHECK-protected writes.
+    store
+        .db()
+        .unwrap()
+        .execute_batch("PRAGMA ignore_check_constraints = ON")
+        .unwrap();
+    // Invalid persisted values must fail at the read boundary, never become defaults.
+    for bad in ["expired", "nonsense"] {
+        store
+            .db()
+            .unwrap()
+            .execute("UPDATE outbox SET state=?", [bad])
+            .unwrap();
+        assert!(store.outbox("id-pending").is_err());
+    }
+    store
+        .db()
+        .unwrap()
+        .execute("UPDATE outbox SET state='pending'", [])
+        .unwrap();
     // And a transition the type forbids is refused even with valid states.
     assert!(store
-        .finish_outbox("id-pending", "pending", "confirmed", None, None)
+        .finish_outbox(
+            "id-pending",
+            stagecoach_types::OutboxState::Pending,
+            stagecoach_types::OutboxState::Confirmed,
+            None,
+            None
+        )
         .is_err());
     assert_eq!(
         OutboxState::parse(store.outbox("id-pending").unwrap().unwrap().state.as_str()),
         Some(OutboxState::Pending)
     );
     store
-        .finish_outbox("id-pending", "pending", "discarded", None, None)
+        .finish_outbox(
+            "id-pending",
+            stagecoach_types::OutboxState::Pending,
+            stagecoach_types::OutboxState::Discarded,
+            None,
+            None,
+        )
         .unwrap();
     assert_eq!(
         OutboxState::parse(store.outbox("id-pending").unwrap().unwrap().state.as_str()),
@@ -710,8 +735,8 @@ fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
         id: "pending".into(),
         set_id: "closed".into(),
         subject: "owner".into(),
-        kind: "mail".into(),
-        state: "pending".into(),
+        kind: stagecoach_types::OutboxKind::Send,
+        state: stagecoach_types::OutboxState::Pending,
         payload: "private draft".into(),
         token_hash: Some(vec![3]),
         backend_id: None,
@@ -719,31 +744,49 @@ fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
         at: 0,
         expires: 7,
     };
-    old.execute_batch("INSERT INTO outbox VALUES('pending','closed','owner','mail','pending','private draft',NULL,x'03',7,NULL,0,1);
+    old.execute_batch("INSERT INTO outbox VALUES('pending','closed','owner','send','pending','private draft',NULL,x'03',7,NULL,0,1);
         INSERT INTO outbox VALUES('set-closed','closed','owner','set','discarded','',NULL,NULL,0,NULL,2,2);
         UPDATE change_seq SET next=3;").unwrap();
     crate::db_upgrade(&source, &target).unwrap();
     let copy = SqliteStore::open(&target).unwrap();
     assert!(copy.set_is_closed("closed").unwrap());
     assert!(!copy
-        .claim_outbox("pending", "owner", &[3], 3, "sending")
+        .claim_outbox(
+            "pending",
+            "owner",
+            &[3],
+            3,
+            stagecoach_types::OutboxState::Sending
+        )
         .unwrap());
     assert!(!copy
-        .claim_outbox("pending", "other", &[3], 3, "discarded")
+        .claim_outbox(
+            "pending",
+            "other",
+            &[3],
+            3,
+            stagecoach_types::OutboxState::Discarded
+        )
         .unwrap());
     assert!(copy
-        .claim_outbox("pending", "owner", &[3], 3, "discarded")
+        .claim_outbox(
+            "pending",
+            "owner",
+            &[3],
+            3,
+            stagecoach_types::OutboxState::Discarded
+        )
         .unwrap());
     // Closure is idempotent for the owner. An existing seal never authorizes a
     // partial snapshot for a different subject, even once the item is discarded.
     {
         let db = &copy;
         for (kind, state) in [
-            ("mail", "sending"),
-            ("mail", "confirmed"),
-            ("mail", "unverified"),
-            ("mail", "rejected"),
-            ("mail", "discarded"),
+            ("send", "sending"),
+            ("send", "confirmed"),
+            ("send", "unverified"),
+            ("send", "rejected"),
+            ("send", "discarded"),
             ("draft", "saving"),
             ("draft", "saved"),
             ("draft", "deleting"),
@@ -752,8 +795,8 @@ fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
             db.insert_outbox(&OutboxRecord {
                 id: state.into(),
                 set_id: state.into(),
-                kind: kind.into(),
-                state: state.into(),
+                kind: stagecoach_types::OutboxKind::parse(kind).unwrap(),
+                state: OutboxState::parse(state).unwrap(),
                 ..pending.clone()
             })
             .unwrap();
@@ -960,14 +1003,29 @@ fn outbox_transitions_are_typed_and_checked_in_one_place() {
         (OutboxState::Confirmed, OutboxState::Discarded, false),
         (OutboxState::Discarded, OutboxState::Pending, false),
     ] {
-        let result = outbox_transition(from.as_str(), to.as_str());
+        let result = outbox_transition(from, to);
         assert_eq!(result.is_ok(), allowed, "{from:?} -> {to:?}");
     }
     // A claim may only take a pending row to sending or discarded.
-    assert!(outbox_transition("pending", "sending").is_ok());
-    assert!(outbox_transition("pending", "discarded").is_ok());
-    for state in ["pending", "confirmed", "saved", "expired", "nonsense"] {
-        assert!(outbox_transition("pending", state).is_err(), "{state}");
+    assert!(outbox_transition(
+        stagecoach_types::OutboxState::Pending,
+        stagecoach_types::OutboxState::Sending
+    )
+    .is_ok());
+    assert!(outbox_transition(
+        stagecoach_types::OutboxState::Pending,
+        stagecoach_types::OutboxState::Discarded
+    )
+    .is_ok());
+    for state in [
+        OutboxState::Pending,
+        OutboxState::Confirmed,
+        OutboxState::Saved,
+    ] {
+        assert!(
+            outbox_transition(OutboxState::Pending, state).is_err(),
+            "{state:?}"
+        );
     }
     // The helpers say what the walk and the views need.
     assert!(OutboxState::Unverified.is_uncertain());

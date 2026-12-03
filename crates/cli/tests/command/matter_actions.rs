@@ -247,7 +247,7 @@ fn pending_completion_can_be_discarded_by_set_id() {
     assert_eq!(undo["incomplete"], false);
     let store = SqliteStore::open(path.join("state.db")).unwrap();
     let items = store.list_outbox(Some(&set.set_id), "cli").unwrap();
-    assert_eq!(items[0].state, "discarded");
+    assert_eq!(items[0].state, stagecoach_types::OutboxState::Discarded);
     assert_eq!(objects(path)["School"][0], row);
 }
 

@@ -317,8 +317,8 @@ pub struct OutboxRecord {
     pub id: String,
     pub set_id: String,
     pub subject: String,
-    pub kind: String,
-    pub state: String,
+    pub kind: OutboxKind,
+    pub state: OutboxState,
     pub payload: String,
     pub backend_id: Option<String>,
     pub token_hash: Option<Vec<u8>>,
@@ -328,7 +328,7 @@ pub struct OutboxRecord {
 }
 
 mod change;
-pub use change::{remaining_set_capacity, ChangeRecord, OutboxState, UndoSlot};
+pub use change::{remaining_set_capacity, ChangeRecord, OutboxKind, OutboxState, UndoSlot};
 
 /// The operation lock and the exact store that granted it. Taking the store from this
 /// guard keeps a locked write from using a different database handle by mistake.
@@ -445,14 +445,14 @@ pub trait Store {
         subject: &str,
         token_hash: &[u8],
         now: i64,
-        state: &str,
+        state: OutboxState,
     ) -> anyhow_free::Result<bool>;
     /// Compare-and-set outcome; never replaces identity, content, subject or expiry.
     fn finish_outbox(
         &self,
         id: &str,
-        expected: &str,
-        state: &str,
+        expected: OutboxState,
+        state: OutboxState,
         backend_id: Option<&str>,
         result: Option<&str>,
     ) -> anyhow_free::Result<()>;
