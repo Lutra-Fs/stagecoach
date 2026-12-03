@@ -196,9 +196,10 @@ matching the structured row projection. Complete-source verification still appli
 so this does not authorize differences in stored iCalendar. Command-runner tests now
 exercise this through durable create/update, persisted undo and a subsequent write.
 
-The calendar table is part of the single version-1 schema. Older schemas are refused with
-“recreate the database”; there is no upgrade path. Preserve a consistent backup
-before the approved pre-cutover reset to a fresh database.
+The calendar journal is part of the single version-2 runtime schema. Ordered version-1
+stores require the explicit copy-only `stagecoach db-upgrade` command. Other schema
+versions are refused for inspection. Preserve the database and a consistent backup;
+starting a fresh database does not preserve protective history.
 
 Round-two review clarified the mutation error boundary: CalendarBackend mutation
 methods return Err only for a definite failure without applied/queued effects;

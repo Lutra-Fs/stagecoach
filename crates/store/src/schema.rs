@@ -71,7 +71,7 @@ pub(super) fn check_version(db: &Connection) -> Result<()> {
     }
     if version != 2 || legacy {
         return Err(err(format!(
-            "unsupported database schema version {version}; recreate the database"
+            "unsupported database schema version {version}; preserve the database and inspect its version before selecting an upgrade path"
         )));
     }
     db.prepare("SELECT id, key, message, verdict, set_id FROM deferred_matter_mails LIMIT 0")

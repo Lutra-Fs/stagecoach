@@ -136,7 +136,7 @@ fn future_schema_is_rejected() {
         .err()
         .unwrap()
         .0
-        .contains("recreate the database"));
+        .contains("preserve the database"));
 }
 
 fn thread_contention<S: Store + Send + Sync + 'static>(first: Arc<S>, second: Arc<S>) {
@@ -190,7 +190,7 @@ fn unsupported_schema_table_is_not_modified() {
     for version in [0, 1] {
         db.pragma_update(None, "user_version", version).unwrap();
         for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
-            assert!(result.err().unwrap().0.contains("recreate the database"));
+            assert!(result.err().unwrap().0.contains("preserve the database"));
         }
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
@@ -362,7 +362,7 @@ fn unsupported_versions_refuse_read_and_write_without_migration() {
         .unwrap();
         db.pragma_update(None, "user_version", version).unwrap();
         for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
-            assert!(result.err().unwrap().0.contains("recreate the database"));
+            assert!(result.err().unwrap().0.contains("preserve the database"));
         }
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
