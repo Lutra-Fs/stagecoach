@@ -220,6 +220,10 @@ pub struct PageInfo {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "view", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One bounded card view per response; retain a transparent serde representation."
+)]
 pub enum View {
     Mail {
         items: Vec<MailRow>,
@@ -387,7 +391,7 @@ pub fn render_result(
         CallResult::Changes(receipt) => changes::view(receipt, tool == "changes", scope)?,
         CallResult::Pending(receipt) => changes::pending(receipt, scope)?,
         CallResult::Run(receipt) => code::view(receipt, scope)?,
-        CallResult::Status(data) => mail::status(args, data, scope)?,
+        CallResult::Status(data) => mail::status(data, scope)?,
         CallResult::Search(data) => mail::search(args, data, scope)?,
         CallResult::Mail(data) => mail::read(args, data, scope)?,
         CallResult::Agenda(data) => agenda::view(data, scope)?,
@@ -446,10 +450,9 @@ pub fn check(mut outcome: Outcome, tool: &str, scope: &str) -> Result<Outcome, F
             _ => serde_json::to_string(&outcome.view),
         }
         .map_err(|_| FunctionError::OperationFailed)?;
-        let next = if matches!(outcome.view, View::Code { .. }) && after.is_some() {
-            after.unwrap()
-        } else {
-            continuation::text(scope, tool_for_fragments(tool), whole, after)?
+        let next = match (matches!(outcome.view, View::Code { .. }), after) {
+            (true, Some(next)) => next,
+            (_, after) => continuation::text(scope, tool_for_fragments(tool), whole, after)?,
         };
         match &mut outcome.view {
             View::Code { result, .. } => *result = Value::Null,

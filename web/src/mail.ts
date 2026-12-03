@@ -1,4 +1,4 @@
-import { View, Notice, text, items, type Data, type Bridge } from "./ui";
+import { View, Notice, text, items, more, type Data, type Bridge } from "./ui";
 import type { Key } from "./i18n";
 const GROUPS: [string, Key][] = [
   ["todos", "to-do"], ["waiting", "waiting"], ["unsure", "unsure"], ["unjudgeable", "can't be judged"],
@@ -104,9 +104,9 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge) {
       const next = g.next;
       if (next)
         v.button(root, `${t("More")} · ${g.label ? t(g.label) : ""}`, async () => {
-          const page = await v.call(next.tool, next.args), part = (g.field && page.groups?.[g.field]) || page;
-          g.rows.push(...(page.view === "row" ? [page.value] : items(part)));
-          g.next = part.next;
+          const page = await more(bridge, next, g.field ? ["groups", g.field] : undefined);
+          g.rows.push(...page.rows);
+          g.next = page.next;
           draw();
         }, "more");
     }

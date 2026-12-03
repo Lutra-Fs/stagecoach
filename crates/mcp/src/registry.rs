@@ -54,10 +54,7 @@ pub enum FunctionError {
 pub struct Empty {}
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct StatusInput {
-    /// Stateless group offset returned by status. Counts describe the current inbox.
-    pub cursor: Option<String>,
-}
+pub struct StatusInput {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchInput {
@@ -160,10 +157,6 @@ pub struct StatusOutput {
     pub total: usize,
     #[serde(default)]
     pub counts: std::collections::BTreeMap<String, usize>,
-    #[serde(default)]
-    pub cursors: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    pub truncated: bool,
     pub folders: Vec<String>,
     /// Whether mail can become a to-do (calendar configured and `[calendar] todo_list`
     /// set). A card shows its "add to to-dos" control only when this is true.
@@ -563,10 +556,7 @@ fn inline_single_use(schema: &mut Value) {
     // Inline while it saves serialized bytes: a reference costs its token, a kept
     // definition costs its entry, so inline exactly when count * body < entry + count * token.
     // Dead definitions (entry cost, no references) go too.
-    loop {
-        let Some(defs) = schema["$defs"].as_object() else {
-            break;
-        };
+    while let Some(defs) = schema["$defs"].as_object() {
         let inline = defs.iter().find_map(|(name, definition)| {
             let body = serde_json::to_string(definition).ok()?;
             let entry = body.len() + name.len() + 4;
@@ -803,7 +793,7 @@ fn build_functions() -> Vec<Function> {
     use crate::calendar::*;
     use Effect::*;
     vec![
-        entry::<StatusInput,StatusOutput>("status","Counts and five/group; follow next or cursor.",Read,Some(CARD_URI),|c,v,_|c.status(parse(v)?).map(CallResult::Status)),
+        entry::<StatusInput,StatusOutput>("status","Inbox counts and bounded groups; follow next for remaining rows.",Read,Some(CARD_URI),|c,v,_|c.status(parse(v)?).map(CallResult::Status)),
         entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(CallResult::Search)),
         entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,Some(CARD_URI),|c,v,_|c.read(parse(v)?).map(CallResult::Mail)),
         entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys or undo set_id; inspect changes on failure."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Changes(ChangesOutput::Set(s)))),

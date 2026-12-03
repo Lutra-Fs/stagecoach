@@ -10,11 +10,11 @@ use stagecoach_store::SqliteStore;
 use stagecoach_types::*;
 use std::sync::Arc;
 use support::*;
-fn status_page(c: &Core, cursor: Option<&str>) -> serde_json::Value {
+fn status_page(c: &Core) -> serde_json::Value {
     serde_json::to_value(
         support::render(
             "status",
-            &json!({"cursor":cursor}),
+            &json!({}),
             c.status(StatusInput::default()).unwrap(),
         )
         .unwrap(),
@@ -70,7 +70,7 @@ fn escaping_heavy_presentation_text_shortens_the_page_instead_of_failing() {
             .unwrap();
     }
     let c = Core::new(mail, store, vec![]);
-    let v = status_page(&c, None);
+    let v = status_page(&c);
     assert!(v.to_string().len() < 18_000);
     let mut shown = 0;
     for group in ["todos", "waiting", "unsure", "unjudgeable"] {
@@ -84,10 +84,12 @@ fn escaping_heavy_presentation_text_shortens_the_page_instead_of_failing() {
         );
     }
     assert!(shown > 0, "at least some rows still fit");
-    // The cursor continues exactly after the last row shown.
-    let cursor = v["groups"]["todos"]["next"]["args"]["cursor"].as_str();
-    let next = status_page(&c, cursor);
-    assert_eq!(next["counts"]["todos"], 500);
+    // The advertised immutable handle continues the original census.
+    let next = &v["groups"]["todos"]["next"];
+    assert!(matches!(
+        stagecoach_mcp::output::resolve("status", &next["args"], "").unwrap(),
+        Some(stagecoach_mcp::output::Resolution::Output(_))
+    ));
 }
 
 #[test]
@@ -137,14 +139,14 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
             .unwrap();
     }
     let c = Core::new(mail, store, vec![]);
-    let v = status_page(&c, None);
+    let v = status_page(&c);
     assert_eq!(v["total"], 2000);
     for group in ["todos", "waiting", "unsure", "unjudgeable"] {
         assert_eq!(v["counts"][group], 500);
         let page = &v["groups"][group];
         assert!(page["items"].as_array().unwrap().len() <= 500);
         assert!(
-            page["items"].as_array().unwrap().len() > 0,
+            !page["items"].as_array().unwrap().is_empty(),
             "no progress in {group}"
         );
     }
@@ -182,18 +184,6 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
             assert!(steps <= 500, "group {group} never terminated");
         }
         assert_eq!(keys.len(), 500, "lost rows in {group}");
-        let exhausted = status_page(&c, Some(&format!("{group}:500")));
-        assert!(exhausted["groups"][group]["items"]
-            .as_array()
-            .unwrap()
-            .is_empty());
-        assert!(exhausted["groups"][group].get("next").is_none());
-        let offset = status_page(&c, Some(&format!("{group}:499")));
-        assert_eq!(
-            offset["groups"][group]["items"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(offset["groups"][group]["total"], 500);
     }
 }
 #[test]

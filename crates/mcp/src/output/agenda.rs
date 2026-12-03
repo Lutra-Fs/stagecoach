@@ -15,7 +15,6 @@ pub struct AgendaData {
     pub todos: Page<TodoRow>,
     /// Calendar objects that could not be read.
     pub unreadable: usize,
-    pub editing_available: bool,
     pub week_available: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -176,7 +175,6 @@ pub(super) fn view(
         free_gaps,
         todos,
         unreadable: d.unreadable,
-        editing_available: d.editing_available,
         week_available: d.week_available,
     };
     Ok(Outcome {

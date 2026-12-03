@@ -15,7 +15,7 @@ const bridge: Bridge = {
     const a = p.arguments;
     const data: Data =
       p.name === "read" ? f.readFixture
-      : p.name === "status" ? (a.cursor ? { view: "status", groups: { unsure: f.page([{ ...f.envelope, key: "more-1", subject: "One more from the next page", reason: "" }]) } } : f.mailFixture)
+      : p.name === "status" ? (a._page ? { view: "row", value: { ...f.envelope, key: "more-1", subject: "One more from the next page", reason: "" }, shown: 1, truncated: false } : f.mailFixture)
       : p.name === "agenda" ? (a.view === "week" ? f.weekFixture : f.agendaFixture)
       : p.name === "changes" ? (a.pending_id ? f.pendingFixture : f.moveFixture)
       : p.name === "apply" ? { ...f.pendingFixture, state: a.action === "confirm" ? "confirmed" : a.action === "discard" ? "discarded" : "pending", body: a.body ?? f.pendingFixture.body }

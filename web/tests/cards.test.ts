@@ -157,12 +157,16 @@ test("opening a mail replaces the list; reply is a readable request to the model
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
 });
 
-test("more rows of one group are appended and that group's cursor advances", async () => {
+test("more rows of one group are appended through its immutable continuation", async () => {
   show(f.mailFixture);
-  answer = () => ({ structuredContent: { view: "status", groups: { unsure: f.page([{ ...f.envelope, key: "k9", subject: "Ninth", reason: "" }]) } } });
+  answer = (p) => ({ structuredContent: { view: "row", value: { ...f.envelope, key: p.arguments._page, subject: "Next row", reason: "" }, shown: 1,
+    ...(p.arguments._page === "fixture-unsure" ? { next: { tool: "status", args: { _page: "fixture-last" } }, truncated: true } : { truncated: false }) } });
   await click("More · unsure");
-  assert.deepEqual(calls[0], { name: "status", arguments: { cursor: "unsure:2" } });
+  assert.deepEqual(calls[0], { name: "status", arguments: { _page: "fixture-unsure" } });
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 9);
+  await click("More · unsure");
+  assert.deepEqual(calls[1], { name: "status", arguments: { _page: "fixture-last" } });
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 10);
   assert.equal(button("More · unsure"), undefined);
 });
 

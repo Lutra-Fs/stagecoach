@@ -23,7 +23,7 @@ export const mailFixture = {
   unsure: page([
     { ...env(6, "Your statement is ready", "Community Bank", "2026-11-15T19:00:00Z"), reason: "" },
     { ...env(7, "Changes to our terms from 1 December and what they mean for your account", "Streamly", "2026-11-11T19:00:00Z"), reason: "" },
-  ], { tool: "status", args: { cursor: "unsure:2" } }),
+  ], { tool: "status", args: { _page: "fixture-unsure" } }),
   unjudgeable: page([{ ...env(8, "November statement", "Alex Chen", "2025-11-09T19:00:00Z"), reason: "The attachment could not be read" }]),
   },
 };
@@ -71,7 +71,7 @@ const event = (id: number, title: string, start: string, end: string, more: Part
 });
 export const agendaFixture = {
   configured: true, date: "2026-11-16", time_zone: "Australia/Sydney",
-  day_start: "2026-11-15T13:00:00Z", day_end: "2026-11-16T13:00:00Z", editing_available: false, week_available: true,
+  day_start: "2026-11-15T13:00:00Z", day_end: "2026-11-16T13:00:00Z", week_available: true,
   view: "agenda",
   events: page([
     event(1, "Project catch-up", "2026-11-15T23:00:00Z", "2026-11-16T00:00:00Z", { place: "Meeting room 2", calendar: "Work" }),

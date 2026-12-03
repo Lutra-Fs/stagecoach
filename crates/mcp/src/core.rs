@@ -165,7 +165,7 @@ impl Core {
         self.lists.mail_link = mail_link.filter(|t| !t.trim().is_empty());
         self
     }
-    pub fn status(&self, input: StatusInput) -> Result<StatusOutput, FunctionError> {
+    pub fn status(&self, _: StatusInput) -> Result<StatusOutput, FunctionError> {
         let state = failed(self.state.lock())?;
         status(
             &*state.0,
@@ -174,7 +174,6 @@ impl Core {
             self.scorer_enabled,
             &self.folders,
             self.todo_available(),
-            input,
         )
     }
     pub fn search(&self, input: SearchInput) -> Result<SearchOutput, FunctionError> {
@@ -639,6 +638,10 @@ impl From<stagecoach_journal::MoveError> for Authorization {
         Self::Failed
     }
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal batch routine shares existing borrowed services and accumulates reasons in the caller."
+)]
 fn move_batch(
     mail: &dyn MailBackend,
     store: &dyn Store,
@@ -937,7 +940,7 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
         }
         return Some(what);
     }
-    for r in outbox.clone() {
+    if let Some(r) = outbox.clone().next() {
         // The typed payload is decoded by the module that wrote it, and the label follows
         // the row's outcome; unreadable payloads fall back to plain words, never an id.
         let contents = crate::confirmation::sealed_contents(r);
@@ -1145,14 +1148,11 @@ fn status(
     scorer_enabled: bool,
     folders: &[String],
     todo_available: bool,
-    input: StatusInput,
 ) -> Result<StatusOutput, FunctionError> {
     let inbox = failed(mail.list(core::INBOX, usize::MAX))?;
     let mut output = StatusOutput {
         total: inbox.len(),
         counts: Default::default(),
-        cursors: Default::default(),
-        truncated: false,
         // The configured move targets: one list wherever mail is shown (`search` and `read`
         // carry the same source), never the backend's whole mailbox naming Inbox or Trash.
         folders: folders.to_vec(),
@@ -1221,7 +1221,6 @@ fn status(
         };
         items.push(StatusItem { envelope, reason });
     }
-    let _ = input;
     for (name, items) in [
         ("todos", &mut output.todos),
         ("waiting", &mut output.waiting),

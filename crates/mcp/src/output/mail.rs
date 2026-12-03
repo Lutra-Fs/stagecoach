@@ -51,8 +51,6 @@ pub struct MailHeaders {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StatusData {
     pub counts: std::collections::BTreeMap<String, usize>,
-    /// Group cursors for the rows still unshown; values are valid `status` cursor arguments.
-    pub cursors: std::collections::BTreeMap<String, String>,
     pub folders: Vec<String>,
     /// Whether mail can become a to-do here (calendar configured, `[calendar] todo_list`
     /// set); the card's "add to to-dos" control is shown only then.
@@ -98,21 +96,7 @@ fn row(e: Envelope, raw_reason: Option<String>, _scope: &str) -> Result<MailRow,
         state: None,
     })
 }
-pub(super) fn status(args: &Value, d: StatusOutput, scope: &str) -> Result<Outcome, FunctionError> {
-    let requested = args["cursor"]
-        .as_str()
-        .map(|s| {
-            let (g, n) = s.split_once(':').ok_or(FunctionError::InvalidArguments)?;
-            if !["todos", "waiting", "unsure", "unjudgeable"].contains(&g) {
-                return Err(FunctionError::InvalidArguments);
-            }
-            Ok((
-                g,
-                n.parse::<usize>()
-                    .map_err(|_| FunctionError::InvalidArguments)?,
-            ))
-        })
-        .transpose()?;
+pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionError> {
     let mut groups = std::collections::BTreeMap::new();
     // The census is authoritative: one snapshot recovers every clipped row of every group,
     // including rows deferred by paging.
@@ -133,15 +117,9 @@ pub(super) fn status(args: &Value, d: StatusOutput, scope: &str) -> Result<Outco
         ("unsure", &d.unsure),
         ("unjudgeable", &d.unjudgeable),
     ] {
-        let start = match requested {
-            Some((g, n)) if g == name => n,
-            Some(_) => continue,
-            None => 0,
-        };
         let total = items.len();
         let mut rows = items
             .iter()
-            .skip(start)
             .map(|i| row(i.envelope.clone(), Some(i.reason.clone()), scope))
             .collect::<Result<Vec<_>, _>>()?;
         // The census is authoritative: one shared snapshot recovers every clipped row,
@@ -178,7 +156,6 @@ pub(super) fn status(args: &Value, d: StatusOutput, scope: &str) -> Result<Outco
     }
     let data = StatusData {
         counts: d.counts,
-        cursors: Default::default(),
         folders: d.folders,
         todo_available: d.todo_available,
         last_run,

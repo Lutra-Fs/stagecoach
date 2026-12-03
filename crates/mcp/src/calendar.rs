@@ -72,6 +72,10 @@ pub struct CalendarChangeOutput {
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One owned result per call; keep write and confirmation payloads directly serializable."
+)]
 pub enum CalendarWriteOutput {
     Applied(CalendarChangeOutput),
     Pending(crate::registry::PendingOutput),
@@ -265,7 +269,6 @@ pub struct AgendaOutput {
     /// How many to-dos on the configured calendars could not be read at all (corrupt,
     /// or a form this reader does not understand). Zero in the ordinary case.
     pub unreadable: usize,
-    pub editing_available: bool,
     pub week_available: bool,
 }
 pub(crate) fn calendar_error(error: CalendarError) -> FunctionError {
@@ -386,9 +389,9 @@ fn agenda(
                 let frozen = matter.as_ref().is_some_and(|entry| entry.frozen);
                 if !lists
                     && !frozen
-                    && !matter
+                    && matter
                         .as_ref()
-                        .is_some_and(|entry| entry.record.question.is_some())
+                        .is_none_or(|entry| entry.record.question.is_none())
                 {
                     continue;
                 }
@@ -404,7 +407,7 @@ fn agenda(
                     overdue,
                     revision: todo.revision.clone(),
                     completable: !todo.recurring
-                        && !todo.recurrence_id.is_some()
+                        && todo.recurrence_id.is_none()
                         && todo.revision.is_some(),
                     description: todo.description,
                 });
@@ -462,7 +465,6 @@ fn agenda(
         free_gaps: gaps,
         todos,
         unreadable,
-        editing_available: false,
         week_available: true,
     })
 }
@@ -671,7 +673,6 @@ pub(crate) fn call(
                 free_gaps: vec![],
                 todos: vec![],
                 unreadable: 0,
-                editing_available: false,
                 week_available: false,
             }))
         } else {

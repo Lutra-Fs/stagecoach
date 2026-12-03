@@ -18,7 +18,7 @@ details, and examples. Every write in a run shares its returned `set_id`. Nothin
 rolls back when a later call or script fails. The sandbox permits at most 20 write
 items and 100 host calls; final responses over 50 KB instruct the caller to aggregate.
 
-Status returns counts, up to five items per group, and group cursors within 20 KB, plus
+Status returns counts and bounded groups with immutable continuation calls, plus
 the configured move-target folders.
 Search defaults to 20 items and allows at most 100; its cursor follows the current
 search results, not a snapshot. Read returns UTF-8 body chunks with a `part` cursor

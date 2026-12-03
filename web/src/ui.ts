@@ -37,12 +37,12 @@ export async function whole(bridge: Bridge, data: Data): Promise<Data> {
   return { view: "text", value: text, list_next: after };
 }
 /** The next items of one paged list: follow its `next` call and take what came back for that list. */
-export async function more(bridge: Bridge, next: Data, field?: string): Promise<{ rows: Data[]; next?: Data }> {
+export async function more(bridge: Bridge, next: Data, field?: string | readonly string[]): Promise<{ rows: Data[]; next?: Data }> {
   const r = await whole(bridge, toolData(await bridge.callServerTool({ name: next.tool, arguments: next.args })));
   if (r.tool_error && !r.view) throw new Notice(typeof r.tool_error === "string" ? r.tool_error : "");
-  if (r.list_next !== undefined || !(field ? r[field] : r.items)) return { rows: [r], next: r.list_next };
-  const part = field ? r[field] : r;
-  return { rows: items(part), next: part.next };
+  const part = field ? (typeof field === "string" ? [field] : field).reduce((value, key) => value?.[key], r) : r;
+  if (r.list_next !== undefined || !(Array.isArray(part) || part?.items)) return { rows: [r], next: r.list_next };
+  return { rows: items(part), next: Array.isArray(part) ? undefined : part.next };
 }
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
   const node = document.createElement(tag);
