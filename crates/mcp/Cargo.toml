@@ -28,6 +28,7 @@ rand = "0.8"
 sha2 = "0.10"
 
 [dev-dependencies]
+stagecoach-store = { workspace = true, features = ["testing"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rmcp = { version = "3.10", features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 tempfile = "3"

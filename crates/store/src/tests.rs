@@ -348,6 +348,14 @@ fn owner_examples_are_derived_bounded_and_use_prior_verdict() {
         .contains("undid an automatic move from Archive to Inbox"));
     assert_eq!(store.recent_corrections(1).unwrap(), examples[..1]);
     assert!(store.recent_corrections(0).unwrap().is_empty());
+    // Verdicts are disposable; recorded owner corrections retain their own evidence.
+    store
+        .db()
+        .unwrap()
+        .execute("DELETE FROM verdicts", [])
+        .unwrap();
+    assert!(store.verdict(&key()).unwrap().is_none());
+    assert_eq!(store.recent_corrections(20).unwrap(), examples);
 }
 
 #[test]
@@ -518,7 +526,7 @@ fn an_earlier_version_one_shape_is_refused_not_misread() {
     for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
         let message = result.err().unwrap().0;
         assert!(
-            message.contains("db-upgrade"),
+            message.contains("c4ce770"),
             "an unordered version-1 database must be refused: {message}"
         );
     }
@@ -623,114 +631,8 @@ fn connection_uses_required_durability_and_timeout() {
 }
 
 #[test]
-fn offline_upgrade_refuses_overwrite_and_rejects_a_poisoned_queue() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("source.db");
-    let target = dir.path().join("target.db");
-    let db = crate::upgrade::fixture(&source);
-    db.execute("INSERT INTO settings VALUES('keep','evidence')", [])
-        .unwrap();
-    std::fs::write(&target, b"existing").unwrap();
-    assert!(crate::db_upgrade(&source, &target).is_err());
-    assert_eq!(std::fs::read(&target).unwrap(), b"existing");
-    std::fs::remove_file(&target).unwrap();
-    db.execute(
-        "INSERT INTO verdicts(key,body,matter_input) VALUES('key','{}','bad')",
-        [],
-    )
-    .unwrap();
-    assert!(crate::db_upgrade(&source, &target).is_err());
-    assert!(!target.exists());
-    assert_eq!(
-        db.query_row("SELECT matter_input FROM verdicts", [], |r| r
-            .get::<_, String>(0))
-            .unwrap(),
-        "bad"
-    );
-}
-
-#[test]
-fn offline_upgrade_requires_ordered_protective_history() {
-    for damage in ["DROP TABLE moves", "DELETE FROM change_seq"] {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("v1");
-        let target = dir.path().join("v2");
-        let db = crate::upgrade::fixture(&source);
-        db.execute_batch(damage).unwrap();
-        assert!(crate::db_upgrade(&source, &target).is_err(), "{damage}");
-        assert!(!target.exists());
-    }
-}
-
-#[test]
-fn offline_upgrade_preserves_corrections_and_hands_off() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("v1");
-    let target = dir.path().join("v2");
-    let original = SqliteStore::in_memory().unwrap();
-    store_contract(&original);
-    let corrections = original.recent_corrections(10).unwrap();
-    let moves = original.recent_moves(10).unwrap();
-    let db = crate::upgrade::fixture(&source);
-    // Copy only historical v1 columns from the synthetic current fixture.
-    let current = original.db().unwrap();
-    for table in ["verdicts", "moves", "hands_off", "settings", "change_seq"] {
-        let columns = if table == "verdicts" {
-            "id,key,body"
-        } else {
-            "*"
-        };
-        let mut stmt = current
-            .prepare(&format!("SELECT {columns} FROM {table}"))
-            .unwrap();
-        let count = stmt.column_count();
-        let mut rows = stmt.query([]).unwrap();
-        db.execute(&format!("DELETE FROM {table}"), []).unwrap();
-        while let Some(row) = rows.next().unwrap() {
-            let values: Vec<rusqlite::types::Value> =
-                (0..count).map(|i| row.get(i).unwrap()).collect();
-            let cols = if table == "verdicts" {
-                "(id,key,body)"
-            } else {
-                ""
-            };
-            db.execute(
-                &format!(
-                    "INSERT INTO {table}{cols} VALUES ({})",
-                    vec!["?"; count].join(",")
-                ),
-                rusqlite::params_from_iter(values),
-            )
-            .unwrap();
-        }
-    }
-    crate::db_upgrade(&source, &target).unwrap();
-    let copy = SqliteStore::open_read_only(&target).unwrap();
-    assert_eq!(copy.recent_corrections(10).unwrap(), corrections);
-    assert_eq!(copy.recent_moves(10).unwrap(), moves);
-    assert!(copy.is_hands_off(&key()).unwrap());
-    let writer = SqliteStore::open(&target).unwrap();
-    let next = writer
-        .begin_move(&key(), INBOX, ARCHIVE, "mcp", 50, None, None, None)
-        .unwrap();
-    writer.finish_move(next, MoveState::Executed).unwrap();
-    let before = copy.recent_corrections(10).unwrap();
-    assert_eq!(before.len(), corrections.len() + 1);
-    writer
-        .db()
-        .unwrap()
-        .execute("DELETE FROM verdicts", [])
-        .unwrap();
-    assert!(copy.verdict(&key()).unwrap().is_none());
-    assert_eq!(copy.recent_corrections(10).unwrap(), before);
-}
-
-#[test]
-fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("v1");
-    let target = dir.path().join("v2");
-    let old = crate::upgrade::fixture(&source);
+fn set_closures_preserve_pending_tokens_and_subject_boundaries() {
+    let copy = SqliteStore::in_memory().unwrap();
     let pending = OutboxRecord {
         id: "pending".into(),
         set_id: "closed".into(),
@@ -744,11 +646,8 @@ fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
         at: 0,
         expires: 7,
     };
-    old.execute_batch("INSERT INTO outbox VALUES('pending','closed','owner','send','pending','private draft',NULL,x'03',7,NULL,0,1);
-        INSERT INTO outbox VALUES('set-closed','closed','owner','set','discarded','',NULL,NULL,0,NULL,2,2);
-        UPDATE change_seq SET next=3;").unwrap();
-    crate::db_upgrade(&source, &target).unwrap();
-    let copy = SqliteStore::open(&target).unwrap();
+    copy.insert_outbox(&pending).unwrap();
+    copy.close_set("closed", "owner", 2).unwrap();
     assert!(copy.set_is_closed("closed").unwrap());
     assert!(!copy
         .claim_outbox(
@@ -806,13 +705,6 @@ fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
             assert!(db.close_set(state, "other", 5).is_err(), "{state}");
         }
     }
-    assert_eq!(
-        old.query_row("SELECT state FROM outbox WHERE id='pending'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .unwrap(),
-        "pending"
-    );
     copy.close_set("next", "owner", 5).unwrap();
     copy.close_set("next", "owner", 6).unwrap();
     let db = copy.db().unwrap();
@@ -834,56 +726,22 @@ fn upgraded_set_closures_preserve_pending_tokens_and_subject_boundaries() {
 }
 
 #[test]
-fn upgrade_preserves_import_and_sent_receipts_with_unicode_and_delimiters() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("v1");
-    let dst = dir.path().join("v2");
-    let old = crate::upgrade::fixture(&src);
-    old.execute_batch("INSERT INTO settings VALUES ('matters.sent.applied.4:收:a:b.','applied'), ('matters.imported.event.导入.1','收:'), ('matters.imported.eventual','keep');").unwrap();
-    crate::db_upgrade(&src, &dst).unwrap();
-    {
-        let store = SqliteStore::open_read_only(&dst).unwrap();
-        assert!(store
-            .has_sent_receipt("收:", &MailKey("a:b.".into()))
-            .unwrap());
-        assert!(!store
-            .has_sent_receipt("收", &MailKey(":a:b.".into()))
-            .unwrap());
-        assert!(store.imported_event("导入.1").unwrap());
-        assert_eq!(
-            store
-                .get_setting("matters.imported.eventual")
-                .unwrap()
-                .as_deref(),
-            Some("keep")
-        );
-    }
-}
-
-#[test]
 fn v2_sent_header_cache_is_bounded_and_separate_from_reply_receipts() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("v1");
-    let dst = dir.path().join("v2");
-    let old = crate::upgrade::fixture(&src);
+    let copy = SqliteStore::in_memory().unwrap();
     let mut header:Message=serde_json::from_value(serde_json::json!({
         "envelope":{"key":"old","at":{"id":"1","folder":"Sent"},"from_name":"Owner","from_addr":"owner@example.test",
         "subject":"Reply","date":"2026-02-01","seen":true,"flagged":false,"has_attachment":false},
         "body_text":"private body","attachments":[],"references":["thread"]})).unwrap();
-    old.execute(
-        "INSERT INTO settings VALUES('matters.sent.header.old',?)",
-        [serde_json::to_string(&header).unwrap()],
-    )
-    .unwrap();
-    old.execute(
-        "INSERT INTO settings VALUES('matters.sent.applied.3:uidold','applied')",
-        [],
-    )
-    .unwrap();
-    crate::db_upgrade(&src, &dst).unwrap();
-    let copy = SqliteStore::open(&dst).unwrap();
+    copy.db()
+        .unwrap()
+        .execute(
+            "INSERT INTO matter_sent_receipts(uid,mail_key) VALUES('uid','old')",
+            [],
+        )
+        .unwrap();
     assert!(copy.cache_sent_header(&header).is_err());
     header.body_text.clear();
+    copy.cache_sent_header(&header).unwrap();
     assert_eq!(
         copy.sent_header(&header.envelope.key).unwrap(),
         Some(header.clone())
@@ -926,48 +784,18 @@ fn fresh_stores_use_v2_without_compatibility_views() {
 }
 
 #[test]
-fn offline_upgrade_refuses_active_operation_and_memory_delivery_locks() {
-    use fs2::FileExt;
-    for suffix in [".lock", ".mem.lock"] {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("old.db");
-        let target = dir.path().join("new.db");
-        let db = crate::upgrade::fixture(&source);
-        db.pragma_update(None, "journal_mode", "WAL").unwrap();
-        let lock = std::fs::File::create(dir.path().join(format!("old.db{suffix}"))).unwrap();
-        lock.lock_exclusive().unwrap();
-        let error = crate::db_upgrade(&source, &target).unwrap_err();
-        assert!(error.0.contains("stop writers"), "{error:?}");
-        assert!(!target.exists());
-        FileExt::unlock(&lock).unwrap();
-        crate::db_upgrade(&source, &target).unwrap();
-        assert!(SqliteStore::open(&target).is_ok());
-    }
-}
-
-#[test]
-fn offline_upgrade_recovers_pending_messages_after_cache_deletion() {
+fn pending_messages_survive_cache_deletion_and_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("old.db");
-    let target = dir.path().join("new.db");
-    let db = crate::upgrade::fixture(&source);
+    let target = dir.path().join("current.db");
+    let store = SqliteStore::open(&target).unwrap();
     let message: Message = serde_json::from_value(serde_json::json!({
         "envelope":{"key":"test@example.com","at":{"id":"1","folder":"Inbox"},"from_name":"Sender","from_addr":"sender@example.test",
         "subject":"Pending","date":"2026-12-01","seen":true,"flagged":false,"has_attachment":false},
         "body_text":"Evidence","attachments":[],"references":[]})).unwrap();
     let v = verdict();
-    db.execute(
-        "INSERT INTO verdicts(key,body,matter_input,matter_set) VALUES(?,?,?,?)",
-        rusqlite::params![
-            v.key.0,
-            serde_json::to_string(&v).unwrap(),
-            serde_json::to_string(&message).unwrap(),
-            "source-set"
-        ],
-    )
-    .unwrap();
-    crate::db_upgrade(&source, &target).unwrap();
-    let store = SqliteStore::open(&target).unwrap();
+    store
+        .publish_matter_mail(&message, &v, "source-set")
+        .unwrap();
     store
         .db()
         .unwrap()

@@ -197,7 +197,7 @@ so this does not authorize differences in stored iCalendar. Command-runner tests
 exercise this through durable create/update, persisted undo and a subsequent write.
 
 The calendar journal is part of the single version-2 runtime schema. Ordered version-1
-stores require the explicit copy-only `stagecoach db-upgrade` command. Other schema
+stores require the archived copy-only migration release documented in the root README. Other schema
 versions are refused for inspection. Preserve the database and a consistent backup;
 starting a fresh database does not preserve protective history.
 

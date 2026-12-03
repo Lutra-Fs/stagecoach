@@ -17,7 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-stagecoach-store.workspace = true
+stagecoach-store = { workspace = true, features = ["testing"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 stagecoach-calendula = { path = "../calendula", features = ["testing"] }
 stagecoach-journal = { path = "../journal", features = ["testing"] }

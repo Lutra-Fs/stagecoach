@@ -95,37 +95,9 @@ pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
 }
 
 impl super::SqliteStore {
+    #[cfg(any(test, feature = "testing"))]
     pub fn save_matter(&self, record: &Record) -> Result<()> {
         save(&mut *self.db()?, record)
-    }
-
-    pub fn imported_event(&self, event_id: &str) -> Result<bool> {
-        self.db()?
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM matter_imports WHERE event_id=?)",
-                [event_id],
-                |r| r.get(0),
-            )
-            .map_err(err)
-    }
-
-    /// Keep the receipt with the metadata so retry cannot resurrect an answered question.
-    pub fn save_imported_matter(
-        &self,
-        event_id: &str,
-        record: &Record,
-        calendars: &std::collections::BTreeSet<String>,
-    ) -> Result<()> {
-        let mut db = self.db()?;
-        let tx = write_transaction(&mut db)?;
-        tx.execute(
-            "INSERT INTO matter_imports(event_id,uid) VALUES(?,?)",
-            params![event_id, record.matter.uid],
-        )
-        .map_err(err)?;
-        save_in(&tx, record)?;
-        save_scope(&tx, calendars)?;
-        tx.commit().map_err(err)
     }
 }
 
@@ -144,6 +116,7 @@ pub(super) fn has_sent_receipt(
         .map_err(err)
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(super) fn save(db: &mut Connection, record: &Record) -> Result<()> {
     let tx = write_transaction(db)?;
     save_in(&tx, record)?;
@@ -184,21 +157,13 @@ pub(super) fn publish_census(
     for record in records {
         save_in(&tx, record)?;
     }
-    save_scope(&tx, calendars)?;
-    tx.commit().map_err(err)
-}
-
-fn save_scope(
-    tx: &rusqlite::Transaction,
-    calendars: &std::collections::BTreeSet<String>,
-) -> Result<()> {
     tx.execute(
         "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE
          SET value=excluded.value WHERE value<>excluded.value",
         params![LIST_SCOPE, encode(calendars)?],
     )
     .map_err(err)?;
-    Ok(())
+    tx.commit().map_err(err)
 }
 fn save_in(tx: &rusqlite::Transaction, record: &Record) -> Result<()> {
     let m = &record.matter;

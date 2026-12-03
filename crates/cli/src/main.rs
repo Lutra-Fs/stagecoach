@@ -10,8 +10,7 @@ stagecoach matters --json [--config PATH]
 stagecoach matters complete <uid> [--json] [--config PATH]
 stagecoach matters answer <uid> <question-id> <answer> [--json] [--config PATH]
 stagecoach status [--json] [--config PATH]
-stagecoach undo <move-id|set-id> [--json] [--config PATH]
-stagecoach db-upgrade <old.db> <new.db> [--json]";
+stagecoach undo <move-id|set-id> [--json] [--config PATH]";
 
 fn execute() -> Result<i32, String> {
     let mut args = std::env::args_os().skip(1);
@@ -21,34 +20,6 @@ fn execute() -> Result<i32, String> {
         return Ok(0);
     }
     let command = command.to_str().ok_or(USAGE)?;
-    if command == "db-upgrade" {
-        let mut paths = Vec::new();
-        let mut json = false;
-        for arg in args {
-            if arg == "--json" && !json {
-                json = true;
-            } else if arg.to_string_lossy().starts_with('-') {
-                return Err(format!(
-                    "unknown option; prefix literal dash filenames with ./\n{USAGE}"
-                ));
-            } else {
-                paths.push(PathBuf::from(arg));
-            }
-        }
-        let [source, destination] = paths.as_slice() else {
-            return Err(USAGE.into());
-        };
-        stagecoach_store::db_upgrade(source, destination).map_err(|e| e.to_string())?;
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({"database": destination.to_string_lossy(), "schema_version": 2})
-            );
-        } else {
-            println!("Created schema v2 database at {}", destination.display());
-        }
-        return Ok(0);
-    }
     if !["sync", "matters", "status", "undo", "serve"].contains(&command) {
         return Err(USAGE.into());
     }

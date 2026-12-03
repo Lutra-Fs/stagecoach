@@ -67,7 +67,7 @@ pub(super) fn check_version(db: &Connection) -> Result<()> {
         )
         .map_err(err)?;
     if version == 1 && !legacy {
-        return Err(err("database requires offline migration; stop writers and run stagecoach db-upgrade <old.db> <new.db>"));
+        return Err(err("database requires offline migration; preserve the original and use the c4ce770 migration release as documented in README"));
     }
     if version != 2 || legacy {
         return Err(err(format!(

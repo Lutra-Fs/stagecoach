@@ -1059,7 +1059,7 @@ fn empty_staying_and_dry_runs_create_no_sets() {
     ] {
         let mail = FakeMail::new((1..=count).map(message));
         let store = SqliteStore::in_memory().unwrap();
-        let judge = ScriptedJudge::new((1..=count).map(|id| (id, body(kind.clone(), None))));
+        let judge = ScriptedJudge::new((1..=count).map(|id| (id, body(kind, None))));
         let report = run_sync(
             &mail,
             &store,
@@ -1235,19 +1235,14 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
 
 #[test]
 fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
-    recover_published_inputs(false);
+    recover_published_inputs();
 }
 
-#[test]
-fn upgraded_queue_survives_restart_with_no_original_mail() {
-    recover_published_inputs(true);
-}
-
-fn recover_published_inputs(upgrade: bool) {
+fn recover_published_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let publisher = SqliteStore::open(&path).unwrap();
-    let mut consumer = SqliteStore::open(&path).unwrap();
+    let consumer = SqliteStore::open(&path).unwrap();
     let cal = stagecoach_calendula::testing::FakeCalendar::new(
         ["Tasks", "Waiting"]
             .map(|id| calendar::Calendar {
@@ -1271,61 +1266,6 @@ fn recover_published_inputs(upgrade: bool) {
             score: None,
         };
         publisher.publish_matter_mail(&m, &v, "A").unwrap();
-    }
-    if upgrade {
-        let legacy_path = dir.path().join("legacy.db");
-        let legacy = rusqlite::Connection::open(&legacy_path).unwrap();
-        legacy
-            .execute_batch(include_str!("../../store/src/upgrade/ordered-v1.sql"))
-            .unwrap();
-        legacy
-            .execute_batch(
-                "ALTER TABLE verdicts ADD COLUMN matter_input TEXT;
-            ALTER TABLE verdicts ADD COLUMN matter_set TEXT;",
-            )
-            .unwrap();
-        for (message, verdict, set) in publisher.matter_inputs().unwrap() {
-            legacy
-                .execute(
-                    "INSERT INTO verdicts(key,body,matter_input,matter_set) VALUES(?,?,?,?)",
-                    rusqlite::params![
-                        message.envelope.key.0,
-                        serde_json::to_string(&verdict).unwrap(),
-                        serde_json::to_string(&message).unwrap(),
-                        set
-                    ],
-                )
-                .unwrap();
-        }
-        let output_path = dir.path().join("upgraded.db");
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_stagecoach"))
-            .arg("db-upgrade")
-            .arg(&legacy_path)
-            .arg(&output_path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let invalid = std::process::Command::new(env!("CARGO_BIN_EXE_stagecoach"))
-            .current_dir(dir.path())
-            .arg("db-upgrade")
-            .arg(&legacy_path)
-            .arg("--json")
-            .output()
-            .unwrap();
-        assert!(!invalid.status.success());
-        assert!(!dir.path().join("--json").exists());
-        for name in ["db-journal", "db-wal", "db.lock"] {
-            assert!(stagecoach_store::db_upgrade(&legacy_path, &dir.path().join(name)).is_err());
-        }
-        consumer = SqliteStore::open(&output_path).unwrap();
-        assert_eq!(
-            consumer.matter_inputs().unwrap(),
-            publisher.matter_inputs().unwrap()
-        );
     }
     drop(publisher);
     let apply = |set: &str| {

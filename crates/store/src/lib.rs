@@ -18,8 +18,6 @@ use std::{
 mod matter_store;
 mod schema;
 mod sent_headers;
-mod upgrade;
-pub use upgrade::db_upgrade;
 #[cfg(test)]
 mod tests;
 
@@ -1198,33 +1196,19 @@ mod matter_schema_tests {
     }
 
     #[test]
-    fn ordered_v1_requires_explicit_upgrade_and_preserves_history() {
+    fn v1_is_refused_without_modifying_the_original() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v1");
-        let target = dir.path().join("v2");
-        let db = upgrade::fixture(&path);
-        db.execute_batch(
-            r#"
-            INSERT INTO settings VALUES ('policy','owner policy');
-            INSERT INTO hands_off VALUES ('k',42);
-            INSERT INTO moves(key,source,destination,via,state,at,set_id,seq)
-                VALUES ('k','Inbox','Archive','sync','"executed"',42,'S',1);
-            UPDATE change_seq SET next=2;
-        "#,
-        )
-        .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA user_version=1; CREATE TABLE evidence(value TEXT); INSERT INTO evidence VALUES('preserve');").unwrap();
         for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
-            assert!(result.err().unwrap().0.contains("db-upgrade"));
+            assert!(result.err().unwrap().0.contains("c4ce770"));
         }
-        db_upgrade(&path, &target).unwrap();
-        let store = SqliteStore::open(&target).unwrap();
         assert_eq!(
-            store.get_setting("policy").unwrap().as_deref(),
-            Some("owner policy")
+            db.query_row("SELECT value FROM evidence", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "preserve"
         );
-        assert!(store.is_hands_off(&MailKey("k".into())).unwrap());
-        assert_eq!(store.recent_moves(10).unwrap().len(), 1);
-        assert!(store.matters().unwrap().is_empty());
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
