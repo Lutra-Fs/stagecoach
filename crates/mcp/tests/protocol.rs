@@ -505,7 +505,15 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
     for route in ["apply", "mrtr", "legacy"] {
         let (url, _, core, task) = start().await;
         let original = core
-            .calendar("calendar.create", json!({"event":event()}), &ctx())
+            .calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                    json!({"event":event()}),
+                )
+                .unwrap()
+                .into(),
+                &ctx(),
+            )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
             .unwrap()
             .into_value()
             .unwrap()["mutation"]["event"]
@@ -514,11 +522,15 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
         invitation["attendees"] = json!([{"address":"mailto:guest@example.test","status":null}]);
         let x = ctx();
         let pending = core
-            .calendar(
-                "calendar.update",
-                json!({"event":invitation,"expected_revision":original["revision"]}),
+            .calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                    json!({"event":invitation,"expected_revision":original["revision"]}),
+                )
+                .unwrap()
+                .into(),
                 &x,
             )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
             .unwrap()
             .into_value()
             .unwrap();
@@ -526,11 +538,15 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
         let token = core.confirmation_preview("owner", id).unwrap().1;
         let mut later = original.clone();
         later["title"] = json!("Later edit");
-        core.calendar(
-            "calendar.update",
-            json!({"event":later,"expected_revision":original["revision"]}),
+        core.calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                json!({"event":later,"expected_revision":original["revision"]}),
+            )
+            .unwrap()
+            .into(),
             &ctx(),
         )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -606,11 +622,9 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
         // The reason exists only in the result of the call that produced it, which is `summary`.
         assert!(summary.contains("revision conflict"));
         let current = core
-            .calendar(
-                "calendar.get",
-                json!({"calendar":"personal","id":original["id"]}),
-                &ctx(),
-            )
+            .calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
+                serde_json::from_value(json!({"calendar":"personal","id":original["id"]})).unwrap(),
+            ))
             .unwrap()
             .into_value()
             .unwrap();

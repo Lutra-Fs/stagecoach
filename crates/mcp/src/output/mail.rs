@@ -62,10 +62,10 @@ pub struct StatusData {
 }
 
 use crate::registry::{Envelope, MailOutput, SearchOutput, StatusOutput};
-fn row(e: Envelope, raw_reason: Option<String>) -> MailRow {
+fn row(e: &Envelope, raw_reason: Option<&str>) -> MailRow {
     let subject = Clipped::short(&e.subject);
     let from_name = Clipped::short(&e.from_name);
-    let reason = raw_reason.as_ref().map(Clipped::short);
+    let reason = raw_reason.map(Clipped::short);
     // Status supplies an immutable census snapshot for clipped reasons.
     let next = (subject.was_cut() || from_name.was_cut()).then(|| {
         Next::call(
@@ -74,14 +74,14 @@ fn row(e: Envelope, raw_reason: Option<String>) -> MailRow {
         )
     });
     MailRow {
-        key: e.key.0,
-        folder: e.at.folder,
+        key: e.key.0.clone(),
+        folder: e.at.folder.clone(),
         from_name,
         subject,
         next,
         reason,
-        from_addr: e.from_addr,
-        date: e.date,
+        from_addr: e.from_addr.clone(),
+        date: e.date.clone(),
         seen: e.seen,
         flagged: e.flagged,
         has_attachment: e.has_attachment,
@@ -112,7 +112,7 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
         let total = items.len();
         let mut rows = items
             .iter()
-            .map(|i| row(i.envelope.clone(), Some(i.reason.clone())))
+            .map(|i| row(&i.envelope, Some(&i.reason)))
             .collect::<Vec<_>>();
         // The census is authoritative: one shared snapshot recovers every clipped row,
         // including rows deferred by paging.
@@ -132,11 +132,24 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
     }
     let intents = d
         .open_intents
-        .into_iter()
+        .iter()
         .map(|r| changes::move_row(r, None, None))
-        .collect();
-    let open_intents = Page::build(intents, STATUS_ITEM / 4, None, scope, "status", None)?;
+        .collect::<Vec<_>>();
+    let details = if intents.iter().any(Recover::clipped) {
+        Some(snapshot()?)
+    } else {
+        None
+    };
+    let open_intents = Page::build(
+        intents,
+        STATUS_ITEM / 4,
+        None,
+        scope,
+        "status",
+        details.clone(),
+    )?;
     meta.recovery(open_intents.page.next.clone());
+    meta.recovery(details);
     let last_run = d.last_run.as_ref().map(Clipped::short);
     if last_run.as_ref().is_some_and(Clipped::was_cut) {
         meta.recovery(Some(continuation::text(
@@ -167,11 +180,7 @@ pub(super) fn search(args: &Value, d: SearchOutput, scope: &str) -> Result<Outco
         a["cursor"] = c.into();
         Next::call("search", a)
     });
-    let rows = d
-        .envelopes
-        .into_iter()
-        .map(|e| row(e, None))
-        .collect::<Vec<_>>();
+    let rows = d.envelopes.iter().map(|e| row(e, None)).collect::<Vec<_>>();
     let mut p = Page::build(rows, ITEM, after, scope, "search", None)?;
     for row in &p.items {
         p.page.recovery(row.next.clone());

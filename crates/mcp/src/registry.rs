@@ -333,63 +333,105 @@ impl CallOutput for crate::run::RunOutput {
         !self.incomplete && self.error.is_none()
     }
 }
-pub enum CallResult {
+/// Results with a card view. The renderer cannot receive code-only payloads.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "A short-lived response owns its confirmation; separating renderable payloads does not require heap indirection."
+)]
+pub enum ToolResult {
     Status(StatusOutput),
     Search(SearchOutput),
     Mail(MailOutput),
     Agenda(crate::calendar::AgendaOutput),
     Run(crate::run::RunOutput),
-    Data(Value),
     Changes(ChangesOutput),
     Pending(PendingOutput),
+}
+
+pub enum CallResult {
+    Tool(ToolResult),
+    Folders(FoldersOutput),
+    Calendars(crate::calendar::CalendarsOutput),
+    Items(crate::calendar::ItemsOutput),
+    Events(crate::calendar::EventsOutput),
+    Object(crate::calendar::ObjectOutput),
+    Busy(crate::calendar::BusyOutput),
     Calendar(crate::calendar::CalendarWriteOutput),
 }
-impl From<Value> for CallResult {
-    fn from(value: Value) -> Self {
-        Self::Data(value)
+impl From<ToolResult> for CallResult {
+    fn from(value: ToolResult) -> Self {
+        Self::Tool(value)
     }
 }
 impl CallResult {
     pub(crate) fn call_ok(&self) -> bool {
         match self {
-            Self::Run(r) => r.call_ok(),
-            Self::Data(_) | Self::Status(_) | Self::Search(_) | Self::Mail(_) | Self::Agenda(_) => {
-                true
-            }
-            Self::Changes(c) => c.call_ok(),
-            Self::Pending(p) => p.call_ok(),
+            Self::Tool(ToolResult::Run(r)) => r.call_ok(),
+            Self::Tool(ToolResult::Changes(c)) => c.call_ok(),
+            Self::Tool(ToolResult::Pending(p)) => p.call_ok(),
             Self::Calendar(c) => c.call_ok(),
+            Self::Tool(
+                ToolResult::Status(_)
+                | ToolResult::Search(_)
+                | ToolResult::Mail(_)
+                | ToolResult::Agenda(_),
+            )
+            | Self::Folders(_)
+            | Self::Calendars(_)
+            | Self::Items(_)
+            | Self::Events(_)
+            | Self::Object(_)
+            | Self::Busy(_) => true,
         }
     }
     pub fn into_value(self) -> Result<Value, FunctionError> {
         let result = match self {
-            Self::Run(r) => serde_json::to_value(r),
-            Self::Data(v) => return Ok(v),
-            Self::Status(v) => serde_json::to_value(v),
-            Self::Search(v) => serde_json::to_value(v),
-            Self::Mail(v) => serde_json::to_value(v),
-            Self::Agenda(v) => serde_json::to_value(v),
-            Self::Changes(ChangesOutput::Set(s)) => return s.into_value(),
-            Self::Changes(c) => serde_json::to_value(c),
-            Self::Pending(p) => serde_json::to_value(p),
-            Self::Calendar(c) => serde_json::to_value(c),
+            Self::Tool(ToolResult::Changes(ChangesOutput::Set(s))) => return s.into_value(),
+            Self::Tool(ToolResult::Status(v)) => serde_json::to_value(v),
+            Self::Tool(ToolResult::Search(v)) => serde_json::to_value(v),
+            Self::Tool(ToolResult::Mail(v)) => serde_json::to_value(v),
+            Self::Tool(ToolResult::Agenda(v)) => serde_json::to_value(v),
+            Self::Tool(ToolResult::Run(v)) => serde_json::to_value(v),
+            Self::Tool(ToolResult::Changes(v)) => serde_json::to_value(v),
+            Self::Tool(ToolResult::Pending(v)) => serde_json::to_value(v),
+            Self::Folders(v) => serde_json::to_value(v),
+            Self::Calendars(v) => serde_json::to_value(v),
+            Self::Items(v) => serde_json::to_value(v),
+            Self::Events(v) => serde_json::to_value(v),
+            Self::Object(v) => serde_json::to_value(v),
+            Self::Busy(v) => serde_json::to_value(v),
+            Self::Calendar(v) => serde_json::to_value(v),
         };
         result.map_err(|_| FunctionError::OperationFailed)
+    }
+    /// Only tool catalog entries may request a card. Code-mode results remain typed
+    /// until their final serialization boundary.
+    pub fn into_tool(self) -> Result<ToolResult, FunctionError> {
+        match self {
+            Self::Tool(tool) => Ok(tool),
+            Self::Folders(_)
+            | Self::Calendars(_)
+            | Self::Items(_)
+            | Self::Events(_)
+            | Self::Object(_)
+            | Self::Busy(_)
+            | Self::Calendar(_) => Err(FunctionError::InvalidArguments),
+        }
     }
 }
 impl From<StatusOutput> for CallResult {
     fn from(v: StatusOutput) -> Self {
-        Self::Status(v)
+        Self::Tool(ToolResult::Status(v))
     }
 }
 impl From<SearchOutput> for CallResult {
     fn from(v: SearchOutput) -> Self {
-        Self::Search(v)
+        Self::Tool(ToolResult::Search(v))
     }
 }
 impl From<MailOutput> for CallResult {
     fn from(v: MailOutput) -> Self {
-        Self::Mail(v)
+        Self::Tool(ToolResult::Mail(v))
     }
 }
 pub type Handler =
@@ -420,7 +462,7 @@ impl Function {
         data: impl Into<CallResult>,
         scope: &str,
     ) -> Result<crate::output::Outcome, FunctionError> {
-        crate::output::render_result(self.name, args, data.into(), scope)
+        crate::output::render_result(self.name, args, data.into().into_tool()?, scope)
     }
     pub fn tool(&self) -> Tool {
         let mut t = Tool::default();
@@ -793,23 +835,23 @@ fn build_functions() -> Vec<Function> {
     use crate::calendar::*;
     use Effect::*;
     vec![
-        entry::<StatusInput,StatusOutput>("status","Inbox counts and bounded groups; follow next for remaining rows.",Read,Some(CARD_URI),|c,v,_|c.status(parse(v)?).map(CallResult::Status)),
-        entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(CallResult::Search)),
-        entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,Some(CARD_URI),|c,v,_|c.read(parse(v)?).map(CallResult::Mail)),
-        entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys or undo set_id; inspect changes on failure."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Changes(ChangesOutput::Set(s)))),
-        entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,x|c.calendar("agenda",v,x)),
-        entry::<ChangesInput,ChangesOutput>("changes","Read sets/set_id or pending_id; undo with act.",Read,Some(CARD_URI),|c,v,x|c.changes_receipt(parse(v)?,x).map(CallResult::Changes)),
-        entry::<Empty,FoldersOutput>("mail.folders","List folder names.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.folders().map(CallResult::Data)}),
-        entry::<crate::confirmation::MailDraft,PendingOutput>("mail.draft","Save a reversible draft. Optional reply_key and reply_folder preserve threading.",Reversible,None,|c,v,x|c.draft_receipt(v,x).map(CallResult::Pending)),
-        entry::<crate::confirmation::MailDraft,PendingOutput>("mail.send","Prepare an irreversible send for confirmation. No submission occurs inside run.",Irreversible,None,|c,v,x|c.send_receipt(v,x).map(CallResult::Pending)),
-        entry::<Empty,CalendarsOutput>("calendar.calendars","List configured calendars.",Read,None,|c,v,x|{let _:Empty=parse(v.clone())?;c.calendar("calendar.calendars",v,x)}),
-        entry::<ItemsInput,ItemsOutput>("calendar.items","Every to-do of one calendar or of all configured ones.",Read,None,|c,v,x|c.calendar("calendar.items",v,x)),
-        entry::<EventsInput,EventsOutput>("calendar.events","Overlapping events in [from,to), RFC3339 timestamps with explicit offsets.",Read,None,|c,v,x|c.calendar("calendar.events",v,x)),
-        entry::<GetInput,ObjectOutput>("calendar.get","Whole server object with all components; private source is never exposed.",Read,None,|c,v,x|c.calendar("calendar.get",v,x)),
-        entry::<RangeInput,BusyOutput>("calendar.freeBusy","Merged busy intervals in [from,to). Errors never imply free time.",Read,None,|c,v,x|c.calendar("calendar.freeBusy",v,x)),
-        entry::<EventInput,CalendarWriteOutput>("calendar.create","Create an event or to-do (component). Attendees become a pending confirmation. Recurrence is refused.",Reversible,None,|c,v,x|c.calendar_write("calendar.create",v,x).map(CallResult::Calendar)),
-        entry::<UpdateInput,CalendarWriteOutput>("calendar.update","Conditional update with strong expected_revision. Current or proposed attendees require confirmation.",Reversible,None,|c,v,x|c.calendar_write("calendar.update",v,x).map(CallResult::Calendar)),
-        entry::<DeleteInput,CalendarWriteOutput>("calendar.delete","Conditional delete with strong expected_revision. Attendees require confirmation.",Reversible,None,|c,v,x|c.calendar_write("calendar.delete",v,x).map(CallResult::Calendar)),
+        entry::<StatusInput,StatusOutput>("status","Inbox counts and bounded groups; follow next for remaining rows.",Read,Some(CARD_URI),|c,v,_|c.status(parse(v)?).map(|v| CallResult::Tool(ToolResult::Status(v)))),
+        entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(|v| CallResult::Tool(ToolResult::Search(v)))),
+        entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,Some(CARD_URI),|c,v,_|c.read(parse(v)?).map(|v| CallResult::Tool(ToolResult::Mail(v)))),
+        entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys or undo set_id; inspect changes on failure."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
+        entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,_|c.calendar_read(ReadRequest::Agenda(parse(v)?))),
+        entry::<ChangesInput,ChangesOutput>("changes","Read sets/set_id or pending_id; undo with act.",Read,Some(CARD_URI),|c,v,x|c.changes_receipt(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Changes(v)))),
+        entry::<Empty,FoldersOutput>("mail.folders","List folder names.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.folders().map(CallResult::Folders)}),
+        entry::<crate::confirmation::MailDraft,PendingOutput>("mail.draft","Save a reversible draft. Optional reply_key and reply_folder preserve threading.",Reversible,None,|c,v,x|c.draft_receipt(v,x).map(|v| CallResult::Tool(ToolResult::Pending(v)))),
+        entry::<crate::confirmation::MailDraft,PendingOutput>("mail.send","Prepare an irreversible send for confirmation. No submission occurs inside run.",Irreversible,None,|c,v,x|c.send_receipt(v,x).map(|v| CallResult::Tool(ToolResult::Pending(v)))),
+        entry::<Empty,CalendarsOutput>("calendar.calendars","List configured calendars.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.calendar_read(ReadRequest::Calendars)}),
+        entry::<ItemsInput,ItemsOutput>("calendar.items","Every to-do of one calendar or of all configured ones.",Read,None,|c,v,_|c.calendar_read(ReadRequest::Items(parse(v)?))),
+        entry::<EventsInput,EventsOutput>("calendar.events","Overlapping events in [from,to), RFC3339 timestamps with explicit offsets.",Read,None,|c,v,_|c.calendar_read(ReadRequest::Events(parse(v)?))),
+        entry::<GetInput,ObjectOutput>("calendar.get","Whole server object with all components; private source is never exposed.",Read,None,|c,v,_|c.calendar_read(ReadRequest::Get(parse(v)?))),
+        entry::<RangeInput,BusyOutput>("calendar.freeBusy","Merged busy intervals in [from,to). Errors never imply free time.",Read,None,|c,v,_|c.calendar_read(ReadRequest::FreeBusy(parse(v)?))),
+        entry::<EventInput,CalendarWriteOutput>("calendar.create","Create an event or to-do (component). Attendees become a pending confirmation. Recurrence is refused.",Reversible,None,|c,v,x|c.calendar_write(parse::<EventInput>(v)?.into(),x).map(CallResult::Calendar)),
+        entry::<UpdateInput,CalendarWriteOutput>("calendar.update","Conditional update with strong expected_revision. Current or proposed attendees require confirmation.",Reversible,None,|c,v,x|c.calendar_write(parse::<UpdateInput>(v)?.into(),x).map(CallResult::Calendar)),
+        entry::<DeleteInput,CalendarWriteOutput>("calendar.delete","Conditional delete with strong expected_revision. Attendees require confirmation.",Reversible,None,|c,v,x|c.calendar_write(parse::<DeleteInput>(v)?.into(),x).map(CallResult::Calendar)),
     ]
 }
 pub(crate) static TOOLS: std::sync::LazyLock<Vec<Function>> =
@@ -837,28 +879,34 @@ fn build_registry() -> Vec<Function> {
         "Read-only run API; aggregate results. help(name): schemas/examples.",
         Effect::Read,
         None,
-        |c, v, x| crate::run::call(c, v, x, true).map(CallResult::Run),
+        |c, v, x| crate::run::call(c, v, x, true).map(|v| CallResult::Tool(ToolResult::Run(v))),
     ));
     tools.push(entry::<crate::run::RunInput, crate::run::RunOutput>(
         "run",
         &description,
         Effect::Reversible,
         None,
-        |c, v, x| crate::run::call(c, v, x, false).map(CallResult::Run),
+        |c, v, x| crate::run::call(c, v, x, false).map(|v| CallResult::Tool(ToolResult::Run(v))),
     ));
     tools.push(entry::<crate::confirmation::ApplyInput, PendingOutput>(
         "apply",
         "App-only: confirm/discard/edit with a single-use token.",
         Effect::Irreversible,
         None,
-        |c, v, x| c.apply_receipt(v, x).map(CallResult::Pending),
+        |c, v, x| {
+            c.apply_receipt(v, x)
+                .map(|v| CallResult::Tool(ToolResult::Pending(v)))
+        },
     ));
     tools.push(entry::<crate::confirmation::MailDraft, PendingOutput>(
         "draft",
         "App-only: save a reversible reply draft.",
         Effect::Reversible,
         None,
-        |c, v, x| c.draft_receipt(v, x).map(CallResult::Pending),
+        |c, v, x| {
+            c.draft_receipt(v, x)
+                .map(|v| CallResult::Tool(ToolResult::Pending(v)))
+        },
     ));
     tools.sort_by_key(|f| f.name);
     tools

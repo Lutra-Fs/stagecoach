@@ -383,21 +383,18 @@ impl Outcome {
 pub fn render_result(
     tool: &str,
     args: &Value,
-    result: crate::registry::CallResult,
+    result: crate::registry::ToolResult,
     scope: &str,
 ) -> Result<Outcome, FunctionError> {
-    use crate::registry::CallResult;
+    use crate::registry::ToolResult;
     let view = match result {
-        CallResult::Changes(receipt) => changes::view(receipt, tool == "changes", scope)?,
-        CallResult::Pending(receipt) => changes::pending(receipt, scope)?,
-        CallResult::Run(receipt) => code::view(receipt, scope)?,
-        CallResult::Status(data) => mail::status(data, scope)?,
-        CallResult::Search(data) => mail::search(args, data, scope)?,
-        CallResult::Mail(data) => mail::read(args, data, scope)?,
-        CallResult::Agenda(data) => agenda::view(data, scope)?,
-        CallResult::Data(_) | CallResult::Calendar(_) => {
-            return Err(FunctionError::InvalidArguments)
-        }
+        ToolResult::Changes(receipt) => changes::view(receipt, tool == "changes", scope)?,
+        ToolResult::Pending(receipt) => changes::pending(receipt, scope)?,
+        ToolResult::Run(receipt) => code::view(receipt, scope)?,
+        ToolResult::Status(data) => mail::status(data, scope)?,
+        ToolResult::Search(data) => mail::search(args, data, scope)?,
+        ToolResult::Mail(data) => mail::read(args, data, scope)?,
+        ToolResult::Agenda(data) => agenda::view(data, scope)?,
     };
     check(view, tool, scope)
 }

@@ -24,7 +24,15 @@ fn own_events_conditional_writes_snapshot_and_unified_undo() {
     );
     let x = ctx();
     let out = c
-        .calendar("calendar.create", json!({"event":event()}), &x)
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                json!({"event":event()}),
+            )
+            .unwrap()
+            .into(),
+            &x,
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -43,18 +51,26 @@ fn own_events_conditional_writes_snapshot_and_unified_undo() {
     edited["title"] = json!("Edited");
     let y = ctx();
     assert!(c
-        .calendar(
-            "calendar.update",
-            json!({"event":edited,"expected_revision":"\"wrong\""}),
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                json!({"event":edited,"expected_revision":"\"wrong\""})
+            )
+            .unwrap()
+            .into(),
             &y
         )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .is_err());
     let changed = c
-        .calendar(
-            "calendar.update",
-            json!({"event":edited,"expected_revision":e["revision"]}),
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                json!({"event":edited,"expected_revision":e["revision"]}),
+            )
+            .unwrap()
+            .into(),
             &y,
         )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -63,11 +79,9 @@ fn own_events_conditional_writes_snapshot_and_unified_undo() {
     assert_eq!(undo["incomplete"], false);
     assert_eq!(undo["calendar"][0]["undo_available"], false);
     let current = c
-        .calendar(
-            "calendar.get",
-            json!({"calendar":"personal","id":e["id"]}),
-            &ctx(),
-        )
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
+            serde_json::from_value(json!({"calendar":"personal","id":e["id"]})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -153,7 +167,13 @@ fn a_missing_calendar_backend_keeps_the_invitation_available_for_confirmation() 
     });
     let owner = ctx();
     let preview = ready
-        .calendar("calendar.create", json!({"event":invite}), &owner)
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":invite}))
+                .unwrap()
+                .into(),
+            &owner,
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -182,13 +202,29 @@ fn queued_calendar_write_blocks_further_mutation() {
     .with_calendar(Box::new(b), "UTC".into());
     let x = ctx();
     let v = c
-        .calendar("calendar.create", json!({"event":event()}), &x)
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                json!({"event":event()}),
+            )
+            .unwrap()
+            .into(),
+            &x,
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
     assert_eq!(v["incomplete"], true);
     assert!(c
-        .calendar("calendar.create", json!({"event":event()}), &ctx())
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                json!({"event":event()})
+            )
+            .unwrap()
+            .into(),
+            &ctx()
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .is_err());
 }
 #[test]
@@ -202,7 +238,13 @@ fn recurrence_is_refused_and_agenda_budget_is_enforced() {
     )
     .with_calendar(Box::new(calendar()), "UTC".into());
     assert!(c
-        .calendar("calendar.create", json!({"event":e}), &ctx())
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":e}))
+                .unwrap()
+                .into(),
+            &ctx()
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .is_err());
     let mut e = event();
     e.description = Some("x".repeat(60000));
@@ -215,7 +257,9 @@ fn recurrence_is_refused_and_agenda_budget_is_enforced() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date":"2026-11-15"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date":"2026-11-15"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -235,14 +279,17 @@ fn calendar_crash_keeps_private_snapshot_and_blocks_replay_after_restart() {
         vec![],
     )
     .with_calendar(Box::new(b), "UTC".into());
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.calendar(
-            "calendar.create",
-            json!({"event":event()}),
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                json!({"event":event()})
+            )
+            .unwrap()
+            .into(),
             &x
-        )))
-        .is_err()
-    );
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)))
+    .is_err());
     drop(c);
     let store = SqliteStore::open(&path).unwrap();
     let rows = store.calendar_changes().unwrap();
@@ -252,7 +299,15 @@ fn calendar_crash_keeps_private_snapshot_and_blocks_replay_after_restart() {
     let c = Core::new(FakeMail::default(), store, vec![])
         .with_calendar(Box::new(calendar()), "UTC".into());
     assert!(c
-        .calendar("calendar.create", json!({"event":event()}), &ctx())
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                json!({"event":event()})
+            )
+            .unwrap()
+            .into(),
+            &ctx()
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .is_err());
 }
 #[test]
@@ -264,7 +319,15 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
     )
     .with_calendar(Box::new(calendar()), "UTC".into());
     let created = c
-        .calendar("calendar.create", json!({"event":event()}), &ctx())
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                json!({"event":event()}),
+            )
+            .unwrap()
+            .into(),
+            &ctx(),
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -273,11 +336,15 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
     invitation["attendees"] = json!([{"address":"mailto:guest@example.test","status":null}]);
     let x = ctx();
     let pending = c
-        .calendar(
-            "calendar.update",
-            json!({"event":invitation,"expected_revision":original["revision"]}),
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                json!({"event":invitation,"expected_revision":original["revision"]}),
+            )
+            .unwrap()
+            .into(),
             &x,
         )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -286,11 +353,15 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
     let token = c.confirmation_preview("owner", id).unwrap().1;
     let mut later = original.clone();
     later["title"] = json!("Later edit");
-    c.calendar(
-        "calendar.update",
-        json!({"event":later,"expected_revision":original["revision"]}),
+    c.calendar_write(
+        serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+            json!({"event":later,"expected_revision":original["revision"]}),
+        )
+        .unwrap()
+        .into(),
         &ctx(),
     )
+    .map(stagecoach_mcp::registry::CallResult::Calendar)
     .unwrap()
     .into_value()
     .unwrap();
@@ -310,7 +381,13 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
     });
     let x = ctx();
     let p = c
-        .calendar("calendar.create", json!({"event":guest}), &x)
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":guest}))
+                .unwrap()
+                .into(),
+            &x,
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -324,11 +401,7 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
         .unwrap();
     let event = &result["result"]["mutation"]["event"];
     let p = c
-        .calendar(
-            "calendar.delete",
-            json!({"calendar":"personal","id":event["id"],"expected_revision":event["revision"]}),
-            &ctx(),
-        )
+        .calendar_write(serde_json::from_value::<stagecoach_mcp::calendar::DeleteInput>(json!({"calendar":"personal","id":event["id"],"expected_revision":event["revision"]})).unwrap().into(), &ctx()).map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -347,7 +420,15 @@ fn dependent_calendar_updates_and_create_undo_as_one_set() {
         let x = ctx();
         let initial = if created_in_set { x.clone() } else { ctx() };
         let mut e = c
-            .calendar("calendar.create", json!({"event":event()}), &initial)
+            .calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                    json!({"event":event()}),
+                )
+                .unwrap()
+                .into(),
+                &initial,
+            )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
             .unwrap()
             .into_value()
             .unwrap()["mutation"]["event"]
@@ -356,11 +437,15 @@ fn dependent_calendar_updates_and_create_undo_as_one_set() {
         for title in ["First edit", "Second edit"] {
             e["title"] = json!(title);
             e = c
-                .calendar(
-                    "calendar.update",
-                    json!({"event":e,"expected_revision":e["revision"]}),
+                .calendar_write(
+                    serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                        json!({"event":e,"expected_revision":e["revision"]}),
+                    )
+                    .unwrap()
+                    .into(),
                     &x,
                 )
+                .map(stagecoach_mcp::registry::CallResult::Calendar)
                 .unwrap()
                 .into_value()
                 .unwrap()["mutation"]["event"]
@@ -368,11 +453,9 @@ fn dependent_calendar_updates_and_create_undo_as_one_set() {
         }
         let r = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
         assert_eq!(r["incomplete"], false, "{r}");
-        let result = c.calendar(
-            "calendar.get",
-            json!({"calendar":"personal","id":id}),
-            &ctx(),
-        );
+        let result = c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
+            serde_json::from_value(json!({"calendar":"personal","id":id})).unwrap(),
+        ));
         if created_in_set {
             assert!(result.is_err());
         } else {
@@ -393,29 +476,45 @@ fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
     .with_calendar(Box::new(calendar()), "UTC".into());
     let x = ctx();
     let mut e = c
-        .calendar("calendar.create", json!({"event":event()}), &x)
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                json!({"event":event()}),
+            )
+            .unwrap()
+            .into(),
+            &x,
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap()["mutation"]["event"]
         .clone();
     e["title"] = json!("Set edit");
     e = c
-        .calendar(
-            "calendar.update",
-            json!({"event":e,"expected_revision":e["revision"]}),
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                json!({"event":e,"expected_revision":e["revision"]}),
+            )
+            .unwrap()
+            .into(),
             &x,
         )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap()["mutation"]["event"]
         .clone();
     e["title"] = json!("Unrelated edit");
     let id = e["id"].clone();
-    c.calendar(
-        "calendar.update",
-        json!({"event":e,"expected_revision":e["revision"]}),
+    c.calendar_write(
+        serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+            json!({"event":e,"expected_revision":e["revision"]}),
+        )
+        .unwrap()
+        .into(),
         &ctx(),
     )
+    .map(stagecoach_mcp::registry::CallResult::Calendar)
     .unwrap()
     .into_value()
     .unwrap();
@@ -424,11 +523,9 @@ fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
         true
     );
     assert_eq!(
-        c.calendar(
-            "calendar.get",
-            json!({"calendar":"personal","id":id}),
-            &ctx()
-        )
+        c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
+            serde_json::from_value(json!({"calendar":"personal","id":id})).unwrap()
+        ))
         .unwrap()
         .into_value()
         .unwrap()["object"]["events"][0]["title"],
@@ -519,7 +616,7 @@ fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
             )
             .unwrap();
         assert_eq!(r["incomplete"], unrelated);
-        let events=c.calendar("calendar.events",json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}),&ctx()).unwrap().into_value().unwrap();
+        let events=c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Events(serde_json::from_value(json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"})).unwrap())).unwrap().into_value().unwrap();
         assert_eq!(
             events["events"].as_array().unwrap().len(),
             usize::from(unrelated)
@@ -636,7 +733,7 @@ fn oversized_calendar_results_and_sets_remain_reviewable_and_undoable() {
         assert_eq!(undo["incomplete"], false);
         let undo = serde_json::to_value(support::render("act", &json!({}), undo).unwrap()).unwrap();
         assert!(undo.to_string().len() < 24_000);
-        let remaining = c.calendar("calendar.events", json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}), &ctx()).unwrap().into_value().unwrap();
+        let remaining = c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Events(serde_json::from_value(json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"})).unwrap())).unwrap().into_value().unwrap();
         assert_eq!(remaining["events"], json!([]));
         let reviewed = c
             .changes(
@@ -668,7 +765,13 @@ fn calendar_identity_is_not_limited_by_the_presentation_budget() {
     let mut e = event();
     e.uid = "x".repeat(300);
     let result = c
-        .calendar("calendar.create", json!({"event":e}), &ctx())
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":e}))
+                .unwrap()
+                .into(),
+            &ctx(),
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -681,7 +784,7 @@ fn calendar_identity_is_not_limited_by_the_presentation_budget() {
             .len(),
         1
     );
-    let events = c.calendar("calendar.events", json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}), &ctx()).unwrap().into_value().unwrap();
+    let events = c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Events(serde_json::from_value(json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"})).unwrap())).unwrap().into_value().unwrap();
     assert_eq!(events["events"][0]["uid"], "x".repeat(300));
 }
 
@@ -699,7 +802,13 @@ fn aggregate_calendar_history_compacts_event_details_without_losing_records() {
         e.uid = format!("history-{n}");
         e.description = Some("x".repeat(200));
         let result = c
-            .calendar("calendar.create", json!({"event":e}), &x)
+            .calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":e}))
+                    .unwrap()
+                    .into(),
+                &x,
+            )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
             .unwrap()
             .into_value()
             .unwrap();
@@ -731,5 +840,29 @@ fn aggregate_calendar_history_compacts_event_details_without_losing_records() {
         assert_eq!(row["state"], "executed");
         assert!(row["object_id"].is_string() || row["subject"].is_string());
         assert_eq!(row["undo_available"], true);
+    }
+}
+
+#[test]
+fn registry_rejects_malformed_calendar_requests_before_backend_dispatch() {
+    use stagecoach_mcp::registry::{functions, FunctionError};
+    let core = Arc::new(Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
+    for f in functions()
+        .into_iter()
+        .filter(|f| f.name == "agenda" || f.name.starts_with("calendar."))
+    {
+        // All requests reject unknown fields, even when a backend is unavailable.
+        assert!(
+            matches!(
+                (f.handler)(&core, json!({"unexpected":true}), &ctx()),
+                Err(FunctionError::InvalidArguments)
+            ),
+            "{}",
+            f.name
+        );
     }
 }

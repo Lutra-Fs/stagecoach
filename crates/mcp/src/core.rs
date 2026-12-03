@@ -225,41 +225,29 @@ impl Core {
             todo_available: self.todo_available(),
         })
     }
-    pub fn folders(&self) -> Result<Value, FunctionError> {
+    pub fn folders(&self) -> Result<FoldersOutput, FunctionError> {
         let s = failed(self.state.lock())?;
-        value(FoldersOutput {
+        Ok(FoldersOutput {
             folders: failed(s.0.folders())?,
         })
     }
-    pub fn calendar(
+    pub fn calendar_read(
         &self,
-        name: &str,
-        args: Value,
-        ctx: &Ctx,
+        request: crate::calendar::ReadRequest,
     ) -> Result<crate::registry::CallResult, FunctionError> {
-        if matches!(
-            name,
-            "calendar.create" | "calendar.update" | "calendar.delete"
-        ) {
-            return self
-                .calendar_write(name, args, ctx)
-                .map(crate::registry::CallResult::Calendar);
-        }
         let s = failed(self.state.lock())?;
-        crate::calendar::call(
+        crate::calendar::read(
             self.calendar.as_ref(),
             &self.calendar_timezone,
             &*s.1,
-            name,
-            args,
+            request,
             self.matters.is_some(),
             &self.lists,
         )
     }
-    pub(crate) fn calendar_write(
+    pub fn calendar_write(
         &self,
-        name: &str,
-        args: Value,
+        request: stagecoach_journal::calendar::Write,
         ctx: &Ctx,
     ) -> Result<crate::calendar::CalendarWriteOutput, FunctionError> {
         let s = failed(self.state.lock())?;
@@ -267,7 +255,7 @@ impl Core {
             store: &*s.1,
             writer: &*s.0,
         };
-        crate::calendar::call_write(self.calendar.as_ref(), name, args, &workflow, ctx)
+        crate::calendar::mutate(self.calendar.as_ref(), request, &workflow, ctx)
     }
     pub fn draft(&self, args: Value, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.draft_receipt(args, ctx).and_then(value)
@@ -482,7 +470,7 @@ impl Core {
                         mail,
                         store,
                         folders: &self.folders,
-                        ctx: ctx,
+                        ctx,
                     },
                     keys,
                     &folder,
@@ -496,7 +484,7 @@ impl Core {
                         mail,
                         store,
                         folders: &self.folders,
-                        ctx: ctx,
+                        ctx,
                     },
                     keys,
                     &folder,

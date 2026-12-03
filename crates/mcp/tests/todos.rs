@@ -109,7 +109,9 @@ fn agenda_lists_open_todos_separately_and_never_counts_them_busy() {
     .with_calendar(Box::new(b), "UTC".into())
     .with_todo_lists(lists().todo, lists().waiting, lists().mail_link);
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -147,7 +149,9 @@ fn calendar_items_lists_todos_and_calendar_get_reads_one() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let all = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -155,11 +159,9 @@ fn calendar_items_lists_todos_and_calendar_get_reads_one() {
     assert_eq!(all["items"][0]["component"], "todo");
     let one = all["items"][0]["id"].as_str().unwrap().to_owned();
     let read = c
-        .calendar(
-            "calendar.get",
-            json!({"calendar": "personal", "id": one}),
-            &ctx(),
-        )
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
+            serde_json::from_value(json!({"calendar": "personal", "id": one})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -168,15 +170,22 @@ fn calendar_items_lists_todos_and_calendar_get_reads_one() {
         read["object"]["events"][0]["due"],
         json!({"kind": "date", "value": "2026-11-20"})
     );
-    assert!(c
-        .calendar("calendar.items", json!({"kind": "other"}), &ctx())
-        .is_err());
-    // To-dos only (finding 8, declined direction): there is no kind parameter at all.
-    assert!(c
-        .calendar("calendar.items", json!({"kind": "todos"}), &ctx())
-        .is_err());
+    // Invalid wire fields are rejected by the registry, before typed Core dispatch.
+    let c = std::sync::Arc::new(c);
+    let items = stagecoach_mcp::registry::functions()
+        .into_iter()
+        .find(|f| f.name == "calendar.items")
+        .unwrap();
+    for kind in ["other", "todos"] {
+        assert!(matches!(
+            (items.handler)(&c, json!({"kind":kind}), &ctx()),
+            Err(stagecoach_mcp::registry::FunctionError::InvalidArguments)
+        ));
+    }
     let every = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -187,17 +196,19 @@ fn calendar_items_lists_todos_and_calendar_get_reads_one() {
 fn completing_a_todo_is_an_update_undone_by_the_one_undo_walk() {
     let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     let created = c
-        .calendar(
-            "calendar.create",
-            json!({"event": {
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event": {
                 "id": "", "uid": "task-1", "recurring": false, "sequence": 0,
                 "calendar": "cal-admin", "title": "File the report",
                 "start": null, "end": null, "due": {"kind": "date", "value": "2026-11-20"},
                 "completed": null, "priority": 2, "attendees": [], "busy": false,
                 "component": "todo"
-            }}),
+            }}))
+            .unwrap()
+            .into(),
             &ctx(),
         )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -224,11 +235,9 @@ fn completing_a_todo_is_an_update_undone_by_the_one_undo_walk() {
     let undone = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
     assert_eq!(undone["incomplete"], false, "{undone}");
     let after = c
-        .calendar(
-            "calendar.get",
-            json!({"calendar": "cal-admin", "id": id}),
-            &ctx(),
-        )
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
+            serde_json::from_value(json!({"calendar": "cal-admin", "id": id})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -255,7 +264,9 @@ fn mail_todo_creates_in_the_configured_list_and_undoes_like_any_calendar_change(
     assert_eq!(result["incomplete"], false, "{result}");
     // The to-do exists in the configured list, titled from the authoritative subject.
     let items = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -275,7 +286,9 @@ fn mail_todo_creates_in_the_configured_list_and_undoes_like_any_calendar_change(
     let undone = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
     assert_eq!(undone["incomplete"], false, "{undone}");
     let items = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -316,7 +329,9 @@ fn waiting_mail_uses_the_waiting_list_and_unconfigured_lists_refuse() {
     )
     .unwrap();
     let items = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -391,7 +406,13 @@ fn recurring_todo_writes_are_refused() {
     let mut t = todo("recurring", Some("2026-11-20"), None);
     t.recurring = true;
     assert!(c
-        .calendar("calendar.create", json!({"event": t}), &ctx())
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event": t}))
+                .unwrap()
+                .into(),
+            &ctx()
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .is_err());
 }
 
@@ -451,7 +472,9 @@ fn code_mode_completes_and_creates_todos_through_the_same_registry() {
     let undone = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
     assert_eq!(undone["incomplete"], false, "{undone}");
     let items = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -468,7 +491,13 @@ fn attendee_todo_writes_wait_for_confirmation_like_events() {
     });
     let x = ctx();
     let pending = c
-        .calendar("calendar.create", json!({"event": t}), &x)
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event": t}))
+                .unwrap()
+                .into(),
+            &x,
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -510,7 +539,9 @@ fn oversized_todo_lists_follow_the_truncate_and_continue_rule() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -542,17 +573,19 @@ fn the_card_actions_are_listed_tools_and_dispatch() {
     // The completion call the contract documents goes through the real handler.
     let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     let created = c
-        .calendar(
-            "calendar.create",
-            json!({"event": {
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event": {
                 "id": "", "uid": "card-1", "recurring": false, "sequence": 0,
                 "calendar": "personal", "title": "Card action",
                 "start": null, "end": null, "due": {"kind": "date", "value": "2026-11-20"},
                 "completed": null, "priority": null, "attendees": [], "busy": false,
                 "component": "todo"
-            }}),
+            }}))
+            .unwrap()
+            .into(),
             &ctx(),
         )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -578,17 +611,19 @@ fn the_card_actions_are_listed_tools_and_dispatch() {
 fn a_stale_card_completion_conflicts_rather_than_overwrites() {
     let c = core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
     let created = c
-        .calendar(
-            "calendar.create",
-            json!({"event": {
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event": {
                 "id": "", "uid": "stale-1", "recurring": false, "sequence": 0,
                 "calendar": "personal", "title": "Stale card",
                 "start": null, "end": null, "due": null,
                 "completed": null, "priority": null, "attendees": [], "busy": false,
                 "component": "todo"
-            }}),
+            }}))
+            .unwrap()
+            .into(),
             &ctx(),
         )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -596,11 +631,15 @@ fn a_stale_card_completion_conflicts_rather_than_overwrites() {
     // Someone edits the title after the card was rendered, advancing the revision.
     let mut edited = made.clone();
     edited["title"] = json!("Edited elsewhere");
-    c.calendar(
-        "calendar.update",
-        json!({"event": edited, "expected_revision": made["revision"]}),
+    c.calendar_write(
+        serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+            json!({"event": edited, "expected_revision": made["revision"]}),
+        )
+        .unwrap()
+        .into(),
         &ctx(),
     )
+    .map(stagecoach_mcp::registry::CallResult::Calendar)
     .unwrap()
     .into_value()
     .unwrap();
@@ -623,11 +662,9 @@ fn a_stale_card_completion_conflicts_rather_than_overwrites() {
         "{error}"
     );
     let current = c
-        .calendar(
-            "calendar.get",
-            json!({"calendar": "personal", "id": made["id"]}),
-            &ctx(),
-        )
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
+            serde_json::from_value(json!({"calendar": "personal", "id": made["id"]})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -656,7 +693,9 @@ fn todo_rows_carry_the_revision_and_completable_flag() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -903,7 +942,9 @@ fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
     )
     .unwrap();
     let items = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -973,7 +1014,9 @@ fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
     )
     .unwrap();
     let items = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -996,7 +1039,9 @@ fn a_recurring_todo_series_keeps_the_agenda_readable() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1008,7 +1053,9 @@ fn a_recurring_todo_series_keeps_the_agenda_readable() {
         "a recurring to-do is read-only"
     );
     let items = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1031,7 +1078,9 @@ fn an_unreadable_todo_is_counted_and_the_agenda_survives() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1104,7 +1153,9 @@ fn the_agenda_censuses_only_calendars_that_accept_vtodo() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1152,7 +1203,9 @@ fn a_backend_that_reports_no_components_reads_every_calendar() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1182,7 +1235,9 @@ fn an_events_only_calendar_keeps_events_and_skips_the_census() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-15"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-15"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1190,7 +1245,9 @@ fn an_events_only_calendar_keeps_events_and_skips_the_census() {
     assert_eq!(raw["todos"].as_array().unwrap().len(), 0);
     assert_eq!(raw["unreadable"], 0);
     let items = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1226,7 +1283,9 @@ fn undated_todos_list_after_dated_ones_and_recurring_ones_stay_out() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1281,7 +1340,9 @@ fn agenda_todo_order_spans_overdue_dated_and_undated() {
     )
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1338,7 +1399,9 @@ fn a_mail_todo_without_due_is_visible_and_completable() {
     assert_eq!(made["incomplete"], false, "{made}");
     // The next agenda lists the new to-do, undated, after the dated one, completable.
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1366,7 +1429,9 @@ fn a_mail_todo_without_due_is_visible_and_completable() {
     assert_eq!(completed["calendar"][0]["state"], "executed", "{completed}");
     // Completed means absent from the agenda, undated or not.
     let agenda = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1375,7 +1440,9 @@ fn a_mail_todo_without_due_is_visible_and_completable() {
     let undone = c.act(ActInput::Undo { set_id: y.set_id }, &ctx()).unwrap();
     assert_eq!(undone["incomplete"], false, "{undone}");
     let back = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1409,7 +1476,9 @@ fn the_continuation_reaches_undated_rows() {
     let x = ctx();
     // The authoritative order: every dated row, then the undated ones by title.
     let raw = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1481,7 +1550,9 @@ fn calendar_items_reports_unreadable_entries_to_code_mode() {
     // The fake reports the same id for each of the 3 calendars, exactly as the agenda
     // counts them (3 calendars × 1 id); the two surfaces agree on the total.
     let all = c
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1493,14 +1564,18 @@ fn calendar_items_reports_unreadable_entries_to_code_mode() {
         .contains(&json!("broken.ics")));
     // One calendar named: its own unreadable ids, not every calendar's.
     let one = c
-        .calendar("calendar.items", json!({"calendar": "personal"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({"calendar": "personal"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
     assert_eq!(one["unreadable"], json!(["broken.ics"]), "{one}");
     // The same backend through the agenda: the two readings agree on the count.
     let agenda = c
-        .calendar("agenda", json!({"date": "2026-11-20"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date": "2026-11-20"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1608,7 +1683,9 @@ fn card_and_sync_share_matter_identity_and_bounded_agenda() {
     )
     .unwrap();
     let items = core
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1625,7 +1702,9 @@ fn card_and_sync_share_matter_identity_and_bounded_agenda() {
     let q = &details["question"];
     assert_eq!(q["answers"], json!(["wait", "keep_open"]));
     let raw = core
-        .calendar("agenda", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1645,7 +1724,9 @@ fn card_and_sync_share_matter_identity_and_bounded_agenda() {
     assert!(!dir.path().join("nmem.called").exists());
     assert!(core.act(input(), &Ctx::new("test")).is_err());
     let items = core
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1713,7 +1794,9 @@ fn matter_set_undo_cancels_the_todo_and_mail_set_undo_restores_the_message() {
         .with_todo_lists(lists().todo, lists().waiting, None)
         .with_matters(Default::default(), vec![]);
     let all = core
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1728,7 +1811,9 @@ fn matter_set_undo_cancels_the_todo_and_mail_set_undo_restores_the_message() {
         .unwrap();
     assert_eq!(change["incomplete"], false, "{change}");
     let items = core
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1807,7 +1892,9 @@ fn long_matter_mail_list_has_a_continuation_but_scripts_get_every_link() {
         .with_calendar(Box::new(backend), "UTC".into())
         .with_matters(Default::default(), vec![]);
     let items = core
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1819,7 +1906,9 @@ fn long_matter_mail_list_has_a_continuation_but_scripts_get_every_link() {
         100
     );
     let raw = core
-        .calendar("agenda", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -1894,7 +1983,7 @@ fn phone_revision_withdraws_question_from_both_agent_reads_before_sync() {
             .with_matters(Default::default(), vec![]);
         for (tool, rows) in [("calendar.items", "items"), ("agenda", "todos")] {
             let result = core
-                .calendar(tool, json!({}), &ctx())
+                .calendar_read(read_request(tool, json!({})))
                 .unwrap()
                 .into_value()
                 .unwrap();
@@ -2036,10 +2125,12 @@ fn partial_card_create_cannot_be_undone_in_a_former_list() {
         .is_err());
     assert_eq!(store.calendar_changes().unwrap().len(), 1);
     assert_ne!(
-        core.calendar("calendar.items", json!({}), &ctx())
-            .unwrap()
-            .into_value()
-            .unwrap()["items"][0]["status"],
+        core.calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap()
+        ))
+        .unwrap()
+        .into_value()
+        .unwrap()["items"][0]["status"],
         "CANCELLED"
     );
 }
@@ -2087,7 +2178,9 @@ fn explicit_add_after_undo_creates_a_fresh_undoable_occurrence() {
         assert!(inspect.set_is_closed(&card.set_id).unwrap());
     }
     let entries = core
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -2125,7 +2218,9 @@ fn secondary_action_list_supports_agent_reads_card_links_and_undo() {
         false
     );
     let rows = core
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -2148,7 +2243,9 @@ fn secondary_action_list_supports_agent_reads_card_links_and_undo() {
         false
     );
     let rows = core
-        .calendar("calendar.items", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -2184,7 +2281,9 @@ fn single_todo_list_supports_ordinary_add_and_undo() {
             .unwrap();
         assert_eq!(result["incomplete"], false);
         let entries = core
-            .calendar("calendar.items", json!({}), &ctx())
+            .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+                serde_json::from_value(json!({})).unwrap(),
+            ))
             .unwrap()
             .into_value()
             .unwrap();
@@ -2235,12 +2334,16 @@ fn agent_reads_show_a_frozen_matter_in_its_current_calendar() {
         .with_todo_lists(lists().todo, lists().waiting, None)
         .with_matters(Default::default(), vec![]);
     let items = core
-        .calendar("calendar.items", json!({"calendar":"personal"}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({"calendar":"personal"})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
     let raw = core
-        .calendar("agenda", json!({}), &ctx())
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
         .unwrap()
         .into_value()
         .unwrap();
@@ -2328,7 +2431,9 @@ fn mixed_run_capacity_in_both_orders_preserves_undo() {
                 messages.len()
             );
             let calendar = core
-                .calendar("calendar.items", json!({}), &ctx())
+                .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+                    serde_json::from_value(json!({})).unwrap(),
+                ))
                 .unwrap()
                 .into_value()
                 .unwrap();
@@ -2457,18 +2562,27 @@ fn agenda_and_items_render_the_same_revision_they_used_to_validate_a_question() 
             .with_todo_lists(lists().todo, lists().waiting, None)
             .with_matters(Default::default(), vec![]);
         let first = core
-            .calendar(tool, args.clone(), &ctx())
+            .calendar_read(read_request(tool, args.clone()))
             .unwrap()
             .into_value()
             .unwrap();
         assert_eq!(first[rows][0]["revision"], "first", "{tool}");
         assert_eq!(first[rows][0]["matter"]["question"]["id"], "q", "{tool}");
         let next = core
-            .calendar(tool, args, &ctx())
+            .calendar_read(read_request(tool, args))
             .unwrap()
             .into_value()
             .unwrap();
         assert_eq!(next[rows][0]["revision"], "second", "{tool}");
         assert!(next[rows][0]["matter"]["question"].is_null());
+    }
+}
+
+fn read_request(tool: &str, args: serde_json::Value) -> stagecoach_mcp::calendar::ReadRequest {
+    use stagecoach_mcp::calendar::ReadRequest;
+    match tool {
+        "agenda" => ReadRequest::Agenda(serde_json::from_value(args).unwrap()),
+        "calendar.items" => ReadRequest::Items(serde_json::from_value(args).unwrap()),
+        _ => panic!("unexpected projection fixture {tool}"),
     }
 }

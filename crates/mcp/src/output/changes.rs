@@ -192,7 +192,7 @@ fn finish(data: ChangesData, ok: bool) -> Outcome {
         page: meta,
     }
 }
-fn empty(set_id: Option<String>, instructions: String) -> ChangesData {
+fn empty(set_id: Option<String>, instructions: &str) -> ChangesData {
     ChangesData {
         memory_pending: None,
         set_id,
@@ -210,9 +210,9 @@ fn empty(set_id: Option<String>, instructions: String) -> ChangesData {
 }
 pub(super) fn pending(d: PendingOutput, scope: &str) -> Result<Outcome, FunctionError> {
     let ok = d.call_ok();
-    let mut data = empty(Some(d.set_id.clone()), d.instructions.clone());
+    let mut data = empty(Some(d.set_id.clone()), &d.instructions);
     data.incomplete = d.incomplete;
-    data.items = page(scope, vec![pending_row(d, scope)?], None)?;
+    data.items = page(scope, vec![pending_row(&d, scope)?], None)?;
     Ok(finish(data, ok))
 }
 pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome, FunctionError> {
@@ -227,12 +227,12 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
         saved = Some(next.clone());
         Ok(next)
     };
-    let mut whole_note: Option<String> = None;
+    let mut whole_note: Option<&str> = None;
     // One authoritative snapshot, created when any row clips, is the recovery call for
     // every clipped display field — whether the row is shown now or deferred by paging.
     let mut data = match &d {
         ChangesOutput::Set(d) => {
-            let mut data = empty(Some(d.set_id.clone()), d.undo_instructions.clone());
+            let mut data = empty(Some(d.set_id.clone()), &d.undo_instructions);
             data.memory_pending = d.memory_pending;
             data.incomplete = d.incomplete;
             // The stop's set id is an identity, not prose: it becomes a ready call, and the
@@ -243,10 +243,10 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
                 .clone()
                 .map(|set| Next::call("changes", serde_json::json!({ "set_id": set })));
             if let Some(note) = &d.undo_note {
-                let clipped = Clipped::short(note.clone());
+                let clipped = Clipped::short(note);
                 data.undo_note = Some(clipped);
                 // Store the whole note for the recovery continuation below.
-                whole_note = Some(note.clone());
+                whole_note = Some(note);
             }
             // One authoritative snapshot per response recovers every clipped display field
             // on every row — shown now or deferred by paging.
@@ -254,7 +254,7 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
                 scope,
                 d.changes
                     .iter()
-                    .map(|r| move_row(r.record.clone(), Some(r.outcome), r.reason.clone()))
+                    .map(|r| move_row(&r.record, Some(r.outcome), r.reason.as_deref()))
                     .collect(),
                 &mut snapshot,
             )?;
@@ -269,17 +269,17 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
                         state: r.state,
                         calendar: r.calendar.clone(),
                         object_id:
-                            r.mutation.clone().and_then(|m| match m {
+                            r.mutation.as_ref().and_then(|m| match m {
                                 stagecoach_types::calendar::CalendarMutation::Applied {
                                     object_id,
                                     ..
                                 }
                                 | stagecoach_types::calendar::CalendarMutation::Queued {
                                     object_id,
-                                } => Some(object_id),
+                                } => Some(object_id.clone()),
                                 stagecoach_types::calendar::CalendarMutation::Unconfirmed {
                                     object_id,
-                                } => object_id,
+                                } => object_id.clone(),
                             }),
                         undo_available: r.undo_available,
                         incomplete: r.incomplete,
@@ -292,14 +292,14 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
                 scope,
                 d.items
                     .iter()
-                    .map(|r| pending_row(r.clone(), scope))
+                    .map(|r| pending_row(r, scope))
                     .collect::<Result<_, _>>()?,
                 &mut snapshot,
             )?;
             data
         }
         ChangesOutput::Recent(d) => {
-            let mut data = empty(None, d.instructions.clone());
+            let mut data = empty(None, &d.instructions);
             // The sets page is built with the authoritative snapshot as its recovery: a
             // clipped label (or a deferred set row) names the one call that reads it whole.
             data.sets = Some(snapshot_page(
@@ -349,7 +349,7 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
             data.details = Some(continuation::text(
                 scope,
                 "changes",
-                note,
+                note.to_owned(),
                 data.details.clone().or_else(|| data.undo_next.clone()),
             )?);
         }
@@ -357,25 +357,25 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
     Ok(finish(data, ok))
 }
 pub(super) fn move_row(
-    r: MoveRecord,
+    r: &MoveRecord,
     outcome: Option<ItemState>,
-    reason: Option<String>,
+    reason: Option<&str>,
 ) -> MoveRow {
     MoveRow {
         id: r.id,
-        key: r.key.0,
-        from: r.from,
-        to: r.to,
+        key: r.key.0.clone(),
+        from: r.from.clone(),
+        to: r.to.clone(),
         state: r.state,
         reverses: r.reverses,
         outcome,
         reason: reason.map(Clipped::short),
         undone_by: r.undone_by,
         set_id: r.set_id.clone(),
-        label: r.label.map(Clipped::short),
+        label: r.label.as_deref().map(Clipped::short),
     }
 }
-fn pending_row(r: PendingOutput, scope: &str) -> Result<PendingRow, FunctionError> {
+fn pending_row(r: &PendingOutput, scope: &str) -> Result<PendingRow, FunctionError> {
     let body = Clipped::body(&r.body);
     let subject = Clipped::short(&r.subject);
     let to = Clipped::short(&r.to);
@@ -409,10 +409,10 @@ fn pending_row(r: PendingOutput, scope: &str) -> Result<PendingRow, FunctionErro
         incomplete: r.incomplete,
         instructions,
         editable: r.editable,
-        before: r.before,
-        proposed: r.proposed,
+        before: r.before.clone(),
+        proposed: r.proposed.clone(),
         operation: r.operation.clone(),
         next,
-        result: r.result,
+        result: r.result.clone(),
     })
 }

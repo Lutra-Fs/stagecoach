@@ -105,20 +105,54 @@ pub fn todo(
     .unwrap()
 }
 
+/// Wire JSON exists only as test fixture input, never as a production result.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The fixture adapter owns one response only for the duration of a test render."
+)]
+pub enum Fixture {
+    Wire(Value),
+    Typed(stagecoach_mcp::registry::CallResult),
+}
+impl From<Value> for Fixture {
+    fn from(v: Value) -> Self {
+        Self::Wire(v)
+    }
+}
+impl From<stagecoach_mcp::registry::CallResult> for Fixture {
+    fn from(v: stagecoach_mcp::registry::CallResult) -> Self {
+        Self::Typed(v)
+    }
+}
+impl From<stagecoach_mcp::registry::StatusOutput> for Fixture {
+    fn from(v: stagecoach_mcp::registry::StatusOutput) -> Self {
+        Self::Typed(v.into())
+    }
+}
+impl From<stagecoach_mcp::registry::SearchOutput> for Fixture {
+    fn from(v: stagecoach_mcp::registry::SearchOutput) -> Self {
+        Self::Typed(v.into())
+    }
+}
+impl From<stagecoach_mcp::registry::MailOutput> for Fixture {
+    fn from(v: stagecoach_mcp::registry::MailOutput) -> Self {
+        Self::Typed(v.into())
+    }
+}
 /// Decode synthetic wire fixtures only; production rendering consumes typed results.
 pub fn fixture_result(
     tool: &str,
-    data: impl Into<stagecoach_mcp::registry::CallResult>,
+    data: impl Into<Fixture>,
 ) -> Result<stagecoach_mcp::registry::CallResult, stagecoach_mcp::registry::FunctionError> {
-    use stagecoach_mcp::registry::{CallResult as R, FunctionError as E};
+    use stagecoach_mcp::registry::{FunctionError as E, ToolResult as R};
     let value = match data.into() {
-        R::Data(value) => value,
-        typed => return Ok(typed),
+        Fixture::Wire(value) => value,
+        Fixture::Typed(typed) => return Ok(typed),
     };
     fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, E> {
         serde_json::from_value(v).map_err(|_| E::OperationFailed)
     }
-    Ok(match tool {
+    Ok(stagecoach_mcp::registry::CallResult::Tool(match tool {
         "status" => R::Status(decode(value)?),
         "search" => R::Search(decode(value)?),
         "read" => R::Mail(decode(value)?),
@@ -127,20 +161,25 @@ pub fn fixture_result(
         "changes" | "act" => R::Changes(decode(value)?),
         "query" | "run" => R::Run(decode(value)?),
         _ => return Err(E::InvalidArguments),
-    })
+    }))
 }
 pub fn render_scoped(
     tool: &str,
     args: &Value,
-    data: impl Into<stagecoach_mcp::registry::CallResult>,
+    data: impl Into<Fixture>,
     scope: &str,
 ) -> Result<stagecoach_mcp::output::Outcome, stagecoach_mcp::registry::FunctionError> {
-    stagecoach_mcp::output::render_result(tool, args, fixture_result(tool, data)?, scope)
+    stagecoach_mcp::output::render_result(
+        tool,
+        args,
+        fixture_result(tool, data)?.into_tool()?,
+        scope,
+    )
 }
 pub fn render(
     tool: &str,
     args: &Value,
-    data: impl Into<stagecoach_mcp::registry::CallResult>,
+    data: impl Into<Fixture>,
 ) -> Result<stagecoach_mcp::output::Outcome, stagecoach_mcp::registry::FunctionError> {
     render_scoped(tool, args, data, "")
 }

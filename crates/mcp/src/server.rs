@@ -192,7 +192,9 @@ impl ServerHandler for McpServer {
             .protocol_version()
             .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
         let mut confirmed_ok = true;
-        if let ("changes", registry::CallResult::Changes(changes)) = (tool_name, &mut value) {
+        if let ("changes", registry::CallResult::Tool(registry::ToolResult::Changes(changes))) =
+            (tool_name, &mut value)
+        {
             let mut pending = match changes {
                 registry::ChangesOutput::Set(s) => s.items.as_slice(),
                 registry::ChangesOutput::Recent(_) => &[],

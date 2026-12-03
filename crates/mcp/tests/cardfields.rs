@@ -289,10 +289,16 @@ fn calendar_set_labels_state_the_actual_outcome() {
         .with_calendar(Box::new(calendar()), "UTC".into()),
     );
     let x = ctx();
-    c.calendar("calendar.create", json!({"event":event()}), &x)
-        .unwrap()
-        .into_value()
-        .unwrap();
+    c.calendar_write(
+        serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":event()}))
+            .unwrap()
+            .into(),
+        &x,
+    )
+    .map(stagecoach_mcp::registry::CallResult::Calendar)
+    .unwrap()
+    .into_value()
+    .unwrap();
     assert_eq!(set_row(&c, &x)["label"], json!("Event added"));
 
     // Interrupted after the intent was saved: the outcome is unknown, so the label says so
@@ -309,7 +315,16 @@ fn calendar_set_labels_state_the_actual_outcome() {
         )
         .with_calendar(Box::new(b), "UTC".into());
         assert!(catch_unwind(AssertUnwindSafe(|| {
-            panicked.calendar("calendar.create", json!({"event":event()}), &x)
+            panicked
+                .calendar_write(
+                    serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                        json!({"event":event()}),
+                    )
+                    .unwrap()
+                    .into(),
+                    &x,
+                )
+                .map(stagecoach_mcp::registry::CallResult::Calendar)
         }))
         .is_err());
     }
@@ -345,7 +360,13 @@ fn calendar_set_labels_state_the_actual_outcome() {
         status: None,
     });
     let pending = c
-        .calendar("calendar.create", json!({"event":guest}), &x)
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":guest}))
+                .unwrap()
+                .into(),
+            &x,
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();
@@ -394,7 +415,13 @@ fn pending_send_and_event_sets_are_named_by_their_contents() {
         status: None,
     });
     let pending = c
-        .calendar("calendar.create", json!({"event":guest}), &e)
+        .calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":guest}))
+                .unwrap()
+                .into(),
+            &e,
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
         .unwrap()
         .into_value()
         .unwrap();

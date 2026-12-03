@@ -786,10 +786,16 @@ fn irreversible_items_do_not_block_independent_draft_undo() {
                 address: "mailto:guest@example.test".into(),
                 status: None,
             });
-            c.calendar("calendar.create", json!({"event":e}), &x)
-                .unwrap()
-                .into_value()
-                .unwrap()
+            c.calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":e}))
+                    .unwrap()
+                    .into(),
+                &x,
+            )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
+            .unwrap()
+            .into_value()
+            .unwrap()
         } else {
             c.send(draft(), &x).unwrap()
         };
@@ -889,10 +895,16 @@ fn one_walk_undoes_a_move_calendar_change_draft_and_discards_a_pending_send() {
         &x,
     )
     .unwrap();
-    c.calendar("calendar.create", json!({"event":event()}), &x)
-        .unwrap()
-        .into_value()
-        .unwrap();
+    c.calendar_write(
+        serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":event()}))
+            .unwrap()
+            .into(),
+        &x,
+    )
+    .map(stagecoach_mcp::registry::CallResult::Calendar)
+    .unwrap()
+    .into_value()
+    .unwrap();
     c.draft(draft(), &x).unwrap();
     let pending = c.send(draft(), &x).unwrap();
     let pending_id = pending["pending_id"].as_str().unwrap().to_owned();
@@ -914,11 +926,7 @@ fn one_walk_undoes_a_move_calendar_change_draft_and_discards_a_pending_send() {
         .is_some());
     // The calendar change is gone.
     let events = c
-        .calendar(
-            "calendar.events",
-            json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}),
-            &ctx(),
-        )
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Events(serde_json::from_value(json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"})).unwrap()))
         .unwrap().into_value().unwrap();
     assert!(events["events"].as_array().unwrap().is_empty());
     // The draft was deleted (moved to Trash).

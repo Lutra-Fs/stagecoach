@@ -1,9 +1,8 @@
 //! Calendar registry handlers and agenda presentation share the same read path.
-use crate::registry::{parse, FunctionError};
+use crate::registry::FunctionError;
 use chrono::{Days, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use stagecoach_calendula::time;
 use stagecoach_journal::calendar::{self as writes, Write};
 use stagecoach_types::{self as core_types, calendar::*, Store};
@@ -647,24 +646,52 @@ pub(crate) fn mail_todo(
     Ok(result.incomplete())
 }
 
-pub(crate) fn call(
+/// Parsed calendar requests share locking and one authoritative matter projection.
+pub enum ReadRequest {
+    Agenda(AgendaInput),
+    Calendars,
+    Items(ItemsInput),
+    Events(EventsInput),
+    Get(GetInput),
+    FreeBusy(RangeInput),
+}
+
+// The wire DTOs convert to the journal's one canonical mutation command.
+impl From<EventInput> for Write {
+    fn from(input: EventInput) -> Self {
+        Self::Create(input.event)
+    }
+}
+impl From<UpdateInput> for Write {
+    fn from(input: UpdateInput) -> Self {
+        Self::Update {
+            event: input.event,
+            revision: input.expected_revision,
+        }
+    }
+}
+impl From<DeleteInput> for Write {
+    fn from(input: DeleteInput) -> Self {
+        Self::Delete {
+            calendar: input.calendar,
+            id: input.id,
+            revision: input.expected_revision,
+        }
+    }
+}
+
+pub(crate) fn read(
     backend: Option<&Backend>,
     zone: &str,
     store: &dyn Store,
-    name: &str,
-    args: Value,
+    request: ReadRequest,
     matters_enabled: bool,
     lists: &Lists,
 ) -> Result<crate::registry::CallResult, FunctionError> {
-    use crate::registry::CallResult;
-    fn encode(value: impl Serialize) -> Result<CallResult, FunctionError> {
-        serde_json::to_value(value)
-            .map(CallResult::Data)
-            .map_err(|_| FunctionError::OperationFailed)
-    }
+    use crate::registry::{CallResult, ToolResult};
     let Some(backend) = backend else {
-        return if name == "agenda" {
-            Ok(CallResult::Agenda(AgendaOutput {
+        return if matches!(request, ReadRequest::Agenda(_)) {
+            Ok(CallResult::Tool(ToolResult::Agenda(AgendaOutput {
                 configured: false,
                 message: Some("Calendar not configured".into()),
                 date: None,
@@ -676,7 +703,7 @@ pub(crate) fn call(
                 todos: vec![],
                 unreadable: 0,
                 week_available: false,
-            }))
+            })))
         } else {
             Err(FunctionError::CalendarUnavailable)
         };
@@ -694,21 +721,19 @@ pub(crate) fn call(
         )
         .map_err(calendar_error)
     };
-    match name {
-        "agenda" => {
-            let i: AgendaInput = parse(args)?;
+    match request {
+        ReadRequest::Agenda(i) => {
             if let (Some(a), Some(b)) = (&i.from, &i.to) {
                 valid_range(a, b)?;
             }
-            agenda(&**b, zone, i, records()?).map(CallResult::Agenda)
+            agenda(&**b, zone, i, records()?).map(|v| CallResult::Tool(ToolResult::Agenda(v)))
         }
-        "calendar.calendars" => encode(CalendarsOutput {
+        ReadRequest::Calendars => Ok(CallResult::Calendars(CalendarsOutput {
             calendars: b.calendars().map_err(calendar_error)?,
-        }),
-        "calendar.items" => {
+        })),
+        ReadRequest::Items(i) => {
             // The to-do census (code mode). Events keep their own bounded read,
             // `calendar.events`; there is no kind parameter to accept and then refuse.
-            let i: ItemsInput = parse(args)?;
             if let Some(list) = &i.calendar {
                 valid_name(list)?;
             }
@@ -730,7 +755,7 @@ pub(crate) fn call(
                 rows.extend(page.todos);
                 unreadable.extend(page.unreadable);
             }
-            encode(ItemsOutput {
+            Ok(CallResult::Items(ItemsOutput {
                 items: rows
                     .into_iter()
                     .map(|event| {
@@ -747,40 +772,35 @@ pub(crate) fn call(
                     })
                     .collect(),
                 unreadable,
-            })
+            }))
         }
-        "calendar.events" => {
-            let i: EventsInput = parse(args)?;
+        ReadRequest::Events(i) => {
             valid_range(&i.from, &i.to)?;
             valid_name(&i.calendar)?;
-            encode(EventsOutput {
+            Ok(CallResult::Events(EventsOutput {
                 events: b
                     .events(&i.calendar, &i.from, &i.to)
                     .map_err(calendar_error)?,
-            })
+            }))
         }
-        "calendar.get" => {
-            let i: GetInput = parse(args)?;
+        ReadRequest::Get(i) => {
             valid_name(&i.calendar)?;
             valid_name(&i.id)?;
-            encode(ObjectOutput {
+            Ok(CallResult::Object(ObjectOutput {
                 object: b.get_object(&i.calendar, &i.id).map_err(calendar_error)?,
-            })
+            }))
         }
-        "calendar.freeBusy" => {
-            let i: RangeInput = parse(args)?;
+        ReadRequest::FreeBusy(i) => {
             valid_range(&i.from, &i.to)?;
-            encode(BusyOutput {
+            Ok(CallResult::Busy(BusyOutput {
                 busy: b.free_busy(&i.from, &i.to).map_err(calendar_error)?,
-            })
+            }))
         }
-        _ => Err(FunctionError::InvalidArguments),
     }
 }
-pub(crate) fn call_write(
+pub(crate) fn mutate(
     backend: Option<&Backend>,
-    name: &str,
-    args: Value,
+    request: Write,
     workflow: &crate::confirmation::MailWorkflow<'_>,
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
@@ -788,38 +808,7 @@ pub(crate) fn call_write(
         .ok_or(FunctionError::CalendarUnavailable)?
         .lock()
         .map_err(|_| FunctionError::CalendarFailed)?;
-    match name {
-        "calendar.create" => {
-            let i: EventInput = parse(args)?;
-            write(&**b, Write::Create(i.event), workflow, ctx)
-        }
-        "calendar.update" => {
-            let i: UpdateInput = parse(args)?;
-            write(
-                &**b,
-                Write::Update {
-                    event: i.event,
-                    revision: i.expected_revision,
-                },
-                workflow,
-                ctx,
-            )
-        }
-        "calendar.delete" => {
-            let i: DeleteInput = parse(args)?;
-            write(
-                &**b,
-                Write::Delete {
-                    calendar: i.calendar,
-                    id: i.id,
-                    revision: i.expected_revision,
-                },
-                workflow,
-                ctx,
-            )
-        }
-        _ => Err(FunctionError::InvalidArguments),
-    }
+    write(&**b, request, workflow, ctx)
 }
 /// Complete (or reopen) a to-do: the `act` action the card issues. Reads the object at
 /// the revision the card's row carries — the same strong ETag the update path demands —

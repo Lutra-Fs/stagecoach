@@ -697,11 +697,7 @@ fn attachment_names_are_display_text() {
 }
 
 // Check the serialized server shape, including duplicate keys (Value would silently erase them).
-fn wire(
-    tool: &str,
-    args: Value,
-    raw: impl Into<stagecoach_mcp::registry::CallResult>,
-) -> output::Outcome {
+fn wire(tool: &str, args: Value, raw: impl Into<Fixture>) -> output::Outcome {
     let f = stagecoach_mcp::registry::registry()
         .into_iter()
         .find(|f| f.name == tool)
@@ -870,10 +866,12 @@ fn agenda_capabilities_and_all_clipped_fields_have_recovery() {
     let out = wire(
         "agenda",
         args.clone(),
-        c.calendar("agenda", args, &ctx())
-            .unwrap()
-            .into_value()
-            .unwrap(),
+        c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(args).unwrap(),
+        ))
+        .unwrap()
+        .into_value()
+        .unwrap(),
     );
     let v = serde_json::to_value(out).unwrap();
     assert_eq!(v["configured"], true);
@@ -1290,4 +1288,72 @@ fn the_last_deferred_row_keeps_clipping_and_recovery_metadata() {
         "the last deferred row must still name its recovery call"
     );
     assert!(row["key"].is_string(), "the row itself is present: {row}");
+}
+
+#[test]
+fn clipped_open_intent_labels_recover_from_the_original_status_snapshot() {
+    use stagecoach_types::{MailKey, MoveIntent, Store};
+    for count in [1, 20] {
+        let store = SqliteStore::in_memory().unwrap();
+        let labels: Vec<_> = (0..count)
+            .map(|i| format!("intent {i}: {}", "L".repeat(500)))
+            .collect();
+        for (i, label) in labels.iter().enumerate() {
+            store
+                .begin_move(
+                    MoveIntent {
+                        key: &MailKey(format!("intent-{i}")),
+                        from: "Inbox",
+                        to: "Archive",
+                        via: "mcp",
+                        at: 1,
+                        set_id: None,
+                        label: Some(label),
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+        let core = Arc::new(Core::new(FakeMail::default(), store, vec![]));
+        let context = ctx();
+        let first = call(&core, "status", json!({}), &context).unwrap();
+        assert_eq!(first["truncated"], true);
+        assert!(first["open_intents"]["items"][0]["label"]
+            .as_str()
+            .unwrap()
+            .ends_with('…'));
+        let mut next = first.get("next").cloned();
+        let mut text = String::new();
+        let mut deferred = 0;
+        let mut steps = 0;
+        while let Some(n) = next {
+            let page = call(
+                &core,
+                n["tool"].as_str().unwrap(),
+                n["args"].clone(),
+                &context,
+            )
+            .unwrap();
+            if page["view"] == "fragment" {
+                text.push_str(page["value"].as_str().unwrap());
+            }
+            if page["view"] == "row" {
+                deferred += 1;
+                assert_eq!(page["truncated"], true);
+                assert!(
+                    page.get("next").is_some(),
+                    "clipped deferred row lost its recovery"
+                );
+            }
+            next = page.get("next").cloned();
+            steps += 1;
+            assert!(steps < 200, "continuation must terminate");
+        }
+        if count > 1 {
+            assert!(deferred > 0, "fixture must exercise deferred rows");
+        }
+        for label in labels {
+            assert!(text.contains(&label), "full original label is recoverable");
+        }
+    }
 }
