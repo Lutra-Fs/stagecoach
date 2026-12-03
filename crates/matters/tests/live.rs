@@ -2462,10 +2462,7 @@ fn rejected_mail_history_leaves_room_for_a_follow_up_in_the_same_set() {
 #[test]
 fn v2_sent_reply_receipt_survives_reopen() {
     let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("v1");
     let dest = dir.path().join("v2");
-    drop(SqliteStore::open(&src).unwrap());
-    stagecoach_store::db_upgrade(&src, &dest).unwrap();
     let store = SqliteStore::open(&dest).unwrap();
     let calendar = calendar();
     let mut run = session(&calendar, &store, "first", false);

@@ -1,6 +1,9 @@
 //! Explicit copy-only upgrade of the ordered v1 store.
-use super::{err, schema, write_transaction, Layout, Result};
-use rusqlite::{backup::Backup, Connection, OpenFlags};
+use super::{decode, encode, err, schema, write_transaction, Result};
+use fs2::FileExt;
+use rusqlite::{backup::Backup, params, Connection, OpenFlags, Transaction};
+use stagecoach_types::Message;
+mod legacy;
 use std::{fs::File, path::Path};
 
 /// Create a private, consistent v2 copy. Operators switch configuration separately
@@ -28,6 +31,22 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
             ));
         }
     }
+    let canonical = source.canonicalize().map_err(err)?;
+    let mut locks = Vec::new();
+    for suffix in [".lock", ".mem.lock"] {
+        let mut path = canonical.as_os_str().to_owned();
+        path.push(suffix);
+        match File::open(&path) {
+            Ok(lock) => {
+                FileExt::try_lock_shared(&lock).map_err(|_| {
+                    err("database is busy; stop writers and retry the offline upgrade")
+                })?;
+                locks.push(lock);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(err(e)),
+        }
+    }
     let original =
         Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
     let file = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
@@ -44,14 +63,12 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
             ));
         }
     }
-    if schema::check_version(&copy)? != Layout::OrderedV1 {
-        return Err(err("db-upgrade requires an ordered v1 database"));
-    }
+    legacy::check(&copy)?;
     validate_v1_shape(&copy)?;
     copy.pragma_update(None, "journal_mode", "DELETE")
         .map_err(err)?;
     let tx = write_transaction(&mut copy)?;
-    schema::initialize(&tx)?;
+    legacy::extend(&tx)?;
     tx.execute_batch(
         "
         CREATE TABLE deferred_matter_mails (
@@ -72,8 +89,8 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
     ",
     )
     .map_err(err)?;
-    super::matter_store::migrate_receipts(&tx)?;
-    super::sent_headers::migrate(&tx)?;
+    migrate_receipts(&tx)?;
+    migrate_sent_headers(&tx)?;
     // A successful copy must be consumable without looking up the original mail.
     {
         let mut pending = tx
@@ -106,6 +123,7 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
             "database integrity check failed; inspect the v1 database",
         ));
     }
+    schema::check_version(&tx)?;
     tx.commit().map_err(err)?;
     copy.close().map_err(|(_, e)| err(e))?;
     file.as_file().sync_all().map_err(err)?;
@@ -121,7 +139,7 @@ pub fn db_upgrade(source: &Path, destination: &Path) -> Result<()> {
 fn validate_v1_shape(copy: &Connection) -> Result<()> {
     let reference = Connection::open_in_memory().map_err(err)?;
     reference
-        .execute_batch(schema::ORDERED_V1_SCHEMA)
+        .execute_batch(legacy::ORDERED_V1_SCHEMA)
         .map_err(err)?;
     let mut columns = reference.prepare(
         "SELECT t.name,c.cid,c.name,c.type,c.pk FROM sqlite_schema t,pragma_table_info(t.name) c
@@ -162,4 +180,92 @@ fn validate_v1_shape(copy: &Connection) -> Result<()> {
         return Err(err("invalid change sequence; inspect the original backup"));
     }
     Ok(())
+}
+
+const IMPORT_PREFIX: &str = "matters.imported.event.";
+const SENT_PREFIX: &str = "matters.sent.applied.";
+
+/// Translate length-prefixed keys using UTF-8 byte offsets, as written by v1.
+fn migrate_receipts(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch("CREATE TABLE matter_imports(event_id TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL);
+        CREATE TABLE matter_sent_receipts(uid TEXT NOT NULL, mail_key TEXT NOT NULL, PRIMARY KEY(uid,mail_key));").map_err(err)?;
+    tx.execute("INSERT INTO matter_imports SELECT substr(key,length(?1)+1),value FROM settings WHERE key GLOB ?1 || '*'",
+        [IMPORT_PREFIX]).map_err(err)?;
+    let mut stmt = tx
+        .prepare("SELECT substr(key,length(?1)+1), value FROM settings WHERE key GLOB ?1 || '*'")
+        .map_err(err)?;
+    let mut rows = stmt.query([SENT_PREFIX]).map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let encoded: String = row.get(0).map_err(err)?;
+        let value: String = row.get(1).map_err(err)?;
+        let (uid, key) = encoded
+            .split_once(':')
+            .and_then(|(len, tail)| tail.split_at_checked(len.parse().ok()?))
+            .ok_or_else(|| err("invalid v1 sent receipt key; inspect the original backup"))?;
+        if value != "applied" {
+            return Err(err(
+                "invalid v1 sent receipt value; inspect the original backup",
+            ));
+        }
+        tx.execute(
+            "INSERT INTO matter_sent_receipts VALUES(?,?)",
+            params![uid, key],
+        )
+        .map_err(err)?;
+    }
+    tx.execute(
+        "DELETE FROM settings WHERE key GLOB ?1 || '*' OR key GLOB ?2 || '*'",
+        params![IMPORT_PREFIX, SENT_PREFIX],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+fn migrate_sent_headers(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("CREATE TABLE sent_headers(id INTEGER PRIMARY KEY, mail_key TEXT NOT NULL UNIQUE, header TEXT NOT NULL);").map_err(err)?;
+    // Keys outside the two most recently populated pages are disposable. Never copy message contents from a legacy cache.
+    let mut stmt = tx
+        .prepare(
+            "SELECT mail_key,value FROM (SELECT rowid,substr(key,length(?1)+1) AS mail_key,value
+        FROM settings WHERE key GLOB ?1 || '*' ORDER BY rowid DESC LIMIT ?2) ORDER BY rowid",
+        )
+        .map_err(err)?;
+    let mut rows = stmt
+        .query(params![
+            "matters.sent.header.",
+            stagecoach_types::SENT_PAGE_SIZE * 2
+        ])
+        .map_err(err)?;
+    while let Some(row) = rows.next().map_err(err)? {
+        let key: String = row.get(0).map_err(err)?;
+        let mut header: Message = decode(row.get(1).map_err(err)?)?;
+        if header.envelope.key.0 != key {
+            return Err(err(
+                "invalid v1 Sent header identity; inspect the original backup",
+            ));
+        }
+        header.body_text.clear();
+        header.attachments.clear();
+        tx.execute(
+            "INSERT INTO sent_headers(mail_key,header) VALUES(?,?)",
+            params![key, encode(&header)?],
+        )
+        .map_err(err)?;
+    }
+    tx.execute(
+        "DELETE FROM settings WHERE key GLOB ? || '*'",
+        ["matters.sent.header."],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn fixture(path: &Path) -> Connection {
+    let mut db = Connection::open(path).unwrap();
+    db.execute_batch(legacy::ORDERED_V1_SCHEMA).unwrap();
+    let tx = db.transaction().unwrap();
+    legacy::extend(&tx).unwrap();
+    tx.commit().unwrap();
+    db
 }

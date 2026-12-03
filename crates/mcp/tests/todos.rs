@@ -1945,10 +1945,7 @@ fn explicit_add_after_undo_creates_a_fresh_undoable_occurrence() {
             false
         );
         assert!(inspect.matters().unwrap().is_empty());
-        assert!(inspect
-            .outbox(&format!("set-{}", card.set_id))
-            .unwrap()
-            .is_some());
+        assert!(inspect.set_is_closed(&card.set_id).unwrap());
     }
     let entries = core.calendar("calendar.items", json!({}), &ctx()).unwrap();
     let items = entries["items"].as_array().unwrap();

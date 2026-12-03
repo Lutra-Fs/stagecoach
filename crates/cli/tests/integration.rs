@@ -1267,10 +1267,34 @@ fn recover_published_inputs(upgrade: bool) {
         publisher.publish_matter_mail(&m, &v, "A").unwrap();
     }
     if upgrade {
+        let legacy_path = dir.path().join("legacy.db");
+        let legacy = rusqlite::Connection::open(&legacy_path).unwrap();
+        legacy
+            .execute_batch(include_str!("../../store/src/upgrade/ordered-v1.sql"))
+            .unwrap();
+        legacy
+            .execute_batch(
+                "ALTER TABLE verdicts ADD COLUMN matter_input TEXT;
+            ALTER TABLE verdicts ADD COLUMN matter_set TEXT;",
+            )
+            .unwrap();
+        for (message, verdict, set) in publisher.matter_inputs().unwrap() {
+            legacy
+                .execute(
+                    "INSERT INTO verdicts(key,body,matter_input,matter_set) VALUES(?,?,?,?)",
+                    rusqlite::params![
+                        message.envelope.key.0,
+                        serde_json::to_string(&verdict).unwrap(),
+                        serde_json::to_string(&message).unwrap(),
+                        set
+                    ],
+                )
+                .unwrap();
+        }
         let output_path = dir.path().join("upgraded.db");
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_stagecoach"))
             .arg("db-upgrade")
-            .arg(&path)
+            .arg(&legacy_path)
             .arg(&output_path)
             .output()
             .unwrap();
@@ -1282,21 +1306,20 @@ fn recover_published_inputs(upgrade: bool) {
         let invalid = std::process::Command::new(env!("CARGO_BIN_EXE_stagecoach"))
             .current_dir(dir.path())
             .arg("db-upgrade")
-            .arg(&path)
+            .arg(&legacy_path)
             .arg("--json")
             .output()
             .unwrap();
         assert!(!invalid.status.success());
         assert!(!dir.path().join("--json").exists());
         for name in ["db-journal", "db-wal", "db.lock"] {
-            assert!(stagecoach_store::db_upgrade(&path, &dir.path().join(name)).is_err());
+            assert!(stagecoach_store::db_upgrade(&legacy_path, &dir.path().join(name)).is_err());
         }
-        let target = SqliteStore::open_read_only(&output_path).unwrap();
+        consumer = SqliteStore::open(&output_path).unwrap();
         assert_eq!(
-            target.matter_inputs().unwrap(),
+            consumer.matter_inputs().unwrap(),
             publisher.matter_inputs().unwrap()
         );
-        consumer = SqliteStore::open(&output_path).unwrap();
     }
     drop(publisher);
     let apply = |set: &str| {

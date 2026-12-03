@@ -557,13 +557,19 @@ fn one_store_schema_has_no_presentation_or_workflow_tables() {
         [
             "calendar_changes",
             "change_seq",
+            "closed_sets",
+            "deferred_matter_mails",
             "hands_off",
             "matter_deliveries",
+            "matter_imports",
             "matter_keys",
             "matter_mails",
+            "matter_sent_receipts",
             "matters",
+            "move_verdicts",
             "moves",
             "outbox",
+            "sent_headers",
             "settings",
             "verdicts"
         ]

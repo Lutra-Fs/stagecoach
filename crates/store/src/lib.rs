@@ -19,7 +19,6 @@ mod matter_store;
 mod schema;
 mod sent_headers;
 mod upgrade;
-use schema::Layout;
 pub use upgrade::db_upgrade;
 #[cfg(test)]
 mod tests;
@@ -162,7 +161,6 @@ enum Lock {
 /// SQLite state with a sibling `.lock` file. Do not delete or replace that file
 /// while any process is using this store.
 pub struct SqliteStore {
-    layout: Layout,
     db: Mutex<Connection>,
     lock: Lock,
     mem_lock: Lock,
@@ -178,10 +176,8 @@ impl SqliteStore {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(err)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
-        let layout = schema::check_version(&db)?;
-        layout.install_views(&db)?;
+        schema::check_version(&db)?;
         Ok(Self {
-            layout,
             db: Mutex::new(db),
             mem_lock: Lock::Memory(Arc::new(Gate::default())),
             lock: Lock::Memory(Arc::new(Gate::default())),
@@ -214,16 +210,24 @@ impl SqliteStore {
     }
 
     fn initialize(mut db: Connection, lock: Lock) -> Result<Self> {
+        let populated: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
+        if populated {
+            schema::check_version(&db)?;
+        }
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
         db.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
         db.pragma_update(None, "synchronous", "FULL").map_err(err)?;
         let tx = write_transaction(&mut db)?;
-        let layout = schema::initialize(&tx)?;
-        layout.install_views(&tx)?;
+        schema::initialize(&tx)?;
         tx.commit().map_err(err)?;
 
         Ok(Self {
-            layout,
             db: Mutex::new(db),
             mem_lock: match &lock {
                 Lock::File(path) => Lock::File(path.with_extension("mem.lock")),
@@ -416,7 +420,7 @@ impl Store for SqliteStore {
         change: &calendar::CalendarChange,
         settled: &[i64],
     ) -> Result<calendar::CalendarChange> {
-        matter_store::commit(&mut *self.db()?, self.layout, uid, record, change, settled)
+        matter_store::commit(&mut *self.db()?, uid, record, change, settled)
     }
     fn matter_deliveries(&self) -> Result<Vec<matter::Delivery>> {
         matter_store::deliveries(&*self.db()?)
@@ -441,27 +445,19 @@ impl Store for SqliteStore {
         let key = &verdict.key.0;
         let body = encode(verdict)?;
         let message = input.map(|(mail, _)| encode(mail)).transpose()?;
-        tx.execute(self.layout.finish_input_sql(), [key])
+        tx.execute("DELETE FROM deferred_matter_mails WHERE key=?", [key])
             .map_err(err)?;
-        match self.layout {
-            Layout::OrderedV1 => {
-                tx.execute(
-                    "INSERT INTO verdicts(key,body,matter_input,matter_set) VALUES(?,?,?,?)",
-                    params![key, body, message, set],
-                )
-                .map_err(err)?;
-            }
-            Layout::QueueV2 => {
-                tx.execute(
-                    "INSERT INTO verdicts(key,body) VALUES(?,?)",
-                    params![key, body],
-                )
-                .map_err(err)?;
-                if let Some(message) = message {
-                    tx.execute("INSERT INTO deferred_matter_mails(key,message,verdict,set_id) VALUES(?,?,?,?)",
-                        params![key, message, body, set]).map_err(err)?;
-                }
-            }
+        tx.execute(
+            "INSERT INTO verdicts(key,body) VALUES(?,?)",
+            params![key, body],
+        )
+        .map_err(err)?;
+        if let Some(message) = message {
+            tx.execute(
+                "INSERT INTO deferred_matter_mails(key,message,verdict,set_id) VALUES(?,?,?,?)",
+                params![key, message, body, set],
+            )
+            .map_err(err)?;
         }
         tx.commit().map_err(err)
     }
@@ -477,7 +473,7 @@ impl Store for SqliteStore {
     fn handoff_matter_mail(&self, key: &MailKey) -> Result<()> {
         self.db()?
             .execute(
-                match self.layout { Layout::OrderedV1 => "UPDATE verdicts SET matter_set=NULL WHERE key=? AND matter_input IS NOT NULL", Layout::QueueV2 => "UPDATE deferred_matter_mails SET set_id=NULL WHERE key=?" },
+                "UPDATE deferred_matter_mails SET set_id=NULL WHERE key=?",
                 [&key.0],
             )
             .map_err(err)?;
@@ -485,13 +481,7 @@ impl Store for SqliteStore {
     }
     fn matter_inputs(&self) -> Result<Vec<(Message, Verdict, Option<String>)>> {
         let db = self.db()?;
-        let query = match self.layout {
-            Layout::QueueV2 => "SELECT message,verdict,set_id FROM deferred_matter_mails ORDER BY id",
-            Layout::OrderedV1 if !schema::has_column(&db, "verdicts", "matter_input")? => return Ok(vec![]),
-            Layout::OrderedV1 if schema::has_column(&db, "verdicts", "matter_set")? =>
-                "SELECT matter_input,body,matter_set FROM verdicts WHERE matter_input IS NOT NULL ORDER BY id",
-            Layout::OrderedV1 => "SELECT matter_input,body,NULL FROM verdicts WHERE matter_input IS NOT NULL ORDER BY id",
-        };
+        let query = "SELECT message,verdict,set_id FROM deferred_matter_mails ORDER BY id";
         let mut stmt = db.prepare(query).map_err(err)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -504,7 +494,7 @@ impl Store for SqliteStore {
     }
     fn finish_matter_mail(&self, key: &MailKey) -> Result<()> {
         self.db()?
-            .execute(self.layout.finish_input_sql(), [&key.0])
+            .execute("DELETE FROM deferred_matter_mails WHERE key=?", [&key.0])
             .map_err(err)?;
         Ok(())
     }
@@ -526,7 +516,7 @@ impl Store for SqliteStore {
         let mut stmt = db.prepare("WITH records(kind,set_id,at,seq,id,body) AS (
           SELECT 'move',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'label',label,'key',key,'from',source,'to',destination,'via',via,'state',json(state),'undone_by',undone_by,'reverses',reverses,'at',at) FROM moves WHERE set_id IS NOT NULL
           UNION ALL SELECT 'calendar',set_id,at,seq,id,body FROM calendar_changes WHERE set_id IS NOT NULL
-          UNION ALL SELECT 'outbox',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) FROM outbox WHERE subject=?2 AND kind<>'set'
+          UNION ALL SELECT 'outbox',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) FROM outbox WHERE subject=?2
         ), recent AS (SELECT set_id FROM records GROUP BY set_id ORDER BY MAX(seq) DESC, set_id DESC LIMIT 20)
         SELECT kind,body FROM records WHERE (?1 IS NOT NULL AND set_id=?1) OR (?1 IS NULL AND set_id IN (SELECT set_id FROM recent)) OR (?1 IS NULL AND kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch()
           AND NOT EXISTS (SELECT 1 FROM closed_sets closed WHERE closed.set_id=records.set_id)
@@ -549,32 +539,24 @@ impl Store for SqliteStore {
     fn close_set(&self, set: &str, subject: &str, at: i64) -> Result<()> {
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
-        let foreign: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2 AND kind<>'set')",
-            params![set, subject], |r| r.get(0)).map_err(err)?;
+        let foreign: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE set_id=?1 AND subject<>?2)",
+                params![set, subject],
+                |r| r.get(0),
+            )
+            .map_err(err)?;
         if foreign {
             return Err(err(
                 "cannot undo a set containing another owner's outbox items; use the identity that created them",
             ));
         }
         if !is_closed(&tx, Some(set))? {
-            match self.layout {
-                Layout::QueueV2 => {
-                    tx.execute(
-                        "INSERT INTO closed_sets(set_id,actor,closed_at) VALUES(?,?,?)",
-                        params![set, subject, at],
-                    )
-                    .map_err(err)?;
-                }
-                Layout::OrderedV1 => {
-                    tx.execute(
-                        "INSERT INTO outbox(id,set_id,subject,kind,state,payload,expires,at,seq)
-                        VALUES('set-' || ?1,?1,?2,'set','discarded','',0,?3,?4)",
-                        params![set, subject, at, next_seq(&tx)?],
-                    )
-                    .map_err(err)?;
-                }
-            }
+            tx.execute(
+                "INSERT INTO closed_sets(set_id,actor,closed_at) VALUES(?,?,?)",
+                params![set, subject, at],
+            )
+            .map_err(err)?;
         }
         tx.commit().map_err(err)
     }
@@ -853,7 +835,7 @@ impl Store for SqliteStore {
         )
         .map_err(err)?;
         let id = tx.last_insert_rowid();
-        if self.layout == Layout::QueueV2 && matches!(via, "cli" | "mcp") {
+        if matches!(via, "cli" | "mcp") {
             tx.execute(
                 "INSERT INTO move_verdicts(move_id,body)
                 SELECT m.id,v.body FROM moves m JOIN verdicts v ON v.id=m.verdict_id WHERE m.id=?",
@@ -1252,136 +1234,37 @@ mod matter_schema_tests {
     }
 
     #[test]
-    fn ordered_v1_gains_matter_tables_and_keeps_its_history() {
+    fn ordered_v1_requires_explicit_upgrade_and_preserves_history() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ordered-v1.db");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(schema::ORDERED_V1_SCHEMA).unwrap();
+        let path = dir.path().join("v1");
+        let target = dir.path().join("v2");
+        let db = upgrade::fixture(&path);
         db.execute_batch(
             r#"
-            INSERT INTO verdicts(key,body) VALUES ('k','first'), ('k','second');
-            INSERT INTO settings VALUES ('policy','owner policy'), ('cursor','48');
+            INSERT INTO settings VALUES ('policy','owner policy');
             INSERT INTO hands_off VALUES ('k',42);
             INSERT INTO moves(key,source,destination,via,state,at,set_id,seq)
-                VALUES ('k','Inbox','Archive','sync','"Executed"',42,'S',1);
-            INSERT INTO calendar_changes(body,set_id,seq) VALUES ('{"uid":"todo"}','S',2);
-            INSERT INTO outbox(id,set_id,subject,kind,state,payload,expires,at,seq)
-                VALUES ('draft','S','owner','draft','saved','content',55,42,3);
-            UPDATE change_seq SET next=4;
+                VALUES ('k','Inbox','Archive','sync','"executed"',42,'S',1);
+            UPDATE change_seq SET next=2;
         "#,
         )
         .unwrap();
-        // Compare all columns, including generated identifiers and the next undo sequence.
-        let tables = [
-            "verdicts",
-            "settings",
-            "hands_off",
-            "moves",
-            "calendar_changes",
-            "outbox",
-            "change_seq",
-            "sqlite_sequence",
-        ];
-        for table in tables {
-            db.execute_batch(&format!(
-                "CREATE TEMP TABLE old_{table} AS SELECT * FROM {table}"
-            ))
-            .unwrap();
+        for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
+            assert!(result.err().unwrap().0.contains("db-upgrade"));
         }
-        let reader = SqliteStore::open_read_only(&path).unwrap();
+        db_upgrade(&path, &target).unwrap();
+        let store = SqliteStore::open(&target).unwrap();
         assert_eq!(
-            reader.get_setting("policy").unwrap().as_deref(),
+            store.get_setting("policy").unwrap().as_deref(),
             Some("owner policy")
         );
-        assert!(reader
-            .put_setting("policy", "replacement")
-            .unwrap_err()
-            .0
-            .contains("readonly"));
-        drop(reader);
+        assert!(store.is_hands_off(&MailKey("k".into())).unwrap());
+        assert_eq!(store.recent_moves(10).unwrap().len(), 1);
+        assert!(store.matters().unwrap().is_empty());
         assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name IN ('matters', 'matter_keys', 'matter_mails')",
-                [], |r| r.get::<_, i64>(0)
-            ).unwrap(),
-            0
-        );
-        let assert_history = || {
-            for table in tables {
-                let old = format!("old_{table}");
-                for (a, b) in [(table, old.as_str()), (old.as_str(), table)] {
-                    let columns = if table == "verdicts" {
-                        "id,key,body"
-                    } else {
-                        "*"
-                    };
-                    let sql = format!(
-                        "SELECT COUNT(*) FROM (SELECT {columns} FROM {a} EXCEPT SELECT {columns} FROM {b})"
-                    );
-                    assert_eq!(
-                        db.query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(),
-                        0,
-                        "{a}"
-                    );
-                }
-            }
-        };
-        drop(SqliteStore::open(&path).unwrap());
-        assert_history();
-        db.execute_batch(
-            "
-            INSERT INTO matters(uid,calendar,kind,state,open_question,mem_pointer) VALUES ('one','Tasks','user_action','open','Done?','mem1'),
-                                      ('two','Waiting','waiting','done',NULL,NULL);
-            INSERT INTO matter_keys VALUES ('mid:abc','one');
-            INSERT INTO matter_mails(mail_key,uid,message_id,ask,sent_at,sender_domain)
-                VALUES ('key','one','abc','','2026-11-24T12:00:00Z','example.test'),
-                       ('news','two',NULL,NULL,NULL,NULL);
-            ",
-        )
-        .unwrap();
-
-        let reopened = SqliteStore::open(&path).unwrap();
-        assert!(reopened.matter_inputs().unwrap().is_empty());
-        assert_history();
-        let db = reopened.db().unwrap();
-        for (sql, constraint) in [
-            ("INSERT INTO matter_keys VALUES ('mid:abc','two')", rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
-            ("INSERT INTO matter_mails(mail_key,uid) VALUES ('key','two')", rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY),
-            ("INSERT INTO matter_mails(mail_key,uid,message_id) VALUES ('different','two','abc')", rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE),
-        ] {
-            let error = db.execute(sql, []).unwrap_err();
-            assert_eq!(error.sqlite_error().unwrap().extended_code, constraint);
-        }
-        assert_eq!(
-            db.query_row("SELECT uid FROM matter_keys WHERE key='mid:abc'", [], |r| r
-                .get::<_, String>(0))
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            "one"
+            1
         );
-        assert_eq!(
-            text_rows(&db, "SELECT uid,calendar,kind,state,open_question,mem_pointer FROM matters ORDER BY uid"),
-            [
-                [Some("one"),Some("Tasks"),Some("user_action"),Some("open"),Some("Done?"),Some("mem1")],
-                [Some("two"),Some("Waiting"),Some("waiting"),Some("done"),None,None],
-            ].map(|row| row.map(|v| v.map(str::to_owned)))
-        );
-        assert_eq!(
-            text_rows(&db, "SELECT mail_key,uid,message_id,ask,sent_at,sender_domain FROM matter_mails ORDER BY mail_key"),
-            [
-                [Some("key"),Some("one"),Some("abc"),Some(""),Some("2026-11-24T12:00:00Z"),Some("example.test")],
-                [Some("news"),Some("two"),None,None,None,None],
-            ].map(|row| row.map(|v| v.map(str::to_owned)))
-        );
-    }
-
-    fn text_rows(db: &Connection, sql: &str) -> Vec<Vec<Option<String>>> {
-        let mut stmt = db.prepare(sql).unwrap();
-        let columns = stmt.column_count();
-        stmt.query_map([], |row| {
-            (0..columns).map(|column| row.get(column)).collect()
-        })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
     }
 }

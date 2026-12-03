@@ -1,8 +1,8 @@
-//! The on-disk format, compatible v1 extensions, and checks used by read-only opens.
+//! The single runtime database format. Older files require an explicit offline upgrade.
 use super::{err, Result};
-use rusqlite::{params, Connection, Transaction};
+use rusqlite::{Connection, Transaction};
 
-pub(super) const ORDERED_V1_SCHEMA: &str = "
+const SCHEMA: &str = "
 CREATE TABLE verdicts (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, body TEXT NOT NULL);
 CREATE INDEX verdict_key ON verdicts(key, id);
 CREATE TABLE moves (
@@ -26,16 +26,36 @@ CREATE TABLE outbox (id TEXT PRIMARY KEY, set_id TEXT NOT NULL, subject TEXT NOT
 CREATE INDEX outbox_set ON outbox(set_id, subject);
 CREATE TABLE change_seq (slot INTEGER PRIMARY KEY CHECK (slot=0), next INTEGER NOT NULL);
 INSERT INTO change_seq (slot, next) VALUES (0, 1);
-PRAGMA user_version=1;
+
+
+    CREATE TABLE IF NOT EXISTS matter_deliveries (
+        id TEXT PRIMARY KEY, uid TEXT NOT NULL, outcome TEXT NOT NULL,
+        receipt INTEGER, space TEXT, pointer TEXT, withdrawn INTEGER NOT NULL DEFAULT 0,
+        finished INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS matters (
+        uid TEXT PRIMARY KEY NOT NULL, calendar TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK(kind IN ('user_action','waiting')),
+        state TEXT NOT NULL CHECK(state IN ('open','done','cancelled')),
+        open_question TEXT, mem_pointer TEXT, cache TEXT);
+    CREATE TABLE IF NOT EXISTS matter_keys (
+        key TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL REFERENCES matters(uid));
+    CREATE TABLE IF NOT EXISTS matter_mails (
+        mail_key TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL REFERENCES matters(uid),
+        message_id TEXT UNIQUE, ask TEXT, sent_at TEXT, sender_domain TEXT);
+    CREATE INDEX IF NOT EXISTS matter_mail_uid ON matter_mails(uid);
+
+CREATE TABLE deferred_matter_mails (
+    id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, message TEXT NOT NULL,
+    verdict TEXT NOT NULL, set_id TEXT);
+CREATE TABLE closed_sets(set_id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL, closed_at INTEGER NOT NULL);
+CREATE TABLE move_verdicts(move_id INTEGER PRIMARY KEY REFERENCES moves(id), body TEXT NOT NULL);
+CREATE TABLE matter_imports(event_id TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL);
+CREATE TABLE matter_sent_receipts(uid TEXT NOT NULL, mail_key TEXT NOT NULL, PRIMARY KEY(uid,mail_key));
+CREATE TABLE sent_headers(id INTEGER PRIMARY KEY, mail_key TEXT NOT NULL UNIQUE, header TEXT NOT NULL);
+PRAGMA user_version=2;
 ";
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Layout {
-    OrderedV1,
-    QueueV2,
-}
-
-pub(super) fn check_version(db: &Connection) -> Result<Layout> {
+pub(super) fn check_version(db: &Connection) -> Result<()> {
     let version: i64 = db
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(err)?;
@@ -46,57 +66,34 @@ pub(super) fn check_version(db: &Connection) -> Result<Layout> {
             |r| r.get(0),
         )
         .map_err(err)?;
-    if !matches!(version, 1 | 2) || legacy {
+    if version == 1 && !legacy {
+        return Err(err("database requires offline migration; stop writers and run stagecoach db-upgrade <old.db> <new.db>"));
+    }
+    if version != 2 || legacy {
         return Err(err(format!(
             "unsupported database schema version {version}; recreate the database"
         )));
     }
-    // Same version number, older shape (before change sets were ordered by one global
-    // sequence): the undo walk reads that ordering, so refuse rather than guess.
-    let unordered: bool = db
-        .query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='change_seq')",
-            [],
-            |r| r.get(0),
-        )
+    db.prepare("SELECT id, key, message, verdict, set_id FROM deferred_matter_mails LIMIT 0")
+        .map_err(|_| err("invalid version 2 matter queue; inspect the original backup"))?;
+    db.prepare("SELECT set_id,actor,closed_at FROM closed_sets LIMIT 0")
+        .map_err(|_| err("invalid version 2 closure registry; inspect the original backup"))?;
+    db.prepare("SELECT move_id,body FROM move_verdicts LIMIT 0")
+        .map_err(|_| err("invalid version 2 correction evidence; inspect the original backup"))?;
+    db.prepare("SELECT event_id,uid FROM matter_imports LIMIT 0")
         .map_err(err)?;
-    if unordered {
-        return Err(err(
-            "database predates ordered change sets; recreate the database",
-        ));
-    }
-    if version == 2 {
-        db.prepare("SELECT id, key, message, verdict, set_id FROM deferred_matter_mails LIMIT 0")
-            .map_err(|_| err("invalid version 2 matter queue; inspect the original backup"))?;
-        db.prepare("SELECT set_id,actor,closed_at FROM closed_sets LIMIT 0")
-            .map_err(|_| err("invalid version 2 closure registry; inspect the original backup"))?;
-        db.prepare("SELECT move_id,body FROM move_verdicts LIMIT 0")
-            .map_err(|_| {
-                err("invalid version 2 correction evidence; inspect the original backup")
-            })?;
-        db.prepare("SELECT event_id,uid FROM matter_imports LIMIT 0")
-            .map_err(err)?;
-        db.prepare("SELECT uid,mail_key FROM matter_sent_receipts LIMIT 0")
-            .map_err(err)?;
-        db.prepare("SELECT id,mail_key,header FROM sent_headers LIMIT 0")
-            .map_err(err)?;
-        return Ok(Layout::QueueV2);
-    }
-    Ok(Layout::OrderedV1)
-}
+    db.prepare("SELECT uid,mail_key FROM matter_sent_receipts LIMIT 0")
+        .map_err(err)?;
+    db.prepare("SELECT id,mail_key,header FROM sent_headers LIMIT 0")
+        .map_err(err)?;
 
-pub(super) fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
-        params![table, column],
-        |r| r.get(0),
+    db.prepare(
+        "SELECT uid,calendar,kind,state,open_question,mem_pointer,cache FROM matters LIMIT 0",
     )
-    .map_err(err)
+    .map_err(err)?;
+    Ok(())
 }
-pub(super) fn initialize(tx: &Transaction<'_>) -> Result<Layout> {
-    let version: i64 = tx
-        .pragma_query_value(None, "user_version", |r| r.get(0))
-        .map_err(err)?;
+pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
     let empty: bool = tx
         .query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
@@ -104,69 +101,11 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<Layout> {
             |r| r.get(0),
         )
         .map_err(err)?;
-    let layout = if version == 0 && empty {
-        tx.execute_batch(ORDERED_V1_SCHEMA).map_err(err)?;
-        Layout::OrderedV1
-    } else {
-        check_version(tx)?
-    };
-    if layout == Layout::QueueV2 {
-        return Ok(layout);
+    let version: i64 = tx
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(err)?;
+    if empty && version == 0 {
+        tx.execute_batch(SCHEMA).map_err(err)?;
     }
-    tx.execute_batch(
-        "
-    CREATE TABLE IF NOT EXISTS matter_deliveries (
-        id TEXT PRIMARY KEY, uid TEXT NOT NULL, outcome TEXT NOT NULL,
-        receipt INTEGER, space TEXT, pointer TEXT, withdrawn INTEGER NOT NULL DEFAULT 0,
-        finished INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS matters (
-        uid TEXT PRIMARY KEY NOT NULL, calendar TEXT NOT NULL,
-        kind TEXT NOT NULL CHECK(kind IN ('user_action','waiting')),
-        state TEXT NOT NULL CHECK(state IN ('open','done','cancelled')),
-        open_question TEXT, mem_pointer TEXT);
-    CREATE TABLE IF NOT EXISTS matter_keys (
-        key TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL REFERENCES matters(uid));
-    CREATE TABLE IF NOT EXISTS matter_mails (
-        mail_key TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL REFERENCES matters(uid),
-        message_id TEXT UNIQUE, ask TEXT, sent_at TEXT, sender_domain TEXT);
-    CREATE INDEX IF NOT EXISTS matter_mail_uid ON matter_mails(uid);
-",
-    )
-    .map_err(err)?;
-    for (table, column) in [
-        ("matters", "cache"),
-        ("verdicts", "matter_input"),
-        ("verdicts", "matter_set"),
-    ] {
-        if !has_column(tx, table, column)? {
-            tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
-                .map_err(err)?;
-        }
-    }
-    tx.execute_batch("CREATE INDEX IF NOT EXISTS pending_matter_inputs ON verdicts(id) WHERE matter_input IS NOT NULL").map_err(err)?;
-    Ok(layout)
-}
-
-impl Layout {
-    pub(super) fn install_views(self, db: &Connection) -> Result<()> {
-        if self == Layout::OrderedV1 {
-            db.execute_batch(
-                "CREATE TEMP VIEW closed_sets AS
-                SELECT set_id,subject AS actor,at AS closed_at FROM main.outbox WHERE kind='set';
-                CREATE TEMP VIEW move_verdicts AS
-                SELECT m.id AS move_id,v.body FROM main.moves m JOIN main.verdicts v ON v.id=m.verdict_id",
-            )
-            .map_err(err)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn finish_input_sql(self) -> &'static str {
-        match self {
-            Layout::OrderedV1 => {
-                "UPDATE verdicts SET matter_input=NULL WHERE key=? AND matter_input IS NOT NULL"
-            }
-            Layout::QueueV2 => "DELETE FROM deferred_matter_mails WHERE key=?",
-        }
-    }
+    check_version(tx)
 }

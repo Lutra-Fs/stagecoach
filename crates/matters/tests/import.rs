@@ -505,8 +505,7 @@ fn failed_matter_save_rolls_back_its_receipt_and_retry_finishes() {
 #[test]
 fn v2_import_receipt_survives_restart_and_prevents_reimport() {
     let mut f = Fixture::new();
-    let target = f.dir.path().join("v2");
-    stagecoach_store::db_upgrade(&f.dir.path().join("stagecoach"), &target).unwrap();
+    let target = f.dir.path().join("stagecoach");
     f.store = SqliteStore::open(&target).unwrap();
     f.event("event.1", "open", Some("one"));
     f.todo("one", "action");

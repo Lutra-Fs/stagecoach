@@ -26,6 +26,7 @@ toml = "0.8"
 url = "2"
 
 [dev-dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
 stagecoach-calendula = { path="../calendula", features=["testing"] }
 stagecoach-journal = { path = "../journal", features = ["testing"] }
 tempfile = "3"
