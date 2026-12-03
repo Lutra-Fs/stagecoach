@@ -1,8 +1,7 @@
-//! Shared one-shot transport for the mail and calendar CLI adapters.
+//! Shared bounded transport for synchronous external commands.
 use std::{
     io::{self, Read},
     os::unix::process::CommandExt,
-    path::Path,
     process::{Command, Output, Stdio},
     sync::mpsc,
     thread,
@@ -11,11 +10,18 @@ use std::{
 
 const MAX_STREAM_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Choose whether callers need bounded captured output or deliberately discard it.
+#[derive(Clone, Copy)]
+pub enum OutputMode {
+    Capture,
+    Discard,
+}
+
 /// Run a command with bounded output and a deadline. An error from the adapter
 /// also terminates the process group, including helpers with detached pipes.
 pub fn run_bounded<T, E>(
-    binary: &Path,
-    args: &[String],
+    command: &mut Command,
+    mode: OutputMode,
     timeout: Duration,
     finish: impl FnOnce(io::Result<Output>) -> Result<T, E>,
 ) -> Result<T, E> {
@@ -26,11 +32,14 @@ pub fn run_bounded<T, E>(
         )));
     }
     let start = Instant::now();
-    let child = Command::new(binary)
-        .args(args)
+    let stream = || match mode {
+        OutputMode::Capture => Stdio::piped(),
+        OutputMode::Discard => Stdio::null(),
+    };
+    let child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stream())
+        .stderr(stream())
         .process_group(0)
         .spawn()
         .map_err(|e| {
@@ -45,12 +54,23 @@ pub fn run_bounded<T, E>(
     };
     let pid = child.id() as i32;
     let (tx, rx) = mpsc::channel();
-    let readers: Vec<Box<dyn Read + Send>> = vec![
-        Box::new(child.stdout.take().unwrap()),
-        Box::new(child.stderr.take().unwrap()),
+    let readers: [Option<Box<dyn Read + Send>>; 2] = [
+        child
+            .stdout
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|r| Box::new(r) as Box<dyn Read + Send>),
     ];
+    let mut streams = [None, None];
     let mut handles = Vec::new();
     for (index, reader) in readers.into_iter().enumerate() {
+        let Some(reader) = reader else {
+            streams[index] = Some(Vec::new());
+            continue;
+        };
         let tx = tx.clone();
         handles.push(thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -73,7 +93,6 @@ pub fn run_bounded<T, E>(
         }));
     }
     drop(tx);
-    let mut streams = [None, None];
     let result = 'wait: loop {
         for (index, result) in rx.try_iter() {
             match result {
@@ -118,4 +137,45 @@ pub fn run_bounded<T, E>(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captures_literal_arguments_and_explicit_environment() {
+        let output = run_bounded(
+            Command::new("sh")
+                .args([
+                    "-c",
+                    "printf '%s' \"$PROCESS_FIXTURE:$1\"",
+                    "fixture",
+                    "$(false)",
+                ])
+                .env("PROCESS_FIXTURE", "value"),
+            OutputMode::Capture,
+            Duration::from_secs(2),
+            |output| output,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"value:$(false)");
+    }
+
+    #[test]
+    fn discarded_output_has_no_capture_limit() {
+        let output = run_bounded(
+            Command::new("sh").args([
+                "-c",
+                "head -c 18000000 /dev/zero; head -c 18000000 /dev/zero >&2",
+            ]),
+            OutputMode::Discard,
+            Duration::from_secs(3),
+            |output| output,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    }
 }

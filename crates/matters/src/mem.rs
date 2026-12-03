@@ -1,11 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
-use stagecoach_calendula::{CommandRunner, ProcessRunner};
 use stagecoach_types::matter::Outcome;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::PathBuf, process::Command, time::Duration};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -26,23 +22,26 @@ impl Config {
             let binary = self
                 .nmem
                 .as_ref()
-                .and_then(|p| p.to_str())
-                .ok_or("configure mem.nmem with a UTF-8 path")?;
-            let argv: Vec<_> = ["NMEM_AGENT_ID=stagecoach", binary, "--json", "m"]
-                .into_iter()
-                .chain(args.iter().copied())
-                .chain(["--space", &self.space])
-                .map(str::to_owned)
-                .collect();
-            let output = ProcessRunner
-                .run(Path::new("env"), &argv, Duration::from_secs(5))
-                .map_err(|e| format!("run nmem: {e}"))?;
-            if !output.success {
-                return Err(format!(
-                    "nmem {} failed; sync will retry this outcome",
-                    args[0]
-                ));
-            }
+                .ok_or("configure mem.nmem with a binary path")?;
+            let output = stagecoach_process::run_bounded(
+                Command::new(binary)
+                    .env("NMEM_AGENT_ID", "stagecoach")
+                    .args(["--json", "m"])
+                    .args(args)
+                    .args(["--space", &self.space]),
+                stagecoach_process::OutputMode::Capture,
+                Duration::from_secs(5),
+                |result| {
+                    let output = result.map_err(|e| format!("run nmem: {e}"))?;
+                    if !output.status.success() {
+                        return Err(format!(
+                            "nmem {} failed; sync will retry this outcome",
+                            args[0]
+                        ));
+                    }
+                    Ok(output)
+                },
+            )?;
             serde_json::from_slice(&output.stdout)
                 .map_err(|_| "nmem returned invalid JSON; check its version".into())
         };

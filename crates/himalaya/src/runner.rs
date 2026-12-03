@@ -28,16 +28,21 @@ impl CommandRunner for ProcessRunner {
         args: &[String],
         timeout: Duration,
     ) -> Result<CommandOutput, BackendError> {
-        stagecoach_process::run_bounded(binary, args, timeout, |result| {
-            let output = result.map_err(|e| BackendError::Service(format!("himalaya: {e}")))?;
-            if output.status.code() == Some(2) {
-                return Err(BackendError::Other("himalaya refused the command line; install the documented version and check configuration".into()));
-            }
-            Ok(CommandOutput {
-                exit_code: output.status.code(),
-                stdout: output.stdout,
-                stderr: output.stderr,
-            })
-        })
+        stagecoach_process::run_bounded(
+            std::process::Command::new(binary).args(args),
+            stagecoach_process::OutputMode::Capture,
+            timeout,
+            |result| {
+                let output = result.map_err(|e| BackendError::Service(format!("himalaya: {e}")))?;
+                if output.status.code() == Some(2) {
+                    return Err(BackendError::Other("himalaya refused the command line; install the documented version and check configuration".into()));
+                }
+                Ok(CommandOutput {
+                    exit_code: output.status.code(),
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                })
+            },
+        )
     }
 }

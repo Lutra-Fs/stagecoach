@@ -184,3 +184,26 @@ fn config_rejects_unknown_fields_including_default_stderr() {
         assert!(serde_json::from_str::<Config>(input).is_err(), "{input}");
     }
 }
+
+#[test]
+fn command_timeout_stops_descendants() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("notify");
+    let marker = dir.path().join("escaped");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n(sleep 2; touch '{}') &\nwait\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    Notifier::new(config(&dir, Backend::Command { program: script })).notify("timeout", "body");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        !marker.exists(),
+        "notification descendant survived its command deadline"
+    );
+}

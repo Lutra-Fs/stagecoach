@@ -7,9 +7,8 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    process::Command,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -158,38 +157,19 @@ impl Notifier {
             Backend::Stderr => {
                 writeln!(io::stderr().lock(), "{title}: {body}").map_err(|e| e.to_string())
             }
-            Backend::Command { program } => {
-                let mut child = Command::new(program)
-                    .args([title, body])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| format!("start notification command: {e}; check program path"))?;
-                let start = Instant::now();
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            return if status.success() {
-                                Ok(())
-                            } else {
-                                Err(format!("notification command exited {status}"))
-                            }
-                        }
-                        Ok(None) if start.elapsed() < timeout => {
-                            thread::sleep(Duration::from_millis(10))
-                        }
-                        result => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return Err(match result {
-                                Err(e) => format!("wait for notification command: {e}"),
-                                _ => "notification command timed out; check the program".into(),
-                            });
-                        }
+            Backend::Command { program } => stagecoach_process::run_bounded(
+                Command::new(program).args([title, body]),
+                stagecoach_process::OutputMode::Discard,
+                timeout,
+                |result| {
+                    let output = result.map_err(|e| format!("notification command: {e}"))?;
+                    if output.status.success() {
+                        Ok(())
+                    } else {
+                        Err(format!("notification command exited {}", output.status))
                     }
-                }
-            }
+                },
+            ),
             backend => {
                 let (url, payload) = match backend {
                     Backend::Webhook { url } => (

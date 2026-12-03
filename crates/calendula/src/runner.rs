@@ -18,13 +18,19 @@ pub struct ProcessRunner;
 
 impl CommandRunner for ProcessRunner {
     fn run(&self, binary: &Path, args: &[String], timeout: Duration) -> io::Result<CommandOutput> {
-        stagecoach_process::run_bounded(binary, args, timeout, |result| {
-            let output = result.map_err(|e| io::Error::new(e.kind(), format!("calendula: {e}")))?;
-            Ok(CommandOutput {
-                success: output.status.success(),
-                stdout: output.stdout,
-                stderr: output.stderr,
-            })
-        })
+        stagecoach_process::run_bounded(
+            std::process::Command::new(binary).args(args),
+            stagecoach_process::OutputMode::Capture,
+            timeout,
+            |result| {
+                let output =
+                    result.map_err(|e| io::Error::new(e.kind(), format!("calendula: {e}")))?;
+                Ok(CommandOutput {
+                    success: output.status.success(),
+                    stdout: output.stdout,
+                    stderr: output.stderr,
+                })
+            },
+        )
     }
 }
