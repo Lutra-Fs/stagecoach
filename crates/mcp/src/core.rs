@@ -165,7 +165,7 @@ impl Core {
         self.lists.mail_link = mail_link.filter(|t| !t.trim().is_empty());
         self
     }
-    pub fn status(&self, input: StatusInput) -> Result<Value, FunctionError> {
+    pub fn status(&self, input: StatusInput) -> Result<StatusOutput, FunctionError> {
         let state = failed(self.state.lock())?;
         status(
             &*state.0,
@@ -177,7 +177,7 @@ impl Core {
             input,
         )
     }
-    pub fn search(&self, input: SearchInput) -> Result<Value, FunctionError> {
+    pub fn search(&self, input: SearchInput) -> Result<SearchOutput, FunctionError> {
         if !(1..=100).contains(&input.limit) || input.folder.trim().is_empty() {
             return Err(FunctionError::InvalidArguments);
         }
@@ -194,9 +194,9 @@ impl Core {
             cursor: more.then(|| (offset + input.limit).to_string()),
             folders: self.folders.clone(),
         };
-        value(output)
+        Ok(output)
     }
-    pub fn read(&self, input: ReadInput) -> Result<Value, FunctionError> {
+    pub fn read(&self, input: ReadInput) -> Result<MailOutput, FunctionError> {
         let part = offset(input.part.as_deref())?;
         let state = failed(self.state.lock())?;
         let key = core::MailKey(input.key);
@@ -210,7 +210,7 @@ impl Core {
             return Err(FunctionError::InvalidArguments);
         }
         let end = message.body_text.len();
-        value(MailOutput {
+        Ok(MailOutput {
             untrusted_mail: MailContent {
                 headers: message.envelope,
                 body_text: message.body_text[part..end].into(),
@@ -232,12 +232,19 @@ impl Core {
             folders: failed(s.0.folders())?,
         })
     }
-    pub fn calendar(&self, name: &str, args: Value, ctx: &Ctx) -> Result<Value, FunctionError> {
+    pub fn calendar(
+        &self,
+        name: &str,
+        args: Value,
+        ctx: &Ctx,
+    ) -> Result<crate::registry::CallResult, FunctionError> {
         if matches!(
             name,
             "calendar.create" | "calendar.update" | "calendar.delete"
         ) {
-            return self.calendar_write(name, args, ctx).and_then(value);
+            return self
+                .calendar_write(name, args, ctx)
+                .map(crate::registry::CallResult::Calendar);
         }
         let s = failed(self.state.lock())?;
         crate::calendar::call(
@@ -1139,7 +1146,7 @@ fn status(
     folders: &[String],
     todo_available: bool,
     input: StatusInput,
-) -> Result<Value, FunctionError> {
+) -> Result<StatusOutput, FunctionError> {
     let inbox = failed(mail.list(core::INBOX, usize::MAX))?;
     let mut output = StatusOutput {
         total: inbox.len(),
@@ -1227,7 +1234,7 @@ fn status(
     output
         .counts
         .insert("open_intents".into(), output.open_intents.len());
-    value(output)
+    Ok(output)
 }
 
 #[cfg(test)]

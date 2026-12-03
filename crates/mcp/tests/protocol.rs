@@ -506,6 +506,8 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
         let (url, _, core, task) = start().await;
         let original = core
             .calendar("calendar.create", json!({"event":event()}), &ctx())
+            .unwrap()
+            .into_value()
             .unwrap()["mutation"]["event"]
             .clone();
         let mut invitation = original.clone();
@@ -517,6 +519,8 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
                 json!({"event":invitation,"expected_revision":original["revision"]}),
                 &x,
             )
+            .unwrap()
+            .into_value()
             .unwrap();
         let id = pending["pending_id"].as_str().unwrap();
         let token = core.confirmation_preview("owner", id).unwrap().1;
@@ -527,6 +531,8 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
             json!({"event":later,"expected_revision":original["revision"]}),
             &ctx(),
         )
+        .unwrap()
+        .into_value()
         .unwrap();
         let apply = json!({"name":"apply","arguments":{"pending_id":id,"card_token":token,"action":"confirm"}});
         let mut params = json!({"name":"changes","arguments":{"set_id":x.set_id}});
@@ -610,6 +616,8 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
                 json!({"calendar":"personal","id":original["id"]}),
                 &ctx(),
             )
+            .unwrap()
+            .into_value()
             .unwrap();
         assert_eq!(current["object"]["events"][0]["title"], "Later edit");
         task.abort();

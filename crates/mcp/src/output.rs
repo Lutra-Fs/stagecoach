@@ -376,30 +376,7 @@ impl Outcome {
     }
 }
 
-/// Decode the handler's transport value once, then construct the view from its core type.
-pub fn render_scoped(
-    tool: &str,
-    args: &Value,
-    data: Value,
-    _ok: bool,
-    scope: &str,
-) -> Result<Outcome, FunctionError> {
-    fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, FunctionError> {
-        serde_json::from_value(v).map_err(|_| FunctionError::OperationFailed)
-    }
-    let result = match tool {
-        "status" => mail::status(args, decode(data)?, scope),
-        "search" => mail::search(args, decode(data)?, scope),
-        "read" => mail::read(args, decode(data)?, scope),
-        "agenda" => agenda::view(decode(data)?, scope),
-        "draft" | "apply" => changes::pending(decode(data)?, scope),
-        "changes" | "act" => changes::view(decode(data)?, tool == "changes", scope),
-        "query" | "run" => code::view(decode(data)?, scope),
-        _ => Err(FunctionError::InvalidArguments),
-    }?;
-    check(result, tool, scope)
-}
-pub(crate) fn render_result(
+pub fn render_result(
     tool: &str,
     args: &Value,
     result: crate::registry::CallResult,
@@ -410,12 +387,15 @@ pub(crate) fn render_result(
         CallResult::Changes(receipt) => changes::view(receipt, tool == "changes", scope)?,
         CallResult::Pending(receipt) => changes::pending(receipt, scope)?,
         CallResult::Run(receipt) => code::view(receipt, scope)?,
-        other => return render_scoped(tool, args, other.into_value()?, true, scope),
+        CallResult::Status(data) => mail::status(args, data, scope)?,
+        CallResult::Search(data) => mail::search(args, data, scope)?,
+        CallResult::Mail(data) => mail::read(args, data, scope)?,
+        CallResult::Agenda(data) => agenda::view(data, scope)?,
+        CallResult::Data(_) | CallResult::Calendar(_) => {
+            return Err(FunctionError::InvalidArguments)
+        }
     };
     check(view, tool, scope)
-}
-pub fn render(tool: &str, args: &Value, data: Value, ok: bool) -> Result<Outcome, FunctionError> {
-    render_scoped(tool, args, data, ok, "")
 }
 /// The card sequence: epoch milliseconds made strictly increasing within the process, so a
 /// card can tell which of two results of the same kind is the newer one. A restart re-seeds

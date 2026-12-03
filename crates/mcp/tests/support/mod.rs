@@ -104,3 +104,43 @@ pub fn todo(
     }))
     .unwrap()
 }
+
+/// Decode synthetic wire fixtures only; production rendering consumes typed results.
+pub fn fixture_result(
+    tool: &str,
+    data: impl Into<stagecoach_mcp::registry::CallResult>,
+) -> Result<stagecoach_mcp::registry::CallResult, stagecoach_mcp::registry::FunctionError> {
+    use stagecoach_mcp::registry::{CallResult as R, FunctionError as E};
+    let value = match data.into() {
+        R::Data(value) => value,
+        typed => return Ok(typed),
+    };
+    fn decode<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, E> {
+        serde_json::from_value(v).map_err(|_| E::OperationFailed)
+    }
+    Ok(match tool {
+        "status" => R::Status(decode(value)?),
+        "search" => R::Search(decode(value)?),
+        "read" => R::Mail(decode(value)?),
+        "agenda" => R::Agenda(decode(value)?),
+        "draft" | "apply" => R::Pending(decode(value)?),
+        "changes" | "act" => R::Changes(decode(value)?),
+        "query" | "run" => R::Run(decode(value)?),
+        _ => return Err(E::InvalidArguments),
+    })
+}
+pub fn render_scoped(
+    tool: &str,
+    args: &Value,
+    data: impl Into<stagecoach_mcp::registry::CallResult>,
+    scope: &str,
+) -> Result<stagecoach_mcp::output::Outcome, stagecoach_mcp::registry::FunctionError> {
+    stagecoach_mcp::output::render_result(tool, args, fixture_result(tool, data)?, scope)
+}
+pub fn render(
+    tool: &str,
+    args: &Value,
+    data: impl Into<stagecoach_mcp::registry::CallResult>,
+) -> Result<stagecoach_mcp::output::Outcome, stagecoach_mcp::registry::FunctionError> {
+    render_scoped(tool, args, data, "")
+}

@@ -12,11 +12,10 @@ use std::sync::Arc;
 use support::*;
 fn status_page(c: &Core, cursor: Option<&str>) -> serde_json::Value {
     serde_json::to_value(
-        stagecoach_mcp::output::render(
+        support::render(
             "status",
             &json!({"cursor":cursor}),
             c.status(StatusInput::default()).unwrap(),
-            true,
         )
         .unwrap(),
     )
@@ -512,10 +511,7 @@ fn oversized_labels_remain_reviewable_while_search_and_run_enforce_budgets() {
         .unwrap();
     assert_eq!(moved["incomplete"], false);
     assert_eq!(moved["set_id"], x.set_id);
-    let moved = serde_json::to_value(
-        stagecoach_mcp::output::render("act", &json!({}), moved, true).unwrap(),
-    )
-    .unwrap();
+    let moved = serde_json::to_value(support::render("act", &json!({}), moved).unwrap()).unwrap();
     assert!(moved.to_string().len() < 24_000);
     assert!(moved["changes"]["items"][0]["label"]
         .as_str()
@@ -530,10 +526,8 @@ fn oversized_labels_remain_reviewable_while_search_and_run_enforce_budgets() {
             &ctx(),
         )
         .unwrap();
-    let reviewed = serde_json::to_value(
-        stagecoach_mcp::output::render("changes", &json!({}), reviewed, true).unwrap(),
-    )
-    .unwrap();
+    let reviewed =
+        serde_json::to_value(support::render("changes", &json!({}), reviewed).unwrap()).unwrap();
     assert_eq!(reviewed["changes"], moved["changes"]);
     let r = run::execute(c, "return 'x'.repeat(60000);", &ctx(), false);
     assert!(r.error.is_none());
@@ -697,8 +691,7 @@ fn large_pending_set_has_individually_reviewable_proposals() {
         )
         .unwrap();
     let summary = serde_json::to_value(
-        stagecoach_mcp::output::render("changes", &json!({"set_id":x.set_id}), summary, true)
-            .unwrap(),
+        support::render("changes", &json!({"set_id":x.set_id}), summary).unwrap(),
     )
     .unwrap();
     assert!(summary.to_string().len() < 24000);
@@ -715,11 +708,10 @@ fn large_pending_set_has_individually_reviewable_proposals() {
             )
             .unwrap();
         // The pending row shows a clipped preview and a fetch-authoritative-text call.
-        let shown_v = stagecoach_mcp::output::render(
+        let shown_v = support::render(
             "changes",
             &json!({"set_id":x.set_id,"pending_id":id}),
             shown,
-            true,
         )
         .unwrap();
         let row = &serde_json::to_value(&shown_v).unwrap()["items"]["items"][0];
@@ -805,6 +797,8 @@ fn irreversible_items_do_not_block_independent_draft_undo() {
                 status: None,
             });
             c.calendar("calendar.create", json!({"event":e}), &x)
+                .unwrap()
+                .into_value()
                 .unwrap()
         } else {
             c.send(draft(), &x).unwrap()
@@ -906,6 +900,8 @@ fn one_walk_undoes_a_move_calendar_change_draft_and_discards_a_pending_send() {
     )
     .unwrap();
     c.calendar("calendar.create", json!({"event":event()}), &x)
+        .unwrap()
+        .into_value()
         .unwrap();
     c.draft(draft(), &x).unwrap();
     let pending = c.send(draft(), &x).unwrap();
@@ -933,7 +929,7 @@ fn one_walk_undoes_a_move_calendar_change_draft_and_discards_a_pending_send() {
             json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}),
             &ctx(),
         )
-        .unwrap();
+        .unwrap().into_value().unwrap();
     assert!(events["events"].as_array().unwrap().is_empty());
     // The draft was deleted (moved to Trash).
     assert!(mail.list("Drafts", 100).unwrap().is_empty());
@@ -1085,7 +1081,10 @@ fn an_uncertain_item_in_the_middle_stops_the_walk() {
         .into_iter()
         .find(|f| f.name == "act")
         .unwrap();
-    let outcome = f.outcome(&json!({"action":"undo","set_id":x.set_id}), result.clone());
+    let outcome = f.outcome(
+        &json!({"action":"undo","set_id":x.set_id}),
+        fixture_result(f.name, result.clone()).unwrap(),
+    );
     assert!(outcome.is_ok());
     assert!(
         outcome.unwrap().content("act").contains("unverified"),
@@ -1957,7 +1956,7 @@ fn a_clipped_undo_note_keeps_its_identity_and_recovers_whole() {
         whole_note.len() > 160,
         "fixture must exceed the clip budget"
     );
-    let out = stagecoach_mcp::output::render_scoped("act", &json!({}), raw, true, &scope).unwrap();
+    let out = support::render_scoped("act", &json!({}), raw, &scope).unwrap();
     let v = serde_json::to_value(&out).unwrap();
     // The note's prose is clipped…
     let shown = v["undo_note"].as_str().unwrap();
@@ -2258,8 +2257,7 @@ fn act_undo_changes_and_pending_send_wire_bytes() {
             assert!(row["at"].is_i64());
             row["at"] = json!(0);
         }
-        let mut view =
-            stagecoach_mcp::output::render(tool, &json!({}), receipt.clone(), true).unwrap();
+        let mut view = support::render(tool, &json!({}), receipt.clone()).unwrap();
         view.seq = 0;
         assert_eq!(Some(receipt.to_string().as_str()), expected.next());
         assert_eq!(

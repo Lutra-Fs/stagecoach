@@ -25,6 +25,8 @@ fn own_events_conditional_writes_snapshot_and_unified_undo() {
     let x = ctx();
     let out = c
         .calendar("calendar.create", json!({"event":event()}), &x)
+        .unwrap()
+        .into_value()
         .unwrap();
     let e = out["mutation"]["event"].clone();
     assert!(!out.to_string().contains("BEGIN:VCALENDAR"));
@@ -53,6 +55,8 @@ fn own_events_conditional_writes_snapshot_and_unified_undo() {
             json!({"event":edited,"expected_revision":e["revision"]}),
             &y,
         )
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(changed["mutation"]["event"]["title"], "Edited");
     let undo = c.act(ActInput::Undo { set_id: y.set_id }, &ctx()).unwrap();
@@ -64,6 +68,8 @@ fn own_events_conditional_writes_snapshot_and_unified_undo() {
             json!({"calendar":"personal","id":e["id"]}),
             &ctx(),
         )
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(current["object"]["events"][0]["title"], "Event");
     assert_eq!(
@@ -148,6 +154,8 @@ fn a_missing_calendar_backend_keeps_the_invitation_available_for_confirmation() 
     let owner = ctx();
     let preview = ready
         .calendar("calendar.create", json!({"event":invite}), &owner)
+        .unwrap()
+        .into_value()
         .unwrap();
     let id = preview["pending_id"].as_str().unwrap();
     let token = ready.confirmation_preview(&owner.subject, id).unwrap().1;
@@ -175,6 +183,8 @@ fn queued_calendar_write_blocks_further_mutation() {
     let x = ctx();
     let v = c
         .calendar("calendar.create", json!({"event":event()}), &x)
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(v["incomplete"], true);
     assert!(c
@@ -206,9 +216,10 @@ fn recurrence_is_refused_and_agenda_budget_is_enforced() {
     .with_calendar(Box::new(b), "UTC".into());
     let raw = c
         .calendar("agenda", json!({"date":"2026-11-15"}), &ctx())
+        .unwrap()
+        .into_value()
         .unwrap();
-    let output =
-        stagecoach_mcp::output::render("agenda", &json!({"date":"2026-11-15"}), raw, true).unwrap();
+    let output = support::render("agenda", &json!({"date":"2026-11-15"}), raw).unwrap();
     assert!(output.page.truncated);
 }
 #[test]
@@ -254,6 +265,8 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
     .with_calendar(Box::new(calendar()), "UTC".into());
     let created = c
         .calendar("calendar.create", json!({"event":event()}), &ctx())
+        .unwrap()
+        .into_value()
         .unwrap();
     let original = created["mutation"]["event"].clone();
     let mut invitation = original.clone();
@@ -265,6 +278,8 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
             json!({"event":invitation,"expected_revision":original["revision"]}),
             &x,
         )
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(pending["state"], "pending");
     let id = pending["pending_id"].as_str().unwrap();
@@ -276,6 +291,8 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
         json!({"event":later,"expected_revision":original["revision"]}),
         &ctx(),
     )
+    .unwrap()
+    .into_value()
     .unwrap();
     assert_eq!(
         c.apply(
@@ -294,6 +311,8 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
     let x = ctx();
     let p = c
         .calendar("calendar.create", json!({"event":guest}), &x)
+        .unwrap()
+        .into_value()
         .unwrap();
     let id = p["pending_id"].as_str().unwrap();
     let token = c.confirmation_preview("owner", id).unwrap().1;
@@ -310,6 +329,8 @@ fn confirmation_rechecks_etag_and_current_attendees_before_update_or_delete() {
             json!({"calendar":"personal","id":event["id"],"expected_revision":event["revision"]}),
             &ctx(),
         )
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(p["state"], "pending");
     assert_eq!(p["before"]["attendees"].as_array().unwrap().len(), 1);
@@ -327,6 +348,8 @@ fn dependent_calendar_updates_and_create_undo_as_one_set() {
         let initial = if created_in_set { x.clone() } else { ctx() };
         let mut e = c
             .calendar("calendar.create", json!({"event":event()}), &initial)
+            .unwrap()
+            .into_value()
             .unwrap()["mutation"]["event"]
             .clone();
         let id = e["id"].clone();
@@ -338,6 +361,8 @@ fn dependent_calendar_updates_and_create_undo_as_one_set() {
                     json!({"event":e,"expected_revision":e["revision"]}),
                     &x,
                 )
+                .unwrap()
+                .into_value()
                 .unwrap()["mutation"]["event"]
                 .clone();
         }
@@ -351,7 +376,10 @@ fn dependent_calendar_updates_and_create_undo_as_one_set() {
         if created_in_set {
             assert!(result.is_err());
         } else {
-            assert_eq!(result.unwrap()["object"]["events"][0]["title"], "Event");
+            assert_eq!(
+                result.unwrap().into_value().unwrap()["object"]["events"][0]["title"],
+                "Event"
+            );
         }
     }
 }
@@ -366,6 +394,8 @@ fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
     let x = ctx();
     let mut e = c
         .calendar("calendar.create", json!({"event":event()}), &x)
+        .unwrap()
+        .into_value()
         .unwrap()["mutation"]["event"]
         .clone();
     e["title"] = json!("Set edit");
@@ -375,6 +405,8 @@ fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
             json!({"event":e,"expected_revision":e["revision"]}),
             &x,
         )
+        .unwrap()
+        .into_value()
         .unwrap()["mutation"]["event"]
         .clone();
     e["title"] = json!("Unrelated edit");
@@ -384,6 +416,8 @@ fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
         json!({"event":e,"expected_revision":e["revision"]}),
         &ctx(),
     )
+    .unwrap()
+    .into_value()
     .unwrap();
     assert_eq!(
         c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap()["incomplete"],
@@ -395,6 +429,8 @@ fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
             json!({"calendar":"personal","id":id}),
             &ctx()
         )
+        .unwrap()
+        .into_value()
         .unwrap()["object"]["events"][0]["title"],
         "Unrelated edit"
     );
@@ -483,7 +519,7 @@ fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
             )
             .unwrap();
         assert_eq!(r["incomplete"], unrelated);
-        let events=c.calendar("calendar.events",json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}),&ctx()).unwrap();
+        let events=c.calendar("calendar.events",json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}),&ctx()).unwrap().into_value().unwrap();
         assert_eq!(
             events["events"].as_array().unwrap().len(),
             usize::from(unrelated)
@@ -557,8 +593,7 @@ fn oversized_calendar_results_and_sets_remain_reviewable_and_undoable() {
             )
             .unwrap();
         let shown = serde_json::to_value(
-            stagecoach_mcp::output::render("changes", &json!({"set_id":x.set_id}), shown, true)
-                .unwrap(),
+            support::render("changes", &json!({"set_id":x.set_id}), shown).unwrap(),
         )
         .unwrap();
         assert!(shown.to_string().len() < 24_000);
@@ -599,12 +634,9 @@ fn oversized_calendar_results_and_sets_remain_reviewable_and_undoable() {
             )
             .unwrap();
         assert_eq!(undo["incomplete"], false);
-        let undo = serde_json::to_value(
-            stagecoach_mcp::output::render("act", &json!({}), undo, true).unwrap(),
-        )
-        .unwrap();
+        let undo = serde_json::to_value(support::render("act", &json!({}), undo).unwrap()).unwrap();
         assert!(undo.to_string().len() < 24_000);
-        let remaining = c.calendar("calendar.events", json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}), &ctx()).unwrap();
+        let remaining = c.calendar("calendar.events", json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}), &ctx()).unwrap().into_value().unwrap();
         assert_eq!(remaining["events"], json!([]));
         let reviewed = c
             .changes(
@@ -637,6 +669,8 @@ fn calendar_identity_is_not_limited_by_the_presentation_budget() {
     e.uid = "x".repeat(300);
     let result = c
         .calendar("calendar.create", json!({"event":e}), &ctx())
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(result["mutation"]["event"]["uid"], "x".repeat(300));
     assert_eq!(
@@ -647,7 +681,7 @@ fn calendar_identity_is_not_limited_by_the_presentation_budget() {
             .len(),
         1
     );
-    let events = c.calendar("calendar.events", json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}), &ctx()).unwrap();
+    let events = c.calendar("calendar.events", json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"}), &ctx()).unwrap().into_value().unwrap();
     assert_eq!(events["events"][0]["uid"], "x".repeat(300));
 }
 
@@ -666,6 +700,8 @@ fn aggregate_calendar_history_compacts_event_details_without_losing_records() {
         e.description = Some("x".repeat(200));
         let result = c
             .calendar("calendar.create", json!({"event":e}), &x)
+            .unwrap()
+            .into_value()
             .unwrap();
         assert!(result["mutation"]["event"].is_object());
     }
@@ -678,10 +714,8 @@ fn aggregate_calendar_history_compacts_event_details_without_losing_records() {
             &ctx(),
         )
         .unwrap();
-    let shown = serde_json::to_value(
-        stagecoach_mcp::output::render("changes", &json!({}), shown, true).unwrap(),
-    )
-    .unwrap();
+    let shown =
+        serde_json::to_value(support::render("changes", &json!({}), shown).unwrap()).unwrap();
     assert!(shown.to_string().len() < 24_000);
     let records = shown["calendar"]["items"].as_array().unwrap();
     assert!(!records.is_empty());

@@ -341,6 +341,10 @@ impl CallOutput for crate::run::RunOutput {
     }
 }
 pub enum CallResult {
+    Status(StatusOutput),
+    Search(SearchOutput),
+    Mail(MailOutput),
+    Agenda(crate::calendar::AgendaOutput),
     Run(crate::run::RunOutput),
     Data(Value),
     Changes(ChangesOutput),
@@ -356,22 +360,43 @@ impl CallResult {
     pub(crate) fn call_ok(&self) -> bool {
         match self {
             Self::Run(r) => r.call_ok(),
-            Self::Data(_) => true,
+            Self::Data(_) | Self::Status(_) | Self::Search(_) | Self::Mail(_) | Self::Agenda(_) => {
+                true
+            }
             Self::Changes(c) => c.call_ok(),
             Self::Pending(p) => p.call_ok(),
             Self::Calendar(c) => c.call_ok(),
         }
     }
-    pub(crate) fn into_value(self) -> Result<Value, FunctionError> {
+    pub fn into_value(self) -> Result<Value, FunctionError> {
         let result = match self {
             Self::Run(r) => serde_json::to_value(r),
             Self::Data(v) => return Ok(v),
+            Self::Status(v) => serde_json::to_value(v),
+            Self::Search(v) => serde_json::to_value(v),
+            Self::Mail(v) => serde_json::to_value(v),
+            Self::Agenda(v) => serde_json::to_value(v),
             Self::Changes(ChangesOutput::Set(s)) => return s.into_value(),
             Self::Changes(c) => serde_json::to_value(c),
             Self::Pending(p) => serde_json::to_value(p),
             Self::Calendar(c) => serde_json::to_value(c),
         };
         result.map_err(|_| FunctionError::OperationFailed)
+    }
+}
+impl From<StatusOutput> for CallResult {
+    fn from(v: StatusOutput) -> Self {
+        Self::Status(v)
+    }
+}
+impl From<SearchOutput> for CallResult {
+    fn from(v: SearchOutput) -> Self {
+        Self::Search(v)
+    }
+}
+impl From<MailOutput> for CallResult {
+    fn from(v: MailOutput) -> Self {
+        Self::Mail(v)
     }
 }
 pub type Handler =
@@ -778,20 +803,20 @@ fn build_functions() -> Vec<Function> {
     use crate::calendar::*;
     use Effect::*;
     vec![
-        entry::<StatusInput,StatusOutput>("status","Counts and five/group; follow next or cursor.",Read,Some(CARD_URI),|c,v,_|c.status(parse(v)?).map(CallResult::Data)),
-        entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(CallResult::Data)),
-        entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,Some(CARD_URI),|c,v,_|c.read(parse(v)?).map(CallResult::Data)),
+        entry::<StatusInput,StatusOutput>("status","Counts and five/group; follow next or cursor.",Read,Some(CARD_URI),|c,v,_|c.status(parse(v)?).map(CallResult::Status)),
+        entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(CallResult::Search)),
+        entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,Some(CARD_URI),|c,v,_|c.read(parse(v)?).map(CallResult::Mail)),
         entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys or undo set_id; inspect changes on failure."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Changes(ChangesOutput::Set(s)))),
-        entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,x|c.calendar("agenda",v,x).map(CallResult::Data)),
+        entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,x|c.calendar("agenda",v,x)),
         entry::<ChangesInput,ChangesOutput>("changes","Read sets/set_id or pending_id; undo with act.",Read,Some(CARD_URI),|c,v,x|c.changes_receipt(parse(v)?,x).map(CallResult::Changes)),
         entry::<Empty,FoldersOutput>("mail.folders","List folder names.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.folders().map(CallResult::Data)}),
         entry::<crate::confirmation::MailDraft,PendingOutput>("mail.draft","Save a reversible draft. Optional reply_key and reply_folder preserve threading.",Reversible,None,|c,v,x|c.draft_receipt(v,x).map(CallResult::Pending)),
         entry::<crate::confirmation::MailDraft,PendingOutput>("mail.send","Prepare an irreversible send for confirmation. No submission occurs inside run.",Irreversible,None,|c,v,x|c.send_receipt(v,x).map(CallResult::Pending)),
-        entry::<Empty,CalendarsOutput>("calendar.calendars","List configured calendars.",Read,None,|c,v,x|{let _:Empty=parse(v.clone())?;c.calendar("calendar.calendars",v,x).map(CallResult::Data)}),
-        entry::<ItemsInput,ItemsOutput>("calendar.items","Every to-do of one calendar or of all configured ones.",Read,None,|c,v,x|c.calendar("calendar.items",v,x).map(CallResult::Data)),
-        entry::<EventsInput,EventsOutput>("calendar.events","Overlapping events in [from,to), RFC3339 timestamps with explicit offsets.",Read,None,|c,v,x|c.calendar("calendar.events",v,x).map(CallResult::Data)),
-        entry::<GetInput,ObjectOutput>("calendar.get","Whole server object with all components; private source is never exposed.",Read,None,|c,v,x|c.calendar("calendar.get",v,x).map(CallResult::Data)),
-        entry::<RangeInput,BusyOutput>("calendar.freeBusy","Merged busy intervals in [from,to). Errors never imply free time.",Read,None,|c,v,x|c.calendar("calendar.freeBusy",v,x).map(CallResult::Data)),
+        entry::<Empty,CalendarsOutput>("calendar.calendars","List configured calendars.",Read,None,|c,v,x|{let _:Empty=parse(v.clone())?;c.calendar("calendar.calendars",v,x)}),
+        entry::<ItemsInput,ItemsOutput>("calendar.items","Every to-do of one calendar or of all configured ones.",Read,None,|c,v,x|c.calendar("calendar.items",v,x)),
+        entry::<EventsInput,EventsOutput>("calendar.events","Overlapping events in [from,to), RFC3339 timestamps with explicit offsets.",Read,None,|c,v,x|c.calendar("calendar.events",v,x)),
+        entry::<GetInput,ObjectOutput>("calendar.get","Whole server object with all components; private source is never exposed.",Read,None,|c,v,x|c.calendar("calendar.get",v,x)),
+        entry::<RangeInput,BusyOutput>("calendar.freeBusy","Merged busy intervals in [from,to). Errors never imply free time.",Read,None,|c,v,x|c.calendar("calendar.freeBusy",v,x)),
         entry::<EventInput,CalendarWriteOutput>("calendar.create","Create an event or to-do (component). Attendees become a pending confirmation. Recurrence is refused.",Reversible,None,|c,v,x|c.calendar_write("calendar.create",v,x).map(CallResult::Calendar)),
         entry::<UpdateInput,CalendarWriteOutput>("calendar.update","Conditional update with strong expected_revision. Current or proposed attendees require confirmation.",Reversible,None,|c,v,x|c.calendar_write("calendar.update",v,x).map(CallResult::Calendar)),
         entry::<DeleteInput,CalendarWriteOutput>("calendar.delete","Conditional delete with strong expected_revision. Attendees require confirmation.",Reversible,None,|c,v,x|c.calendar_write("calendar.delete",v,x).map(CallResult::Calendar)),

@@ -268,9 +268,6 @@ pub struct AgendaOutput {
     pub editing_available: bool,
     pub week_available: bool,
 }
-fn encode(value: impl Serialize) -> Result<Value, FunctionError> {
-    serde_json::to_value(value).map_err(|_| FunctionError::OperationFailed)
-}
 pub(crate) fn calendar_error(error: CalendarError) -> FunctionError {
     match error {
         CalendarError::Conflict(_) => FunctionError::CalendarConflict,
@@ -654,10 +651,16 @@ pub(crate) fn call(
     args: Value,
     matters_enabled: bool,
     lists: &Lists,
-) -> Result<Value, FunctionError> {
+) -> Result<crate::registry::CallResult, FunctionError> {
+    use crate::registry::CallResult;
+    fn encode(value: impl Serialize) -> Result<CallResult, FunctionError> {
+        serde_json::to_value(value)
+            .map(CallResult::Data)
+            .map_err(|_| FunctionError::OperationFailed)
+    }
     let Some(backend) = backend else {
         return if name == "agenda" {
-            encode(AgendaOutput {
+            Ok(CallResult::Agenda(AgendaOutput {
                 configured: false,
                 message: Some("Calendar not configured".into()),
                 date: None,
@@ -670,7 +673,7 @@ pub(crate) fn call(
                 unreadable: 0,
                 editing_available: false,
                 week_available: false,
-            })
+            }))
         } else {
             Err(FunctionError::CalendarUnavailable)
         };
@@ -694,7 +697,7 @@ pub(crate) fn call(
             if let (Some(a), Some(b)) = (&i.from, &i.to) {
                 valid_range(a, b)?;
             }
-            agenda(&**b, zone, i, records()?).and_then(encode)
+            agenda(&**b, zone, i, records()?).map(CallResult::Agenda)
         }
         "calendar.calendars" => encode(CalendarsOutput {
             calendars: b.calendars().map_err(calendar_error)?,

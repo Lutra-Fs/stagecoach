@@ -55,7 +55,9 @@ fn every_truncated_result_names_a_valid_next_call() {
             .find(|f| f.name == tool)
             .unwrap();
         let raw = (f.handler)(&c, args.clone(), &ctx()).unwrap();
-        let outcome = f.outcome(&args, raw).unwrap();
+        let outcome = f
+            .outcome(&args, fixture_result(f.name, raw).unwrap())
+            .unwrap();
         let text = outcome.content(tool);
         assert!(
             text.contains(&format!("{}(", name)) || text.contains("clipped"),
@@ -440,7 +442,7 @@ fn historical_rejection_is_not_a_failed_read() {
     let mut item = core.send(draft(), &ctx()).unwrap();
     item["state"] = json!("rejected");
     item["result"] = json!({"error":"conflict"});
-    let outcome = f.outcome(&json!({}), json!({"set_id":"history","changes":[],"calendar":[],"items":[item],"incomplete":true,"undo_instructions":"Inspect"})).unwrap();
+    let outcome = f.outcome(&json!({}), fixture_result(f.name, json!({"set_id":"history","changes":[],"calendar":[],"items":[item],"incomplete":true,"undo_instructions":"Inspect"})).unwrap()).unwrap();
     assert!(outcome.ok);
     let v: Value = serde_json::to_value(outcome).unwrap();
     assert_eq!(v["items"]["items"][0]["result"]["error"], "conflict");
@@ -467,7 +469,9 @@ fn stale_moves_are_typed_noops_and_do_not_abort_the_batch() {
         .find(|f| f.name == "act")
         .unwrap();
     let raw = (f.handler)(&c, args.clone(), &context).unwrap();
-    let output = f.outcome(&args, raw).unwrap();
+    let output = f
+        .outcome(&args, fixture_result(f.name, raw).unwrap())
+        .unwrap();
     assert!(!output.ok);
     assert!(output.content("act").contains("flagged"));
     let v = serde_json::to_value(output).unwrap();
@@ -680,7 +684,11 @@ fn attachment_names_are_display_text() {
     let outcome = f
         .outcome(
             &json!({"key":"1@fixture","folder":"Inbox"}),
-            (f.handler)(&c, json!({"key":"1@fixture","folder":"Inbox"}), &ctx()).unwrap(),
+            fixture_result(
+                f.name,
+                (f.handler)(&c, json!({"key":"1@fixture","folder":"Inbox"}), &ctx()).unwrap(),
+            )
+            .unwrap(),
         )
         .unwrap();
     assert!(outcome
@@ -689,12 +697,18 @@ fn attachment_names_are_display_text() {
 }
 
 // Check the serialized server shape, including duplicate keys (Value would silently erase them).
-fn wire(tool: &str, args: Value, raw: Value) -> output::Outcome {
+fn wire(
+    tool: &str,
+    args: Value,
+    raw: impl Into<stagecoach_mcp::registry::CallResult>,
+) -> output::Outcome {
     let f = stagecoach_mcp::registry::registry()
         .into_iter()
         .find(|f| f.name == tool)
         .unwrap();
-    let out = f.outcome(&args, raw).unwrap();
+    let out = f
+        .outcome(&args, fixture_result(f.name, raw).unwrap())
+        .unwrap();
     struct Unique;
     impl<'de> serde::de::Visitor<'de> for Unique {
         type Value = ();
@@ -856,7 +870,10 @@ fn agenda_capabilities_and_all_clipped_fields_have_recovery() {
     let out = wire(
         "agenda",
         args.clone(),
-        c.calendar("agenda", args, &ctx()).unwrap(),
+        c.calendar("agenda", args, &ctx())
+            .unwrap()
+            .into_value()
+            .unwrap(),
     );
     let v = serde_json::to_value(out).unwrap();
     assert_eq!(v["configured"], true);
@@ -939,7 +956,7 @@ fn draft_wire_keeps_saved_and_uncertain_outcomes_and_rejects_unknown_states() {
     }
     let mut invalid = raw;
     invalid["state"] = json!("exectued");
-    assert!(output::render("draft", &json!({}), invalid, true).is_err());
+    assert!(support::render("draft", &json!({}), invalid).is_err());
 }
 
 #[test]
@@ -1008,7 +1025,10 @@ fn oversized_identity_in_a_read_cursor_cannot_make_a_continuation_loop() {
         .unwrap();
     let args = json!({"key":key,"folder":"Inbox"});
     let mut p = f
-        .outcome(&args, (f.handler)(&c, args.clone(), &ctx()).unwrap())
+        .outcome(
+            &args,
+            fixture_result(f.name, (f.handler)(&c, args.clone(), &ctx()).unwrap()).unwrap(),
+        )
         .unwrap();
     let mut steps = 0;
     loop {
@@ -1019,7 +1039,10 @@ fn oversized_identity_in_a_read_cursor_cannot_make_a_continuation_loop() {
         p = match output::resolve(&n.tool, &n.args, "").unwrap().unwrap() {
             output::Resolution::Output(p) => p,
             output::Resolution::Arguments(args) => f
-                .outcome(&args, (f.handler)(&c, args.clone(), &ctx()).unwrap())
+                .outcome(
+                    &args,
+                    fixture_result(f.name, (f.handler)(&c, args.clone(), &ctx()).unwrap()).unwrap(),
+                )
                 .unwrap(),
         };
         steps += 1;
@@ -1107,7 +1130,7 @@ fn oversized_pending_proposal_keeps_its_actionable_shell() {
     let first = serde_json::to_value(
         f.outcome_scoped(
             &json!({"set_id":x.set_id,"pending_id":pending["pending_id"]}),
-            json!({"set_id":x.set_id,"changes":[],"calendar":[],"items":[pending],"incomplete":false,"undo_instructions":"Inspect"}),
+            fixture_result("changes", json!({"set_id":x.set_id,"changes":[],"calendar":[],"items":[pending],"incomplete":false,"undo_instructions":"Inspect"})).unwrap(),
             &scope,
         )
         .unwrap(),

@@ -290,6 +290,8 @@ fn calendar_set_labels_state_the_actual_outcome() {
     );
     let x = ctx();
     c.calendar("calendar.create", json!({"event":event()}), &x)
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(set_row(&c, &x)["label"], json!("Event added"));
 
@@ -344,6 +346,8 @@ fn calendar_set_labels_state_the_actual_outcome() {
     });
     let pending = c
         .calendar("calendar.create", json!({"event":guest}), &x)
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(pending["state"], json!("pending"));
     let id = pending["pending_id"].as_str().unwrap().to_owned();
@@ -391,6 +395,8 @@ fn pending_send_and_event_sets_are_named_by_their_contents() {
     });
     let pending = c
         .calendar("calendar.create", json!({"event":guest}), &e)
+        .unwrap()
+        .into_value()
         .unwrap();
     assert_eq!(pending["state"], json!("pending"));
     assert_eq!(
