@@ -89,13 +89,12 @@ pub(super) fn text(
     scope: &str,
     tool: &str,
     text: String,
-    _chunk: usize,
     after: Option<Next>,
 ) -> Result<Next, FunctionError> {
     save(scope, tool, Payload::Text(text), after)
 }
 pub(super) fn full(scope: &str, text: String) -> Result<Next, FunctionError> {
-    self::text(scope, "changes", text, PART, None)
+    self::text(scope, "changes", text, None)
 }
 pub(super) fn call(scope: &str, next: Next) -> Result<Next, FunctionError> {
     save(scope, &next.tool, Payload::Call(next.args), None)

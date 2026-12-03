@@ -17,7 +17,6 @@ pub(super) fn view(d: crate::run::RunOutput, scope: &str) -> Result<Outcome, Fun
                     scope,
                     "query",
                     serde_json::to_string(&e).map_err(|_| FunctionError::OperationFailed)?,
-                    CODE,
                     None,
                 )?)
             } else {
@@ -34,7 +33,7 @@ pub(super) fn view(d: crate::run::RunOutput, scope: &str) -> Result<Outcome, Fun
     let whole = serde_json::to_string(&result).map_err(|_| FunctionError::OperationFailed)?;
     let preview = Clipped::make(&whole, CODE);
     let next = if preview.was_cut() {
-        Some(continuation::text(scope, "query", whole, CODE, None)?)
+        Some(continuation::text(scope, "query", whole, None)?)
     } else {
         None
     };

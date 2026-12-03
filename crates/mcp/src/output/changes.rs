@@ -36,18 +36,8 @@ pub struct SetRow {
     /// Epoch seconds of the set's last item; absent when no record carries a time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<i64>,
-    /// Not serialized: the shared authoritative snapshot that recovers a clipped label.
-    #[serde(skip)]
-    pub recovery_call: Option<Next>,
 }
 impl Recover for SetRow {
-    /// A clipped label is display text: its recovery is the authoritative snapshot, the
-    /// same single `details` call every other clipped field on this view uses.
-    fn recovery(&self) -> Option<Next> {
-        (self.label.as_ref().is_some_and(Clipped::was_cut))
-            .then(|| self.recovery_call.clone())
-            .flatten()
-    }
     fn clipped(&self) -> bool {
         self.label.as_ref().is_some_and(Clipped::was_cut)
     }
@@ -161,6 +151,18 @@ fn page<T: Serialize + Recover>(
 ) -> Result<Page<T>, FunctionError> {
     Page::build(rows, ITEM, None, scope, "changes", details)
 }
+fn snapshot_page<T: Serialize + Recover>(
+    scope: &str,
+    rows: Vec<T>,
+    snapshot: &mut impl FnMut() -> Result<Next, FunctionError>,
+) -> Result<Page<T>, FunctionError> {
+    let details = if rows.iter().any(Recover::clipped) {
+        Some(snapshot()?)
+    } else {
+        None
+    };
+    page(scope, rows, details)
+}
 fn finish(data: ChangesData, ok: bool) -> Outcome {
     let mut meta = PageInfo::new(0, Some(0), None);
     for p in [&data.changes.page, &data.calendar.page, &data.items.page]
@@ -215,15 +217,22 @@ pub(super) fn pending(d: PendingOutput, scope: &str) -> Result<Outcome, Function
 }
 pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome, FunctionError> {
     let ok = read || d.call_ok();
-    let authoritative = serde_json::to_string(&d).map_err(|_| FunctionError::OperationFailed)?;
+    let mut saved: Option<Next> = None;
+    let mut snapshot = || -> Result<Next, FunctionError> {
+        if let Some(next) = &saved {
+            return Ok(next.clone());
+        }
+        let text = serde_json::to_string(&d).map_err(|_| FunctionError::OperationFailed)?;
+        let next = continuation::text(scope, "changes", text, None)?;
+        saved = Some(next.clone());
+        Ok(next)
+    };
     let mut whole_note: Option<String> = None;
     // One authoritative snapshot, created when any row clips, is the recovery call for
     // every clipped display field — whether the row is shown now or deferred by paging.
-    let details =
-        |scope: &str, text: &str| continuation::text(scope, "changes", text.to_owned(), CODE, None);
-    let mut data = match d {
+    let mut data = match &d {
         ChangesOutput::Set(d) => {
-            let mut data = empty(Some(d.set_id), d.undo_instructions);
+            let mut data = empty(Some(d.set_id.clone()), d.undo_instructions.clone());
             data.memory_pending = d.memory_pending;
             data.incomplete = d.incomplete;
             // The stop's set id is an identity, not prose: it becomes a ready call, and the
@@ -231,40 +240,36 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
             // their own (they exist only in this response).
             data.undo_next = d
                 .undo_stop
+                .clone()
                 .map(|set| Next::call("changes", serde_json::json!({ "set_id": set })));
-            if let Some(note) = d.undo_note {
+            if let Some(note) = &d.undo_note {
                 let clipped = Clipped::short(note.clone());
-                data.undo_note = if clipped.was_cut() {
-                    Some(Clipped(clipped.0, true))
-                } else {
-                    Some(clipped)
-                };
+                data.undo_note = Some(clipped);
                 // Store the whole note for the recovery continuation below.
-                whole_note = Some(note);
+                whole_note = Some(note.clone());
             }
             // One authoritative snapshot per response recovers every clipped display field
             // on every row — shown now or deferred by paging.
-            let snapshot = details(scope, &authoritative)?;
-            data.changes = page(
+            data.changes = snapshot_page(
                 scope,
                 d.changes
-                    .into_iter()
-                    .map(|r| move_row(r.record, Some(r.outcome), r.reason))
+                    .iter()
+                    .map(|r| move_row(r.record.clone(), Some(r.outcome), r.reason.clone()))
                     .collect(),
-                Some(snapshot.clone()),
+                &mut snapshot,
             )?;
-            data.calendar = page(
+            data.calendar = snapshot_page(
                 scope,
                 d.calendar
-                    .into_iter()
+                    .iter()
                     .map(|r| CalendarRow {
-                        set_id: r.set_id,
-                        operation: r.operation,
-                        subject: Clipped::short(r.subject),
+                        set_id: r.set_id.clone(),
+                        operation: r.operation.clone(),
+                        subject: Clipped::short(&r.subject),
                         state: r.state,
-                        calendar: r.calendar,
+                        calendar: r.calendar.clone(),
                         object_id:
-                            r.mutation.and_then(|m| match m {
+                            r.mutation.clone().and_then(|m| match m {
                                 stagecoach_types::calendar::CalendarMutation::Applied {
                                     object_id,
                                     ..
@@ -278,46 +283,44 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
                             }),
                         undo_available: r.undo_available,
                         incomplete: r.incomplete,
-                        undo_instructions: Clipped::short(r.undo_instructions),
+                        undo_instructions: Clipped::short(&r.undo_instructions),
                     })
                     .collect(),
-                Some(snapshot.clone()),
+                &mut snapshot,
             )?;
-            data.items = page(
+            data.items = snapshot_page(
                 scope,
                 d.items
-                    .into_iter()
-                    .map(|r| pending_row(r, scope))
+                    .iter()
+                    .map(|r| pending_row(r.clone(), scope))
                     .collect::<Result<_, _>>()?,
-                Some(snapshot),
+                &mut snapshot,
             )?;
             data
         }
         ChangesOutput::Recent(d) => {
-            let mut data = empty(None, d.instructions);
+            let mut data = empty(None, d.instructions.clone());
             // The sets page is built with the authoritative snapshot as its recovery: a
             // clipped label (or a deferred set row) names the one call that reads it whole.
-            let snapshot = details(scope, &authoritative)?;
-            data.sets = Some(page(
+            data.sets = Some(snapshot_page(
                 scope,
                 d.sets
-                    .into_iter()
+                    .iter()
                     .map(|s| SetRow {
                         label: s.label.as_deref().map(Clipped::short),
                         at: s.at,
-                        set_id: s.set_id,
-                        recovery_call: Some(snapshot.clone()),
+                        set_id: s.set_id.clone(),
                     })
                     .collect(),
-                Some(snapshot.clone()),
+                &mut snapshot,
             )?);
             data.pending = Some(page(
                 scope,
                 d.pending
-                    .into_iter()
+                    .iter()
                     .map(|r| PendingRef {
-                        pending_id: r.pending_id,
-                        set_id: r.set_id,
+                        pending_id: r.pending_id.clone(),
+                        set_id: r.set_id.clone(),
                         expires_at: r.expires_at,
                     })
                     .collect(),
@@ -327,8 +330,7 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
         }
     };
     let note_cut = data.undo_note.as_ref().is_some_and(Clipped::was_cut);
-    let cut = note_cut
-        || data.undo_instructions.was_cut()
+    let cut = data.undo_instructions.was_cut()
         || data.changes.items.iter().any(Recover::clipped)
         || data.calendar.items.iter().any(Recover::clipped)
         || data.items.items.iter().any(Recover::clipped)
@@ -337,25 +339,18 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
             .as_ref()
             .is_some_and(|p| p.items.iter().any(Recover::clipped));
     if cut {
-        data.details = Some(details(scope, &authoritative)?);
+        data.details = Some(snapshot()?);
     }
     // A clipped note recovers through its own continuation: the authoritative snapshot
     // would re-deliver the whole typed result, but the note is this call's words, so its
     // continuation carries exactly them.
     if note_cut {
         if let Some(note) = whole_note {
-            let said = data
-                .undo_note
-                .as_ref()
-                .map(|n| n.0.clone())
-                .unwrap_or_default();
-            let _ = said;
             data.details = Some(continuation::text(
                 scope,
                 "changes",
                 note,
-                PART,
-                data.undo_next.clone(),
+                data.details.clone().or_else(|| data.undo_next.clone()),
             )?);
         }
     }
@@ -376,7 +371,7 @@ pub(super) fn move_row(
         outcome,
         reason: reason.map(Clipped::short),
         undone_by: r.undone_by,
-        set_id: r.set_id,
+        set_id: r.set_id.clone(),
         label: r.label.map(Clipped::short),
     }
 }
@@ -395,15 +390,14 @@ fn pending_row(r: PendingOutput, scope: &str) -> Result<PendingRow, FunctionErro
             scope,
             "changes",
             serde_json::to_string(&r).map_err(|_| FunctionError::OperationFailed)?,
-            PART,
             None,
         )?)
     } else {
         None
     };
     Ok(PendingRow {
-        pending_id: r.pending_id,
-        set_id: r.set_id,
+        pending_id: r.pending_id.clone(),
+        set_id: r.set_id.clone(),
         kind: r.kind,
         state: r.state,
         subject,
@@ -417,7 +411,7 @@ fn pending_row(r: PendingOutput, scope: &str) -> Result<PendingRow, FunctionErro
         editable: r.editable,
         before: r.before,
         proposed: r.proposed,
-        operation: r.operation,
+        operation: r.operation.clone(),
         next,
         result: r.result,
     })

@@ -469,7 +469,7 @@ pub fn check(mut outcome: Outcome, tool: &str, scope: &str) -> Result<Outcome, F
         let next = if matches!(outcome.view, View::Code { .. }) && after.is_some() {
             after.unwrap()
         } else {
-            continuation::text(scope, tool_for_fragments(tool), whole, CODE, after)?
+            continuation::text(scope, tool_for_fragments(tool), whole, after)?
         };
         match &mut outcome.view {
             View::Code { result, .. } => *result = Value::Null,

@@ -25,7 +25,9 @@ impl Recover for MailRow {
         self.next.clone()
     }
     fn clipped(&self) -> bool {
-        self.subject.was_cut() || self.from_name.was_cut()
+        self.subject.was_cut()
+            || self.from_name.was_cut()
+            || self.reason.as_ref().is_some_and(Clipped::was_cut)
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -114,13 +116,22 @@ pub(super) fn status(args: &Value, d: StatusOutput, scope: &str) -> Result<Outco
     let mut groups = std::collections::BTreeMap::new();
     // The census is authoritative: one snapshot recovers every clipped row of every group,
     // including rows deferred by paging.
-    let census = serde_json::to_string(&d).map_err(|_| FunctionError::OperationFailed)?;
+    let mut saved: Option<Next> = None;
+    let mut snapshot = || -> Result<Next, FunctionError> {
+        if let Some(next) = &saved {
+            return Ok(next.clone());
+        }
+        let text = serde_json::to_string(&d).map_err(|_| FunctionError::OperationFailed)?;
+        let next = continuation::text(scope, "status", text, None)?;
+        saved = Some(next.clone());
+        Ok(next)
+    };
     let mut meta = PageInfo::new(0, Some(d.total), None);
     for (name, items) in [
-        ("todos", d.todos),
-        ("waiting", d.waiting),
-        ("unsure", d.unsure),
-        ("unjudgeable", d.unjudgeable),
+        ("todos", &d.todos),
+        ("waiting", &d.waiting),
+        ("unsure", &d.unsure),
+        ("unjudgeable", &d.unjudgeable),
     ] {
         let start = match requested {
             Some((g, n)) if g == name => n,
@@ -128,19 +139,19 @@ pub(super) fn status(args: &Value, d: StatusOutput, scope: &str) -> Result<Outco
             None => 0,
         };
         let total = items.len();
-        let rows = items
-            .into_iter()
+        let mut rows = items
+            .iter()
             .skip(start)
-            .map(|i| row(i.envelope, Some(i.reason), scope))
+            .map(|i| row(i.envelope.clone(), Some(i.reason.clone()), scope))
             .collect::<Result<Vec<_>, _>>()?;
         // The census is authoritative: one shared snapshot recovers every clipped row,
         // including rows deferred by paging.
-        let details = rows
-            .iter()
-            .any(Recover::clipped)
-            .then(|| continuation::text(scope, "status", census.clone(), CODE, None))
-            .transpose()?;
-        let mut p = Page::build(rows, STATUS_ITEM / 4, None, scope, "status", details)?;
+        for row in &mut rows {
+            if row.reason.as_ref().is_some_and(Clipped::was_cut) {
+                row.next = Some(snapshot()?);
+            }
+        }
+        let mut p = Page::build(rows, STATUS_ITEM / 4, None, scope, "status", None)?;
         p.page.total = Some(total);
         meta.shown += p.items.len();
         meta.recovery(p.page.next.clone());
@@ -162,7 +173,6 @@ pub(super) fn status(args: &Value, d: StatusOutput, scope: &str) -> Result<Outco
             scope,
             "status",
             d.last_run.unwrap(),
-            CODE,
             None,
         )?));
     }
@@ -193,13 +203,7 @@ pub(super) fn search(args: &Value, d: SearchOutput, scope: &str) -> Result<Outco
         .into_iter()
         .map(|e| row(e, None, scope))
         .collect::<Result<Vec<_>, _>>()?;
-    // `read` returns whole headers; paging-independent, so a deferred row can use it too.
-    // The row's own `next` names its read call; the shared handle is for rows without one.
-    let details = rows
-        .iter()
-        .find(|r| r.next.is_none() && r.clipped())
-        .map(|r| Next::call("read", serde_json::json!({"key":r.key,"folder":r.folder})));
-    let mut p = Page::build(rows, ITEM, after, scope, "search", details)?;
+    let mut p = Page::build(rows, ITEM, after, scope, "search", None)?;
     for row in &p.items {
         p.page.recovery(row.next.clone());
     }

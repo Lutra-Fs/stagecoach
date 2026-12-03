@@ -185,7 +185,7 @@ pub struct MoveItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PendingOutput {
     pub pending_id: String,
     pub set_id: String,
