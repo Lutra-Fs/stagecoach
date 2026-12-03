@@ -2,6 +2,8 @@
 use crate::time;
 use stagecoach_types::calendar::*;
 
+pub type CalendarHook = Box<dyn FnOnce(&FakeCalendar) + Send>;
+
 pub struct FakeCalendar {
     pub calendars: Vec<Calendar>,
     pub events: std::cell::RefCell<Vec<Event>>,
@@ -12,8 +14,8 @@ pub struct FakeCalendar {
     /// Server object ids the census reports as unreadable (a corrupt item on the server).
     pub unreadable_todos: Vec<String>,
     pub unavailable_todo_list: Option<String>,
-    pub before_delete: std::cell::RefCell<Option<Box<dyn FnOnce(&FakeCalendar) + Send>>>,
-    pub after_todo_read: std::cell::RefCell<Option<Box<dyn FnOnce(&FakeCalendar) + Send>>>,
+    pub before_delete: std::cell::RefCell<Option<CalendarHook>>,
+    pub after_todo_read: std::cell::RefCell<Option<CalendarHook>>,
     pub todo_reads: std::cell::RefCell<Vec<String>>,
 }
 impl FakeCalendar {

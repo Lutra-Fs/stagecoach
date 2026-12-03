@@ -18,10 +18,10 @@ fn create_not_visible(
     if change.operation != "create"
         || change.rejected
         || change.transfer_matter.is_some()
-        || !change
+        || change
             .matter_origin
             .as_ref()
-            .is_some_and(|origin| origin.mail == *key)
+            .is_none_or(|origin| origin.mail != *key)
     {
         return Ok(false);
     }
@@ -49,6 +49,10 @@ fn create_not_visible(
 }
 
 /// Apply the published inputs in a dedicated matter change set.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Convenience entry accepts explicit borrowed dependencies and list configuration."
+)]
 pub fn apply(
     calendar: &dyn CalendarBackend,
     store: &dyn Store,
@@ -76,6 +80,10 @@ pub fn apply(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Single orchestration boundary consumes borrowed dependencies and list configuration without another wrapper."
+)]
 pub fn apply_groups(
     calendar: &dyn CalendarBackend,
     store: &dyn Store,

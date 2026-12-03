@@ -32,6 +32,10 @@ impl<'a> Session<'a> {
         Self::census(backend, store, action, waiting, groups, set, dry, true)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal census constructor keeps borrowed backends, list scope and verification policy explicit."
+    )]
     pub(super) fn census(
         backend: &'a dyn CalendarBackend,
         store: &'a dyn Store,

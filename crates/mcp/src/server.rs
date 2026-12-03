@@ -365,11 +365,14 @@ impl ServerHandler for McpServer {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let mut result = ListResourcesResult::default();
-        result.ttl_ms = Some(3600000);
-        result.cache_scope = Some(CacheScope::Public);
-        result.resources =
-            vec![Resource::new(registry::CARD_URI, "Stagecoach card").with_mime_type(APP_MIME)];
+        let mut result = ListResourcesResult {
+            ttl_ms: Some(3600000),
+            cache_scope: Some(CacheScope::Public),
+            resources: vec![
+                Resource::new(registry::CARD_URI, "Stagecoach card").with_mime_type(APP_MIME)
+            ],
+            ..Default::default()
+        };
         result.resources.extend(skills::resources());
         Ok(result)
     }

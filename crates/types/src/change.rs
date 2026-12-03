@@ -99,6 +99,10 @@ impl OutboxKind {
 }
 /// Unified protective change view, ordered by a single durable creation sequence.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Owned receipt snapshots are passed by value; keep a single representation across persistence and undo."
+)]
 pub enum ChangeRecord {
     Move(MoveRecord),
     Calendar(calendar::CalendarChange),

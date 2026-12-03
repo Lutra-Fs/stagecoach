@@ -99,6 +99,10 @@ pub(super) fn full(scope: &str, text: String) -> Result<Next, FunctionError> {
 pub(super) fn call(scope: &str, next: Next) -> Result<Next, FunctionError> {
     save(scope, &next.tool, Payload::Call(next.args), None)
 }
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One continuation is resolved per call; avoid boxing the common output variant."
+)]
 pub enum Resolution {
     Output(Outcome),
     Arguments(Value),

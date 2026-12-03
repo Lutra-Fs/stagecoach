@@ -90,6 +90,10 @@ impl From<&MailDraft> for MailComposition {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One prepared action is consumed per request; extra heap indirection has no established benefit."
+)]
 pub(crate) enum PendingAction {
     Mail(MailDraft),
     Calendar(CalendarConfirmation),
@@ -123,6 +127,10 @@ struct SealedAction {
 /// The person-facing contents of one stored outbox payload, decoded by the module that wrote
 /// it. Labels are display text: a payload that cannot be read yields `None`, and the caller
 /// falls back to plain words instead of guessing the JSON shape.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "One decoded receipt is consumed per operation; retain direct payload ownership."
+)]
 pub(crate) enum Sealed {
     Draft(MailDraft),
     Send(MailDraft),

@@ -23,21 +23,13 @@ pub struct Config {
     pub mem: stagecoach_matters::mem::Config,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MattersConfig {
     #[serde(flatten)]
     pub groups: stagecoach_matters::live::ListGroups,
     #[serde(default)]
     pub enabled: bool,
-}
-impl Default for MattersConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            groups: Default::default(),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]

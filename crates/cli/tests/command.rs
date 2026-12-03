@@ -882,7 +882,7 @@ fn public_undo_closes_published_matter_set_before_first_receipt() {
     let set = "matters-local-fixture";
     store.publish_matter_mail(&mail, &verdict, set).unwrap();
     value(command(dir.path(), &["undo", set, "--json"]), 0);
-    assert!(store.set_is_closed(&set).unwrap());
+    assert!(store.set_is_closed(set).unwrap());
     assert!(store.publish_matter_mail(&mail, &verdict, set).is_err());
     assert!(store.calendar_changes().unwrap().is_empty());
 }

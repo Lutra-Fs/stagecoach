@@ -649,7 +649,7 @@ fn many_pending_confirmations_are_paged_not_failed() {
 #[test]
 fn attachment_names_are_display_text() {
     let mut m = message(1);
-    let names = vec!["x".repeat(60_000), "normal.txt".into()];
+    let names = ["x".repeat(60_000), "normal.txt".into()];
     m.attachments = names
         .iter()
         .map(|filename| {

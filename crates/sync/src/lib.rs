@@ -16,6 +16,10 @@ use std::time::Instant;
 
 /// Reconcile before the inbox census. A dry run previews recovery without writing
 /// protective state. Ambiguous recovery prevents further work and remains loud.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Composition boundary receives independent synchronous services explicitly."
+)]
 pub fn run_sync(
     mail: &dyn MailBackend,
     store: &dyn Store,

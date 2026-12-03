@@ -157,7 +157,7 @@ pub struct Report {
 impl Report {
     pub fn classifier_warning(&self) -> bool {
         self.classifier == ClassifierObservation::Outage
-            && self.consecutive_service_failures % 3 != 0
+            && !self.consecutive_service_failures.is_multiple_of(3)
     }
 
     pub fn warnings(&self) -> Vec<String> {

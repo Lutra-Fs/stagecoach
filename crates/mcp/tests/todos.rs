@@ -687,7 +687,7 @@ fn status_and_read_report_todo_available() {
         vec![],
     );
     let status = bare.status(Default::default()).unwrap();
-    assert_eq!(status.todo_available, false);
+    assert!(!status.todo_available);
     let read = bare
         .read(stagecoach_mcp::registry::ReadInput {
             key: "1@fixture".into(),
@@ -695,7 +695,7 @@ fn status_and_read_report_todo_available() {
             part: None,
         })
         .unwrap();
-    assert_eq!(read.todo_available, false);
+    assert!(!read.todo_available);
     // Calendar but no configured list: still false.
     let no_list = Core::new(
         mail_with_subject("Check the meter"),
@@ -703,16 +703,13 @@ fn status_and_read_report_todo_available() {
         vec![],
     )
     .with_calendar(Box::new(two_calendars()), "UTC".into());
-    assert_eq!(
-        no_list.status(Default::default()).unwrap().todo_available,
-        false
-    );
+    assert!(!no_list.status(Default::default()).unwrap().todo_available);
     // Both: true, and rendered views carry it too.
     let c = core_with_lists(
         mail_with_subject("Check the meter"),
         SqliteStore::in_memory().unwrap(),
     );
-    assert_eq!(c.status(Default::default()).unwrap().todo_available, true);
+    assert!(c.status(Default::default()).unwrap().todo_available);
     let view =
         support::render("status", &json!({}), c.status(Default::default()).unwrap()).unwrap();
     assert_eq!(serde_json::to_value(&view).unwrap()["todo_available"], true);
@@ -1057,7 +1054,7 @@ fn an_unreadable_todo_is_counted_and_the_agenda_survives() {
         view.content("agenda")
     );
     // The outcome stays ok: the readable data is served, the count is information.
-    assert_eq!(view.ok, true);
+    assert!(view.ok);
 }
 
 /// Performance fix: the to-do census runs only where a VTODO can live, and event reads

@@ -571,12 +571,7 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
             serde_json::to_value(result).unwrap()
         };
         assert_eq!(result["isError"], true, "{route}: {result}");
-        // `apply` returns the pending row at the top level; other routes nest it in a set.
-        let row = if route == "apply" {
-            &result["structuredContent"]["items"]["items"][0]
-        } else {
-            &result["structuredContent"]["items"]["items"][0]
-        };
+        let row = &result["structuredContent"]["items"]["items"][0];
         assert_eq!(row["state"], "rejected");
         assert_eq!(row["incomplete"], false);
         let summary = result["content"][0]["text"].as_str().unwrap();

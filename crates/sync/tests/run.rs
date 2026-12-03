@@ -1041,8 +1041,8 @@ fn permanent_rejections_do_not_starve_later_moves_across_runs() {
         message.envelope.flagged = true;
         f.mail.inner.insert(message);
     }
-    for index in 20..23 {
-        let mut message = f.mail.inner.read(&order[index].at).unwrap();
+    for envelope in &order[20..23] {
+        let mut message = f.mail.inner.read(&envelope.at).unwrap();
         message.envelope.flagged = false;
         f.mail.inner.insert(message);
         let report = f.run(false);
@@ -1050,17 +1050,7 @@ fn permanent_rejections_do_not_starve_later_moves_across_runs() {
             (report.executed, report.failed, report.deferred_moves),
             (1, 20, 0)
         );
-        assert!(f
-            .mail
-            .inner
-            .find(INBOX, &order[index].key)
-            .unwrap()
-            .is_none());
-        assert!(f
-            .mail
-            .inner
-            .find(ARCHIVE, &order[index].key)
-            .unwrap()
-            .is_some());
+        assert!(f.mail.inner.find(INBOX, &envelope.key).unwrap().is_none());
+        assert!(f.mail.inner.find(ARCHIVE, &envelope.key).unwrap().is_some());
     }
 }

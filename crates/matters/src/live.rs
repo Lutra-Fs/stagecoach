@@ -39,6 +39,10 @@ fn id() -> String {
 fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+#[expect(
+    clippy::large_enum_variant,
+    reason = "A short-lived decision owns its optional replacement; boxing adds allocation to the common write path."
+)]
 enum CalendarEdit {
     None,
     Create,

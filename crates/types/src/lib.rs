@@ -482,6 +482,10 @@ pub trait Store {
     /// Write the intent. `reverses` names the executed move an undo is reversing.
     /// Atomically associate the latest already-published verdict for this key, if any,
     /// so later verdict publication cannot change the derived correction example.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The atomic journal boundary explicitly requires identity, provenance and reversal metadata."
+    )]
     fn begin_move(
         &self,
         key: &MailKey,
@@ -499,6 +503,10 @@ pub trait Store {
     fn finish_move(&self, id: i64, state: MoveState) -> anyhow_free::Result<()>;
     /// A request refused before anything was attempted: one write of a terminal `Rejected` record, never an intent
     /// (an intent for a move that was not attempted could be reconciled into a fabricated execution).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The terminal journal boundary shares the explicit move identity and provenance fields."
+    )]
     fn record_rejected(
         &self,
         key: &MailKey,

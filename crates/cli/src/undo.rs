@@ -63,6 +63,22 @@ pub fn execute_set(core: &stagecoach_mcp::core::Core, set: &str) -> Result<(Valu
     Ok((result, code))
 }
 
+pub fn configured(
+    cfg: &crate::config::Config,
+    store: stagecoach_store::SqliteStore,
+    target: &Target,
+) -> Result<(Value, i32), String> {
+    match target {
+        Target::Set(set) => execute_set(&cfg.build_core(store)?, set),
+        Target::Move(id) => execute(
+            &stagecoach_himalaya::Himalaya::new(cfg.backend()),
+            &store,
+            &cfg.folders,
+            *id,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,21 +341,5 @@ mod tests {
         assert!(result["changes"].as_array().unwrap().is_empty());
         assert_eq!(execute_set(&core, "missing").unwrap().1, 0);
         assert_eq!(store.recent_moves(10).unwrap().len(), 1);
-    }
-}
-
-pub fn configured(
-    cfg: &crate::config::Config,
-    store: stagecoach_store::SqliteStore,
-    target: &Target,
-) -> Result<(Value, i32), String> {
-    match target {
-        Target::Set(set) => execute_set(&cfg.build_core(store)?, set),
-        Target::Move(id) => execute(
-            &stagecoach_himalaya::Himalaya::new(cfg.backend()),
-            &store,
-            &cfg.folders,
-            *id,
-        ),
     }
 }

@@ -118,14 +118,13 @@ pub fn execute(core: Arc<Core>, source: &str, ctx: &Ctx, read_only: bool) -> Run
             }),
         ),
     };
-    let result = RunOutput {
+
+    RunOutput {
         set_id: ctx.set_id.clone(),
         incomplete: error.is_some() || incomplete.get(),
         result,
         error,
-    };
-
-    result
+    }
 }
 fn write_slots(name: &str, args: &Value) -> usize {
     if name != "act" {
