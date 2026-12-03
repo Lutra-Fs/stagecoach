@@ -1,5 +1,5 @@
-use crate::keys::message_id_str;
 use rusqlite::{Connection, OpenFlags, Result};
+use stagecoach_matters::message_id_str;
 use stagecoach_types::{matter::*, MailKey};
 use std::path::Path;
 

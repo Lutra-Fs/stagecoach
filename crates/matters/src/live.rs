@@ -11,7 +11,7 @@ use stagecoach_types::{
 use std::collections::BTreeMap;
 
 mod adopt;
-pub(crate) use adopt::new_record;
+pub use adopt::new_record;
 mod census;
 mod completion;
 pub use completion::completion_target;
@@ -24,7 +24,7 @@ mod intake;
 pub use intake::{IntakeError, IntakeOutcome};
 mod lists;
 pub use lists::{mail_todo, resolve_list, ListGroups};
-pub(crate) use lists::{outside_locations, ListedTodos};
+pub use lists::{outside_locations, ListedTodos};
 mod view;
 pub use view::{calendar_projection, CalendarMatters};
 mod sent;

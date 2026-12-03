@@ -36,7 +36,7 @@ else  # build an older commit in a throwaway worktree that shares the target dir
   git worktree add -q --detach "$src" "$sha"
 fi
 say "building ${sha:0:7} (live: ${live:0:7})"
-(cd "$src" && CARGO_TARGET_DIR=$REPO/target CARGO_BUILD_JOBS=2 $CARGO build -q --release -p stagecoach-cli)
+(cd "$src" && CARGO_TARGET_DIR=$REPO/target CARGO_BUILD_JOBS=2 $CARGO build -q --release -p stagecoach-cli --bin stagecoach)
 bin=$PROD/bin/stagecoach-$sha
 install -m 0750 "$REPO/target/release/stagecoach" "$bin.new" && mv "$bin.new" "$bin"
 ln -sfn "stagecoach-$sha" "$PROD/bin/stagecoach.new" && mv -T "$PROD/bin/stagecoach.new" "$PROD/bin/stagecoach"

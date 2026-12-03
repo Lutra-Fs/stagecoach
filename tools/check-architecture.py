@@ -23,6 +23,8 @@ for package in json.loads(metadata)["packages"]:
             "stagecoach-store", "stagecoach-journal", "stagecoach-matters", "stagecoach-sync"
         }:
             errors.append(f"{name}: backend adapter depends on application crate {dep['name']}")
+        if name == "stagecoach-matters" and dep["name"] in {"rusqlite", "stagecoach-store"}:
+            errors.append(f"{name}: domain logic depends on concrete persistence {dep['name']}")
         if name == "stagecoach-store" and dep["name"].startswith("stagecoach-") and dep["name"] != "stagecoach-types":
             errors.append(f"{name}: persistence depends on application crate {dep['name']}")
         if name in {"stagecoach-types", "stagecoach-process"} and dep["name"].startswith("stagecoach-"):

@@ -77,7 +77,8 @@ fn parent_mail<'a>(uid: &'a str, receipt: &'a CalendarChange) -> Option<&'a str>
         .or_else(|| uid.strip_prefix("stagecoach-matter-"))
 }
 
-pub(crate) fn new_record(todo: Event, kind: MatterKind, keys: Vec<MatterKey>) -> Record {
+/// Initialize the binding and cached fields of an observed current to-do.
+pub fn new_record(todo: Event, kind: MatterKind, keys: Vec<MatterKey>) -> Record {
     Record {
         matter: Matter {
             uid: todo.uid.clone(),

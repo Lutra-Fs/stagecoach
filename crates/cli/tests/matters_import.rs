@@ -2,16 +2,15 @@ use serde_json::Value;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
 fn run(dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_stagecoach"))
+    Command::new(env!("CARGO_BIN_EXE_stagecoach-import-events"))
         .current_dir(dir)
-        .args(["matters", "import"])
         .args(args)
         .output()
         .unwrap()
 }
 
 fn fixture(dir: &Path) {
-    let schema = include_str!("../../matters/tests/fixtures/events.sql");
+    let schema = include_str!("../src/bin/import-events/fixtures/events.sql");
     fs::write(dir.join("fixture.sql"), format!("{schema}
         INSERT INTO events(id,title,kind,created_at,updated_at,changed_at) VALUES('sample','Old','waiting','t','t','t');
         UPDATE events SET question='这一步做完了吗？做完了我就改成等对方回复。' WHERE id='sample';

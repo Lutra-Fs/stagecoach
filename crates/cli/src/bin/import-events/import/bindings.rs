@@ -57,7 +57,7 @@ impl Bindings {
         } else if self.stable_ids.contains(uid) {
             return Err(format!("matter {uid} is bound to a different to-do"));
         } else {
-            let mut new = crate::live::new_record(todo.clone(), role, Vec::new());
+            let mut new = stagecoach_matters::live::new_record(todo.clone(), role, Vec::new());
             new.cache.owner_description = todo.description.is_some();
             new.cache.owner_due = todo.due.is_some();
             new

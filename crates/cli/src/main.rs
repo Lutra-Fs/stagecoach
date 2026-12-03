@@ -9,7 +9,6 @@ stagecoach sync [--dry-run] [--verbose] [--json] [--config PATH]
 stagecoach matters --json [--config PATH]
 stagecoach matters complete <uid> [--json] [--config PATH]
 stagecoach matters answer <uid> <question-id> <answer> [--json] [--config PATH]
-stagecoach matters import --events PATH [--dry-run] [--json] [--config PATH]
 stagecoach status [--json] [--config PATH]
 stagecoach undo <move-id|set-id> [--json] [--config PATH]
 stagecoach db-upgrade <old.db> <new.db> [--json]";
@@ -58,12 +57,11 @@ fn execute() -> Result<i32, String> {
     let (mut path, mut id) = (None, None);
     let mut args = args.peekable();
     let subcommand = if command == "matters" {
-        args.next_if(|a| a == "import" || a == "complete" || a == "answer")
+        args.next_if(|a| a == "complete" || a == "answer")
     } else {
         None
     };
     let subcommand = subcommand.as_deref().and_then(|s| s.to_str());
-    let import = subcommand == Some("import");
     let mut operand = |name: &str| {
         args.next_if(|a| !a.to_string_lossy().starts_with("--"))
             .and_then(|arg| arg.into_string().ok())
@@ -80,14 +78,9 @@ fn execute() -> Result<i32, String> {
         }),
         _ => None,
     };
-    let mut events = None;
     while let Some(arg) = args.next() {
-        if arg == "--dry-run" && (command == "sync" || import) && !dry_run {
+        if arg == "--dry-run" && command == "sync" && !dry_run {
             dry_run = true;
-        } else if arg == "--events" && import && events.is_none() {
-            events = Some(PathBuf::from(
-                args.next().ok_or("--events requires a path")?,
-            ));
         } else if arg == "--verbose" && command == "sync" && !verbose {
             verbose = true;
         } else if arg == "--json" && command != "serve" && !json {
@@ -109,9 +102,6 @@ fn execute() -> Result<i32, String> {
     if command == "undo" && id.is_none() {
         return Err("undo requires a positive move id or set id".into());
     }
-    if import && events.is_none() {
-        return Err("matters import requires --events PATH".into());
-    }
     let cfg = Config::load(path.as_deref())?;
     if let Some(action) = action {
         let (receipt, code) = matters::execute(&cfg, action)?;
@@ -127,14 +117,6 @@ fn execute() -> Result<i32, String> {
             }
         }
         return Ok(code);
-    }
-    if let Some(events) = events {
-        let report = stagecoach_cli::import_matters(&cfg, &events, dry_run)?;
-        println!(
-            "{}",
-            serde_json::to_string(&report).map_err(|e| e.to_string())?
-        );
-        return Ok(0);
     }
     if command == "serve" {
         stagecoach_cli::serve::run(cfg)?;

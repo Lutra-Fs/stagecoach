@@ -1,5 +1,6 @@
 [package]
 name = "stagecoach-cli"
+default-run = "stagecoach"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +9,12 @@ license.workspace = true
 name = "stagecoach"
 path = "src/main.rs"
 
+[[bin]]
+name = "stagecoach-import-events"
+path = "src/bin/import-events/main.rs"
+
 [dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
 stagecoach-store.workspace = true
 stagecoach-matters = { path="../matters" }
 stagecoach-calendula = { path = "../calendula" }
@@ -26,7 +32,6 @@ toml = "0.8"
 url = "2"
 
 [dev-dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
 stagecoach-calendula = { path="../calendula", features=["testing"] }
 stagecoach-journal = { path = "../journal", features = ["testing"] }
 tempfile = "3"

@@ -17,7 +17,8 @@ static BUSINESS_IDS: LazyLock<[(KeyKind, Regex); 4]> = LazyLock::new(|| {
 pub(crate) fn message_id(key: &MailKey) -> Option<&str> {
     message_id_str(&key.0)
 }
-pub(crate) fn message_id_str(key: &str) -> Option<&str> {
+/// Normalize a Message-ID while rejecting fallback content hashes.
+pub fn message_id_str(key: &str) -> Option<&str> {
     let value = key.trim().trim_start_matches('<').trim_end_matches('>');
     (!value.is_empty() && !value.starts_with("sha256:")).then_some(value)
 }

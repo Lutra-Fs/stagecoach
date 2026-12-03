@@ -1,7 +1,7 @@
 //! Pure mail-to-matter decisions. Callers supply a snapshot and apply a returned
 //! link (including its new keys and question) together with the calendar change.
 mod keys;
-pub use keys::{keys, KeyKind, MatterKey};
+pub use keys::{keys, message_id_str, KeyKind, MatterKey};
 
 use chrono::{DateTime, Days, NaiveDate};
 use stagecoach_types::{calendar::EventTime, Kind, MailKey, Message, Verdict, VerdictBody};
@@ -261,7 +261,6 @@ fn link(
     }
 }
 
-pub mod import;
 pub mod live;
 pub mod mem;
 mod replies;
