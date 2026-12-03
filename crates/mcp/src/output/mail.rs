@@ -62,26 +62,18 @@ pub struct StatusData {
 }
 
 use crate::registry::{Envelope, MailOutput, SearchOutput, StatusOutput};
-fn row(e: Envelope, raw_reason: Option<String>, _scope: &str) -> Result<MailRow, FunctionError> {
+fn row(e: Envelope, raw_reason: Option<String>) -> MailRow {
     let subject = Clipped::short(&e.subject);
     let from_name = Clipped::short(&e.from_name);
     let reason = raw_reason.as_ref().map(Clipped::short);
-    let cut =
-        subject.was_cut() || from_name.was_cut() || reason.as_ref().is_some_and(Clipped::was_cut);
-    let next = if reason.as_ref().is_some_and(Clipped::was_cut) {
-        Some(Next::call(
-            "query",
-            serde_json::json!({"source":format!("const s=await mail.status({{}});return [...s.todos,...s.waiting,...s.unsure,...s.unjudgeable].find(r=>r.envelope.key==={:?}).reason;",e.key.0)}),
-        ))
-    } else {
-        cut.then(|| {
-            Next::call(
-                "read",
-                serde_json::json!({"key":e.key,"folder":e.at.folder}),
-            )
-        })
-    };
-    Ok(MailRow {
+    // Status supplies an immutable census snapshot for clipped reasons.
+    let next = (subject.was_cut() || from_name.was_cut()).then(|| {
+        Next::call(
+            "read",
+            serde_json::json!({"key":e.key,"folder":e.at.folder}),
+        )
+    });
+    MailRow {
         key: e.key.0,
         folder: e.at.folder,
         from_name,
@@ -94,7 +86,7 @@ fn row(e: Envelope, raw_reason: Option<String>, _scope: &str) -> Result<MailRow,
         flagged: e.flagged,
         has_attachment: e.has_attachment,
         state: None,
-    })
+    }
 }
 pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionError> {
     let mut groups = std::collections::BTreeMap::new();
@@ -120,8 +112,8 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
         let total = items.len();
         let mut rows = items
             .iter()
-            .map(|i| row(i.envelope.clone(), Some(i.reason.clone()), scope))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|i| row(i.envelope.clone(), Some(i.reason.clone())))
+            .collect::<Vec<_>>();
         // The census is authoritative: one shared snapshot recovers every clipped row,
         // including rows deferred by paging.
         for row in &mut rows {
@@ -178,8 +170,8 @@ pub(super) fn search(args: &Value, d: SearchOutput, scope: &str) -> Result<Outco
     let rows = d
         .envelopes
         .into_iter()
-        .map(|e| row(e, None, scope))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|e| row(e, None))
+        .collect::<Vec<_>>();
     let mut p = Page::build(rows, ITEM, after, scope, "search", None)?;
     for row in &p.items {
         p.page.recovery(row.next.clone());

@@ -546,3 +546,27 @@ test("imported questions retain their exact wording in both locales", async () =
     }
   }
 });
+
+
+test("fragmented list pages append rows and preserve the next page", async () => {
+  const next = { tool: "status", args: { _page: "following" } };
+  const page = JSON.stringify({ view: "status", groups: { unsure: f.page([
+    { ...f.envelope, key: "fragment-row-1", subject: "First recovered row" },
+    { ...f.envelope, key: "fragment-row-2", subject: "Second recovered row" },
+  ]) } });
+  const middle = Math.floor(page.length / 2);
+  answer = (p) => p.arguments._page === "fixture-unsure"
+    ? frag(page.slice(0, middle), page.length, { tool: "status", args: { _page: "fragment-tail" } })
+    : p.arguments._page === "fragment-tail" ? frag(page.slice(middle), page.length, next)
+    : { structuredContent: { view: "row", value: { ...f.envelope, key: "last-row", subject: "Final recovered row" }, shown: 1, truncated: false } };
+  show(f.mailFixture);
+  await click("More · unsure");
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 10);
+  assert.match(root.textContent!, /First recovered row/);
+  assert.match(root.textContent!, /Second recovered row/);
+  await click("More · unsure");
+  assert.deepEqual(calls[2], { name: "status", arguments: { _page: "following" } });
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 11);
+  assert.match(root.textContent!, /Final recovered row/);
+  assert.equal(button("More · unsure"), undefined);
+});

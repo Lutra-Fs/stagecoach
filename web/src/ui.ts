@@ -41,8 +41,9 @@ export async function more(bridge: Bridge, next: Data, field?: string | readonly
   const r = await whole(bridge, toolData(await bridge.callServerTool({ name: next.tool, arguments: next.args })));
   if (r.tool_error && !r.view) throw new Notice(typeof r.tool_error === "string" ? r.tool_error : "");
   const part = field ? (typeof field === "string" ? [field] : field).reduce((value, key) => value?.[key], r) : r;
-  if (r.list_next !== undefined || !(Array.isArray(part) || part?.items)) return { rows: [r], next: r.list_next };
-  return { rows: items(part), next: Array.isArray(part) ? undefined : part.next };
+  if (Array.isArray(part) || Array.isArray(part?.items))
+    return { rows: items(part), next: (Array.isArray(part) ? undefined : part.next) ?? r.list_next };
+  return { rows: [r], next: r.list_next };
 }
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls = "") {
   const node = document.createElement(tag);

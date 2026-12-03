@@ -1140,7 +1140,6 @@ fn change_set(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn status(
     mail: &dyn MailBackend,
     store: &dyn Store,
