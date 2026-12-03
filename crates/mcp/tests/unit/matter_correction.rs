@@ -83,13 +83,15 @@ fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
         sync(&b, &s, set);
         let pending = s
             .begin_move(
-                &stagecoach_types::MailKey("unsettled".into()),
-                "Inbox",
-                "Archive",
-                "fixture",
-                0,
-                None,
-                Some(set),
+                stagecoach_types::MoveIntent {
+                    key: &stagecoach_types::MailKey("unsettled".into()),
+                    from: "Inbox",
+                    to: "Archive",
+                    via: "fixture",
+                    at: 0,
+                    set_id: Some(set),
+                    label: None,
+                },
                 None,
             )
             .unwrap();
@@ -135,13 +137,15 @@ fn newer_uncertain_move_stops_undo_before_an_older_calendar_requires_configurati
     sync(&backend, &store, set);
     let pending = store
         .begin_move(
-            &stagecoach_types::MailKey("newer".into()),
-            "Inbox",
-            "Archive",
-            "fixture",
-            0,
-            None,
-            Some(set),
+            stagecoach_types::MoveIntent {
+                key: &stagecoach_types::MailKey("newer".into()),
+                from: "Inbox",
+                to: "Archive",
+                via: "fixture",
+                at: 0,
+                set_id: Some(set),
+                label: None,
+            },
             None,
         )
         .unwrap();

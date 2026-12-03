@@ -686,15 +686,15 @@ fn move_batch(
             };
             if let Some(reason) = reason {
                 let id = store
-                    .record_rejected(
-                        &key,
-                        from,
-                        to,
-                        "mcp",
-                        chrono::Utc::now().timestamp(),
-                        Some(&ctx.set_id),
-                        label.as_deref(),
-                    )
+                    .record_rejected(stagecoach_types::MoveIntent {
+                        key: &key,
+                        from: from,
+                        to: to,
+                        via: "mcp",
+                        at: chrono::Utc::now().timestamp(),
+                        set_id: Some(&ctx.set_id),
+                        label: label.as_deref(),
+                    })
                     .map_err(stagecoach_journal::MoveError::from)?;
                 return Err(Authorization::Refused(stagecoach_journal::MoveOutcome {
                     move_id: Some(id),

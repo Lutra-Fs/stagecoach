@@ -887,19 +887,29 @@ fn uncertain_mail_move_is_explicit_in_the_briefing() {
     intake(&mut session(&b, &s, "one", false), &m, Kind::UserAction);
     let id = s
         .begin_move(
-            &m.envelope.key,
-            INBOX,
-            ARCHIVE,
-            "sync",
-            1,
-            None,
-            Some("mail"),
+            stagecoach_types::MoveIntent {
+                key: &m.envelope.key,
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 1,
+                set_id: Some("mail"),
+                label: None,
+            },
             None,
         )
         .unwrap();
     s.finish_move(id, MoveState::Unverified).unwrap();
-    s.record_rejected(&m.envelope.key, ARCHIVE, "Work", "sync", 2, None, None)
-        .unwrap();
+    s.record_rejected(stagecoach_types::MoveIntent {
+        key: &m.envelope.key,
+        from: ARCHIVE,
+        to: "Work",
+        via: "sync",
+        at: 2,
+        set_id: None,
+        label: None,
+    })
+    .unwrap();
     assert_eq!(
         briefing(&s).unwrap()["user_action"][0]["mails"][0].get("folder"),
         Some(&serde_json::Value::Null)
@@ -2418,15 +2428,15 @@ fn rejected_mail_history_leaves_room_for_a_follow_up_in_the_same_set() {
     let (calendar, store) = (calendar(), SqliteStore::in_memory().unwrap());
     for n in 0..SET_CAPACITY {
         store
-            .record_rejected(
-                &MailKey(format!("refused-{n}")),
-                INBOX,
-                ARCHIVE,
-                "fixture",
-                1,
-                Some("mixed"),
-                None,
-            )
+            .record_rejected(stagecoach_types::MoveIntent {
+                key: &MailKey(format!("refused-{n}")),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "fixture",
+                at: 1,
+                set_id: Some("mixed"),
+                label: None,
+            })
             .unwrap();
     }
     let mail = fixture("follow-up", None);

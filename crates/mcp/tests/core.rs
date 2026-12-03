@@ -1691,17 +1691,10 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         }
         fn begin_move(
             &self,
-            key: &MailKey,
-            from: &str,
-            to: &str,
-            via: &str,
-            at: i64,
+            intent: stagecoach_types::MoveIntent<'_>,
             reverses: Option<i64>,
-            set_id: Option<&str>,
-            label: Option<&str>,
         ) -> Result<i64> {
-            self.inner
-                .begin_move(key, from, to, via, at, reverses, set_id, label)
+            self.inner.begin_move(intent, reverses)
         }
         fn finish_move(&self, id: i64, state: MoveState) -> Result<()> {
             self.inner.finish_move(id, state)
@@ -1715,18 +1708,8 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         fn last_move(&self, key: &MailKey) -> Result<Option<MoveRecord>> {
             self.inner.last_move(key)
         }
-        fn record_rejected(
-            &self,
-            key: &MailKey,
-            from: &str,
-            to: &str,
-            via: &str,
-            at: i64,
-            set_id: Option<&str>,
-            label: Option<&str>,
-        ) -> Result<i64> {
-            self.inner
-                .record_rejected(key, from, to, via, at, set_id, label)
+        fn record_rejected(&self, intent: stagecoach_types::MoveIntent<'_>) -> Result<i64> {
+            self.inner.record_rejected(intent)
         }
         fn recent_moves(&self, limit: usize) -> Result<Vec<MoveRecord>> {
             self.inner.recent_moves(limit)
@@ -2087,13 +2070,15 @@ fn ambiguous_move_reconciled_by_capacity_refuses_the_next_write() {
     let set = ctx();
     let id = store
         .begin_move(
-            &MailKey("missing@fixture".into()),
-            "Inbox",
-            "Archive",
-            "mcp",
-            1,
-            None,
-            Some(&set.set_id),
+            stagecoach_types::MoveIntent {
+                key: &MailKey("missing@fixture".into()),
+                from: "Inbox",
+                to: "Archive",
+                via: "mcp",
+                at: 1,
+                set_id: Some(&set.set_id),
+                label: None,
+            },
             None,
         )
         .unwrap();
@@ -2134,13 +2119,15 @@ fn ambiguous_move_halts_the_run_after_a_caught_refusal() {
     let set = ctx();
     let id = store
         .begin_move(
-            &MailKey("missing@fixture".into()),
-            "Inbox",
-            "Archive",
-            "mcp",
-            1,
-            None,
-            Some(&set.set_id),
+            stagecoach_types::MoveIntent {
+                key: &MailKey("missing@fixture".into()),
+                from: "Inbox",
+                to: "Archive",
+                via: "mcp",
+                at: 1,
+                set_id: Some(&set.set_id),
+                label: None,
+            },
             None,
         )
         .unwrap();

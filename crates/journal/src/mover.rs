@@ -153,7 +153,15 @@ impl<'a> Mover<'a> {
         via: &str,
         reason: &str,
     ) -> Result<MoveOutcome, MoveError> {
-        let id = store.record_rejected(key, from, to, via, now(), self.set_id, self.label)?;
+        let id = store.record_rejected(stagecoach_types::MoveIntent {
+            key: key,
+            from: from,
+            to: to,
+            via: via,
+            at: now(),
+            set_id: self.set_id,
+            label: self.label,
+        })?;
         Ok(MoveOutcome {
             move_id: Some(id),
             state: MoveState::Rejected,
@@ -218,7 +226,18 @@ impl<'a> Mover<'a> {
         reverses: Option<i64>,
     ) -> Result<MoveOutcome, MoveError> {
         let from = &at.folder;
-        let id = store.begin_move(key, from, to, via, now(), reverses, self.set_id, self.label)?;
+        let id = store.begin_move(
+            stagecoach_types::MoveIntent {
+                key: key,
+                from: from,
+                to: to,
+                via: via,
+                at: now(),
+                set_id: self.set_id,
+                label: self.label,
+            },
+            reverses,
+        )?;
         let result = self.mail.move_mail(at, to);
         // A service failure must remain loud. The committed intent records the uncertain outcome.
         if let Err(BackendError::Service(_)) = &result {

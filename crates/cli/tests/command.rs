@@ -92,7 +92,18 @@ fn status_reports_protective_state_and_retry_details_without_mailbox_access() {
     let store = SqliteStore::open(&db).unwrap();
     let key = MailKey("one@example.test".into());
     let id = store
-        .begin_move(&key, INBOX, ARCHIVE, "sync", 0, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key,
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 0,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     store
         .put_verdict(&Verdict {
@@ -187,25 +198,29 @@ fn status_shows_recent_move_ids_for_undo_without_mailbox_access() {
     let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
     let first = store
         .begin_move(
-            &MailKey("first".into()),
-            INBOX,
-            ARCHIVE,
-            "test",
-            1,
-            None,
-            None,
+            stagecoach_types::MoveIntent {
+                key: &MailKey("first".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "test",
+                at: 1,
+                set_id: None,
+                label: None,
+            },
             None,
         )
         .unwrap();
     let second = store
         .begin_move(
-            &MailKey("second".into()),
-            INBOX,
-            ARCHIVE,
-            "test",
-            2,
-            None,
-            None,
+            stagecoach_types::MoveIntent {
+                key: &MailKey("second".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "test",
+                at: 2,
+                set_id: None,
+                label: None,
+            },
             None,
         )
         .unwrap();
@@ -796,13 +811,15 @@ fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
     let store = SqliteStore::open(path.join("state.db")).unwrap();
     let move_id = store
         .begin_move(
-            &MailKey("one@example.test".into()),
-            INBOX,
-            ARCHIVE,
-            "sync",
-            0,
-            None,
-            Some("partial"),
+            stagecoach_types::MoveIntent {
+                key: &MailKey("one@example.test".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 0,
+                set_id: Some("partial"),
+                label: None,
+            },
             None,
         )
         .unwrap();

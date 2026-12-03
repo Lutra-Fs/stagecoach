@@ -216,14 +216,16 @@ mod tests {
             .unwrap();
         let reverse = store
             .begin_move(
-                &message(1).envelope.key,
-                ARCHIVE,
-                INBOX,
-                "cli",
-                1,
+                stagecoach_types::MoveIntent {
+                    key: &message(1).envelope.key,
+                    from: ARCHIVE,
+                    to: INBOX,
+                    via: "cli",
+                    at: 1,
+                    set_id: Some("mixed"),
+                    label: None,
+                },
                 Some(original),
-                Some("mixed"),
-                None,
             )
             .unwrap();
         store.finish_move(reverse, MoveState::Unverified).unwrap();
@@ -278,10 +280,29 @@ mod tests {
         assert_eq!(code, 0);
         assert!(store.set_is_closed("source").unwrap());
         assert!(store
-            .begin_move(&key, INBOX, ARCHIVE, "sync", 7, None, Some("source"), None)
+            .begin_move(
+                stagecoach_types::MoveIntent {
+                    key: &key,
+                    from: INBOX,
+                    to: ARCHIVE,
+                    via: "sync",
+                    at: 7,
+                    set_id: Some("source"),
+                    label: None
+                },
+                None
+            )
             .is_err());
         assert!(store
-            .record_rejected(&key, INBOX, ARCHIVE, "cli", 8, Some("source"), None)
+            .record_rejected(stagecoach_types::MoveIntent {
+                key: &key,
+                from: INBOX,
+                to: ARCHIVE,
+                via: "cli",
+                at: 8,
+                set_id: Some("source"),
+                label: None
+            })
             .is_err());
         assert_eq!(execute_set(&core, "never-created").unwrap().1, 0);
         assert!(store.set_is_closed("never-created").unwrap());
@@ -293,13 +314,15 @@ mod tests {
         for i in 0..=SET_CAPACITY {
             let id = store
                 .begin_move(
-                    &message(i).envelope.key,
-                    INBOX,
-                    ARCHIVE,
-                    "sync",
-                    1,
-                    None,
-                    Some("oversized"),
+                    stagecoach_types::MoveIntent {
+                        key: &message(i).envelope.key,
+                        from: INBOX,
+                        to: ARCHIVE,
+                        via: "sync",
+                        at: 1,
+                        set_id: Some("oversized"),
+                        label: None,
+                    },
                     None,
                 )
                 .unwrap();
@@ -326,15 +349,15 @@ mod tests {
     fn rejected_and_unknown_sets_are_noops_like_mcp() {
         let (_dir, _mail, store, core) = fixture(vec![]);
         store
-            .record_rejected(
-                &message(1).envelope.key,
-                INBOX,
-                ARCHIVE,
-                "sync",
-                1,
-                Some("rejected"),
-                None,
-            )
+            .record_rejected(stagecoach_types::MoveIntent {
+                key: &message(1).envelope.key,
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 1,
+                set_id: Some("rejected"),
+                label: None,
+            })
             .unwrap();
         let (result, code) = execute_set(&core, "rejected").unwrap();
         assert_eq!(code, 0);

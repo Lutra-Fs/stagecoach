@@ -358,6 +358,18 @@ impl<'a> std::ops::Deref for OpLockGuard<'a> {
     }
 }
 
+/// Named identity and provenance shared by begun and rejected mail moves.
+#[derive(Debug, Clone, Copy)]
+pub struct MoveIntent<'a> {
+    pub key: &'a MailKey,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub via: &'a str,
+    pub at: i64,
+    pub set_id: Option<&'a str>,
+    pub label: Option<&'a str>,
+}
+
 /// Local observations, queued matter inputs and protective history. See README for retention.
 pub trait Store {
     fn matter_deliveries(&self) -> anyhow_free::Result<Vec<matter::Delivery>>;
@@ -482,41 +494,15 @@ pub trait Store {
     /// Write the intent. `reverses` names the executed move an undo is reversing.
     /// Atomically associate the latest already-published verdict for this key, if any,
     /// so later verdict publication cannot change the derived correction example.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The atomic journal boundary explicitly requires identity, provenance and reversal metadata."
-    )]
-    fn begin_move(
-        &self,
-        key: &MailKey,
-        from: &str,
-        to: &str,
-        via: &str,
-        at: i64,
-        reverses: Option<i64>,
-        set_id: Option<&str>,
-        label: Option<&str>,
-    ) -> anyhow_free::Result<i64>;
+    fn begin_move(&self, intent: MoveIntent<'_>, reverses: Option<i64>)
+        -> anyhow_free::Result<i64>;
     /// Close an intent. One transaction: when `state` is `Executed` and the record has `reverses`, the reversed
     /// move's `undone_by` is set in the same write (so an undo can never be recorded half-way, and reconciliation
     /// of a reverse intent completes the link too).
     fn finish_move(&self, id: i64, state: MoveState) -> anyhow_free::Result<()>;
     /// A request refused before anything was attempted: one write of a terminal `Rejected` record, never an intent
     /// (an intent for a move that was not attempted could be reconciled into a fabricated execution).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The terminal journal boundary shares the explicit move identity and provenance fields."
-    )]
-    fn record_rejected(
-        &self,
-        key: &MailKey,
-        from: &str,
-        to: &str,
-        via: &str,
-        at: i64,
-        set_id: Option<&str>,
-        label: Option<&str>,
-    ) -> anyhow_free::Result<i64>;
+    fn record_rejected(&self, intent: MoveIntent<'_>) -> anyhow_free::Result<i64>;
     fn open_intents(&self) -> anyhow_free::Result<Vec<MoveRecord>>;
     fn get_move(&self, id: i64) -> anyhow_free::Result<Option<MoveRecord>>;
     fn last_move(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>>;

@@ -308,17 +308,10 @@ impl Store for Mem {
     }
     fn begin_move(
         &self,
-        key: &MailKey,
-        from: &str,
-        to: &str,
-        via: &str,
-        at: i64,
+        intent: stagecoach_types::MoveIntent<'_>,
         reverses: Option<i64>,
-        set_id: Option<&str>,
-        label: Option<&str>,
     ) -> Result<i64> {
-        self.inner
-            .begin_move(key, from, to, via, at, reverses, set_id, label)
+        self.inner.begin_move(intent, reverses)
     }
     fn finish_move(&self, id: i64, state: MoveState) -> Result<()> {
         self.inner.finish_move(id, state)
@@ -332,18 +325,8 @@ impl Store for Mem {
     fn last_move(&self, key: &MailKey) -> Result<Option<MoveRecord>> {
         self.inner.last_move(key)
     }
-    fn record_rejected(
-        &self,
-        key: &MailKey,
-        from: &str,
-        to: &str,
-        via: &str,
-        at: i64,
-        set_id: Option<&str>,
-        label: Option<&str>,
-    ) -> Result<i64> {
-        self.inner
-            .record_rejected(key, from, to, via, at, set_id, label)
+    fn record_rejected(&self, intent: stagecoach_types::MoveIntent<'_>) -> Result<i64> {
+        self.inner.record_rejected(intent)
     }
     fn recent_moves(&self, n: usize) -> Result<Vec<MoveRecord>> {
         self.inner.recent_moves(n)

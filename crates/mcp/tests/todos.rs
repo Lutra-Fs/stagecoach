@@ -1683,15 +1683,15 @@ fn matter_set_undo_cancels_the_todo_and_mail_set_undo_restores_the_message() {
     .intake(&first, &v, "2026-11-25".parse().unwrap(), &[])
     .unwrap();
     store
-        .record_rejected(
-            &first.envelope.key,
-            "Archive",
-            "Work",
-            "test",
-            1,
-            None,
-            None,
-        )
+        .record_rejected(stagecoach_types::MoveIntent {
+            key: &first.envelope.key,
+            from: "Archive",
+            to: "Work",
+            via: "test",
+            at: 1,
+            set_id: None,
+            label: None,
+        })
         .unwrap();
     assert_eq!(
         stagecoach_matters::briefing(&store).unwrap()["user_action"][0]["mails"][0]["folder"],

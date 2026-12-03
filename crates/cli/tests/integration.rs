@@ -401,13 +401,15 @@ fn recovery_failures_and_ambiguous_moves_block_new_work_and_alert() {
         let store = SqliteStore::in_memory().unwrap();
         let id = store
             .begin_move(
-                &message(1).envelope.key,
-                INBOX,
-                ARCHIVE,
-                "sync",
-                0,
-                None,
-                None,
+                stagecoach_types::MoveIntent {
+                    key: &message(1).envelope.key,
+                    from: INBOX,
+                    to: ARCHIVE,
+                    via: "sync",
+                    at: 0,
+                    set_id: None,
+                    label: None,
+                },
                 None,
             )
             .unwrap();
@@ -454,7 +456,18 @@ fn dry_run_previews_intents_and_verdicts_without_writing_or_notifying() {
     let store = SqliteStore::in_memory().unwrap();
     let key = message(1).envelope.key;
     let id = store
-        .begin_move(&key, INBOX, ARCHIVE, "sync", 0, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key,
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 0,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     let notify = Alerts::default();
     let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
@@ -1436,13 +1449,15 @@ fn matter_preview_has_a_separate_budget_and_replaces_old_pending_judgments() {
     for i in 0..19 {
         let id = s
             .begin_move(
-                &MailKey(format!("m{i}")),
-                INBOX,
-                ARCHIVE,
-                "sync",
-                0,
-                None,
-                Some("automatic-mail"),
+                stagecoach_types::MoveIntent {
+                    key: &MailKey(format!("m{i}")),
+                    from: INBOX,
+                    to: ARCHIVE,
+                    via: "sync",
+                    at: 0,
+                    set_id: Some("automatic-mail"),
+                    label: None,
+                },
                 None,
             )
             .unwrap();

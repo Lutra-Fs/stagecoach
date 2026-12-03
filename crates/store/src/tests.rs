@@ -61,7 +61,18 @@ fn store_contract(store: &dyn Store) {
     store.set_hands_off(&key(), 2).unwrap();
     assert!(store.is_hands_off(&key()).unwrap());
     let first = store
-        .begin_move(&key(), INBOX, ARCHIVE, "sync", 10, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 10,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     let record = store.get_move(first).unwrap().unwrap();
     assert_eq!(record.state, MoveState::Intent);
@@ -75,7 +86,18 @@ fn store_contract(store: &dyn Store) {
     assert!(store.finish_move(first, MoveState::Rejected).is_err());
     assert!(store.finish_move(999, MoveState::Executed).is_err());
     let second = store
-        .begin_move(&key(), ARCHIVE, INBOX, "cli", 11, Some(first), None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: ARCHIVE,
+                to: INBOX,
+                via: "cli",
+                at: 11,
+                set_id: None,
+                label: None,
+            },
+            Some(first),
+        )
         .unwrap();
     assert!(second > first);
     store.finish_move(second, MoveState::Executed).unwrap();
@@ -154,7 +176,18 @@ fn thread_contention<S: Store + Send + Sync + 'static>(first: Arc<S>, second: Ar
         .is_err());
     // The operation lock must not prevent committing its own write-ahead intent.
     first
-        .begin_move(&key(), INBOX, ARCHIVE, "test", 1, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "test",
+                at: 1,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     drop(guard);
     acquired_rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -224,7 +257,18 @@ fn read_only_cannot_change_source_state_or_create_missing_database() {
     let key = key();
     let store = SqliteStore::open(&path).unwrap();
     let id = store
-        .begin_move(&key, INBOX, ARCHIVE, "sync", 0, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key,
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 0,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     let snapshot = SqliteStore::open_read_only(&path).unwrap();
     assert!(snapshot.finish_move(id, MoveState::Rejected).is_err());
@@ -240,10 +284,32 @@ fn read_only_cannot_change_source_state_or_create_missing_database() {
 fn store_validates_reverse_identity_and_blocks_pending_duplicates() {
     let store = SqliteStore::in_memory().unwrap();
     let original = store
-        .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 1,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     assert!(store
-        .begin_move(&key(), ARCHIVE, INBOX, "cli", 2, Some(original), None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: ARCHIVE,
+                to: INBOX,
+                via: "cli",
+                at: 2,
+                set_id: None,
+                label: None
+            },
+            Some(original)
+        )
         .is_err());
     store.finish_move(original, MoveState::Executed).unwrap();
     for (k, from, to, id) in [
@@ -252,22 +318,77 @@ fn store_validates_reverse_identity_and_blocks_pending_duplicates() {
         (key(), ARCHIVE, INBOX, 999),
     ] {
         assert!(store
-            .begin_move(&k, from, to, "cli", 2, Some(id), None, None)
+            .begin_move(
+                stagecoach_types::MoveIntent {
+                    key: &k,
+                    from: from,
+                    to: to,
+                    via: "cli",
+                    at: 2,
+                    set_id: None,
+                    label: None
+                },
+                Some(id)
+            )
             .is_err());
     }
     let reverse = store
-        .begin_move(&key(), ARCHIVE, INBOX, "cli", 2, Some(original), None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: ARCHIVE,
+                to: INBOX,
+                via: "cli",
+                at: 2,
+                set_id: None,
+                label: None,
+            },
+            Some(original),
+        )
         .unwrap();
     assert!(store
-        .begin_move(&key(), ARCHIVE, INBOX, "cli", 3, Some(original), None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: ARCHIVE,
+                to: INBOX,
+                via: "cli",
+                at: 3,
+                set_id: None,
+                label: None
+            },
+            Some(original)
+        )
         .is_err());
     store.finish_move(reverse, MoveState::Rejected).unwrap();
     let retry = store
-        .begin_move(&key(), ARCHIVE, INBOX, "cli", 4, Some(original), None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: ARCHIVE,
+                to: INBOX,
+                via: "cli",
+                at: 4,
+                set_id: None,
+                label: None,
+            },
+            Some(original),
+        )
         .unwrap();
     store.finish_move(retry, MoveState::Executed).unwrap();
     assert!(store
-        .begin_move(&key(), ARCHIVE, INBOX, "cli", 5, Some(original), None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: ARCHIVE,
+                to: INBOX,
+                via: "cli",
+                at: 5,
+                set_id: None,
+                label: None
+            },
+            Some(original)
+        )
         .is_err());
 }
 
@@ -287,43 +408,80 @@ fn owner_examples_are_derived_bounded_and_use_prior_verdict() {
     };
     store.put_verdict(&v).unwrap();
     let automatic = store
-        .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 1,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     store.finish_move(automatic, MoveState::Executed).unwrap();
     assert!(store.recent_corrections(20).unwrap().is_empty());
     let reverse = store
         .begin_move(
-            &key(),
-            ARCHIVE,
-            INBOX,
-            "cli",
-            2,
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: ARCHIVE,
+                to: INBOX,
+                via: "cli",
+                at: 2,
+                set_id: None,
+                label: None,
+            },
             Some(automatic),
-            None,
-            None,
         )
         .unwrap();
     assert!(store.recent_corrections(20).unwrap().is_empty());
     store.finish_move(reverse, MoveState::Executed).unwrap();
     let manual = store
-        .begin_move(&key(), INBOX, "Work", "mcp", 3, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: "Work",
+                via: "mcp",
+                at: 3,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     store.finish_move(manual, MoveState::Executed).unwrap();
     for state in [MoveState::Rejected, MoveState::Unverified] {
         let id = store
-            .begin_move(&key(), INBOX, ARCHIVE, "cli", 4, None, None, None)
+            .begin_move(
+                stagecoach_types::MoveIntent {
+                    key: &key(),
+                    from: INBOX,
+                    to: ARCHIVE,
+                    via: "cli",
+                    at: 4,
+                    set_id: None,
+                    label: None,
+                },
+                None,
+            )
             .unwrap();
         store.finish_move(id, state).unwrap();
     }
     let id = store
         .begin_move(
-            &MailKey("no-verdict".into()),
-            INBOX,
-            ARCHIVE,
-            "cli",
-            5,
-            None,
-            None,
+            stagecoach_types::MoveIntent {
+                key: &MailKey("no-verdict".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "cli",
+                at: 5,
+                set_id: None,
+                label: None,
+            },
             None,
         )
         .unwrap();
@@ -406,7 +564,18 @@ fn correction_verdict_is_fixed_at_intent_despite_delayed_publication() {
             store.put_verdict(&v).unwrap();
             let (from, to, reverses) = if reverse {
                 let id = store
-                    .begin_move(&key(), INBOX, ARCHIVE, "sync", 95, None, None, None)
+                    .begin_move(
+                        stagecoach_types::MoveIntent {
+                            key: &key(),
+                            from: INBOX,
+                            to: ARCHIVE,
+                            via: "sync",
+                            at: 95,
+                            set_id: None,
+                            label: None,
+                        },
+                        None,
+                    )
                     .unwrap();
                 store.finish_move(id, MoveState::Executed).unwrap();
                 (ARCHIVE, INBOX, Some(id))
@@ -416,7 +585,18 @@ fn correction_verdict_is_fixed_at_intent_despite_delayed_publication() {
             let id = {
                 let _guard = store.lock().unwrap();
                 store
-                    .begin_move(&key(), from, to, "cli", 110, reverses, None, None)
+                    .begin_move(
+                        stagecoach_types::MoveIntent {
+                            key: &key(),
+                            from: from,
+                            to: to,
+                            via: "cli",
+                            at: 110,
+                            set_id: None,
+                            label: None,
+                        },
+                        reverses,
+                    )
                     .unwrap()
             };
             // Publish while the intent is unresolved, including retained, run-start,
@@ -445,7 +625,18 @@ fn correction_verdict_is_fixed_at_intent_despite_delayed_publication() {
 fn verdict_published_after_an_unjudged_move_is_not_an_override() {
     let store = SqliteStore::in_memory().unwrap();
     let id = store
-        .begin_move(&key(), INBOX, ARCHIVE, "cli", 110, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "cli",
+                at: 110,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     let mut v = verdict();
     v.at = 90;
@@ -460,21 +651,42 @@ fn every_move_insert_has_atomic_set_membership() {
     let path = dir.path().join("sets.db");
     let store = SqliteStore::open(&path).unwrap();
     let intent = store
-        .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 1,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     let rejected = store
-        .record_rejected(&key(), INBOX, ARCHIVE, "cli", 2, None, None)
+        .record_rejected(stagecoach_types::MoveIntent {
+            key: &key(),
+            from: INBOX,
+            to: ARCHIVE,
+            via: "cli",
+            at: 2,
+            set_id: None,
+            label: None,
+        })
         .unwrap();
     let scoped = store
         .begin_move(
-            &MailKey("other@example.test".into()),
-            INBOX,
-            ARCHIVE,
-            "sync",
-            3,
+            stagecoach_types::MoveIntent {
+                key: &MailKey("other@example.test".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 3,
+                set_id: Some("automatic-set"),
+                label: Some("Automatic sorting"),
+            },
             None,
-            Some("automatic-set"),
-            Some("Automatic sorting"),
         )
         .unwrap();
     let first = store.get_move(intent).unwrap().unwrap().set_id.unwrap();

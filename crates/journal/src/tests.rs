@@ -91,7 +91,18 @@ fn undo_invalid_records_is_rejected() {
         MoveState::Unverified,
     ] {
         let id = store
-            .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
+            .begin_move(
+                stagecoach_types::MoveIntent {
+                    key: &key(),
+                    from: INBOX,
+                    to: ARCHIVE,
+                    via: "sync",
+                    at: 1,
+                    set_id: None,
+                    label: None,
+                },
+                None,
+            )
             .unwrap();
         if state != MoveState::Intent {
             store.finish_move(id, state).unwrap();
@@ -268,7 +279,18 @@ fn reconciliation_covers_all_locations_and_is_idempotent() {
             mail.insert(message(ARCHIVE, false));
         }
         store
-            .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
+            .begin_move(
+                stagecoach_types::MoveIntent {
+                    key: &key(),
+                    from: INBOX,
+                    to: ARCHIVE,
+                    via: "sync",
+                    at: 1,
+                    set_id: None,
+                    label: None,
+                },
+                None,
+            )
             .unwrap();
         let mover = mover(&mail, &store);
         assert_eq!(mover.reconcile().unwrap()[0].state, expected);
@@ -282,7 +304,18 @@ fn reconciliation_failure_preserves_intent() {
     let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::default();
     store
-        .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 1,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     mail.fail_find_after(1);
     assert!(mover(&mail, &store).reconcile().is_err());
@@ -483,7 +516,18 @@ fn process_death_releases_operation_lock_and_preserves_committed_intent() {
     let path = dir.path().join("death.db");
     let store = SqliteStore::open(&path).unwrap();
     let id = store
-        .begin_move(&key(), INBOX, ARCHIVE, "sync", 1, None, None, None)
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 1,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
         .unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "tests::lock_child_process", "--nocapture"])
@@ -768,13 +812,15 @@ fn every_new_move_refuses_an_unrelated_open_intent() {
         let mail = FakeMail::new([message(INBOX, false)]);
         store
             .begin_move(
-                &MailKey("other".into()),
-                INBOX,
-                ARCHIVE,
-                "sync",
-                0,
-                None,
-                None,
+                stagecoach_types::MoveIntent {
+                    key: &MailKey("other".into()),
+                    from: INBOX,
+                    to: ARCHIVE,
+                    via: "sync",
+                    at: 0,
+                    set_id: None,
+                    label: None,
+                },
                 None,
             )
             .unwrap();
@@ -807,13 +853,15 @@ fn undo_refuses_an_unrelated_open_intent_without_moving_mail() {
         .unwrap();
     store
         .begin_move(
-            &MailKey("other".into()),
-            INBOX,
-            ARCHIVE,
-            "sync",
-            0,
-            None,
-            None,
+            stagecoach_types::MoveIntent {
+                key: &MailKey("other".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 0,
+                set_id: None,
+                label: None,
+            },
             None,
         )
         .unwrap();

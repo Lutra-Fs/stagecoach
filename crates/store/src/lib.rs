@@ -743,15 +743,18 @@ impl Store for SqliteStore {
     }
     fn begin_move(
         &self,
-        key: &MailKey,
-        from: &str,
-        to: &str,
-        via: &str,
-        at: i64,
+        intent: stagecoach_types::MoveIntent<'_>,
         reverses: Option<i64>,
-        set_id: Option<&str>,
-        label: Option<&str>,
     ) -> Result<i64> {
+        let stagecoach_types::MoveIntent {
+            key,
+            from,
+            to,
+            via,
+            at,
+            set_id,
+            label,
+        } = intent;
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
         if reverses.is_none() {
@@ -797,16 +800,16 @@ impl Store for SqliteStore {
         tx.commit().map_err(err)?;
         Ok(id)
     }
-    fn record_rejected(
-        &self,
-        key: &MailKey,
-        from: &str,
-        to: &str,
-        via: &str,
-        at: i64,
-        set_id: Option<&str>,
-        label: Option<&str>,
-    ) -> Result<i64> {
+    fn record_rejected(&self, intent: stagecoach_types::MoveIntent<'_>) -> Result<i64> {
+        let stagecoach_types::MoveIntent {
+            key,
+            from,
+            to,
+            via,
+            at,
+            set_id,
+            label,
+        } = intent;
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
         require_open_set(&tx, set_id)?;
