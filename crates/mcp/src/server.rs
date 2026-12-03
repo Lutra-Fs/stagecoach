@@ -464,6 +464,11 @@ pub fn router(
     // Legacy sessions retain advertised client capabilities and support elicitation replies.
     transport_config.legacy_session_mode = true;
     transport_config.json_response = true;
+    let mut sessions = LocalSessionManager::default();
+    // Disable priming on transport and session request streams so every legacy SSE response
+    // begins with the JSON-RPC message the Gemini connector expects.
+    transport_config.sse_retry = None;
+    sessions.session_config.sse_retry = None;
     // The outer host gate also covers discovery routes; do not duplicate it here.
     transport_config.allowed_hosts = vec![];
     let public = url::Url::parse(&config.public_base_url).map_err(|_| "invalid public URL")?;
@@ -477,7 +482,7 @@ pub fn router(
     )];
     let service = StreamableHttpService::new(
         move || Ok(McpServer::new(dispatcher.clone())),
-        Arc::new(LocalSessionManager::default()),
+        Arc::new(sessions),
         transport_config,
     );
     let protected =
