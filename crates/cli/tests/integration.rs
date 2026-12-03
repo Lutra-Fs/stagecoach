@@ -104,11 +104,13 @@ fn verdicts_plan_moves_undo_and_next_run_hands_off() {
     let cfg = cfg();
     let folders = vec!["Finance".into()];
     let report = run_sync(
-        &mail,
-        &store,
-        &judge,
-        &DisabledScorer,
-        &notify,
+        stagecoach_sync::Services {
+            mail: &mail,
+            store: &store,
+            judge: &judge,
+            scorer: &DisabledScorer,
+            notify: &notify,
+        },
         &cfg,
         false,
         &folders,
@@ -139,11 +141,13 @@ fn verdicts_plan_moves_undo_and_next_run_hands_off() {
         undo.move_id
     );
     let report = run_sync(
-        &mail,
-        &store,
-        &judge,
-        &DisabledScorer,
-        &notify,
+        stagecoach_sync::Services {
+            mail: &mail,
+            store: &store,
+            judge: &judge,
+            scorer: &DisabledScorer,
+            notify: &notify,
+        },
         &cfg,
         false,
         &folders,
@@ -219,11 +223,13 @@ fn second_sync_recovers_each_crash_boundary_before_listing() {
             _ => mail.crash_before_finish(),
         }
         assert!(catch_unwind(AssertUnwindSafe(|| run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &Alerts::default(),
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default()
+            },
             &cfg(),
             false,
             &[]
@@ -235,11 +241,13 @@ fn second_sync_recovers_each_crash_boundary_before_listing() {
             store: &store,
         };
         let report = run_sync(
-            &checked,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &Alerts::default(),
+            stagecoach_sync::Services {
+                mail: &checked,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default(),
+            },
             &cfg(),
             false,
             &[],
@@ -273,11 +281,13 @@ fn undo_crash_survives_database_reopen_and_sync_completes_link() {
     {
         let store = SqliteStore::open(&path).unwrap();
         let report = run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &Alerts::default(),
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default(),
+            },
             &cfg(),
             false,
             &[],
@@ -299,11 +309,13 @@ fn undo_crash_survives_database_reopen_and_sync_completes_link() {
     }
     let store = SqliteStore::open(&path).unwrap();
     let report = run_sync(
-        &mail,
-        &store,
-        &judge,
-        &DisabledScorer,
-        &Alerts::default(),
+        stagecoach_sync::Services {
+            mail: &mail,
+            store: &store,
+            judge: &judge,
+            scorer: &DisabledScorer,
+            notify: &Alerts::default(),
+        },
         &cfg(),
         false,
         &[],
@@ -421,11 +433,13 @@ fn recovery_failures_and_ambiguous_moves_block_new_work_and_alert() {
         let judge = ScriptedJudge::default(); // Any classification would panic.
         let notify = Alerts::default();
         let report = run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &notify,
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &notify,
+            },
             &cfg(),
             false,
             &[],
@@ -472,11 +486,13 @@ fn dry_run_previews_intents_and_verdicts_without_writing_or_notifying() {
     let notify = Alerts::default();
     let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
     let report = run_sync(
-        &mail,
-        &store,
-        &judge,
-        &DisabledScorer,
-        &notify,
+        stagecoach_sync::Services {
+            mail: &mail,
+            store: &store,
+            judge: &judge,
+            scorer: &DisabledScorer,
+            notify: &notify,
+        },
         &cfg(),
         true,
         &[],
@@ -506,11 +522,13 @@ fn missing_classifier_lists_inbox_and_fails_without_poisoning_mail() {
     let store = SqliteStore::in_memory().unwrap();
     let notify = Alerts::default();
     let report = run_sync(
-        &mail,
-        &store,
-        &UnconfiguredJudge,
-        &DisabledScorer,
-        &notify,
+        stagecoach_sync::Services {
+            mail: &mail,
+            store: &store,
+            judge: &UnconfiguredJudge,
+            scorer: &DisabledScorer,
+            notify: &notify,
+        },
         &cfg(),
         true,
         &[],
@@ -718,11 +736,13 @@ fn real_judge_and_sync_share_attachment_protection_with_shared_fakes() {
         let store = SqliteStore::in_memory().unwrap();
         let alerts = Alerts::default();
         let report = run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &alerts,
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &alerts,
+            },
             &cfg(),
             false,
             &[],
@@ -824,11 +844,13 @@ fn writable_real_adapter_reads_once_and_only_finds_source_after_mutation() {
         config.batch_cap = k;
         config.scorer_enabled = true;
         let report = run_sync(
-            &mail,
-            &store,
-            &judge,
-            &LowScorer,
-            &Alerts::default(),
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &LowScorer,
+                notify: &Alerts::default(),
+            },
             &config,
             false,
             &[],
@@ -888,11 +910,13 @@ fn writable_real_adapter_preserves_destination_and_fresh_flag_guards() {
         let store = SqliteStore::in_memory().unwrap();
         let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
         let report = run_sync(
-            &mail,
-            &store,
-            &judge,
-            &LowScorer,
-            &Alerts::default(),
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &LowScorer,
+                notify: &Alerts::default(),
+            },
             &cfg(),
             false,
             &[],
@@ -934,11 +958,13 @@ fn automatic_set_survives_reopen_and_mcp_undo_restores_every_mail() {
     let store = SqliteStore::open(&path).unwrap();
     let judge = ScriptedJudge::new((1..=2).map(|id| (id, body(Kind::Reference, None))));
     let report = run_sync(
-        &mail,
-        &store,
-        &judge,
-        &DisabledScorer,
-        &Alerts::default(),
+        stagecoach_sync::Services {
+            mail: &mail,
+            store: &store,
+            judge: &judge,
+            scorer: &DisabledScorer,
+            notify: &Alerts::default(),
+        },
         &cfg(),
         false,
         &[],
@@ -1008,11 +1034,13 @@ fn automatic_sets_are_bounded_and_remaining_moves_get_a_new_set() {
     let cfg = cfg();
     let run = || {
         run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &notify,
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &notify,
+            },
             &cfg,
             false,
             &[],
@@ -1074,11 +1102,13 @@ fn empty_staying_and_dry_runs_create_no_sets() {
         let store = SqliteStore::in_memory().unwrap();
         let judge = ScriptedJudge::new((1..=count).map(|id| (id, body(kind, None))));
         let report = run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &Alerts::default(),
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default(),
+            },
             &cfg(),
             dry,
             &[],
@@ -1095,11 +1125,13 @@ fn cli_undo_creates_a_distinct_durable_set() {
     let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
     assert_eq!(
         run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &Alerts::default(),
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default()
+            },
             &cfg(),
             false,
             &[]
@@ -1182,11 +1214,13 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
     };
     let run = |dry| {
         run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &Alerts::default(),
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default(),
+            },
             &cfg,
             dry,
             &[],
@@ -1198,11 +1232,16 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
             &backend,
             &store,
             &mail,
-            "Tasks",
-            "Waiting",
-            "Australia/Sydney",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "Australia/Sydney",
+                owners: &[],
+                mem: &Default::default(),
+            },
             dry,
             report,
         )
@@ -1290,11 +1329,16 @@ fn recover_published_inputs() {
             &cal,
             &consumer,
             &mail,
-            "Tasks",
-            "Waiting",
-            "UTC",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
             false,
             &mut r,
         )
@@ -1375,11 +1419,16 @@ fn sent_failure_reports_the_verified_matter_and_undo_set() {
         &cal,
         &s,
         &mail,
-        "Tasks",
-        "Waiting",
-        "UTC",
-        &[],
-        &Default::default(),
+        stagecoach_sync::matters::Config {
+            lists: stagecoach_matters::live::ListScope {
+                action: "Tasks",
+                waiting: "Waiting",
+                groups: &Default::default()
+            },
+            zone: "UTC",
+            owners: &[],
+            mem: &Default::default()
+        },
         false,
         &mut r
     )
@@ -1432,11 +1481,16 @@ fn matter_preview_has_a_separate_budget_and_replaces_old_pending_judgments() {
             &cal,
             &s,
             &mail,
-            "Tasks",
-            "Waiting",
-            "UTC",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
             dry,
             r,
         )
@@ -1535,11 +1589,16 @@ fn repaired_himalaya_read_retries_the_same_sent_page() {
             &backend,
             &store,
             &adapter,
-            "Tasks",
-            "Waiting",
-            "UTC",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
             false,
             &mut report,
         )?;
@@ -1608,11 +1667,16 @@ fn lost_calendar_response_and_revision_refusal_fail_sync() {
             &backend,
             &store,
             &FakeMail::default(),
-            "Tasks",
-            "Waiting",
-            "UTC",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
             false,
             &mut report,
         )
@@ -1641,11 +1705,16 @@ fn lost_calendar_response_and_revision_refusal_fail_sync() {
                 &backend,
                 &store,
                 &FakeMail::default(),
-                "Tasks",
-                "Waiting",
-                "UTC",
-                &[],
-                &Default::default(),
+                stagecoach_sync::matters::Config {
+                    lists: stagecoach_matters::live::ListScope {
+                        action: "Tasks",
+                        waiting: "Waiting",
+                        groups: &Default::default(),
+                    },
+                    zone: "UTC",
+                    owners: &[],
+                    mem: &Default::default(),
+                },
                 false,
                 &mut retry,
             )
@@ -1673,11 +1742,13 @@ fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
     let alerts = Alerts::default();
     let judge = ScriptedJudge::new([(1, body(Kind::Waiting, None))]);
     run_sync(
-        &mail,
-        &store,
-        &judge,
-        &DisabledScorer,
-        &alerts,
+        stagecoach_sync::Services {
+            mail: &mail,
+            store: &store,
+            judge: &judge,
+            scorer: &DisabledScorer,
+            notify: &alerts,
+        },
         &cfg,
         false,
         &[],
@@ -1696,11 +1767,13 @@ fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
     let cal = matter_calendar();
     for dry in [true, false] {
         let mut report = run_sync(
-            &mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &alerts,
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &alerts,
+            },
             &cfg,
             dry,
             &[],
@@ -1711,11 +1784,16 @@ fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
             &cal,
             &store,
             &mail,
-            "Tasks",
-            "Waiting",
-            "UTC",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
             dry,
             &mut report,
         )
@@ -1749,11 +1827,16 @@ fn missing_create_readback_warns_until_next_census_claims_it() {
             &calendar,
             &store,
             &FakeMail::default(),
-            "Tasks",
-            "Waiting",
-            "UTC",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
             false,
             &mut report,
         )
@@ -1823,11 +1906,13 @@ fn failed_sync_preserves_recovery_notice_until_a_successful_run() {
     let alerts = Alerts::default();
     let run = |mail: &FakeMail, cfg: Config| {
         let mut report = run_sync(
-            mail,
-            &store,
-            &judge,
-            &DisabledScorer,
-            &alerts,
+            stagecoach_sync::Services {
+                mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &alerts,
+            },
             &cfg,
             false,
             &[],

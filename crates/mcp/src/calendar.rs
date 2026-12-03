@@ -602,12 +602,14 @@ pub(crate) fn mail_todo(
             score: None,
             at: now,
         };
-        let mut session = stagecoach_matters::live::Session::open_groups(
+        let mut session = stagecoach_matters::live::Session::open(
             &**b,
             store,
-            lists.todo.as_deref().unwrap_or_default(),
-            lists.waiting.as_deref().unwrap_or_default(),
-            &lists.groups,
+            stagecoach_matters::live::ListScope {
+                action: lists.todo.as_deref().unwrap_or_default(),
+                waiting: lists.waiting.as_deref().unwrap_or_default(),
+                groups: &lists.groups,
+            },
             &ctx.set_id,
             false,
         )

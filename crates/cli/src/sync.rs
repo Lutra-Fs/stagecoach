@@ -25,20 +25,26 @@ pub fn sync_matters(
         .as_ref()
         .map(|c| c.owner_addresses.as_slice())
         .unwrap_or_default();
-    stagecoach_sync::matters::apply_groups(
+    stagecoach_sync::matters::apply(
         &calendar,
         store,
         mail,
-        c.todo_list
-            .as_deref()
-            .ok_or("configure calendar.todo_list")?,
-        c.waiting_list
-            .as_deref()
-            .ok_or("configure calendar.waiting_list")?,
-        &cfg.matters.groups,
-        &c.timezone,
-        owners,
-        &cfg.mem,
+        stagecoach_sync::matters::Config {
+            lists: stagecoach_matters::live::ListScope {
+                action: c
+                    .todo_list
+                    .as_deref()
+                    .ok_or("configure calendar.todo_list")?,
+                waiting: c
+                    .waiting_list
+                    .as_deref()
+                    .ok_or("configure calendar.waiting_list")?,
+                groups: &cfg.matters.groups,
+            },
+            zone: &c.timezone,
+            owners,
+            mem: &cfg.mem,
+        },
         dry,
         report,
     )

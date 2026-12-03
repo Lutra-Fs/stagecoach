@@ -154,10 +154,10 @@ impl<'a> Mover<'a> {
         reason: &str,
     ) -> Result<MoveOutcome, MoveError> {
         let id = store.record_rejected(stagecoach_types::MoveIntent {
-            key: key,
-            from: from,
-            to: to,
-            via: via,
+            key,
+            from,
+            to,
+            via,
             at: now(),
             set_id: self.set_id,
             label: self.label,
@@ -228,10 +228,10 @@ impl<'a> Mover<'a> {
         let from = &at.folder;
         let id = store.begin_move(
             stagecoach_types::MoveIntent {
-                key: key,
-                from: from,
-                to: to,
-                via: via,
+                key,
+                from,
+                to,
+                via,
                 at: now(),
                 set_id: self.set_id,
                 label: self.label,

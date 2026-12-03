@@ -15,9 +15,11 @@ pub fn correct_run(
     let mut session = Session::census(
         backend,
         store,
-        action,
-        waiting,
-        groups,
+        crate::live::ListScope {
+            action,
+            waiting,
+            groups,
+        },
         correction_set,
         true,
         false,

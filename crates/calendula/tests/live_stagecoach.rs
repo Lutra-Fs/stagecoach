@@ -338,11 +338,16 @@ fn live_matter_intake_link_complete_and_undo() {
             &backend,
             &store,
             &mail,
-            calendar,
-            "stagecoach-test",
-            "UTC",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: calendar,
+                    waiting: "stagecoach-test",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
             false,
             &mut report,
         )

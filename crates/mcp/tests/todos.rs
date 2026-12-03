@@ -1549,7 +1549,15 @@ fn card_and_sync_share_matter_identity_and_bounded_agenda() {
     };
     {
         let mut session = stagecoach_matters::live::Session::open(
-            &backend, &store, "Admin", "Waiting", "sync-run", false,
+            &backend,
+            &store,
+            stagecoach_matters::live::ListScope {
+                action: "Admin",
+                waiting: "Waiting",
+                groups: &Default::default(),
+            },
+            "sync-run",
+            false,
         )
         .unwrap();
         session
@@ -1674,8 +1682,11 @@ fn matter_set_undo_cancels_the_todo_and_mail_set_undo_restores_the_message() {
     stagecoach_matters::live::Session::open(
         &backend,
         &store,
-        "Admin",
-        "Waiting",
+        stagecoach_matters::live::ListScope {
+            action: "Admin",
+            waiting: "Waiting",
+            groups: &Default::default(),
+        },
         "matter-set",
         false,
     )
@@ -1768,10 +1779,20 @@ fn long_matter_mail_list_has_a_continuation_but_scripts_get_every_link() {
         policy: String::new(),
         score: None,
     };
-    stagecoach_matters::live::Session::open(&backend, &store, "Admin", "Waiting", "fixture", false)
-        .unwrap()
-        .intake(&first, &v, "2026-11-25".parse().unwrap(), &[])
-        .unwrap();
+    stagecoach_matters::live::Session::open(
+        &backend,
+        &store,
+        stagecoach_matters::live::ListScope {
+            action: "Admin",
+            waiting: "Waiting",
+            groups: &Default::default(),
+        },
+        "fixture",
+        false,
+    )
+    .unwrap()
+    .intake(&first, &v, "2026-11-25".parse().unwrap(), &[])
+    .unwrap();
     let mut record = store.matters().unwrap().pop().unwrap();
     for i in 2..=100 {
         record.cache.mails.push(stagecoach_types::matter::MailRef {
@@ -1821,7 +1842,15 @@ fn phone_revision_withdraws_question_from_both_agent_reads_before_sync() {
         let mut next = message(2);
         next.in_reply_to.push(first.envelope.key.clone());
         let mut session = stagecoach_matters::live::Session::open(
-            &backend, &store, "Admin", "Waiting", "matter", false,
+            &backend,
+            &store,
+            stagecoach_matters::live::ListScope {
+                action: "Admin",
+                waiting: "Waiting",
+                groups: &Default::default(),
+            },
+            "matter",
+            false,
         )
         .unwrap();
         for (mail, kind) in [
@@ -1917,11 +1946,16 @@ fn public_sent_undo_respects_list_scope_and_survives_two_syncs() {
             &backend,
             store,
             mail,
-            "Admin",
-            "Waiting",
-            "UTC",
-            &[],
-            &Default::default(),
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Admin",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
             false,
             &mut report,
         )
@@ -2179,10 +2213,20 @@ fn agent_reads_show_a_frozen_matter_in_its_current_calendar() {
         policy: String::new(),
         score: None,
     };
-    stagecoach_matters::live::Session::open(&backend, &store, "Admin", "Waiting", "initial", false)
-        .unwrap()
-        .intake(&mail, &verdict, "2026-11-25".parse().unwrap(), &[])
-        .unwrap();
+    stagecoach_matters::live::Session::open(
+        &backend,
+        &store,
+        stagecoach_matters::live::ListScope {
+            action: "Admin",
+            waiting: "Waiting",
+            groups: &Default::default(),
+        },
+        "initial",
+        false,
+    )
+    .unwrap()
+    .intake(&mail, &verdict, "2026-11-25".parse().unwrap(), &[])
+    .unwrap();
     let uid = backend.events.borrow()[0].uid.clone();
     backend.events.borrow_mut()[0].calendar = "personal".into();
     backend.events.borrow_mut()[0].due = Some(EventTime::Date("2099-01-01".into()));

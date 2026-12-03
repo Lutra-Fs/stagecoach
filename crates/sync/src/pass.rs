@@ -41,11 +41,13 @@ impl Pass<'_> {
         let mut report = match classifier {
             Ok(judge) => {
                 let mut report = run_sync(
-                    self.mail,
-                    self.store,
-                    judge.as_deref().unwrap_or(&UnconfiguredJudge),
-                    self.scorer,
-                    self.notify,
+                    crate::Services {
+                        mail: self.mail,
+                        store: self.store,
+                        judge: judge.as_deref().unwrap_or(&UnconfiguredJudge),
+                        scorer: self.scorer,
+                        notify: self.notify,
+                    },
                     cfg,
                     dry,
                     self.folders,

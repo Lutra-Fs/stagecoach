@@ -4,48 +4,26 @@ impl<'a> Session<'a> {
     pub fn open(
         backend: &'a dyn CalendarBackend,
         store: &'a dyn Store,
-        action: &str,
-        waiting: &str,
+        lists: ListScope<'_>,
         set: &str,
         dry: bool,
     ) -> Result<Self> {
-        Self::open_groups(
-            backend,
-            store,
-            action,
-            waiting,
-            &Default::default(),
-            set,
-            dry,
-        )
+        Self::census(backend, store, lists, set, dry, true)
     }
 
-    pub fn open_groups(
-        backend: &'a dyn CalendarBackend,
-        store: &'a dyn Store,
-        action: &str,
-        waiting: &str,
-        groups: &ListGroups,
-        set: &str,
-        dry: bool,
-    ) -> Result<Self> {
-        Self::census(backend, store, action, waiting, groups, set, dry, true)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Internal census constructor keeps borrowed backends, list scope and verification policy explicit."
-    )]
     pub(super) fn census(
         backend: &'a dyn CalendarBackend,
         store: &'a dyn Store,
-        action: &str,
-        waiting: &str,
-        groups: &ListGroups,
+        lists: ListScope<'_>,
         set: &str,
         dry: bool,
         confirm_absences: bool,
     ) -> Result<Self> {
+        let ListScope {
+            action,
+            waiting,
+            groups,
+        } = lists;
         let lock = OpLockGuard::acquire(store).map_err(fail)?;
         let calendars = backend.calendars().map_err(fail)?;
         let roles = groups.resolve(&calendars, action, waiting)?;

@@ -14,22 +14,25 @@ use stagecoach_journal::{MoveError, Mover};
 use stagecoach_types::{BackendError, Judge, MailBackend, MoveState, Notify, Scorer, Store};
 use std::time::Instant;
 
+/// Borrowed services for one synchronous mail pass.
+pub struct Services<'a> {
+    pub mail: &'a dyn MailBackend,
+    pub store: &'a dyn Store,
+    pub judge: &'a dyn Judge,
+    pub scorer: &'a dyn Scorer,
+    pub notify: &'a dyn Notify,
+}
+
 /// Reconcile before the inbox census. A dry run previews recovery without writing
 /// protective state. Ambiguous recovery prevents further work and remains loud.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Composition boundary receives independent synchronous services explicitly."
-)]
-pub fn run_sync(
-    mail: &dyn MailBackend,
-    store: &dyn Store,
-    judge: &dyn Judge,
-    scorer: &dyn Scorer,
-    notify: &dyn Notify,
-    cfg: &Config,
-    dry_run: bool,
-    folders: &[String],
-) -> Report {
+pub fn run_sync(services: Services<'_>, cfg: &Config, dry_run: bool, folders: &[String]) -> Report {
+    let Services {
+        mail,
+        store,
+        judge,
+        scorer,
+        notify,
+    } = services;
     let start = Instant::now();
     let mover = Mover::new(mail, store, folders.iter().cloned());
     let recovery = if dry_run {

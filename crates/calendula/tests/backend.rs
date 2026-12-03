@@ -1552,7 +1552,18 @@ fn wire_census_defers_intake_for_unknown_objects_but_allows_identified_events() 
             runner.reply(json!({"items":[],"nextPage":null}));
         }
         let store = stagecoach_store::SqliteStore::in_memory().unwrap();
-        let mut session = Session::open(&backend, &store, "Tasks", "Both", "wire", true).unwrap();
+        let mut session = Session::open(
+            &backend,
+            &store,
+            stagecoach_matters::live::ListScope {
+                action: "Tasks",
+                waiting: "Both",
+                groups: &Default::default(),
+            },
+            "wire",
+            true,
+        )
+        .unwrap();
         let m:Message=serde_json::from_value(json!({"envelope":{"key":"k","at":{"folder":"Inbox","id":"1"},"from_name":"","from_addr":"a@example.com","subject":"ask","date":"","seen":true,"flagged":false,"has_attachment":false},"attachments":[],"body_text":""})).unwrap();
         let v = Verdict {
             key: m.envelope.key.clone(),

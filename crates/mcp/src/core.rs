@@ -478,25 +478,29 @@ impl Core {
             }
             ActInput::Archive { keys, folder } => {
                 incomplete = move_batch(
-                    mail,
-                    store,
-                    &self.folders,
+                    MoveBatch {
+                        mail,
+                        store,
+                        folders: &self.folders,
+                        ctx: ctx,
+                    },
                     keys,
                     &folder,
                     core::ARCHIVE,
-                    ctx,
                     &mut reasons,
                 )?;
             }
             ActInput::Move { keys, folder, to } => {
                 incomplete = move_batch(
-                    mail,
-                    store,
-                    &self.folders,
+                    MoveBatch {
+                        mail,
+                        store,
+                        folders: &self.folders,
+                        ctx: ctx,
+                    },
                     keys,
                     &folder,
                     &to,
-                    ctx,
                     &mut reasons,
                 )?;
             }
@@ -515,12 +519,14 @@ impl Core {
                     .ok_or(FunctionError::CalendarUnavailable)?
                     .lock()
                     .map_err(|_| FunctionError::CalendarFailed)?;
-                let mut session = stagecoach_matters::live::Session::open_groups(
+                let mut session = stagecoach_matters::live::Session::open(
                     &**backend,
                     store,
-                    self.lists.todo.as_deref().unwrap_or_default(),
-                    self.lists.waiting.as_deref().unwrap_or_default(),
-                    &self.lists.groups,
+                    stagecoach_matters::live::ListScope {
+                        action: self.lists.todo.as_deref().unwrap_or_default(),
+                        waiting: self.lists.waiting.as_deref().unwrap_or_default(),
+                        groups: &self.lists.groups,
+                    },
                     &ctx.set_id,
                     false,
                 )
@@ -638,20 +644,26 @@ impl From<stagecoach_journal::MoveError> for Authorization {
         Self::Failed
     }
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal batch routine shares existing borrowed services and accumulates reasons in the caller."
-)]
+/// Services already borrowed under Core's operation locks.
+struct MoveBatch<'a> {
+    mail: &'a dyn MailBackend,
+    store: &'a dyn Store,
+    folders: &'a [String],
+    ctx: &'a Ctx,
+}
 fn move_batch(
-    mail: &dyn MailBackend,
-    store: &dyn Store,
-    folders: &[String],
+    batch: MoveBatch<'_>,
     keys: Vec<String>,
     from: &str,
     to: &str,
-    ctx: &Ctx,
     reasons: &mut std::collections::BTreeMap<i64, String>,
 ) -> Result<bool, FunctionError> {
+    let MoveBatch {
+        mail,
+        store,
+        folders,
+        ctx,
+    } = batch;
     if keys.len() > stagecoach_types::SET_CAPACITY
         || keys.iter().any(|k| k.trim().is_empty())
         || keys.iter().collect::<std::collections::HashSet<_>>().len() != keys.len()
@@ -688,8 +700,8 @@ fn move_batch(
                 let id = store
                     .record_rejected(stagecoach_types::MoveIntent {
                         key: &key,
-                        from: from,
-                        to: to,
+                        from,
+                        to,
                         via: "mcp",
                         at: chrono::Utc::now().timestamp(),
                         set_id: Some(&ctx.set_id),

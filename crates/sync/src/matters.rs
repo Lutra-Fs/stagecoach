@@ -48,63 +48,35 @@ fn create_not_visible(
     })
 }
 
+/// Configuration shared by the matter census and incoming mail processing.
+pub struct Config<'a> {
+    pub lists: stagecoach_matters::live::ListScope<'a>,
+    pub zone: &'a str,
+    pub owners: &'a [String],
+    pub mem: &'a stagecoach_matters::mem::Config,
+}
+
 /// Apply the published inputs in a dedicated matter change set.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Convenience entry accepts explicit borrowed dependencies and list configuration."
-)]
 pub fn apply(
     calendar: &dyn CalendarBackend,
     store: &dyn Store,
     mail: &dyn MailBackend,
-    action: &str,
-    waiting: &str,
-    zone: &str,
-    owners: &[String],
-    mem: &stagecoach_matters::mem::Config,
+    config: Config<'_>,
     dry: bool,
     report: &mut Report,
 ) -> Result<(), String> {
-    apply_groups(
-        calendar,
-        store,
-        mail,
-        action,
-        waiting,
-        &Default::default(),
+    let Config {
+        lists,
         zone,
         owners,
         mem,
-        dry,
-        report,
-    )
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Single orchestration boundary consumes borrowed dependencies and list configuration without another wrapper."
-)]
-pub fn apply_groups(
-    calendar: &dyn CalendarBackend,
-    store: &dyn Store,
-    mail: &dyn MailBackend,
-    action: &str,
-    waiting: &str,
-    groups: &stagecoach_matters::live::ListGroups,
-    zone: &str,
-    owners: &[String],
-    mem: &stagecoach_matters::mem::Config,
-    dry: bool,
-    report: &mut Report,
-) -> Result<(), String> {
+    } = config;
     let set = report
         .matter_set
         .as_deref()
         .ok_or("missing matter change set")?;
     let headers = stagecoach_matters::live::read_sent(store, mail, dry);
-    let mut session = stagecoach_matters::live::Session::open_groups(
-        calendar, store, action, waiting, groups, set, dry,
-    )?;
+    let mut session = stagecoach_matters::live::Session::open(calendar, store, lists, set, dry)?;
     report.matter_plan.append(&mut session.plan);
     let mut pending = store.matter_inputs().map_err(|e| e.to_string())?;
     for (message, verdict) in report.preview_mails.drain(..) {

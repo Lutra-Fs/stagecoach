@@ -52,11 +52,16 @@ fn sync(b: &dyn CalendarBackend, s: &dyn Store, set: &str) {
         b,
         s,
         &FakeMail::default(),
-        "action",
-        "waiting",
-        "UTC",
-        &[],
-        &Default::default(),
+        stagecoach_sync::matters::Config {
+            lists: stagecoach_matters::live::ListScope {
+                action: "action",
+                waiting: "waiting",
+                groups: &Default::default(),
+            },
+            zone: "UTC",
+            owners: &[],
+            mem: &Default::default(),
+        },
         false,
         &mut report,
     )
@@ -270,13 +275,37 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
     s.publish_matter_mail(&first, &v, "initial").unwrap();
     sync(&b, &s, "initial");
     let missing = b.events.borrow_mut().pop().unwrap().uid;
-    drop(Session::open(&b, &s, "action", "waiting", "detect", false).unwrap());
+    drop(
+        Session::open(
+            &b,
+            &s,
+            stagecoach_matters::live::ListScope {
+                action: "action",
+                waiting: "waiting",
+                groups: &Default::default(),
+            },
+            "detect",
+            false,
+        )
+        .unwrap(),
+    );
     let mut original = s.matters().unwrap().pop().unwrap();
     let question = original.question.as_mut().unwrap();
     assert_eq!(question.prompt.text, DELETED);
     question.prompt.text = "Restore this missing task?".into();
     s.save_matter(&original).unwrap();
-    let mut run = Session::open(&b, &s, "action", "waiting", "restore", false).unwrap();
+    let mut run = Session::open(
+        &b,
+        &s,
+        stagecoach_matters::live::ListScope {
+            action: "action",
+            waiting: "waiting",
+            groups: &Default::default(),
+        },
+        "restore",
+        false,
+    )
+    .unwrap();
     run.answer(
         &original.matter.uid,
         &original.question.unwrap().prompt.id,
@@ -307,14 +336,24 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
     assert_eq!(copies[0].uid, restored);
     assert_ne!(restored, missing);
     assert_eq!(copies[0].status.as_deref(), Some("CANCELLED"));
-    Session::open(&**b, s, "action", "waiting", "again", false)
-        .unwrap()
-        .answer(
-            &r.matter.uid,
-            &r.question.unwrap().prompt.id,
-            Answer::Restore,
-        )
-        .unwrap();
+    Session::open(
+        &**b,
+        s,
+        stagecoach_matters::live::ListScope {
+            action: "action",
+            waiting: "waiting",
+            groups: &Default::default(),
+        },
+        "again",
+        false,
+    )
+    .unwrap()
+    .answer(
+        &r.matter.uid,
+        &r.question.unwrap().prompt.id,
+        Answer::Restore,
+    )
+    .unwrap();
     sync(&**b, s, "retry");
     let copies = b.todos("action").unwrap().todos;
     assert_eq!(copies.len(), 2);

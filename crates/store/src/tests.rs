@@ -321,8 +321,8 @@ fn store_validates_reverse_identity_and_blocks_pending_duplicates() {
             .begin_move(
                 stagecoach_types::MoveIntent {
                     key: &k,
-                    from: from,
-                    to: to,
+                    from,
+                    to,
                     via: "cli",
                     at: 2,
                     set_id: None,
@@ -588,8 +588,8 @@ fn correction_verdict_is_fixed_at_intent_despite_delayed_publication() {
                     .begin_move(
                         stagecoach_types::MoveIntent {
                             key: &key(),
-                            from: from,
-                            to: to,
+                            from,
+                            to,
                             via: "cli",
                             at: 110,
                             set_id: None,

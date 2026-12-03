@@ -59,6 +59,14 @@ impl CalendarEdit {
     }
 }
 
+/// Configured list roles used by census and synchronization.
+#[derive(Clone, Copy)]
+pub struct ListScope<'a> {
+    pub action: &'a str,
+    pub waiting: &'a str,
+    pub groups: &'a ListGroups,
+}
+
 pub struct Session<'a> {
     backend: &'a dyn CalendarBackend,
     store: OpLockGuard<'a>,

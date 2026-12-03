@@ -105,8 +105,18 @@ fn thousand_mail_run_has_only_census_and_k_reads_and_reviewable_output() {
             batch_cap: k,
             ..Default::default()
         };
-        let report =
-            stagecoach_cli::run_sync(&mail, &store, &judge, &score, &Silent, &cfg, true, &[]);
+        let report = stagecoach_cli::run_sync(
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &score,
+                notify: &Silent,
+            },
+            &cfg,
+            true,
+            &[],
+        );
         assert_eq!(report.exit_code(), 0, "{:?}", report.errors);
         assert_eq!((report.seen, report.judged), (n, k));
         assert_eq!(judge.0.get(), k);
@@ -193,11 +203,13 @@ fn cached_scored_mail_has_only_timing_totals_and_counts() {
         };
         let scorer = HighScorer(Cell::new(0));
         let report = stagecoach_cli::run_sync(
-            &current_mail,
-            &store,
-            &judge,
-            &scorer,
-            &Silent,
+            stagecoach_sync::Services {
+                mail: &current_mail,
+                store: &store,
+                judge: &judge,
+                scorer: &scorer,
+                notify: &Silent,
+            },
             &cfg,
             true,
             &[],
@@ -285,8 +297,18 @@ fn thousand_cached_missing_scores_with_zero_batch_do_no_body_reads_or_scores() {
         ..Default::default()
     };
     for _ in 0..2 {
-        let report =
-            stagecoach_cli::run_sync(&mail, &store, &judge, &scorer, &Silent, &cfg, true, &[]);
+        let report = stagecoach_cli::run_sync(
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &scorer,
+                notify: &Silent,
+            },
+            &cfg,
+            true,
+            &[],
+        );
         assert_eq!(report.exit_code(), 0);
         assert_eq!(
             (
