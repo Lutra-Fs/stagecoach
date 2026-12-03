@@ -8,4 +8,24 @@ fn main() {
     println!("export type ItemState = {state};");
     let question = typescript_type(&schema_for!(Question).to_value());
     println!("export type MatterQuestion = {question};");
+    for (name, schema) in [
+        (
+            "AgendaEvent",
+            schema_for!(stagecoach_mcp::output::AgendaRow).to_value(),
+        ),
+        (
+            "AgendaTodo",
+            schema_for!(stagecoach_mcp::output::TodoRow).to_value(),
+        ),
+        (
+            "LinkedMail",
+            schema_for!(stagecoach_mcp::output::LinkedRow).to_value(),
+        ),
+        (
+            "ChangeSetRef",
+            schema_for!(stagecoach_mcp::output::SetRow).to_value(),
+        ),
+    ] {
+        println!("export type {name} = {};", typescript_type(&schema));
+    }
 }

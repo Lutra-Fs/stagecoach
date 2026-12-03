@@ -1,3 +1,4 @@
+import type { AgendaEvent } from "./wire";
 /** Wire shapes follow crates/mcp/src/output: a list is a page, `next` is a ready call. */
 export const page = (items: unknown[], next?: unknown) => ({ items, shown: items.length, truncated: !!next, ...(next ? { next } : {}) });
 const env = (n: number, subject: string, from_name: string, date: string, folder = "INBOX") => ({
@@ -65,7 +66,7 @@ export const pendingFixture = {
   expires_at: Math.floor(Date.now() / 1000) + 840, confirmation_available: true, editable: true, incomplete: false, instructions: "",
 };
 export const uncertainFixture = { ...pendingFixture, state: "unverified", pending_id: "pending-2", set_id: "draft-2", card_token: undefined };
-const event = (id: number, title: string, start: string, end: string, more = {}) => ({
+const event = (id: number, title: string, start: string, end: string, more: Partial<AgendaEvent> = {}): AgendaEvent => ({
   id: `event-${id}`, calendar: "Personal", title, start, end, place: null, description: null, attendees: [], busy: true, ...more,
 });
 export const agendaFixture = {
@@ -73,7 +74,7 @@ export const agendaFixture = {
   day_start: "2026-11-15T13:00:00Z", day_end: "2026-11-16T13:00:00Z", editing_available: false, week_available: true,
   view: "agenda",
   events: page([
-    event(1, "Project catch-up", "2026-11-15T23:00:00Z", "2026-11-16T00:00:00Z", { place: "Meeting room 2", calendar: "Work", from_mail: true }),
+    event(1, "Project catch-up", "2026-11-15T23:00:00Z", "2026-11-16T00:00:00Z", { place: "Meeting room 2", calendar: "Work" }),
     event(2, "Dentist", "2026-11-16T04:30:00Z", "2026-11-16T05:15:00Z", { place: "Harbour Dental" }),
     event(3, "Rates due", "2026-11-16", "2026-11-17"),
   ]),

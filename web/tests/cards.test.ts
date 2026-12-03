@@ -231,7 +231,7 @@ test("the week is grouped by day in the calendar's zone, with end times, all-day
   show(f.agendaFixture);
   assert.match(root.textContent!, /Monday, November 16/);
   assert.match(root.textContent!, /All dayRates due/);
-  assert.match(root.textContent!, /10:00–11:00Project catch-upMeeting room 2 · Work · from mail/);
+  assert.match(root.textContent!, /10:00–11:00Project catch-upMeeting room 2 · Work/);
   assert.match(root.textContent!, /11:00 · Free until 15:30/);
   assert.equal(button("Day").getAttribute("aria-pressed"), "true");
   answer = () => ({ structuredContent: f.weekFixture });

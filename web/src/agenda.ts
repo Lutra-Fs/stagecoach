@@ -2,36 +2,37 @@ import { items, View, Notice, type Data, type Bridge } from "./ui";
 import { changes } from "./changes";
 import { mail } from "./mail";
 import { questionText, type Key } from "./i18n";
-import type { MatterQuestion } from "./wire";
+import type { MatterQuestion, AgendaEvent, AgendaTodo, LinkedMail } from "./wire";
 const answerLabels = { wait:"Move to waiting", keep_open:"Keep open", cancel:"Not doing it", restore:"Restore to-do" } satisfies Record<MatterQuestion["answers"][number], Key>;
+type Todo = AgendaTodo & { done?: string };
 const HOUR = 3600000;
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
 export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
   const draw = () => {
     const v = new View(root, bridge, data), t = v.t, zone = data.time_zone ?? "UTC";
     if (data.configured === false) return void v.heading(t("Calendar not configured"));
-    const allDay = (e: Data) => typeof e.start === "string" && e.start.length <= 10;
+    const allDay = (e: AgendaEvent) => typeof e.start === "string" && e.start.length <= 10;
     const stamp = (s: string) => Date.parse(s.length <= 10 ? `${s}T00:00:00` : s);
     const day = (s: string) => s.length <= 10 ? s : new Date(s).toLocaleDateString("en-CA", { timeZone: zone });
     const clock = (s: string) => new Date(s).toLocaleTimeString(v.locale, { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: zone });
     const title = (d: string) => new Date(`${d}T12:00:00Z`).toLocaleDateString(v.locale, { weekday: "long", month: "long", day: "numeric", timeZone: "UTC" });
-    const events: Data[] = items(data.events).sort((a, b) => stamp(a.start) - stamp(b.start));
+    const events = items<AgendaEvent>(data.events).sort((a, b) => stamp(a.start) - stamp(b.start));
     const calendars = new Set(events.map((e) => e.calendar).filter(Boolean)).size > 1;
-    const days = new Map<string, Data[]>();
+    const days = new Map<string, AgendaEvent[]>();
     for (const e of events) days.set(day(e.start), [...(days.get(day(e.start)) ?? []), e]);
     const week = days.size > 1 || stamp(data.day_end ?? "") - stamp(data.day_start ?? "") > 36 * HOUR;
-    const row = (e: Data) => {
+    const row = (e: AgendaEvent) => {
       const r = v.add(root, "article", "", "row");
       v.add(r, "time", allDay(e) ? t("All day") : `${clock(e.start)}–${clock(e.end)}`);
       const main = v.add(r, "div", "", "grow");
       v.add(main, "span", e.title, "subject");
-      const meta = [e.place, calendars ? e.calendar : "", e.from_mail ? t("from mail") : ""].filter(Boolean).join(" · ");
+      const meta = [e.place, calendars ? e.calendar : ""].filter(Boolean).join(" · ");
       if (meta) v.add(main, "p", meta, "meta");
     };
     // To-dos are their own list: never busy time, so never mixed into the day's events.
     // Later pages can hold earlier rows, so the order is made here: overdue, by deadline, then undated.
-    const at = (d: Data) => (d.due ? stamp(d.due) : Infinity);
-    const todos: Data[] = items(data.todos).sort((a, b) =>
+    const at = (d: AgendaTodo) => (d.due ? stamp(d.due) : Infinity);
+    const todos = items<Todo>(data.todos).sort((a, b) =>
       Number(b.overdue) - Number(a.overdue) || (at(a) === at(b) ? 0 : at(a) - at(b)) || String(a.title).localeCompare(String(b.title)));
     const lists = new Set(todos.map((d) => d.calendar).filter(Boolean)).size > 1;
     // Deadlines are the calendar zone's, like the events. A date-only one arrives as that zone's midnight.
@@ -40,7 +41,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       const time = s.length <= 10 ? "" : new Date(s).toLocaleTimeString(v.locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: zone });
       return time && time !== "00:00" ? `${date} ${time}` : date;
     };
-    const todo = (d: Data) => {
+    const todo = (d: Todo) => {
       const r = v.add(root, "article", "", "row"), main = v.add(r, "div", "", "grow");
       v.add(main, "span", d.title, "subject");
       const due = d.due ? t(d.overdue ? "Overdue since {0}" : "Due {0}", deadline(d.due)) : "";
@@ -49,7 +50,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       if (d.matter && v.full && !d.done) {
         const matter = d.matter;
         if (matter.next_step) v.add(main, "p", matter.next_step);
-        for (const m of items(matter.mails)) {
+        for (const m of items<LinkedMail>(matter.mails)) {
           const label = [m.subject, m.sender].filter(Boolean).join(" · ");
           if (!m.folder) v.add(main, "p", label + " · " + t("Mail location unknown"));
           else v.button(main, label, async () =>

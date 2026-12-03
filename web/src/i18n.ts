@@ -115,7 +115,6 @@ const zh = {
   "Free until {0}": "空闲至 {0}",
   "Nothing scheduled": "没有安排",
   "{0} more": "还有 {0} 项",
-  "from mail": "来自邮件",
   "Calendar not configured": "尚未配置日历",
   "The request did not go through. Try again; if it keeps failing, ask in the conversation.":
     "请求未成功。请重试；如果一直失败，请在对话中说明。",

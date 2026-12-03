@@ -1,4 +1,5 @@
 import { items, View, Notice, uncertain, type Data, type Bridge } from "./ui";
+import type { ChangeSetRef } from "./wire";
 import type { Key } from "./i18n";
 /** Each confirmation names the action and requires the snapshots the action changes. */
 const PROPOSALS: Record<string, { label: Key; needs: ("before" | "proposed")[] }> = {
@@ -21,7 +22,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
   const minutes = (epoch: number) => Math.max(0, Math.ceil((epoch * 1000 - Date.now()) / 60000));
 
   if (data.sets) {
-    const waiting = items(data.pending), sets = items(data.sets);
+    const waiting = items(data.pending), sets = items<ChangeSetRef>(data.sets);
     v.heading(sets.length || waiting.length ? t("Recent changes") : t("No recent changes"));
     for (const p of waiting) {
       const row = v.add(root, "article", "", "row");

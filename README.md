@@ -129,7 +129,7 @@ CARGO_BUILD_JOBS=2 cargo test --workspace --locked
 cargo fmt --all -- --check
 ```
 
-For card development, run `npm ci --prefix web`, `npm run build --prefix web` and `npm test --prefix web`. Commit `web/dist/*.html` with source changes; Rust embeds these outputs and does not need Node. [The card preview](web/preview.html) uses local fixtures.
+For card development, run `npm ci --prefix web`, `npm run build --prefix web` and `npm test --prefix web`. Commit `web/dist/*.html` with source changes; Rust embeds these outputs and does not need Node. [The card preview](web/preview.html) uses local fixtures. Card row types in `web/src/wire.d.ts` come from the Rust output structures: regenerate with `cargo run --quiet --locked -p stagecoach-mcp --example card_types > web/src/wire.d.ts`. CI compares this generated file exactly, and the web build type-checks its consumers.
 
 Normal tests use shared calendar/mailbox/store fakes, recorded fixtures, temporary databases and local HTTP stubs. The live-mailbox smoke test and live-calendar write test are ignored; do not enable them as part of routine tests. [Judge documentation](crates/judge/README.md) describes the resumable evaluation tool; its separate JSON config is not the CLI's TOML config. Never commit mailbox data, keys or evaluation output containing private mail.
 

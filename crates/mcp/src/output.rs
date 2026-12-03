@@ -7,6 +7,8 @@ mod continuation;
 mod mail;
 use crate::registry::FunctionError;
 use agenda::AgendaData;
+pub use agenda::{AgendaRow, LinkedRow, TodoRow};
+pub use changes::SetRow;
 use changes::{ChangesData, MoveRow};
 use continuation::Deferred;
 pub use continuation::{resolve, Resolution};

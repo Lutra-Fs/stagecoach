@@ -10,7 +10,7 @@ export interface Bridge {
 }
 /** Something the person should read as-is (already translated). Anything else thrown is a transport failure. */
 /** A list on the wire is a page `{items, next}`; `next` is a ready-to-use call `{tool, args}`. */
-export const items = (page: any): Data[] => [...(Array.isArray(page) ? page : page?.items ?? [])];
+export const items = <T = Data>(page: T[] | { items?: T[] } | null | undefined): T[] => [...(Array.isArray(page) ? page : page?.items ?? [])];
 export class Notice extends Error {}
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 /**
