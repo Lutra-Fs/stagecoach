@@ -792,7 +792,16 @@ fn pending_messages_survive_cache_deletion_and_restart() {
         "envelope":{"key":"test@example.com","at":{"id":"1","folder":"Inbox"},"from_name":"Sender","from_addr":"sender@example.test",
         "subject":"Pending","date":"2026-12-01","seen":true,"flagged":false,"has_attachment":false},
         "body_text":"Evidence","attachments":[],"references":[]})).unwrap();
-    let v = verdict();
+    let mut v = verdict();
+    v.body = VerdictBody::Judged {
+        kind: Kind::UserAction,
+        folder: None,
+        content_class: "general".into(),
+        suggest_delete: false,
+        next_step: "Review".into(),
+        deadline: None,
+        attachment_unread: false,
+    };
     store
         .publish_matter_mail(&message, &v, "source-set")
         .unwrap();

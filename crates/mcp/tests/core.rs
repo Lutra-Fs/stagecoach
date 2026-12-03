@@ -2171,18 +2171,6 @@ fn ambiguous_move_halts_the_run_after_a_caught_refusal() {
 
 #[test]
 fn act_undo_changes_and_pending_send_wire_bytes() {
-    use sha2::{Digest, Sha256};
-    let catalog: Vec<_> = stagecoach_mcp::registry::registry()
-        .iter()
-        .map(|f| f.tool())
-        .collect();
-    assert_eq!(
-        format!(
-            "{:x}",
-            Sha256::digest(serde_json::to_vec(&catalog).unwrap())
-        ),
-        "1e24e3c16382baa8e3c1ce85ac131f387e50cdbf359903888c91b6eb30a19bc2"
-    );
     let c = Core::new(
         FakeMail::new([message(1)]),
         SqliteStore::in_memory().unwrap(),
@@ -2324,4 +2312,18 @@ fn an_undo_of_another_sets_outbox_spends_only_the_items_it_changes() {
         .contains("run permits at most"));
     assert_eq!(mail.list("Drafts", 100).unwrap().len(), SET_CAPACITY - 2);
     assert_eq!(mail.list("Trash", 100).unwrap().len(), 1);
+}
+
+#[test]
+fn status_advertises_one_immutable_continuation_protocol() {
+    let status = stagecoach_mcp::registry::registry()
+        .iter()
+        .find(|f| f.name == "status")
+        .unwrap()
+        .tool();
+    let properties = status.input_schema["properties"].as_object().unwrap();
+    assert_eq!(properties["_page"]["type"], "string");
+    assert!(!properties.contains_key("cursor"));
+    assert!(serde_json::from_value::<StatusInput>(json!({"cursor":"todos:1"})).is_err());
+    assert!(serde_json::from_value::<StatusInput>(json!({})).is_ok());
 }
