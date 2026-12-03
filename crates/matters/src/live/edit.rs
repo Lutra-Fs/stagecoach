@@ -9,11 +9,24 @@ impl Session<'_> {
         record: &mut Record,
         before: Option<Event>,
     ) -> WriteResult<Vec<i64>> {
-        let wanted = record
+        let mut wanted = record
             .cache
             .todo
             .clone()
             .ok_or_else(|| CalendarError::Other("missing proposed to-do".into()))?;
+        wanted.description = Some(
+            stagecoach_types::matter::reference::attach(
+                wanted.description.as_deref(),
+                &record.matter.uid,
+            )
+            .map_err(|e| CalendarError::Other(e.into()))?,
+        );
+        if wanted.source.is_some() {
+            wanted.source = Some(stagecoach_calendula::source::render(
+                &wanted,
+                wanted.source.as_deref(),
+            )?);
+        }
         let transfer = before.as_ref().filter(|e| e.calendar != wanted.calendar);
         let origin = if before.is_none() && !self.records.contains_key(&record.matter.uid) {
             record.matter.mails.first().map(|mail| MatterOrigin {

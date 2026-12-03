@@ -33,13 +33,13 @@ pub fn completion_target(
             s.eq_ignore_ascii_case("COMPLETED") || s.eq_ignore_ascii_case("CANCELLED")
         })
     };
-    let mut open_copies = Vec::new();
+    let mut physical_open = Vec::new();
     let read = ListedTodos::read_with(
         &roles,
         |list| backend.todos(list),
         |event| {
-            if open_copies.len() < 2 && event.uid == bound && open(event) {
-                open_copies.push(event.clone());
+            if open(event) {
+                physical_open.push(event.clone());
             }
         },
     )
@@ -47,6 +47,21 @@ pub fn completion_target(
     if !read.complete {
         return Err("could not read every configured to-do; refresh the lists".into());
     }
+    let (outside, outside_complete) = if !read.todos.contains_key(bound) {
+        outside_locations(backend, &calendars, &roles)
+    } else {
+        Default::default()
+    };
+    let bindings = super::binding::resolve(&records, &read, &outside, outside_complete);
+    let bound = match bindings.get(uid) {
+        Some(Ok(bound)) => bound.as_str(),
+        Some(Err(reason)) => return Err(reason.clone()),
+        None => bound,
+    };
+    let mut open_copies: Vec<_> = physical_open
+        .into_iter()
+        .filter(|e| e.uid == bound)
+        .collect();
     let history = History::read(guard, &read, &roles, true).map_err(|e| e.to_string())?;
     if history.copies.get(uid).is_some_and(|copies| {
         copies.iter().any(|copy| {

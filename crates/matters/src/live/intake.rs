@@ -242,7 +242,9 @@ impl Session<'_> {
                     r.matter.kind = kind;
                 }
                 if let Some(step) = link.changes.next_step.filter(|step| {
-                    !r.cache.owner_description && old.description.as_ref() != Some(step)
+                    !r.cache.owner_description
+                        && stagecoach_types::matter::reference::body(old.description.as_deref())
+                            != Some(step.as_str())
                 }) {
                     summary.push_str(&format!(" — {step}"));
                     todo.description = Some(step);

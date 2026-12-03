@@ -7,6 +7,7 @@ const questions = {
 } as const;
 const zh = {
   ...questions,
+  "Some matter links need review. Ask to inspect the conflicting to-dos.": "部分事项关联需要核对，请让助手检查冲突的待办。",
   "Mail location unknown": "邮件位置未知",
   "Matter updated": "事项已更新",
   "Matter restored": "事项已恢复",

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 mod adopt;
 pub use adopt::new_record;
+mod binding;
 mod census;
 mod completion;
 pub use completion::completion_target;

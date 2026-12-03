@@ -570,3 +570,10 @@ test("fragmented list pages append rows and preserve the next page", async () =>
   assert.match(root.textContent!, /Final recovered row/);
   assert.equal(button("More · unsure"), undefined);
 });
+
+test("agenda reports matter binding conflicts without exposing internal identifiers", () => {
+  host.locale = "zh";
+  show({ ...f.agendaFixture, message: {text: "Matter private-id: ambiguous binding"} });
+  assert.match(root.textContent!, /部分事项关联需要核对/);
+  assert.ok(!root.textContent!.includes("private-id"));
+});

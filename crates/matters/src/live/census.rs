@@ -46,11 +46,6 @@ impl<'a> Session<'a> {
             read = ListedTodos::read(backend, &roles).map_err(fail)?;
         }
         let mut history = History::read(&lock, &read, &roles, dry).map_err(fail)?;
-        let ListedTodos {
-            mut todos,
-            complete,
-            duplicates,
-        } = read;
         let limit = stagecoach_types::remaining_set_capacity(
             &store.changes(Some(set), "cli").map_err(fail)?,
         );
@@ -69,7 +64,7 @@ impl<'a> Session<'a> {
             limit,
             calendars: calendars.clone(),
             outside: None,
-            census_complete: complete,
+            census_complete: read.complete,
             absent: Default::default(),
             unresolved: Default::default(),
             creates: history.creates().cloned().collect(),
@@ -77,12 +72,18 @@ impl<'a> Session<'a> {
         };
         let needs_lookup = records
             .iter()
-            .any(|r| !roles.contains_key(&r.calendar) || !todos.contains_key(r.todo_uid()));
+            .any(|r| !roles.contains_key(&r.calendar) || !read.todos.contains_key(r.todo_uid()));
         let (outside, outside_complete) = if needs_lookup {
             outside_locations(backend, &calendars, &roles)
         } else {
             (BTreeMap::new(), true)
         };
+        let bindings = binding::resolve(&records, &read, &outside, outside_complete);
+        let ListedTodos {
+            mut todos,
+            complete,
+            duplicates,
+        } = read;
         let mut observed = Vec::with_capacity(records.len());
         for mut record in records {
             record.cache.outcomes.retain(|outcome| {
@@ -91,7 +92,22 @@ impl<'a> Session<'a> {
                     .is_none_or(|receipt| !history.reversed.contains(&receipt))
             });
             let uid = record.matter.uid.clone();
-            let bound = record.todo_uid();
+            let bound = match &bindings[&uid] {
+                Ok(bound) => bound.as_str(),
+                Err(reason) => {
+                    session.plan.push(format!("Matter {uid}: {reason}"));
+                    todos.remove(record.todo_uid());
+                    record.question = None;
+                    session.unresolved.insert(uid.clone());
+                    observed.push(record);
+                    continue;
+                }
+            };
+            if bound != record.todo_uid() {
+                session
+                    .plan
+                    .push(format!("Recovered matter {uid} by Stagecoach-ID"));
+            }
             let mut copies = history.copies.remove(&uid).unwrap_or_default();
             copies.remove(bound);
             if !copies.is_empty() || duplicates.contains(bound) {
@@ -133,7 +149,11 @@ impl<'a> Session<'a> {
                 if let Some(old) = &record.cache.todo {
                     let expected = history.expected_fields(old, &todo);
                     record.cache.owner_due |= expected.due != todo.due;
-                    record.cache.owner_description |= expected.description != todo.description;
+                    record.cache.owner_description |=
+                        stagecoach_types::matter::reference::body(expected.description.as_deref())
+                            != stagecoach_types::matter::reference::body(
+                                todo.description.as_deref(),
+                            );
                     if !record.same_step(&todo, roles[&todo.calendar]) {
                         record.question = None;
                         session

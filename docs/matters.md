@@ -11,7 +11,11 @@ A matter is a to-do in the owner's CalDAV lists. The to-do is the state the owne
 | next step, short context | the VTODO DESCRIPTION, written by Stagecoach and preserved otherwise |
 | linked mails, matter keys, open question, mem pointer | Stagecoach's database, keyed by the VTODO UID |
 
-The UID is the link: phone apps keep the UID through every edit, while unknown properties may be dropped, so links never depend on X- properties.
+The database matter UID is the stable logical identity; the cached to-do UID identifies its current physical object. New and changed managed to-dos carry a final `Stagecoach-ID: m_<32 hex digits>` line in DESCRIPTION. This deterministic reference is derived from the existing matter UID (not a mail address); it is not a second primary key. No mail IDs are copied into the calendar. User text above the footer is preserved, and next-step views omit the footer.
+
+Ordinary phone edits retain the existing binding even if the footer is removed. If a phone move changes UID, Stagecoach can recover the binding automatically: all configured lists must be readable, the old UID must also be absent from every outside list, exactly one non-cancelled configured object must carry the reference, and no other matter may own it. Duplicate references, foreign references on bound objects, and conflicting bindings defer the matter and are reported in sync plans, agenda messages and `calendar.items.binding_conflicts`. Cancelled historical transfer copies do not compete with the active binding. Recovery is scoped to configured lists; Stagecoach does not follow a new UID outside that scope or adopt unknown references into new matters.
+
+Identity recovery observes phone state without writing it. It never confirms a pending write or grants undo rights. The footer is added on the next authorized matter create/update/transfer/restore; existing untouched to-dos retain their UID binding without a bulk calendar rewrite. Calendar events (VEVENT) are not automatically enrolled into the Matter lifecycle.
 
 ## Keys: how a new mail finds its matter
 

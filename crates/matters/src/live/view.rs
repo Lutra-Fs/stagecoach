@@ -13,7 +13,8 @@ pub struct ProjectedMatter {
 impl ProjectedMatter {
     pub fn live_details(&self, event: &Event) -> stagecoach_types::matter::Details {
         let mut details = self.record.details();
-        details.next_step = event.description.clone();
+        details.next_step = stagecoach_types::matter::reference::body(event.description.as_deref())
+            .map(str::to_owned);
         details
     }
 }
@@ -22,6 +23,7 @@ impl ProjectedMatter {
 #[derive(Default)]
 pub struct CalendarMatters {
     pub records: BTreeMap<(String, String), ProjectedMatter>,
+    pub binding_conflicts: BTreeMap<String, String>,
     directory: Option<Vec<super::Calendar>>,
     pages: BTreeMap<String, Result<super::Census, CalendarError>>,
 }
@@ -74,23 +76,35 @@ pub fn calendar_projection(
             let (outside, readable) = if missing {
                 scan_outside(&calendars, &roles, page)
             } else {
-                Default::default()
+                (BTreeMap::new(), true)
             };
-            records.retain_mut(|r| match live.todos.get(r.todo_uid()) {
-                Some(todo) if !live.duplicates.contains(r.todo_uid()) => {
-                    if !r.same_step(todo, roles[&todo.calendar]) || r.asks_about_deletion() {
-                        r.question = None;
+            let bindings = super::binding::resolve(&records, &live, &outside, readable);
+            records.retain_mut(|r| {
+                let Ok(bound) = &bindings[&r.matter.uid] else {
+                    if let Err(reason) = &bindings[&r.matter.uid] {
+                        snapshot
+                            .binding_conflicts
+                            .insert(r.matter.uid.clone(), reason.clone());
                     }
-                    r.calendar = todo.calendar.clone();
-                    true
+                    return false;
+                };
+                match live.todos.get(bound) {
+                    Some(todo) if !live.duplicates.contains(bound) => {
+                        if !r.same_step(todo, roles[&todo.calendar]) || r.asks_about_deletion() {
+                            r.question = None;
+                        }
+                        r.calendar = todo.calendar.clone();
+                        r.cache.todo = Some(todo.clone());
+                        true
+                    }
+                    None if outside.contains_key(r.todo_uid()) => {
+                        r.calendar = outside[r.todo_uid()].clone();
+                        r.question = None;
+                        true
+                    }
+                    None => live.complete && readable && roles.contains_key(&r.calendar),
+                    _ => false,
                 }
-                None if outside.contains_key(r.todo_uid()) => {
-                    r.calendar = outside[r.todo_uid()].clone();
-                    r.question = None;
-                    true
-                }
-                None => live.complete && readable && roles.contains_key(&r.calendar),
-                _ => false,
             });
             snapshot.directory = Some(calendars);
             scope = Some(roles);

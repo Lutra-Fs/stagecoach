@@ -11,6 +11,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
   const draw = () => {
     const v = new View(root, bridge, data), t = v.t, zone = data.time_zone ?? "UTC";
     if (data.configured === false) return void v.heading(t("Calendar not configured"));
+    if (data.message) v.add(root, "p", t("Some matter links need review. Ask to inspect the conflicting to-dos."), "warning");
     const allDay = (e: AgendaEvent) => typeof e.start === "string" && e.start.length <= 10;
     const stamp = (s: string) => Date.parse(s.length <= 10 ? `${s}T00:00:00` : s);
     const day = (s: string) => s.length <= 10 ? s : new Date(s).toLocaleDateString("en-CA", { timeZone: zone });

@@ -651,7 +651,7 @@ fn new_owner_ask_withdraws_the_old_wait_answer() {
     run.intake(&later, &new_ask, "2026-11-26".parse().unwrap(), &[])
         .unwrap();
     assert_eq!(
-        b.events.borrow()[0].description.as_deref(),
+        matter::reference::body(b.events.borrow()[0].description.as_deref()),
         Some("Send the payment receipt")
     );
     assert!(run
@@ -2071,7 +2071,10 @@ fn verified_update_keeps_later_asks_writable_and_phone_overrides_sticky() {
     let (third, v) = ask("third", "2026-12-02");
     assert!(run.intake(&third, &v, day, &[]).unwrap() == IntakeOutcome::Applied);
     drop(run);
-    assert_eq!(b.events.borrow()[0].description.as_deref(), Some("third"));
+    assert_eq!(
+        matter::reference::body(b.events.borrow()[0].description.as_deref()),
+        Some("third")
+    );
     assert_eq!(
         b.events.borrow()[0].due,
         Some(EventTime::Date("2026-12-02".into()))
@@ -2722,4 +2725,155 @@ fn v2_sent_reply_receipt_survives_reopen() {
         .has_sent_receipt(&record.matter.uid, &MailKey("sent".into()))
         .unwrap());
     assert!(record.question.is_some());
+}
+
+#[test]
+fn footer_recovers_phone_replacement_in_reads_actions_and_persisted_census() {
+    use stagecoach_matters::live::{calendar_projection, completion_target};
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+    intake(
+        &mut session(&b, &s, "create", false),
+        &fixture("identity", None),
+        Kind::UserAction,
+    );
+    let original = s.matters().unwrap().pop().unwrap();
+    let reference = matter::reference::token(&original.matter.uid);
+    {
+        let mut events = b.events.borrow_mut();
+        let todo = &mut events[0];
+        assert_eq!(
+            matter::reference::read(todo.description.as_deref()),
+            Some(reference.as_str())
+        );
+        todo.uid = "phone-new-uid".into();
+        todo.id = "phone-new-resource".into();
+        todo.calendar = "waiting".into();
+        todo.title = "My rewritten title".into();
+        todo.description = Some(
+            matter::reference::attach(Some("My private notes\n"), &original.matter.uid).unwrap(),
+        );
+        todo.revision = Some("phone-new-revision".into());
+    }
+    let view =
+        calendar_projection(&b, &s, &Default::default(), Some(("action", "waiting"))).unwrap();
+    let projected = &view.records[&("waiting".into(), "phone-new-uid".into())];
+    assert_eq!(projected.record.matter.uid, original.matter.uid);
+    assert_eq!(
+        projected
+            .live_details(&b.events.borrow()[0])
+            .next_step
+            .as_deref(),
+        Some("My private notes\n")
+    );
+    let guard = OpLockGuard::acquire(&s).unwrap();
+    let target = completion_target(
+        &original.matter.uid,
+        &b,
+        &guard,
+        &Default::default(),
+        Some("action"),
+        Some("waiting"),
+    )
+    .unwrap();
+    assert_eq!(target.id, "phone-new-resource");
+    drop(guard);
+    let run = session(&b, &s, "recover", false);
+    assert!(run.plan.iter().any(|p| p.contains("Recovered matter")));
+    drop(run);
+    let recovered = s.matters().unwrap().pop().unwrap();
+    assert_eq!(recovered.todo_uid(), "phone-new-uid");
+    assert_eq!(recovered.matter.uid, original.matter.uid);
+    assert_eq!(recovered.matter.kind, matter::MatterKind::Waiting);
+    assert!(recovered.cache.owner_description);
+    assert_eq!(recovered.matter.mails, original.matter.mails);
+    assert_eq!(
+        b.events.borrow().len(),
+        1,
+        "rebind never creates a replacement"
+    );
+}
+
+#[test]
+fn duplicate_footer_and_incomplete_census_do_not_rebind_or_overwrite() {
+    use stagecoach_matters::live::completion_target;
+    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+    intake(
+        &mut session(&b, &s, "create", false),
+        &fixture("identity", None),
+        Kind::UserAction,
+    );
+    let original = s.matters().unwrap().pop().unwrap();
+    let mut copy = b.events.borrow()[0].clone();
+    copy.uid = "copy".into();
+    copy.id = "copy.ics".into();
+    b.events.borrow_mut().push(copy);
+    let run = session(&b, &s, "duplicates", false);
+    assert!(run
+        .plan
+        .iter()
+        .any(|p| p.contains("ambiguous Stagecoach-ID")));
+    drop(run);
+    let view = stagecoach_matters::live::calendar_projection(
+        &b,
+        &s,
+        &Default::default(),
+        Some(("action", "waiting")),
+    )
+    .unwrap();
+    assert!(view.binding_conflicts.contains_key(&original.matter.uid));
+    let guard = OpLockGuard::acquire(&s).unwrap();
+    assert!(completion_target(
+        &original.matter.uid,
+        &b,
+        &guard,
+        &Default::default(),
+        Some("action"),
+        Some("waiting")
+    )
+    .is_err());
+    drop(guard);
+    b.events.borrow_mut().remove(0);
+    b.unreadable_todos.push("unreadable.ics".into());
+    let run = session(&b, &s, "partial", false);
+    assert!(run.plan.iter().any(|p| p.contains("all to-do lists")));
+    drop(run);
+    assert_eq!(s.matters().unwrap()[0].todo_uid(), original.todo_uid());
+    assert!(s.matters().unwrap()[0].question.is_none());
+    b.unreadable_todos.clear();
+    drop(session(&b, &s, "complete", false));
+    assert_eq!(s.matters().unwrap()[0].todo_uid(), "copy");
+}
+
+#[test]
+fn phone_removing_footer_keeps_binding_and_transfer_preserves_notes_and_reference() {
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+    intake(
+        &mut session(&b, &s, "create", false),
+        &fixture("identity", None),
+        Kind::UserAction,
+    );
+    b.events.borrow_mut()[0].description = Some("Owner text\n".into());
+    let mut run = session(&b, &s, "phone", false);
+    assert!(intake(
+        &mut run,
+        &fixture("reply", Some("identity")),
+        Kind::Waiting
+    ));
+    let record = s.matters().unwrap().pop().unwrap();
+    run.answer(
+        &record.matter.uid,
+        &record.question.unwrap().prompt.id,
+        Answer::Wait,
+    )
+    .unwrap();
+    let todos = b.todos("waiting").unwrap().todos;
+    assert_eq!(todos.len(), 1);
+    assert_eq!(
+        matter::reference::body(todos[0].description.as_deref()),
+        Some("Owner text\n")
+    );
+    assert_eq!(
+        matter::reference::read(todos[0].description.as_deref()),
+        Some(matter::reference::token(&record.matter.uid).as_str())
+    );
 }

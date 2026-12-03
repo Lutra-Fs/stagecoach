@@ -1,3 +1,4 @@
+pub mod reference;
 use crate::{calendar::Event, MailKey};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
@@ -217,7 +218,11 @@ impl Record {
     pub fn details(&self) -> Details {
         Details {
             uid: self.matter.uid.clone(),
-            next_step: self.cache.todo.as_ref().and_then(|e| e.description.clone()),
+            next_step: self
+                .cache
+                .todo
+                .as_ref()
+                .and_then(|e| reference::body(e.description.as_deref()).map(str::to_owned)),
             question: self.question.as_ref().map(|q| q.prompt.clone()),
             mails: self.cache.mails.clone(),
         }

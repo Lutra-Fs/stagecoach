@@ -210,6 +210,9 @@ pub struct ItemsInput {
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct ItemsOutput {
+    /// Matter bindings requiring inspection; other items remain readable.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub binding_conflicts: std::collections::BTreeMap<String, String>,
     pub items: Vec<MatterItem>,
     /// Server object ids of to-dos the census could not read (corrupt, or a form this
     /// reader does not understand). Empty in the ordinary case; never silent — an empty
@@ -449,7 +452,14 @@ fn agenda(
     let gaps = time::free_gaps(&busy, &from, &to).map_err(calendar_error)?;
     Ok(AgendaOutput {
         configured: true,
-        message: None,
+        message: (!matters.binding_conflicts.is_empty()).then(|| {
+            matters
+                .binding_conflicts
+                .iter()
+                .map(|(uid, reason)| format!("Matter {uid}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }),
         date: Some(
             time::timestamp(&from)
                 .map_err(calendar_error)?
@@ -756,6 +766,7 @@ pub(crate) fn read(
                 unreadable.extend(page.unreadable);
             }
             Ok(CallResult::Items(ItemsOutput {
+                binding_conflicts: snapshot.binding_conflicts.clone(),
                 items: rows
                     .into_iter()
                     .map(|event| {
