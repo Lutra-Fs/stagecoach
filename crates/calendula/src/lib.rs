@@ -411,6 +411,9 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
         time::range(from, to)?;
         let mut busy = Vec::new();
         for calendar in self.calendars()? {
+            if !calendar.accepts(Component::Event) {
+                continue;
+            }
             busy.extend(time::busy_events(
                 &self.events(&calendar.id, from, to)?,
                 calendar.timezone.as_deref(),

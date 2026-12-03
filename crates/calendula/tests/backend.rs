@@ -1579,3 +1579,15 @@ fn wire_census_defers_intake_for_unknown_objects_but_allows_identified_events() 
         );
     }
 }
+
+#[test]
+fn free_busy_skips_todo_only_lists_but_reads_unrestricted_lists() {
+    let (backend, runner) = adapter();
+    runner.reply(serde_json::from_str(include_str!("fixtures/caldav-calendars.json")).unwrap());
+    // Fixture has an event list, a todo-only list and an unrestricted list.
+    runner.reply(json!({"events":[],"nextPage":null}));
+    runner.reply(json!({"events":[],"nextPage":null}));
+    assert!(backend.free_busy(FROM, TO).unwrap().is_empty());
+    assert_eq!(runner.calls.borrow().len(), 3);
+    assert!(runner.replies.borrow().is_empty());
+}
