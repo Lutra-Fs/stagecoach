@@ -15,7 +15,7 @@ say() { echo "$(date +%H:%M:%S) $*"; }
 cd "$REPO"
 sha=$(git rev-parse "$REV"); live=$(readlink "$PROD/bin/stagecoach" | sed 's/^stagecoach-//')
 [ "$sha" != "$live" ] || { say "already live: ${sha:0:7}"; exit 0; }
-if git diff --quiet "$live" "$sha" -- crates/store/src/schema.rs crates/store/migrations crates/mover/src/schema.rs crates/mover/migrations 2>/dev/null &&
+if git diff --quiet "$live" "$sha" -- crates/store/src/schema.rs 2>/dev/null &&
    git diff --quiet -G 'CREATE TABLE|ALTER TABLE|user_version' "$live" "$sha" -- crates ; then :; else
   b=${DB_BACKUP:-}/stagecoach.sqlite3.backup
   if [ -n "${DB_BACKUP:-}" ] && [ -f "$b" ] && [ $(( $(date +%s) - $(stat -c %Y "$b") )) -lt 1800 ] &&
