@@ -26,63 +26,32 @@ mod tests;
 fn err(e: impl std::fmt::Display) -> StoreError {
     StoreError(e.to_string())
 }
-/// Every allowed transition, in one place. `claim` is the atomic token-checked claim of a
-/// pending row; `finish` closes a step whose expected state was committed before the backend
-/// was touched.
-pub enum OutboxTransition {
-    Claim(OutboxState),
-    Finish { from: OutboxState, to: OutboxState },
-}
-impl OutboxTransition {
-    fn allowed(from: OutboxState, to: OutboxState) -> bool {
-        use OutboxState::*;
-        matches!(
-            (from, to),
-            (Saving, Saved)
-                | (Saving, Unverified)
-                | (Saved, Deleting)
-                | (Deleting, Deleted)
-                | (Deleting, Unverified)
-                | (Pending, Discarded)
-                | (Pending, Sending)
-                | (Sending, Confirmed)
-                | (Sending, Unverified)
-                | (Sending, Rejected)
-        )
+/// Validate both token claims (from Pending) and subsequent committed steps.
+fn outbox_transition(expected: &str, state: &str) -> Result<(OutboxState, OutboxState)> {
+    use OutboxState::*;
+    let from = OutboxState::parse(expected)
+        .ok_or_else(|| err("unknown outbox state; inspect the stored receipt before retrying"))?;
+    let to = OutboxState::parse(state).ok_or_else(|| err("invalid outbox target state"))?;
+    if !matches!(
+        (from, to),
+        (Saving, Saved)
+            | (Saving, Unverified)
+            | (Saved, Deleting)
+            | (Deleting, Deleted)
+            | (Deleting, Unverified)
+            | (Pending, Discarded)
+            | (Pending, Sending)
+            | (Sending, Confirmed)
+            | (Sending, Unverified)
+            | (Sending, Rejected)
+    ) {
+        return Err(err(format!(
+            "outbox state cannot move from {} to {}; inspect changes before retrying",
+            from.as_str(),
+            to.as_str()
+        )));
     }
-    pub fn claim(state: &str) -> Result<OutboxState> {
-        let to = OutboxState::parse(state)
-            .filter(|s| matches!(s, OutboxState::Sending | OutboxState::Discarded))
-            .ok_or_else(|| err("invalid outbox claim state"))?;
-        Self::Finish {
-            from: OutboxState::Pending,
-            to,
-        }
-        .check()?;
-        Ok(to)
-    }
-    pub fn finish(expected: &str, state: &str) -> Result<(OutboxState, OutboxState)> {
-        let from = OutboxState::parse(expected)
-            .ok_or_else(|| err("unknown outbox state in the store; recreate the database"))?;
-        let to = OutboxState::parse(state).ok_or_else(|| err("invalid outbox finish state"))?;
-        let transition = Self::Finish { from, to };
-        transition.check()?;
-        Ok((from, to))
-    }
-    fn check(&self) -> Result<()> {
-        let (from, to) = match self {
-            Self::Claim(to) => (OutboxState::Pending, *to),
-            Self::Finish { from, to } => (*from, *to),
-        };
-        if !Self::allowed(from, to) {
-            return Err(err(format!(
-                "outbox state cannot move from {} to {}; inspect changes before retrying",
-                from.as_str(),
-                to.as_str()
-            )));
-        }
-        Ok(())
-    }
+    Ok((from, to))
 }
 fn encode(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(err)
@@ -615,7 +584,7 @@ impl Store for SqliteStore {
         now: i64,
         state: &str,
     ) -> Result<bool> {
-        let target = OutboxTransition::claim(state)?;
+        let (_, target) = outbox_transition("pending", state)?;
         Ok(self
             .db()?
             .execute(
@@ -637,7 +606,7 @@ impl Store for SqliteStore {
         backend_id: Option<&str>,
         result: Option<&str>,
     ) -> Result<()> {
-        let (from, to) = OutboxTransition::finish(expected, state)?;
+        let (from, to) = outbox_transition(expected, state)?;
         let n = self.db()?.execute("UPDATE outbox SET state=?,backend_id=COALESCE(?,backend_id),result=COALESCE(?,result) WHERE id=? AND state=?",
             params![to.as_str(),backend_id,result,id,from.as_str()]).map_err(err)?;
         if n != 1 {
