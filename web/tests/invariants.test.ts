@@ -1,0 +1,160 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync, existsSync } from "node:fs";
+import { JSDOM } from "jsdom";
+import { renderCard } from "../src/render";
+import { palettes } from "../src/theme";
+import * as f from "../src/fixtures";
+import type { Bridge, Data } from "../src/ui";
+
+const srcDir = new URL("../src/", import.meta.url);
+const tsFiles = readdirSync(srcDir).filter((name) => name.endsWith(".ts") && !name.endsWith(".d.ts"));
+const readSrc = (name: string) => readFileSync(new URL(name, srcDir), "utf8");
+
+function stripComments(code: string): string {
+  return code
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+function relativeLuminance(hex: string): number {
+  const clean = hex.replace("#", "");
+  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean;
+  const rgb = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16) / 255);
+  const linear = rgb.map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
+function contrastRatio(fg: string, bg: string): number {
+  const [l1, l2] = [relativeLuminance(fg), relativeLuminance(bg)].sort((a, b) => b - a);
+  return (l1 + 0.05) / (l2 + 0.05);
+}
+
+test("web/src forbids HTML injection, client-side durable storage, and network calls", () => {
+  const forbidden: [RegExp, string][] = [
+    [/\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/, "HTML injection API"],
+    [/\b(?:eval|Function)\s*\(/, "dynamic code execution"],
+    [/\b(?:localStorage|sessionStorage|indexedDB|document\.cookie)\b/, "client-side durable state"],
+    [/\b(?:fetch|XMLHttpRequest|WebSocket|EventSource)\b/, "network call"],
+    [/https?:\/\//i, "external URL"],
+    [/createElement\s*\(\s*["']select["']\s*\)/, "<select> element"],
+  ];
+  for (const name of tsFiles) {
+    if (name === "fixtures.ts" || name === "preview.ts") continue;
+    const code = stripComments(readSrc(name));
+    for (const [pattern, label] of forbidden) {
+      assert.equal(pattern.test(code), false, `${name} must not use ${label}`);
+    }
+  }
+});
+
+test("style.css enforces host styling, touch targets, focus visibility, and no floating/scroll/gradient traps", () => {
+  const css = readSrc("style.css");
+  for (const [pattern, label] of [
+    [/(?:linear|radial|conic)-gradient/i, "CSS gradient"],
+    [/@font-face/i, "custom font"],
+    [/@import/i, "external stylesheet import"],
+    [/url\s*\(/i, "external asset URL"],
+    [/position\s*:\s*fixed/i, "fixed floating overlay"],
+    [/overflow(?:-[xy])?\s*:\s*(?:auto|scroll)/i, "inner scrollbar"],
+  ] as [RegExp, string][]) {
+    assert.equal(pattern.test(css), false, `style.css must not contain ${label}`);
+  }
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*--tap:\s*44px/, "44px touch targets on coarse pointers");
+  assert.match(css, /:focus-visible\s*\{/, "visible keyboard focus style");
+  assert.match(css, /--safe-top[\s\S]*--safe-right[\s\S]*--safe-bottom[\s\S]*--safe-left/, "root honors safeAreaInsets");
+});
+
+test("fallback light and dark palettes meet WCAG AA contrast (>= 4.5:1) and match test snapshots", () => {
+  for (const mode of ["light", "dark"] as const) {
+    const palette = palettes[mode];
+    const snapshot = JSON.parse(readFileSync(new URL(`./${mode}.json`, import.meta.url), "utf8"));
+    for (const [key, value] of Object.entries(snapshot)) {
+      assert.equal(palette[key as keyof typeof palette], value, `${mode}.${key} drifted from ${mode}.json`);
+    }
+    for (const fg of ["text", "muted", "accent", "warning", "ok"] as const) {
+      const ratio = contrastRatio(palette[fg], palette.surface);
+      assert.ok(ratio >= 4.5, `${mode} ${fg} (${palette[fg]}) on surface (${palette.surface}) contrast ${ratio.toFixed(2)} < 4.5`);
+    }
+    for (const fg of ["text", "accent"] as const) {
+      const ratio = contrastRatio(palette[fg], palette.tint);
+      assert.ok(ratio >= 4.5, `${mode} ${fg} (${palette[fg]}) on tint (${palette.tint}) contrast ${ratio.toFixed(2)} < 4.5`);
+    }
+  }
+});
+
+test("main.ts declares both inline and fullscreen display modes and registers no app tools", () => {
+  const main = stripComments(readSrc("main.ts"));
+  assert.match(main, /availableDisplayModes:\s*\[\s*"inline"\s*,\s*"fullscreen"\s*\]/);
+  assert.equal(/registerTool|oncalltool/i.test(main), false, "app tools are unused");
+});
+
+test("no view renders a search box, text composer, form, or select; model context excludes bodies and tokens", async () => {
+  const all = {
+    mail: f.mailFixture,
+    read: f.readFixture,
+    moves: f.moveFixture,
+    recent: f.recentFixture,
+    pending: f.pendingFixture,
+    uncertain: f.uncertainFixture,
+    agenda: f.agendaFixture,
+    week: f.weekFixture,
+    todos: f.todoFixture,
+    matter: f.matterFixture,
+  };
+  const dom = new JSDOM("<!doctype html><html><head></head><body><main></main></body></html>");
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document });
+  const root = document.querySelector("main")!;
+  const contextPayloads: string[] = [];
+  const messages: string[] = [];
+  let host: Data = { locale: "en", displayMode: "fullscreen", availableDisplayModes: ["inline", "fullscreen"] };
+  const bridge: Bridge = {
+    getHostContext: () => host,
+    callServerTool: async () => ({ structuredContent: { view: "changes", sets: f.page([]), pending: f.page([]) } }),
+    updateModelContext: async (p) => void contextPayloads.push(p.content[0].text),
+    sendMessage: async (p) => { messages.push(p.content[0].text); return {}; },
+    requestDisplayMode: async (p) => ({ mode: p.mode }),
+  };
+
+  for (const mode of ["inline", "fullscreen"] as const) {
+    host.displayMode = mode;
+    for (const [name, data] of Object.entries(all)) {
+      await renderCard(root, structuredClone(data), bridge);
+      assert.equal(
+        root.querySelectorAll('select, form, input:not([type="checkbox"]), textarea').length,
+        0,
+        `${name}/${mode} must not render search/composer/select controls`,
+      );
+    }
+  }
+
+  // Trigger selection + reply handoff and verify model-context and sendMessage invariants.
+  host.displayMode = "fullscreen";
+  await renderCard(root, structuredClone(f.mailFixture), bridge);
+  const box = root.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  box.checked = true;
+  box.dispatchEvent(new window.Event("change"));
+  await new Promise((r) => setTimeout(r, 0));
+  const reply = [...root.querySelectorAll("button")].find((b) => b.textContent === "Reply")!;
+  reply.click();
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.ok(contextPayloads.length > 0, "selection updates model context");
+  for (const raw of contextPayloads) {
+    assert.equal(/"(?:body|body_text|card_token|card_tokens|token)"/i.test(raw), false, `leaked private field in context: ${raw}`);
+  }
+  assert.ok(messages.length > 0, "reply sends user handoff message");
+  for (const msg of messages) {
+    assert.ok(msg.length <= 8000, `sendMessage exceeds 8000 chars: ${msg.length}`);
+  }
+});
+
+test("built card.html enforces strict CSP and < 60 KiB size budget", () => {
+  const distPath = new URL("../dist/card.html", import.meta.url);
+  if (!existsSync(distPath)) return;
+  const html = readFileSync(distPath, "utf8");
+  assert.ok(Buffer.byteLength(html) < 60 * 1024, "dist/card.html exceeds 60 KiB");
+  assert.match(html, /default-src 'none'/);
+  assert.match(html, /connect-src 'none'/);
+  assert.match(html, /font-src 'none'/);
+});
