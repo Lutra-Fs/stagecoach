@@ -181,7 +181,8 @@ pub(super) fn known_non_todo(raw: &str) -> bool {
 fn calendar_object(
     raw: &str,
 ) -> Result<ical::parser::ical::component::IcalCalendar, CalendarError> {
-    let mut parser = ical::IcalParser::new(Cursor::new(raw.as_bytes()));
+    let logical = crate::unfold(raw);
+    let mut parser = ical::IcalParser::new(Cursor::new(logical.as_bytes()));
     let calendar = parser
         .next()
         .ok_or_else(|| time::invalid("missing calendar source"))?
@@ -479,6 +480,26 @@ mod tests {
     use stagecoach_types::calendar::Component;
 
     const RAW: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Call the bank\r\nDUE;VALUE=DATE:20261120\r\nSTATUS:NEEDS-ACTION\r\nPRIORITY:5\r\nDESCRIPTION:About the fee\r\nX-PRIVATE:keep\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn folded_text_preserves_spaces_before_continuations() {
+        // ical trims each physical line before unfolding. Unfold first so meaningful
+        // spaces at transport boundaries survive in titles, notes and reference IDs.
+        let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:folded\r\nSUMMARY:Review \r\n next step\r\nDESCRIPTION:Owner notes\\n\\nStagecoach-ID: \r\n m_0123456789abcdef0123456789abcdef\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        for raw in [
+            raw.to_owned(),
+            raw.replace("\r\n", "\n"),
+            raw.replace("\r\n ", "\r\n\t"),
+        ] {
+            let item = todo(&raw, "tasks", "folded.ics", Some("UTC")).unwrap();
+            assert_eq!(item.source.as_deref(), Some(raw.as_str()));
+            assert_eq!(item.title, "Review next step");
+            assert_eq!(
+                item.description.as_deref(),
+                Some("Owner notes\n\nStagecoach-ID: m_0123456789abcdef0123456789abcdef")
+            );
+        }
+    }
 
     #[test]
     fn parses_due_status_priority_and_preserves_the_source() {

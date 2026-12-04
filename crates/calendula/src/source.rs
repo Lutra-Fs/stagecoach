@@ -110,7 +110,8 @@ pub fn validate(raw: &str, event: &Event) -> Result<(), CalendarError> {
 }
 pub fn validate_with(raw: &str, event: &Event, confirmed: bool) -> Result<(), CalendarError> {
     allowed_with(event, confirmed)?;
-    let mut parser = ical::IcalParser::new(Cursor::new(raw.as_bytes()));
+    let logical = crate::unfold(raw);
+    let mut parser = ical::IcalParser::new(Cursor::new(logical.as_bytes()));
     let calendar = parser
         .next()
         .ok_or_else(|| time::invalid("missing calendar source"))?
@@ -596,7 +597,8 @@ pub fn equivalent(left: &str, right: &str) -> bool {
 }
 
 fn attendees(raw: &str) -> Result<Vec<Attendee>, CalendarError> {
-    let calendar = ical::IcalParser::new(Cursor::new(raw.as_bytes()))
+    let logical = crate::unfold(raw);
+    let calendar = ical::IcalParser::new(Cursor::new(logical.as_bytes()))
         .next()
         .ok_or_else(|| time::invalid("missing calendar source"))?
         .map_err(|_| time::invalid("invalid calendar source"))?;
