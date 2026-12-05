@@ -22,7 +22,7 @@ CARGO_BUILD_JOBS=2 cargo install --locked --git https://github.com/pimalaya/cale
 
 These revisions report **Himalaya 2.2.1 + master** and **Calendula 0.2.0 + master**. Configuration defaults and the example select `/opt/stagecoach/tools/bin/himalaya` and `/opt/stagecoach/tools/bin/calendula`. On another host, choose a writable install root and set both binary paths explicitly. Stagecoach uses each tool's configured account authentication and does not import credentials. Mail submission requires an account whose auto backend selects IMAP storage and SMTP submission; calendar operations select CalDAV.
 
-Himalaya uses a persistent REPL by default. A failed submitted command is never replayed; subsequent calls fall back to one-shot processes after transport failure. Reads preserve seen state. See [Himalaya commands and limits](crates/himalaya/NOTES.md) and [Calendula commands and limits](crates/calendula/NOTES.md).
+Himalaya uses a persistent REPL by default. A failed submitted command is never replayed; subsequent calls fall back to one-shot processes after transport failure. Reads preserve seen state. See [Himalaya commands and limits](crates/himalaya/NOTES.md).
 
 ## Configure
 
@@ -75,7 +75,7 @@ On the Stagecoach host, use the service configuration to read and act on matters
 
 The one-time legacy event importer and v1 database upgrader are retired after the v2 cutover. Historical import receipts remain in the database. For offline recovery of an original v1 database or a legacy event source, use commit `c4ce770fec4d6b4556ffdb57c716fff2a3ef182b` in an isolated checkout; its README documents the original commands. Stop writers, retain the original and backup, generate a separate v2 copy, and verify it before switching. Never run the old service against a current v2 database.
 
-For scheduled use, invoke the same `sync --config /absolute/path/stagecoach.toml` command. Configure `[notify]` first: stderr is the default; direct command, JSON webhook and local Discord delivery are also supported. Delivery attempts for the same title are limited to once per six hours by default, including failed attempts. Notification delivery errors never fail sync; corrupt or unwritable notification state suppresses delivery with a stderr diagnostic. Dry runs print alerts without sending them. See [notification behavior](crates/notify/README.md).
+For scheduled use, invoke the same `sync --config /absolute/path/stagecoach.toml` command. Configure `[notify]` first: stderr is the default; direct command, JSON webhook and local Discord delivery are also supported. Delivery attempts for the same title are limited to once per six hours by default, including failed attempts. Notification delivery errors never fail sync; corrupt or unwritable notification state suppresses delivery with a stderr diagnostic. Dry runs print alerts without sending them.
 
 ## Serve MCP
 
@@ -131,7 +131,7 @@ cargo fmt --all -- --check
 
 For card development, run `npm ci --prefix web`, `npm run build --prefix web` and `npm test --prefix web`. Commit `web/dist/*.html` with source changes; Rust embeds these outputs and does not need Node. [The card preview](web/preview.html) uses local fixtures. Card row types in `web/src/wire.d.ts` come from the Rust output structures: regenerate with `cargo run --quiet --locked -p stagecoach-mcp --example card_types > web/src/wire.d.ts`. CI compares this generated file exactly, and the web build type-checks its consumers.
 
-Normal tests use shared calendar/mailbox/store fakes, recorded fixtures, temporary databases and local HTTP stubs. The live-mailbox smoke test and live-calendar write test are ignored; do not enable them as part of routine tests. [Judge documentation](crates/judge/README.md) describes the resumable evaluation tool; its separate JSON config is not the CLI's TOML config. Never commit mailbox data, keys or evaluation output containing private mail.
+Normal tests use shared calendar/mailbox/store fakes, recorded fixtures, temporary databases and local HTTP stubs. The live-mailbox smoke test and live-calendar write test are ignored; do not enable them as part of routine tests. The judge's resumable evaluation tool takes its own JSON config, separate from the CLI's TOML config. Never commit mailbox data, keys or evaluation output containing private mail.
 
 ## License
 
