@@ -22,7 +22,7 @@ CARGO_BUILD_JOBS=2 cargo install --locked --git https://github.com/pimalaya/cale
 
 These revisions report **Himalaya 2.2.1 + master** and **Calendula 0.2.0 + master**. Configuration defaults and the example select `/opt/stagecoach/tools/bin/himalaya` and `/opt/stagecoach/tools/bin/calendula`. On another host, choose a writable install root and set both binary paths explicitly. Stagecoach uses each tool's configured account authentication and does not import credentials. Mail submission requires an account whose auto backend selects IMAP storage and SMTP submission; calendar operations select CalDAV.
 
-Himalaya uses a persistent REPL by default. A failed submitted command is never replayed; subsequent calls fall back to one-shot processes after transport failure. Reads preserve seen state. See [Himalaya commands and limits](crates/himalaya/NOTES.md).
+Himalaya uses a persistent REPL by default. A failed submitted command is never replayed; subsequent calls fall back to one-shot processes after transport failure. Reads preserve seen state.
 
 ## Configure
 

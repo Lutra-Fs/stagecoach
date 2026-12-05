@@ -5,8 +5,25 @@
 //! own I/O. They cannot be preempted, and `TimeLimit` does not imply rollback.
 //!
 //! Stack exhaustion is a catchable RangeError. A script may catch it and continue,
-//! subject to all other limits. See the README for the remaining limitation in
-//! classifying uncaught stack errors and for the exact global inventory.
+//! subject to all other limits. The exact set of global names is pinned by the inventory
+//! test in `tests/sandbox.rs`.
+//!
+//! ```
+//! use stagecoach_sandbox::{HostApi, Limits, Outcome, Sandbox};
+//! use std::rc::Rc;
+//!
+//! let mut host = HostApi::new();
+//! host.insert("mail.search".into(), Rc::new(|argument| Ok(argument)));
+//! let outcome = Sandbox::run(
+//!     "console.log('searching'); return await mail.search({query: 'invoice'});",
+//!     &host,
+//!     Limits::default(),
+//! );
+//! assert_eq!(
+//!     outcome,
+//!     Outcome::Success { result: serde_json::json!({"query": "invoice"}), output: vec!["searching".into()] }
+//! );
+//! ```
 mod declarations;
 mod runtime;
 pub use declarations::{declarations, typescript_type, Declaration};
