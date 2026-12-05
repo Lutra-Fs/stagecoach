@@ -78,7 +78,7 @@ test("nothing on screen is an internal identifier or a raw state name", () => {
     for (const [name, data] of Object.entries(all)) {
       show(data);
       const seen = root.textContent!;
-      for (const raw of ["msg-", "moves:", "cal:", "draft-", "draft:", "pending-", "executed", "unverified", "event-", "cursor-", "test-card-token", "undefined", "null", "[object"])
+      for (const raw of ["msg-", "moves:", "cal:", "draft-", "draft:", "pending-", "executed", "unverified", "frozen", "event-", "cursor-", "test-card-token", "undefined", "null", "[object"])
         assert.ok(!seen.includes(raw), `${name}/${mode} shows ${raw}`);
     }
   }
@@ -90,11 +90,14 @@ test("every string has a Chinese translation and views render in it", () => {
   assert.equal(zh("{0} moved to {1}", 3, "Archive"), "3 封已移到 Archive");
   host.locale = "zh-CN";
   const fixed = /[A-Za-z]{4,}/g; // fixture content is English; chrome must not be
-  const chrome = (data: Data) => { show(data); return [...root.querySelectorAll("button:not(.link):not(.chip), h3, .state, .hint, .notice")].map((n) => n.textContent!).join(" "); };
+  const allowed = new Set(["Archive", "INBOX", "Stagecoach"]); // host folder names and the product name
+  const chrome = (data: Data) => { show(data); return [...root.querySelectorAll("button:not(.link):not(.chip), h3, .state, .hint, .notice, p.meta")].map((n) => n.textContent!).join(" "); };
   for (const [name, data] of Object.entries({ ...all, read: undefined, moves: f.moveFixture })) {
     if (!data) continue;
-    const text = chrome(data).replace(/Archive|INBOX/g, "");
-    assert.equal(text.match(fixed), null, `${name}: ${text}`);
+    const said = new Set(JSON.stringify(data).match(fixed)); // what the fixture itself says is content, not chrome
+    const text = chrome(data);
+    const leaked = (text.match(fixed) ?? []).filter((w) => !said.has(w) && !allowed.has(w));
+    assert.deepEqual(leaked, [], `${name}: untranslated chrome ${leaked} in "${text}"`);
   }
 });
 

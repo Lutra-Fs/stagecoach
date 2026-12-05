@@ -149,6 +149,88 @@ test("no view renders a search box, text composer, form, or select; model contex
   }
 });
 
+test("a missing optional or blank display field leaves no empty placeholder on screen", async () => {
+  const wire = readFileSync(new URL("../src/wire.d.ts", import.meta.url), "utf8");
+  const optional = new Set([...wire.matchAll(/(\w+)"\?:\s*string/g)].map((m) => m[1]));
+  assert.ok(optional.size >= 8, `only ${optional.size} optional string fields found in wire.d.ts`);
+  const all: Record<string, Data> = {
+    mail: f.mailFixture,
+    read: f.readFixture,
+    moves: f.moveFixture,
+    recent: f.recentFixture,
+    pending: f.pendingFixture,
+    uncertain: f.uncertainFixture,
+    agenda: f.agendaFixture,
+    week: f.weekFixture,
+    todos: f.todoFixture,
+    matter: f.matterFixture,
+  };
+  const dom = new JSDOM("<!doctype html><html><head></head><body><main></main></body></html>");
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document });
+  const root = document.querySelector("main")!;
+  const host: Data = { locale: "en", displayMode: "fullscreen", availableDisplayModes: ["inline", "fullscreen"] };
+  const bridge: Bridge = {
+    getHostContext: () => host,
+    callServerTool: async () => ({ structuredContent: { view: "changes", sets: f.page([]), pending: f.page([]) } }),
+    updateModelContext: async () => {},
+    sendMessage: async () => ({}),
+    requestDisplayMode: async (p) => ({ mode: p.mode }),
+  };
+  const stringLeaves = (o: unknown, path: string[] = [], out: string[][] = []): string[][] => {
+    if (o && typeof o === "object") {
+      if (Array.isArray(o)) o.forEach((v, i) => stringLeaves(v, [...path, String(i)], out));
+      else for (const [k, v] of Object.entries(o)) stringLeaves(v, [...path, k], out);
+    } else if (typeof o === "string") out.push(path);
+    return out;
+  };
+  const blank = new Set(["calendar", "place", "description", "next_step", "label", "folder", "sender", "subject", "title", "status"]);
+  const at = (o: Data, path: string[]) => {
+    let node = o;
+    for (const k of path.slice(0, -1)) node = node[k];
+    return [node, path[path.length - 1]] as const;
+  };
+  const variants = (data: Data) => {
+    const out: [string, Data][] = [];
+    for (const path of stringLeaves(data)) {
+      const field = path[path.length - 1];
+      if (optional.has(field) || blank.has(field)) {
+        const variant = structuredClone(data);
+        const [node, key] = at(variant, path);
+        if (optional.has(field)) delete node[key];
+        else node[key] = "";
+        out.push([path.join("."), variant]);
+      }
+    }
+    return out;
+  };
+  const artifacts: Record<string, RegExp> = {
+    "empty brackets": /\(\s*\)|\[\]|\{\}/,
+    "a space just inside brackets": /\(\s|\s\)/,
+    "a space before a comma": /\s,/,
+    "an empty list item": /,\s*,|^\s*,|,\s*$/,
+    "a dangling separator": /·\s*·|^\s*·|·\s*$/,
+    "repeated spaces": /[ \t]{2,}/,
+  };
+  let checked = 0;
+  for (const mode of ["inline", "fullscreen"] as const) {
+    host.displayMode = mode;
+    for (const [name, data] of Object.entries(all)) {
+      for (const [field, variant] of variants(data)) {
+        await renderCard(root, variant, bridge); // a missing or blank field must not break rendering either
+        checked++;
+        for (const el of root.querySelectorAll("*")) {
+          if (el.closest("pre")) continue; // message bodies keep their own whitespace
+          const text = el.textContent ?? "";
+          for (const [kind, re] of Object.entries(artifacts)) {
+            assert.equal(re.test(text), false, `${name}/${mode} with ${field} missing or blank: ${kind} in "${text.slice(0, 80)}"`);
+          }
+        }
+      }
+    }
+  }
+  assert.ok(checked >= 150, `the sweep covered only ${checked} field variants`);
+});
+
 test("built card.html enforces strict CSP and < 60 KiB size budget", () => {
   const distPath = new URL("../dist/card.html", import.meta.url);
   if (!existsSync(distPath)) return;
