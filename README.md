@@ -70,6 +70,8 @@ Bind loopback behind a TLS reverse proxy preserving `Host`. Model-visible tools 
 
 ## Develop & test
 
+Git hooks are the gate: `prek install -t pre-commit -t pre-push` once per clone (`uv tool install prek`). A commit checks what changed; a push runs `tools/gate.sh`, the same checks as CI. By hand:
+
 ```sh
 python3 tools/check-architecture.py
 python3 tools/test-check-architecture.py

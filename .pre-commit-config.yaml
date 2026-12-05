@@ -1,0 +1,46 @@
+# The gate lives here, not in prose. A commit runs the fast checks on what changed; a push runs
+# tools/gate.sh, which repeats .github/workflows/check.yml locally and refuses to send the
+# private history anywhere. Install once per clone: `prek install -t pre-commit -t pre-push`
+# (`uv tool install prek`). Every hook is local: nothing is fetched when a hook runs.
+# SKIP=<id> skips one hook for one invocation; --no-verify skips the hook itself.
+default_stages: [pre-commit]
+repos:
+  - repo: local
+    hooks:
+      - id: fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        pass_filenames: false
+        files: \.rs$
+      - id: architecture
+        name: architecture boundaries
+        entry: python3 tools/check-architecture.py
+        language: system
+        pass_filenames: false
+        files: (^crates/.*\.(rs|toml)$|^Cargo\.toml$|^tools/check-architecture\.py$)
+      - id: public
+        name: no private markers in the tree
+        entry: sh tools/check-public.sh
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: tools
+        name: repository tools keep their self-tests
+        entry: sh -c 'python3 tools/test-check-public.py && python3 tools/test-check-architecture.py && python3 tools/test-deploy-schema.py && sh -n tools/gate.sh tools/check-cards.sh'
+        language: system
+        pass_filenames: false
+        files: ^tools/.*\.(py|sh)$
+      - id: cards
+        name: web cards build, pass, and their bundles are staged in sync
+        entry: sh tools/check-cards.sh
+        language: system
+        pass_filenames: false
+        files: ^web/
+      - id: gate
+        name: "push gate: CI mirror, private history stays local"
+        entry: sh tools/gate.sh
+        language: system
+        pass_filenames: false
+        stages: [pre-push]
+        always_run: true

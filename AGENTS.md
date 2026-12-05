@@ -2,8 +2,4 @@
 
 Keep real mail, calendar data, and credentials outside the repository; use fakes, synthetic fixtures, and local stubs in tests.
 
-Checks:
-- `python3 tools/check-architecture.py && sh tools/check-public.sh`
-- `cargo test --workspace --locked && cargo fmt --all -- --check`
-- Web/cards: `npm run build --prefix web && npm test --prefix web`
-- Wire types: `cargo run --quiet --locked -p stagecoach-mcp --example card_types > web/src/wire.d.ts`
+Hooks are the gate (`prek install -t pre-commit -t pre-push` once per clone): a commit checks what changed (fmt, architecture, private markers, card build); a push runs `tools/gate.sh`, the mirror of CI. Run `sh tools/gate.sh` yourself before asking for review.
