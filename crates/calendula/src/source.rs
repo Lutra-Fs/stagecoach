@@ -242,6 +242,9 @@ pub fn render_with(
     let keep_due = if same_due { original_due } else { None };
     match event.component {
         Component::Event => {
+            if original.is_none() && event.uid.starts_with("stagecoach-mail-event-") {
+                fields.push("CLASS:PRIVATE".into());
+            }
             if event
                 .status
                 .as_deref()

@@ -95,6 +95,24 @@ async fn modern_discovery_cache_headers_stateless_and_errors_are_tool_results() 
     let b = modern(&url, "tools/list", json!({}), json!({}), "owner").await;
     assert_eq!(a, b);
     assert_eq!(a["result"]["tools"].as_array().unwrap().len(), 10);
+    let act = a["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "act")
+        .unwrap();
+    let variants = act["inputSchema"]["oneOf"].as_array().unwrap();
+    let event = variants
+        .iter()
+        .find(|v| v["properties"]["action"]["const"] == "event")
+        .unwrap();
+    assert!(event["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|field| field == "start"));
+    assert!(event["properties"].get("calendar").is_none());
+    assert!(event["properties"].get("attendees").is_none());
     assert_eq!(a["result"]["cacheScope"], "public");
     assert_eq!(a["result"]["ttlMs"], 3600000);
     let r = modern(&url, "resources/list", json!({}), json!({}), "owner").await;

@@ -96,6 +96,8 @@ pub enum ActInput {
         /// YYYY-MM-DD in the configured calendar timezone, or an RFC 3339 date-time.
         due: Option<String>,
     },
+    /// Create a private event from one mail in the configured event calendar.
+    Event(crate::calendar::MailEvent),
     /// Complete a to-do at the revision its row was read at; the completion time is now.
     /// A custom timestamp, reopening or cancelling is `calendar.update` in code mode.
     CompleteTodo {
@@ -838,7 +840,7 @@ fn build_functions() -> Vec<Function> {
         entry::<StatusInput,StatusOutput>("status","Inbox counts and bounded groups; follow next for remaining rows.",Read,Some(CARD_URI),|c,v,_|c.status(parse(v)?).map(|v| CallResult::Tool(ToolResult::Status(v)))),
         entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(|v| CallResult::Tool(ToolResult::Search(v)))),
         entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,Some(CARD_URI),|c,v,_|c.read(parse(v)?).map(|v| CallResult::Tool(ToolResult::Mail(v)))),
-        entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys or undo set_id; inspect changes on failure."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
+        entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys, create a mail event or to-do, manage a matter, or undo set_id."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
         entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,_|c.calendar_read(ReadRequest::Agenda(parse(v)?))),
         entry::<ChangesInput,ChangesOutput>("changes","Read sets/set_id or pending_id; undo with act.",Read,Some(CARD_URI),|c,v,x|c.changes_receipt(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Changes(v)))),
         entry::<Empty,FoldersOutput>("mail.folders","List folder names.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.folders().map(CallResult::Folders)}),

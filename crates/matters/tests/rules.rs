@@ -275,19 +275,22 @@ fn older_ask_links_as_news() {
     task.mails.push(prior_mail());
     let mut m = reply();
     m.envelope.date = "2026-11-23T19:00:00+11:00".into();
-    let Decision::Link(link) = decide(
-        &[task],
-        &m,
-        &verdict(Kind::UserAction, "Earlier", None),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(link.changes, Changes::default());
+    for state in [State::Open, State::Done] {
+        task.state = state;
+        let Decision::Link(link) = decide(
+            std::slice::from_ref(&task),
+            &m,
+            &verdict(Kind::UserAction, "Earlier", None),
+            &context(),
+        ) else {
+            panic!()
+        };
+        assert_eq!(link.changes, Changes::default());
+    }
 }
 #[test]
 fn done_reopens_then_applies_the_normal_link_rules() {
-    let v = verdict(Kind::Waiting, "Wait", None);
+    let v = verdict(Kind::UserAction, "Sign", None);
     let Decision::ReopenThenLink { link, question } = decide(
         &[matter(MatterKind::UserAction, State::Done)],
         &reply(),
@@ -296,11 +299,19 @@ fn done_reopens_then_applies_the_normal_link_rules() {
     ) else {
         panic!()
     };
-    assert_eq!(
-        question.as_deref(),
-        Some("Is your step done? Then I'll move it to waiting.")
-    );
-    assert_eq!(link.changes, Changes::default());
+    assert!(question.is_none());
+    assert_eq!(link.changes.next_step.as_deref(), Some("Sign"));
+    for kind in [Kind::Reference, Kind::OptionalReading, Kind::Waiting] {
+        assert!(matches!(
+            decide(
+                &[matter(MatterKind::UserAction, State::Done)],
+                &reply(),
+                &verdict(kind, "", None),
+                &context()
+            ),
+            Decision::Link(_)
+        ));
+    }
     assert_eq!(
         decide(
             &[matter(MatterKind::UserAction, State::Cancelled)],
@@ -345,7 +356,7 @@ fn new_action_uses_subject_step_and_due_and_only_names_related_open_matters() {
     assert_eq!(keys, [key(KeyKind::Mid, "new@example.test")]);
 }
 #[test]
-fn waiting_creation_follows_up_seven_calendar_days_later() {
+fn waiting_creation_is_undated() {
     let v = verdict(Kind::Waiting, "Wait for receipt", Some("2001-01-01"));
     let Decision::Create {
         kind,
@@ -357,7 +368,7 @@ fn waiting_creation_follows_up_seven_calendar_days_later() {
         panic!()
     };
     assert_eq!(kind, MatterKind::Waiting);
-    assert_eq!(due, Some(EventTime::Date("2027-01-04".into())));
+    assert_eq!(due, None);
     assert_eq!(description, "Wait for receipt");
 }
 #[test]

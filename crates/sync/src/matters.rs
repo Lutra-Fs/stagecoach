@@ -2,9 +2,34 @@ use crate::run::Report;
 use stagecoach_matters::live::{IntakeError, IntakeOutcome};
 use stagecoach_types::{
     calendar::{CalendarBackend, CalendarError, CalendarMutation},
-    MailBackend, MailKey, Store,
+    Location, MailBackend, MailKey, Store, ARCHIVE, INBOX, TRASH,
 };
+use std::collections::{HashMap, HashSet};
 
+// Himalaya scans an entire folder to find a key. Index each needed folder once per pass.
+struct MailLocations<'a> {
+    backend: &'a dyn MailBackend,
+    inbox: &'a HashSet<MailKey>,
+    folders: Vec<&'a str>,
+    pages: HashMap<String, Result<HashMap<MailKey, Location>, String>>,
+}
+impl MailLocations<'_> {
+    fn outside_inbox(&mut self, key: &MailKey) -> Result<Option<Location>, String> {
+        for folder in self.folders.iter().copied() {
+            let page = self.pages.entry(folder.into()).or_insert_with(|| {
+                self.backend
+                    .list(folder, usize::MAX)
+                    .map(|rows| rows.into_iter().map(|e| (e.key, e.at)).collect())
+                    .map_err(|e| e.to_string())
+            });
+            if let Some(at) = page.as_ref().map_err(Clone::clone)?.get(key) {
+                return Ok(Some(at.clone()));
+            }
+        }
+        // A concurrent restore or move back to Inbox can postdate the original census.
+        self.backend.find(INBOX, key).map_err(|e| e.to_string())
+    }
+}
 // Verify the receipt and check the external object before counting a deferred create.
 fn create_not_visible(
     calendar: &dyn CalendarBackend,
@@ -85,8 +110,26 @@ pub fn apply(
             pending.push((message, verdict, Some(set.to_owned())));
         }
     }
-    let mut simulated = std::collections::HashMap::new();
-    for (message, verdict, owner) in pending {
+    let mut locations = report.matter_inbox.as_ref().map(|inbox| MailLocations {
+        backend: mail,
+        inbox,
+        pages: HashMap::new(),
+        folders: std::iter::once(ARCHIVE)
+            .chain(
+                report
+                    .matter_folders
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|folder| {
+                        ![INBOX, TRASH]
+                            .iter()
+                            .any(|s| folder.eq_ignore_ascii_case(s))
+                    }),
+            )
+            .collect(),
+    });
+    let mut simulated = HashMap::new();
+    for (mut message, verdict, owner) in pending {
         let owner = owner.as_deref().unwrap_or(set);
         if store.set_is_closed(owner).map_err(|e| e.to_string())? {
             if !dry {
@@ -95,6 +138,39 @@ pub fn apply(
                     .map_err(|e| e.to_string())?;
             }
             continue;
+        }
+        if report.matter_inbox.is_none() && report.service_failure.is_some() {
+            report
+                .matter_plan
+                .push(format!("Defer {} until Inbox can be read", verdict.key.0));
+            continue;
+        }
+        if let Some(locations) = locations
+            .as_mut()
+            .filter(|l| !l.inbox.contains(&verdict.key))
+        {
+            match locations.outside_inbox(&verdict.key) {
+                Ok(Some(at)) => message.envelope.at = at,
+                Ok(None) => {
+                    report.matter_plan.push(format!(
+                        "Drop queued mail {}: absent from Inbox, Archive and configured folders",
+                        verdict.key.0
+                    ));
+                    if !dry {
+                        store
+                            .finish_matter_mail(&verdict.key)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    report.matter_plan.push(format!(
+                        "Defer {}: mailbox lookup failed: {error}",
+                        verdict.key.0
+                    ));
+                    continue;
+                }
+            }
         }
         session.select_set(owner, "cli", simulated.get(owner).copied().unwrap_or(0))?;
         let today = stagecoach_matters::local_day(verdict.at, zone)?;
@@ -149,6 +225,17 @@ pub fn apply(
         session.apply_sent(h)
     });
     report.matter_plan.append(&mut session.plan);
+    if let Some(mut locations) = locations {
+        let reconciled = session.reconcile_mail_locations(|key| {
+            if locations.inbox.contains(key) {
+                Ok(Some(INBOX.to_owned()))
+            } else {
+                locations.outside_inbox(key).map(|at| at.map(|a| a.folder))
+            }
+        });
+        report.matter_plan.append(&mut session.plan);
+        reconciled?;
+    }
     let memories = session.memories(mem);
     sent.and(memories)
 }

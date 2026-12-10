@@ -1989,3 +1989,110 @@ fn concurrent_summary_updates_do_not_lose_or_duplicate_alerts() {
     observed.sort_unstable();
     assert_eq!(observed, [(1, 0), (2, 0), (3, 1), (4, 0), (5, 0), (6, 1)]);
 }
+
+#[test]
+fn mailbox_census_reconciles_deferred_mail_and_undoes_only_verified_cancellations() {
+    use stagecoach_types::matter::State;
+    let mail = FakeMail::new([message(1), message(2)]);
+    let store = SqliteStore::in_memory().unwrap();
+    let backend = matter_calendar();
+    let judge = ScriptedJudge::new((1..=2).map(|i| (i, body(Kind::UserAction, None))));
+    let run = |dry| {
+        run_sync(
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default(),
+            },
+            &Config {
+                matters_enabled: true,
+                ..cfg()
+            },
+            dry,
+            &["Finance".into()],
+        )
+    };
+    let apply = |dry, report: &mut stagecoach_sync::run::Report| {
+        stagecoach_sync::matters::apply(
+            &backend,
+            &store,
+            &mail,
+            stagecoach_sync::matters::Config {
+                lists: stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                },
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
+            dry,
+            report,
+        )
+        .unwrap();
+    };
+    run(false);
+    mail.remove(&message(2).envelope.at);
+    mail.fail_list("Finance");
+    apply(false, &mut run(false));
+    assert_eq!(store.matter_inputs().unwrap().len(), 1);
+    assert_eq!(backend.events.borrow().len(), 1);
+    mail.fail_list("");
+    apply(true, &mut run(true));
+    assert_eq!(store.matter_inputs().unwrap().len(), 1);
+    apply(false, &mut run(false));
+    assert!(store.matter_inputs().unwrap().is_empty());
+    assert_eq!(backend.events.borrow().len(), 1);
+
+    let m = message(1);
+    let mut at = m.envelope.at;
+    for folder in [ARCHIVE, "Finance"] {
+        mail.move_mail(&at, folder).unwrap();
+        apply(false, &mut run(false));
+        let record = store.matters().unwrap().pop().unwrap();
+        assert_eq!(record.matter.state, State::Open);
+        assert_eq!(record.cache.mails[0].folder.as_deref(), Some(folder));
+        at = mail.find(folder, &m.envelope.key).unwrap().unwrap();
+    }
+    mail.move_mail(&at, TRASH).unwrap();
+    mail.fail_list("Finance");
+    apply(false, &mut run(false));
+    assert_eq!(store.matters().unwrap()[0].matter.state, State::Open);
+    mail.fail_list("");
+    let mut dry = run(true);
+    apply(true, &mut dry);
+    assert!(dry
+        .matter_plan
+        .iter()
+        .any(|s| s.starts_with("Cancel matter")));
+    assert_eq!(store.matters().unwrap()[0].matter.state, State::Open);
+    let mut live = run(false);
+    apply(false, &mut live);
+    assert_eq!(store.matters().unwrap()[0].matter.state, State::Cancelled);
+    assert_eq!(
+        backend.events.borrow()[0].status.as_deref(),
+        Some("CANCELLED")
+    );
+    let rows = store.changes(live.matter_set.as_deref(), "cli").unwrap();
+    assert_eq!(rows.len(), 2);
+    stagecoach_matters::live::correct_run(
+        &backend,
+        &store,
+        "Tasks",
+        "Waiting",
+        &Default::default(),
+        "undo-deletion",
+        &rows,
+    )
+    .unwrap();
+    assert_eq!(store.matters().unwrap()[0].matter.state, State::Open);
+    apply(false, &mut run(false));
+    assert_eq!(store.matters().unwrap()[0].matter.state, State::Open);
+    assert_ne!(
+        backend.events.borrow()[0].status.as_deref(),
+        Some("CANCELLED")
+    );
+}

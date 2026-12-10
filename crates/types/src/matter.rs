@@ -164,6 +164,13 @@ pub struct Delivery {
 /// Last observed fields allow a deleted to-do to be displayed and restored.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Cache {
+    /// The current absence already triggered cancellation. An undo acknowledges it
+    /// until linked mail is seen again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mail_absent: bool,
+    /// Move receipts already accounted for by a later mailbox observation.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub observed_moves: std::collections::BTreeMap<String, i64>,
     #[serde(default)]
     pub mem_space: Option<String>,
     #[serde(default)]

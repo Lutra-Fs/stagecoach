@@ -127,6 +127,9 @@ pub enum ClassifierObservation {
 
 #[derive(Debug, Default)]
 pub struct Report {
+    /// Present only after a complete Inbox census in a matter-enabled run.
+    pub matter_inbox: Option<std::collections::HashSet<MailKey>>,
+    pub matter_folders: Vec<String>,
     pub matter_plan: Vec<String>,
     pub matter_set: Option<String>,
     pub mail_set: Option<String>,
@@ -249,6 +252,9 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         .into_iter()
         .filter(|m| keys.insert(m.key.clone()))
         .collect();
+    if cfg.matters_enabled && cfg.inbox_limit == usize::MAX {
+        report.matter_inbox = Some(keys);
+    }
     report.seen = inbox.len();
     let policy = deps.judge.policy_hash();
     let model = deps.judge.model();
@@ -620,6 +626,9 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 {
                     Ok(outcome) if outcome.state == MoveState::Executed => {
                         mutations += 1;
+                        if let Some(keys) = &mut report.matter_inbox {
+                            keys.remove(&line.key);
+                        }
                         report.executed += 1;
                     }
                     Ok(outcome) => {

@@ -98,6 +98,8 @@ pub struct CalendarConfig {
     pub timezone: String,
     #[serde(default = "classifier_timeout")]
     pub timeout_seconds: u64,
+    /// Private destination for mail-derived events.
+    pub event_calendar: Option<String>,
     /// Calendar name where mail becomes a to-do (act action `todo`). None disables it.
     #[serde(default)]
     pub todo_list: Option<String>,
@@ -124,6 +126,7 @@ impl CalendarConfig {
     pub fn lists(&self) -> stagecoach_mcp::calendar::Lists {
         stagecoach_mcp::calendar::Lists {
             groups: Default::default(),
+            event_calendar: self.event_calendar.clone(),
             todo: self.todo_list.clone(),
             waiting: self.waiting_list.clone().or_else(|| self.todo_list.clone()),
             mail_link: self.mail_link.clone(),
@@ -264,6 +267,7 @@ impl Config {
                 .map_err(|e| e.to_string())?;
             core = core
                 .with_calendar(Box::new(backend), calendar.timezone.clone())
+                .with_event_calendar(lists.event_calendar)
                 .with_todo_lists(lists.todo, lists.waiting, lists.mail_link);
         }
         Ok(core)

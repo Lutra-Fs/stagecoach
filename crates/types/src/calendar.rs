@@ -295,6 +295,8 @@ impl From<crate::anyhow_free::StoreError> for CalendarError {
 /// distinction lets durable callers release rejected intents without replaying writes.
 pub trait CalendarBackend {
     fn calendars(&self) -> Result<Vec<Calendar>, CalendarError>;
+    /// Look up a VEVENT by UID across all dates in one calendar.
+    fn has_event_uid(&self, calendar: &str, uid: &str) -> Result<bool, CalendarError>;
     /// Complete overlapping VEVENTs in [from,to), RFC 3339 explicit offsets. To-dos are never
     /// returned here; use `todos`. Unsupported recurrence/time semantics must error, never
     /// silently omit busy time.

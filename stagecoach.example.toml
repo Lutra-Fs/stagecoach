@@ -109,6 +109,7 @@ timeout_seconds = 5
 # To-dos share the calendar write path: one item type (VEVENT or VTODO), same conditional
 # writes, undo and change sets; the agenda shows them in their own list, never busy.
 # Turning mail into a to-do is act({action:'todo',key,folder,due?}).
+# event_calendar = "Personal" # Private target for the mail-to-event action.
 # todo_list = "todo" # Calendar name for mail to-dos; omit to disable the action.
 # waiting_list = "waiting" # Optional separate list; defaults to todo_list.
 # mail_link = "https://mail.example/message/{key}?folder={folder}" # {key} and {folder}; omit for no link.

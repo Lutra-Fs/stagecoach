@@ -47,6 +47,14 @@ impl CalendarBackend for FakeCalendar {
         self.check()?;
         Ok(self.calendars.clone())
     }
+    fn has_event_uid(&self, calendar: &str, uid: &str) -> Result<bool, CalendarError> {
+        self.check()?;
+        Ok(self
+            .events
+            .borrow()
+            .iter()
+            .any(|e| e.calendar == calendar && e.uid == uid && e.component == Component::Event))
+    }
     fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Event>, CalendarError> {
         self.check()?;
         let cal = self

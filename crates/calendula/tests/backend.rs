@@ -1602,3 +1602,21 @@ fn free_busy_skips_todo_only_lists_but_reads_unrestricted_lists() {
     assert_eq!(runner.calls.borrow().len(), 3);
     assert!(runner.replies.borrow().is_empty());
 }
+
+#[test]
+fn mail_event_uid_lookup_reads_whole_objects_and_refuses_incomplete_results() {
+    let (backend, runner) = adapter();
+    let uid = "stagecoach-mail-event-one,flight@example.test";
+    let mut event = own(&backend, &runner);
+    event.uid = uid.into();
+    let raw = stagecoach_calendula::source::render(&event, None).unwrap();
+    assert!(raw.contains("\r\nCLASS:PRIVATE\r\n"));
+    runner.reply(
+        json!({"items":[{"id":"opaque-resource","contents":raw.as_bytes()}],"nextPage":null}),
+    );
+    assert!(backend.has_event_uid("cal", uid).unwrap());
+    runner.reply(json!({"items":[],"nextPage":"more"}));
+    assert!(backend.has_event_uid("cal", uid).is_err());
+    runner.reply(json!({"items":[{"id":"broken"}],"nextPage":null}));
+    assert!(backend.has_event_uid("cal", uid).is_err());
+}

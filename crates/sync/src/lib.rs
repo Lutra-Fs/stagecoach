@@ -92,6 +92,7 @@ pub fn run_sync(services: Services<'_>, cfg: &Config, dry_run: bool, folders: &[
         cfg,
         dry_run,
     );
+    report.matter_folders = folders.to_vec();
     report.timings.reconcile = timing;
     report.timings.total_ms = start.elapsed().as_secs_f64() * 1000.0;
     report

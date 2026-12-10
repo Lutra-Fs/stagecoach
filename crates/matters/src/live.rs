@@ -24,6 +24,7 @@ use history::History;
 mod intake;
 pub use intake::{IntakeError, IntakeOutcome};
 mod lists;
+mod mail_locations;
 pub use lists::{mail_todo, resolve_list, ListGroups};
 pub use lists::{outside_locations, ListedTodos};
 mod view;

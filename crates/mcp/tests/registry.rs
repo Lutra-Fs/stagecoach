@@ -6,8 +6,8 @@ use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;
 
-// M2 adds typed matter questions, answers, linked mail pages and the answer action.
-const TOOLS_LIST_BUDGET: usize = 30_500;
+// The catalog including the mail-event action measures 30,851 bytes.
+const TOOLS_LIST_BUDGET: usize = 30_900;
 
 #[test]
 fn exact_tools_annotations_and_budgets() {

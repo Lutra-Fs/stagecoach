@@ -116,6 +116,7 @@ fn intake_links_reopens_and_corrects_a_whole_set_once() {
     {
         let mut run = session(&b, &s, "source", false);
         intake(&mut run, &first, Kind::Waiting);
+        assert!(b.events.borrow()[0].due.is_none());
         intake(&mut run, &fixture("ask", Some("first")), Kind::UserAction);
         assert_eq!(b.events.borrow().len(), 2);
         assert_eq!(b.events.borrow()[0].status.as_deref(), Some("CANCELLED"));
@@ -156,7 +157,8 @@ fn intake_links_reopens_and_corrects_a_whole_set_once() {
     b.events.borrow_mut()[0] = edited;
     let mut run = session(&b, &s, "reopen", false);
     intake(&mut run, &fixture("news", Some("first")), Kind::Reference);
-    assert_eq!(b.events.borrow()[0].status.as_deref(), Some("NEEDS-ACTION"));
+    assert_eq!(b.events.borrow()[0].status.as_deref(), Some("COMPLETED"));
+    assert_eq!(s.matters().unwrap()[0].matter.mails.len(), 2);
 }
 #[test]
 fn phone_fields_turn_and_deletion_answers_survive_a_sync() {
@@ -866,7 +868,7 @@ fn stalled_memory_process_times_out_outside_the_operation_lock() {
 from pathlib import Path
 import fcntl,time
 d=Path(__file__).parent
-with next(d.glob("*.lock")).open("a") as lock:
+with (d/"state.lock").open("r+") as lock:
  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
  (d/"acquired").touch()
 time.sleep(60)
@@ -2876,4 +2878,51 @@ fn phone_removing_footer_keeps_binding_and_transfer_preserves_notes_and_referenc
         matter::reference::read(todos[0].description.as_deref()),
         Some(matter::reference::token(&record.matter.uid).as_str())
     );
+}
+
+#[test]
+fn missing_mail_never_cancels_an_unresolved_or_frozen_todo() {
+    for frozen in [false, true] {
+        let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+        intake(
+            &mut session(&b, &s, "create", false),
+            &fixture("first", None),
+            Kind::UserAction,
+        );
+        if frozen {
+            b.calendars.push(Calendar {
+                id: "outside".into(),
+                name: "outside".into(),
+                timezone: None,
+                components: None,
+            });
+            b.events.borrow_mut()[0].calendar = "outside".into();
+        } else {
+            b.events.borrow_mut().clear();
+            b.unreadable_todos.push("unreadable".into());
+        }
+        session(&b, &s, "mailbox", false)
+            .reconcile_mail_locations(|_| panic!("unresolved and frozen bindings must be skipped"))
+            .unwrap();
+        assert_eq!(s.matters().unwrap()[0].matter.state, State::Open);
+        assert!(s.changes(Some("mailbox"), "cli").unwrap().is_empty());
+    }
+}
+
+#[test]
+fn one_surviving_link_keeps_the_open_matter_and_updates_its_mail_references() {
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+    let mut run = session(&b, &s, "create", false);
+    intake(&mut run, &fixture("first", None), Kind::UserAction);
+    intake(&mut run, &fixture("second", Some("first")), Kind::Reference);
+    drop(run);
+    let first_revision = b.events.borrow()[0].revision.clone();
+    session(&b, &s, "check", false)
+        .reconcile_mail_locations(|key| Ok((key.0 == "second").then(|| "Archive".to_owned())))
+        .unwrap();
+    let record = &s.matters().unwrap()[0];
+    assert_eq!(record.matter.state, State::Open);
+    assert_eq!(record.cache.mails[0].folder, None);
+    assert_eq!(record.cache.mails[1].folder.as_deref(), Some("Archive"));
+    assert_eq!(b.events.borrow()[0].revision, first_revision);
 }

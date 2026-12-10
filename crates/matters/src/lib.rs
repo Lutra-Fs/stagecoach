@@ -3,7 +3,7 @@
 mod keys;
 pub use keys::{keys, message_id_str, KeyKind, MatterKey};
 
-use chrono::{DateTime, Days, NaiveDate};
+use chrono::{DateTime, NaiveDate};
 use stagecoach_types::{calendar::EventTime, Kind, MailKey, Message, Verdict, VerdictBody};
 
 pub use stagecoach_types::matter::{LinkedMail, Matter, MatterKind, State};
@@ -121,15 +121,7 @@ pub fn decide(
         _ => return Decision::Ambiguous(candidates.iter().map(|m| m.uid.clone()).collect()),
     }
 
-    create(
-        matters,
-        mail,
-        keys,
-        &envelope.subject,
-        *kind,
-        deadline,
-        context.today,
-    )
+    create(matters, mail, keys, &envelope.subject, *kind, deadline)
 }
 
 fn linked_mail(message: &Message, kind: Kind, next_step: &str) -> LinkedMail {
@@ -158,16 +150,10 @@ fn create(
     subject: &str,
     kind: Kind,
     deadline: Option<EventTime>,
-    today: NaiveDate,
 ) -> Decision {
     let (kind, due) = match kind {
         Kind::UserAction => (MatterKind::UserAction, deadline),
-        Kind::Waiting => (
-            MatterKind::Waiting,
-            today
-                .checked_add_days(Days::new(7))
-                .map(|day| EventTime::Date(day.to_string())),
-        ),
+        Kind::Waiting => (MatterKind::Waiting, None),
         _ => return Decision::Nothing,
     };
     let mut description = mail.ask.clone().unwrap_or_default();
@@ -253,7 +239,11 @@ fn link(
         changes,
     };
     if matter.state == State::Done {
-        Decision::ReopenThenLink { link, question }
+        if current && kind == Kind::UserAction {
+            Decision::ReopenThenLink { link, question }
+        } else {
+            Decision::Link(link)
+        }
     } else if let Some(question) = question {
         Decision::Ask { link, question }
     } else {
@@ -327,6 +317,9 @@ fn resolve_mail_locations(
                 .matter_mail_location(&MailKey(mail.key.clone()))
                 .map_err(|e| e.to_string())?
             {
+                if record.cache.observed_moves.get(&mail.key) == Some(&last.id) {
+                    continue;
+                }
                 if last.state == stagecoach_types::MoveState::Executed {
                     mail.folder = Some(last.to);
                 } else {

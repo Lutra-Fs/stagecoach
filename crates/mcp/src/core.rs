@@ -151,6 +151,10 @@ impl Core {
         self.calendar_timezone = zone;
         self
     }
+    pub fn with_event_calendar(mut self, name: Option<String>) -> Self {
+        self.lists.event_calendar = name.filter(|n| !n.trim().is_empty());
+        self
+    }
     /// Configure where mail becomes a to-do and how the message is linked. Both lists are
     /// calendar *names* resolved against `calendar.calendars` at write time, so a renamed
     /// calendar fails loudly instead of writing into an id guessed at startup.
@@ -525,6 +529,22 @@ impl Core {
                 drop(session);
                 drop(backend);
                 memory_pending = mem.nmem.is_some();
+            }
+            ActInput::Event(input) => {
+                if input.key.trim().is_empty() || input.folder.trim().is_empty() {
+                    return Err(FunctionError::InvalidArguments);
+                }
+                incomplete = crate::calendar::mail_event(
+                    self.calendar.as_ref(),
+                    &MailWorkflow {
+                        store,
+                        writer: mail,
+                    },
+                    input,
+                    &self.lists,
+                    &self.calendar_timezone,
+                    ctx,
+                )?;
             }
             ActInput::Todo { key, folder, due } => {
                 let created = crate::calendar::mail_todo(
@@ -1163,6 +1183,14 @@ fn status(
         last_run: failed(store.get_setting(stagecoach_sync::health::LAST_RUN))?,
         open_intents: failed(store.open_intents())?,
     };
+    let delivered: std::collections::HashSet<_> = failed(store.matters())?
+        .into_iter()
+        .filter(|r| {
+            r.matter.state != core::matter::State::Open
+                || (r.cache.todo.is_some() && r.question.is_none())
+        })
+        .flat_map(|r| r.matter.mails.into_iter().map(|m| m.key))
+        .collect();
     for envelope in inbox {
         let verdict = failed(store.verdict(&envelope.key))?;
         let decision = stagecoach_sync::rules::decide(stagecoach_sync::rules::Input {
@@ -1181,6 +1209,10 @@ fn status(
             },
         });
         let (items, reason) = match verdict.map(|v| v.body) {
+            Some(core::VerdictBody::Judged {
+                kind: core::Kind::UserAction | core::Kind::Waiting,
+                ..
+            }) if delivered.contains(&envelope.key) => continue,
             None => (
                 &mut output.unsure,
                 "No verdict; classification is pending.".into(),

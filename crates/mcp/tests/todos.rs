@@ -17,6 +17,7 @@ use support::*;
 fn lists() -> stagecoach_mcp::calendar::Lists {
     stagecoach_mcp::calendar::Lists {
         groups: Default::default(),
+        event_calendar: None,
         todo: Some("Admin".into()),
         waiting: Some("Waiting".into()),
         mail_link: Some("https://mail.example/{folder}/{key}".into()),
@@ -2582,7 +2583,160 @@ fn read_request(tool: &str, args: serde_json::Value) -> stagecoach_mcp::calendar
     use stagecoach_mcp::calendar::ReadRequest;
     match tool {
         "agenda" => ReadRequest::Agenda(serde_json::from_value(args).unwrap()),
+        "calendar.events" => ReadRequest::Events(serde_json::from_value(args).unwrap()),
         "calendar.items" => ReadRequest::Items(serde_json::from_value(args).unwrap()),
         _ => panic!("unexpected projection fixture {tool}"),
     }
+}
+
+#[test]
+fn status_counts_only_undelivered_mail_and_open_questions() {
+    use stagecoach_types::{matter::State, Kind};
+    let store = SqliteStore::in_memory().unwrap();
+    let backend = two_calendars();
+    let inbox: Vec<_> = (1..=6).map(message).collect();
+    let mut session = stagecoach_matters::live::Session::open(
+        &backend,
+        &store,
+        stagecoach_matters::live::ListScope {
+            action: "Admin",
+            waiting: "Waiting",
+            groups: &Default::default(),
+        },
+        "delivery",
+        false,
+    )
+    .unwrap();
+    for (index, mail) in inbox.iter().enumerate() {
+        let kind = if index % 2 == 0 {
+            Kind::UserAction
+        } else {
+            Kind::Waiting
+        };
+        let v = Verdict {
+            key: mail.envelope.key.clone(),
+            body: VerdictBody::Judged {
+                kind,
+                folder: None,
+                content_class: String::new(),
+                suggest_delete: false,
+                next_step: "Check".into(),
+                deadline: None,
+                attachment_unread: false,
+            },
+            at: 0,
+            policy: String::new(),
+            model: "fixture".into(),
+            score: None,
+        };
+        store.put_verdict(&v).unwrap();
+        if index < 5 {
+            session
+                .intake(mail, &v, "2026-12-03".parse().unwrap(), &[])
+                .unwrap();
+        }
+    }
+    drop(session);
+    backend.events.borrow_mut()[2].status = Some("COMPLETED".into());
+    backend.events.borrow_mut()[3].status = Some("CANCELLED".into());
+    drop(
+        stagecoach_matters::live::Session::open(
+            &backend,
+            &store,
+            stagecoach_matters::live::ListScope {
+                action: "Admin",
+                waiting: "Waiting",
+                groups: &Default::default(),
+            },
+            "phone-census",
+            false,
+        )
+        .unwrap(),
+    );
+    let records = store.matters().unwrap();
+    assert!(records.iter().any(|r| r.matter.state == State::Done));
+    let mut question = records
+        .into_iter()
+        .find(|r| r.matter.mails[0].key == inbox[4].envelope.key)
+        .unwrap();
+    question.question = Some(
+        stagecoach_types::matter::QuestionKind::TurnChange
+            .question("question".into(), "Done?".into()),
+    );
+    store.save_matter(&question).unwrap();
+    let c = Core::new(FakeMail::new(inbox), store, vec![]);
+    let status = c.status(Default::default()).unwrap();
+    assert_eq!(status.total, 6);
+    assert_eq!(status.counts["todos"], 1);
+    assert_eq!(status.counts["waiting"], 1);
+    assert_eq!(status.todos[0].envelope.key.0, "5@fixture");
+    assert_eq!(status.waiting[0].envelope.key.0, "6@fixture");
+    let card =
+        serde_json::to_value(support::render("status", &json!({}), status).unwrap()).unwrap();
+    assert_eq!(card["groups"]["todos"]["total"], 1);
+    assert_eq!(card["groups"]["waiting"]["total"], 1);
+}
+
+#[test]
+fn mail_event_is_private_idempotent_across_dates_and_undoable() {
+    let c = core_with_lists(
+        mail_with_subject("Flight confirmation"),
+        SqliteStore::in_memory().unwrap(),
+    );
+    let input = |start: &str, end: Option<&str>| {
+        serde_json::from_value(json!({
+        "action":"event","key":"1@fixture","folder":"Inbox","start":start,"end":end,"location":"Terminal 1","description":"Boarding pass"
+    })).unwrap()
+    };
+    assert!(c.act(input("2026-12-10", None), &ctx()).is_err());
+    let c = c.with_event_calendar(Some("Personal".into()));
+    for (start, end) in [
+        ("2026-12-10T12:00:00Z", None),
+        ("2026-12-10T12:00:00", Some("2026-12-11")),
+        ("2026-12-10", Some("2026-12-10")),
+        ("2026-12-10T12:00:00+02:00", Some("2026-12-10T09:00:00Z")),
+    ] {
+        assert!(c.act(input(start, end), &ctx()).is_err());
+    }
+    for field in ["calendar", "attendees", "organizer"] {
+        let mut request =
+            json!({"action":"event","key":"1@fixture","folder":"Inbox","start":"2026-12-10"});
+        request[field] = json!("from-mail");
+        assert!(serde_json::from_value::<ActInput>(request).is_err());
+    }
+    let make = ctx();
+    let result = c.act(input("2026-12-10", None), &make).unwrap();
+    assert_eq!(result["incomplete"], false);
+    assert_eq!(result["calendar"].as_array().unwrap().len(), 1);
+    let repeat = c
+        .act(
+            input("2027-01-20T12:00:00Z", Some("2027-01-20T14:00:00+01:00")),
+            &ctx(),
+        )
+        .unwrap();
+    assert!(repeat["calendar"].as_array().unwrap().is_empty());
+    let events = || {
+        c.calendar_read(read_request("calendar.events", json!({"calendar":"personal","from":"2026-12-01T00:00:00Z","to":"2027-02-01T00:00:00Z"}))).unwrap().into_value().unwrap()
+    };
+    let rows = events();
+    let event = &rows["events"][0];
+    assert_eq!(rows["events"].as_array().unwrap().len(), 1);
+    assert_eq!(event["title"], "Flight confirmation");
+    assert_eq!(event["uid"], "stagecoach-mail-event-1@fixture");
+    assert_eq!(event["end"]["value"], "2026-12-11");
+    assert_eq!(event["location"], "Terminal 1");
+    assert!(event["attendees"].as_array().unwrap().is_empty());
+    assert!(event["organizer"].is_null());
+    assert!(event["description"].as_str().unwrap().contains("Boarding pass\n\nFrom: Alice <alice@example.test>\nFolder: Inbox\nhttps://mail.example/Inbox/1@fixture"));
+    assert_eq!(
+        c.act(
+            ActInput::Undo {
+                set_id: make.set_id
+            },
+            &ctx()
+        )
+        .unwrap()["incomplete"],
+        false
+    );
+    assert!(events()["events"].as_array().unwrap().is_empty());
 }

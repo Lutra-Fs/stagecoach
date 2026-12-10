@@ -65,7 +65,50 @@ impl Calendula<ProcessRunner> {
         Self::with_runner(config, ProcessRunner)
     }
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawItem {
+    id: String,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    contents: Option<serde_json::Value>,
+}
+impl RawItem {
+    fn raw(&self) -> Option<String> {
+        let bytes = self
+            .contents
+            .as_ref()?
+            .as_array()?
+            .iter()
+            .map(|v| u8::try_from(v.as_u64()?).ok())
+            .collect::<Option<Vec<_>>>()?;
+        String::from_utf8(bytes).ok()
+    }
+}
 impl<R: CommandRunner> Calendula<R> {
+    fn raw_items(&self, calendar: &str) -> Result<Vec<RawItem>, CalendarError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Output {
+            items: Vec<RawItem>,
+            next_page: Option<String>,
+        }
+        let output: Output = self.command(vec![
+            "item".into(),
+            "list".into(),
+            format!("--calendar={calendar}"),
+            // Zero pages size lists every item: unlike `event list` with a date range (whose
+            // window must return every match), `item list` caps pages by default.
+            "--page-size=0".into(),
+        ])?;
+        if output.next_page.is_some() {
+            return Err(time::invalid(
+                "incomplete calendar census; the calendar holds more items than one page lists",
+            ));
+        }
+        Ok(output.items)
+    }
     pub fn with_runner(config: Config, runner: R) -> Result<Self, CalendarError> {
         config.validate()?;
         Ok(Self { config, runner })
@@ -157,6 +200,24 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
                 })
             })
             .collect()
+    }
+    fn has_event_uid(&self, calendar: &str, uid: &str) -> Result<bool, CalendarError> {
+        use ical::parser::Component as _;
+
+        for item in self.raw_items(calendar)? {
+            let raw = item
+                .raw()
+                .ok_or_else(|| time::invalid("unreadable calendar item"))?;
+            if todo::calendar_object(&raw)?.events.iter().any(|event| {
+                event
+                    .get_property("UID")
+                    .and_then(|p| p.value.as_deref())
+                    .is_some_and(|value| source::unescape(value) == uid)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Event>, CalendarError> {
         nonempty(calendar)?;
@@ -322,45 +383,15 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
         // defines the overlap test against a component's own start and end, which a
         // to-do without them would fail for the wrong reason). Complete or cancelled
         // to-dos are included: the caller filters by status.
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Item {
-            id: String,
-            #[serde(default)]
-            etag: Option<String>,
-            #[serde(default)]
-            contents: Option<serde_json::Value>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Output {
-            items: Vec<Item>,
-            next_page: Option<String>,
-        }
-        let output: Output = self.command(vec![
-            "item".into(),
-            "list".into(),
-            format!("--calendar={calendar}"),
-            // Zero pages size lists every item: unlike `event list` with a date range (whose
-            // window must return every match), `item list` caps pages by default.
-            "--page-size=0".into(),
-        ])?;
-        if output.next_page.is_some() {
-            return Err(time::invalid(
-                "incomplete to-do census; the calendar holds more items than one page lists",
-            ));
-        }
+        let items = self.raw_items(calendar)?;
         // No cap on the census itself: a calendar of many old events and few to-dos is
         // ordinary, and refusing it would fail every agenda. The subprocess stream cap
         // (16 MiB) remains the hard bound on one response; a census that exceeds it fails
         // loudly instead of truncating.
         let mut todos = Vec::new();
         let mut unreadable = Vec::new();
-        for item in output.items {
-            let raw = item
-                .contents
-                .and_then(|v| serde_json::from_value::<Vec<u8>>(v).ok())
-                .and_then(|bytes| String::from_utf8(bytes).ok());
+        for item in items {
+            let raw = item.raw();
             let Some(raw) = raw else {
                 unreadable.push(item.id);
                 continue;

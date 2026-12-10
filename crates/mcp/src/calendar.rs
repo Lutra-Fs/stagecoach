@@ -15,9 +15,24 @@ pub type Backend = Mutex<Box<dyn CalendarBackend + Send>>;
 #[derive(Clone, Default)]
 pub struct Lists {
     pub groups: stagecoach_matters::live::ListGroups,
+    pub event_calendar: Option<String>,
     pub todo: Option<String>,
     pub waiting: Option<String>,
     pub mail_link: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MailEvent {
+    pub key: String,
+    pub folder: String,
+    pub title: Option<String>,
+    /// YYYY-MM-DD or RFC 3339 with an explicit offset.
+    pub start: String,
+    /// Exclusive end. Required for timed events.
+    pub end: Option<String>,
+    pub location: Option<String>,
+    pub description: Option<String>,
 }
 
 /// One mail to turn into a to-do (the `act` action `todo`).
@@ -489,6 +504,127 @@ fn resolve_list(backend: &dyn CalendarBackend, name: &str) -> Result<String, Fun
     stagecoach_matters::live::resolve_list(&calendars, name).map_err(FunctionError::CalendarRefused)
 }
 
+fn read_source_mail(
+    mail: &dyn core_types::MailBackend,
+    folder: &str,
+    key: &core_types::MailKey,
+) -> Result<core_types::Message, FunctionError> {
+    let at = mail
+        .find(folder, key)
+        .map_err(|_| FunctionError::OperationFailed)?
+        .ok_or(FunctionError::OperationFailed)?;
+    let message = mail.read(&at).map_err(|_| FunctionError::OperationFailed)?;
+    if &message.envelope.key != key || at.folder != folder || message.envelope.at != at {
+        return Err(FunctionError::OperationFailed);
+    }
+    Ok(message)
+}
+
+fn mail_source(envelope: &core_types::Envelope, lists: &Lists) -> String {
+    let mut description = format!(
+        "From: {} <{}>\nFolder: {}",
+        envelope.from_name, envelope.from_addr, envelope.at.folder
+    );
+    if let Some(template) = &lists.mail_link {
+        let link = template
+            .replace("{key}", &envelope.key.0)
+            .replace("{folder}", &envelope.at.folder);
+        description.push_str(&format!("\n{}", link));
+    }
+    description
+}
+
+pub(crate) fn mail_event(
+    backend: Option<&Backend>,
+    workflow: &crate::confirmation::MailWorkflow<'_>,
+    input: MailEvent,
+    lists: &Lists,
+    zone: &str,
+    ctx: &crate::core::Ctx,
+) -> Result<bool, FunctionError> {
+    let b = backend
+        .ok_or(FunctionError::CalendarUnavailable)?
+        .lock()
+        .map_err(|_| FunctionError::CalendarFailed)?;
+    let destination = lists.event_calendar.as_deref().ok_or_else(|| {
+        FunctionError::CalendarRefused("configure [calendar] event_calendar".into())
+    })?;
+    let calendars = b.calendars().map_err(calendar_error)?;
+    let calendar = stagecoach_matters::live::resolve_list(&calendars, destination)
+        .map_err(FunctionError::CalendarRefused)?;
+    if !calendars
+        .iter()
+        .any(|c| c.id == calendar && c.accepts(Component::Event))
+    {
+        return Err(FunctionError::CalendarRefused(
+            "configured calendar does not accept events".into(),
+        ));
+    }
+    let key = core_types::MailKey(input.key);
+    let message = read_source_mail(workflow.writer, &input.folder, &key)?;
+    let (start, end) = if input.start.len() == 10 {
+        let day = time::date(&input.start).map_err(|_| FunctionError::InvalidArguments)?;
+        let end = match input.end {
+            Some(end) => time::date(&end).map_err(|_| FunctionError::InvalidArguments)?,
+            None => day.succ_opt().ok_or(FunctionError::InvalidArguments)?,
+        };
+        if end <= day {
+            return Err(FunctionError::InvalidArguments);
+        }
+        (
+            EventTime::Date(input.start),
+            EventTime::Date(end.to_string()),
+        )
+    } else {
+        let end = input.end.ok_or(FunctionError::InvalidArguments)?;
+        let parse = |s: &str| time::timestamp(s).map_err(|_| FunctionError::InvalidArguments);
+        if parse(&end)? <= parse(&input.start)? {
+            return Err(FunctionError::InvalidArguments);
+        }
+        (EventTime::DateTime(input.start), EventTime::DateTime(end))
+    };
+    let uid = format!("stagecoach-mail-event-{}", key.0);
+    let source = mail_source(&message.envelope, lists);
+    let description = match input.description {
+        Some(details) => format!("{details}\n\n{source}"),
+        None => source,
+    };
+    let event = Event {
+        uid,
+        id: String::new(),
+        calendar,
+        component: Component::Event,
+        title: input.title.unwrap_or(message.envelope.subject),
+        start: Some(start),
+        end: Some(end),
+        timezone: Some(zone.into()),
+        location: input.location,
+        description: Some(description),
+        busy: true,
+        attendees: vec![],
+        organizer: None,
+        recurring: false,
+        recurrence: None,
+        recurrence_id: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        due: None,
+        completed: None,
+        priority: None,
+        revision: None,
+        source: None,
+    };
+    let guard = core_types::OpLockGuard::acquire(workflow.store)
+        .map_err(|_| FunctionError::CalendarFailed)?;
+    if b.has_event_uid(&event.calendar, &event.uid)
+        .map_err(calendar_error)?
+    {
+        return Ok(false);
+    }
+    Ok(write_locked(&**b, &guard, Write::Create(event), workflow.writer, ctx)?.incomplete())
+}
+
 /// Mail → to-do: one `act` action that reads the mail by durable key and creates a to-do in
 /// the configured list. A calendar change in the call's set, so undo_walk reverses it with
 /// every other calendar change.
@@ -507,14 +643,7 @@ pub(crate) fn mail_todo(
     let (mail, store) = (workflow.writer, workflow.store);
     let b = backend.lock().map_err(|_| FunctionError::CalendarFailed)?;
     let key = stagecoach_types::MailKey(input.key);
-    let at = mail
-        .find(&input.folder, &key)
-        .map_err(|_| FunctionError::OperationFailed)?
-        .ok_or(FunctionError::OperationFailed)?;
-    let message = mail.read(&at).map_err(|_| FunctionError::OperationFailed)?;
-    if message.envelope.key != key || message.envelope.at != at {
-        return Err(FunctionError::OperationFailed);
-    }
+    let message = read_source_mail(mail, &input.folder, &key)?;
     // Waiting mail goes to the waiting list when one is configured and the mail's own
     // verdict says someone else owes the person something; everything else uses todo_list.
     let waiting = store
@@ -540,16 +669,7 @@ pub(crate) fn mail_todo(
     // The authoritative subject, sender and a link back to the message. Mail text is
     // untrusted: it lands in the to-do's description, never in instructions.
     let envelope = &message.envelope;
-    let mut description = format!(
-        "From: {} <{}>\nFolder: {}",
-        envelope.from_name, envelope.from_addr, envelope.at.folder
-    );
-    if let Some(template) = &lists.mail_link {
-        let link = template
-            .replace("{key}", &envelope.key.0)
-            .replace("{folder}", &envelope.at.folder);
-        description.push_str(&format!("\n{}", link));
-    }
+    let description = mail_source(envelope, lists);
     // A date (YYYY-MM-DD) lands as a date-valued DUE in the calendar's configured zone;
     // anything else must be an RFC 3339 date-time with an explicit offset.
     let due = match input.due.as_deref() {

@@ -178,7 +178,7 @@ pub(super) fn known_non_todo(raw: &str) -> bool {
     })
 }
 
-fn calendar_object(
+pub(super) fn calendar_object(
     raw: &str,
 ) -> Result<ical::parser::ical::component::IcalCalendar, CalendarError> {
     let logical = crate::unfold(raw);

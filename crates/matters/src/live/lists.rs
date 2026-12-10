@@ -94,7 +94,7 @@ pub fn resolve_list(calendars: &[Calendar], name: &str) -> Result<String, String
                 "names more than one"
             };
             Err(format!(
-                "the configured to-do list {name:?} {why} calendar; check [calendar] todo_list"
+                "the configured name {name:?} {why} calendar; check [calendar]"
             ))
         }
     }

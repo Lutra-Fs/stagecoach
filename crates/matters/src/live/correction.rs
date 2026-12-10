@@ -226,6 +226,9 @@ impl Session<'_> {
             old.cache.source = current.cache.source.clone();
         }
         if let Some(old) = &mut previous {
+            // Undo restores the phone step. The same mailbox absence must not
+            // cancel it again before a linked message reappears.
+            old.cache.mail_absent = current.cache.mail_absent;
             old.mem_pointer = current.mem_pointer;
             old.cache.mem_space = current.cache.mem_space;
             old.cache
