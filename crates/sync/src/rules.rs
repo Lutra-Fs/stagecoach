@@ -1,4 +1,4 @@
-use stagecoach_types::{AutoMove, Decision, Kind, Score, StayReason, VerdictBody, ARCHIVE};
+use stagecoach_types::{AutoMove, Decision, Kind, Score, StayReason, VerdictBody, ARCHIVE, TRASH};
 
 /// Ordered inclusive probability bounds used to authorize automatic moves.
 pub fn valid_score_thresholds(policy: &AutoMove) -> bool {
@@ -28,6 +28,8 @@ pub fn decide(input: Input<'_>) -> Decision {
         folder,
         content_class,
         attachment_unread,
+        events,
+        suggest_delete,
         ..
     }) = input.verdict
     else {
@@ -50,12 +52,20 @@ pub fn decide(input: Input<'_>) -> Decision {
         Score::Ok(s) if s >= input.auto_move.score_low => return stay(Unsure),
         _ => {}
     }
+    let in_scope = input.auto_move.classes.contains(content_class)
+        && (!input.auto_move.require_seen || input.seen);
+    if input.auto_move.allow_trash
+        && *suggest_delete
+        && folder.is_none()
+        && events.is_empty()
+        && in_scope
+    {
+        return Decision::Move { to: TRASH.into() };
+    }
     if *kind == Kind::OptionalReading && !input.seen {
         return stay(UnreadOptional);
     }
-    if !input.auto_move.classes.contains(content_class)
-        || (input.auto_move.require_seen && !input.seen)
-    {
+    if !in_scope {
         return stay(OutOfScope);
     }
     Decision::Move {

@@ -1574,6 +1574,7 @@ fn wire_census_defers_intake_for_unknown_objects_but_allows_identified_events() 
                 suggest_delete: false,
                 next_step: "Reply".into(),
                 deadline: None,
+                events: vec![],
                 attachment_unread: false,
             },
             model: "fixture".into(),

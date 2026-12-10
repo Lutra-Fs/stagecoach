@@ -152,6 +152,26 @@ pub enum Kind {
     Reference,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventChangeKind {
+    Create,
+    Reschedule,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailEventCandidate {
+    pub title: String,
+    pub start: String,
+    pub end: Option<String>,
+    pub location: Option<String>,
+    pub confirmed: bool,
+    pub has_attendees: bool,
+    pub change_kind: EventChangeKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum VerdictBody {
@@ -170,6 +190,8 @@ pub enum VerdictBody {
         /// field existed, so old rows read unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        events: Vec<MailEventCandidate>,
         /// At least one attachment could not be read. Such a mail is never auto-moved.
         attachment_unread: bool,
     },
@@ -233,6 +255,14 @@ pub const SET_CAPACITY: usize = 20;
 
 pub trait Judge {
     fn judge(&self, mail: &Message, examples: &[Correction]) -> Result<VerdictBody, JudgeError>;
+    /// A cascade can return its first layer's calibration with the verdict.
+    fn judge_with_score(
+        &self,
+        mail: &Message,
+        examples: &[Correction],
+    ) -> Result<(VerdictBody, Option<f32>), JudgeError> {
+        self.judge(mail, examples).map(|body| (body, None))
+    }
     fn model(&self) -> String;
     fn policy_hash(&self) -> String;
 }
@@ -540,13 +570,15 @@ pub trait Notify {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoMove {
+    #[serde(default)]
+    pub allow_trash: bool,
     /// Business folders mail may be filed into.
     pub folders: Vec<String>,
     /// `content_class` values whose mail may be archived or filed. This scope always applies, also when the scorer
     /// is `Disabled`.
     pub classes: Vec<String>,
     /// Default true: standing authorization covers only seen mail. Explicitly false broadens that scope;
-    /// unread optional reading still stays regardless of this setting.
+    /// unread optional reading still stays unless it qualifies for explicitly enabled Trash.
     pub require_seen: bool,
     pub score_low: f32,
     pub score_high: f32,
@@ -557,6 +589,7 @@ impl Default for AutoMove {
         Self {
             folders: vec![],
             classes: vec!["merchant_promotion".into()],
+            allow_trash: false,
             require_seen: true,
             score_low: 0.3,
             score_high: 0.7,
@@ -565,4 +598,5 @@ impl Default for AutoMove {
 }
 
 pub mod calendar;
+pub mod mail_event;
 pub mod matter;

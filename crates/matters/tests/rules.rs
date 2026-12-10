@@ -40,6 +40,7 @@ fn verdict(kind: Kind, step: &str, deadline: Option<&str>) -> Verdict {
             suggest_delete: false,
             next_step: step.into(),
             deadline: deadline.map(String::from),
+            events: vec![],
             attachment_unread: false,
         },
     }

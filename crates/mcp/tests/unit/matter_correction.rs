@@ -34,6 +34,7 @@ fn mail(n: u8, parent: Option<u8>, kind: Kind) -> (Message, Verdict) {
             folder: None,
             content_class: "action".into(),
             suggest_delete: false,
+            events: vec![],
             attachment_unread: false,
         },
         model: "fixture".into(),
@@ -53,11 +54,12 @@ fn sync(b: &dyn CalendarBackend, s: &dyn Store, set: &str) {
         s,
         &FakeMail::default(),
         stagecoach_sync::matters::Config {
-            lists: stagecoach_matters::live::ListScope {
+            event_calendar: None,
+            lists: Some(stagecoach_matters::live::ListScope {
                 action: "action",
                 waiting: "waiting",
                 groups: &Default::default(),
-            },
+            }),
             zone: "UTC",
             owners: &[],
             mem: &Default::default(),

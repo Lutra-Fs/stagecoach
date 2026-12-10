@@ -562,27 +562,8 @@ pub(crate) fn mail_event(
     }
     let key = core_types::MailKey(input.key);
     let message = read_source_mail(workflow.writer, &input.folder, &key)?;
-    let (start, end) = if input.start.len() == 10 {
-        let day = time::date(&input.start).map_err(|_| FunctionError::InvalidArguments)?;
-        let end = match input.end {
-            Some(end) => time::date(&end).map_err(|_| FunctionError::InvalidArguments)?,
-            None => day.succ_opt().ok_or(FunctionError::InvalidArguments)?,
-        };
-        if end <= day {
-            return Err(FunctionError::InvalidArguments);
-        }
-        (
-            EventTime::Date(input.start),
-            EventTime::Date(end.to_string()),
-        )
-    } else {
-        let end = input.end.ok_or(FunctionError::InvalidArguments)?;
-        let parse = |s: &str| time::timestamp(s).map_err(|_| FunctionError::InvalidArguments);
-        if parse(&end)? <= parse(&input.start)? {
-            return Err(FunctionError::InvalidArguments);
-        }
-        (EventTime::DateTime(input.start), EventTime::DateTime(end))
-    };
+    let (start, end) = core_types::mail_event::event_times(&input.start, input.end.as_deref())
+        .ok_or(FunctionError::InvalidArguments)?;
     let uid = format!("stagecoach-mail-event-{}", key.0);
     let source = mail_source(&message.envelope, lists);
     let description = match input.description {
@@ -720,6 +701,7 @@ pub(crate) fn mail_todo(
                 suggest_delete: false,
                 next_step: description,
                 deadline: input.due,
+                events: vec![],
                 attachment_unread: false,
             };
         }

@@ -51,6 +51,7 @@ fn store_contract(store: &dyn Store) {
         suggest_delete: false,
         next_step: "".into(),
         deadline: None,
+        events: vec![],
         attachment_unread: true,
     };
     store.put_verdict(&v).unwrap();
@@ -404,6 +405,7 @@ fn owner_examples_are_derived_bounded_and_use_prior_verdict() {
         suggest_delete: false,
         next_step: String::new(),
         deadline: None,
+        events: vec![],
         attachment_unread: false,
     };
     store.put_verdict(&v).unwrap();
@@ -559,6 +561,7 @@ fn correction_verdict_is_fixed_at_intent_despite_delayed_publication() {
                 suggest_delete: false,
                 next_step: String::new(),
                 deadline: None,
+                events: vec![],
                 attachment_unread: false,
             };
             store.put_verdict(&v).unwrap();
@@ -1012,6 +1015,7 @@ fn pending_messages_survive_cache_deletion_and_restart() {
         suggest_delete: false,
         next_step: "Review".into(),
         deadline: None,
+        events: vec![],
         attachment_unread: false,
     };
     store

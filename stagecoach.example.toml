@@ -2,7 +2,7 @@
 # Relative file paths are resolved beside this file; ~ is not expanded.
 # All writers must share this persistent database and its sibling lock file.
 # Back up move/undo records, calendar snapshots, drafts, pending claims and change sets together.
-# Fresh version-1 schema only; older schemas are refused, never migrated.
+# Fresh version-2 schema only; older schemas are refused, never migrated.
 # To start with a fresh database, stop writers, back up existing state and choose a fresh path.
 database = "stagecoach.sqlite3"
 batch_cap = 100
@@ -49,7 +49,20 @@ body_chars = 8000
 # timeout_seconds = 10
 # body_chars = 8000
 
+# Optional first layer for [classifier]. Its owes_action score supplies calibration.
+# [decider]
+# base_url = "https://gateway.example/v1"
+# model = "subq-decision/subq-snap-latest"
+# Alternative model: openrouter/~perplexity/pplx-decider-latest:free
+# key_file = "decider.key"
+# timeout_seconds = 10
+# body_chars = 8000
+# Optional per-folder criteria descriptions (keys must appear in top-level folders):
+# [decider.folder_descriptions]
+# Finance = "Bank statements, tax documents, insurance, bills, and personal financial records."
+
 [auto_move]
+allow_trash = false
 # This scope applies even when scoring is disabled. No permanent deletions.
 folders = ["Finance"]
 classes = ["merchant_promotion"]
@@ -109,7 +122,7 @@ timeout_seconds = 5
 # To-dos share the calendar write path: one item type (VEVENT or VTODO), same conditional
 # writes, undo and change sets; the agenda shows them in their own list, never busy.
 # Turning mail into a to-do is act({action:'todo',key,folder,due?}).
-# event_calendar = "Personal" # Private target for the mail-to-event action.
+# event_calendar = "Personal" # Private target for mail-to-event actions and sync.
 # todo_list = "todo" # Calendar name for mail to-dos; omit to disable the action.
 # waiting_list = "waiting" # Optional separate list; defaults to todo_list.
 # mail_link = "https://mail.example/message/{key}?folder={folder}" # {key} and {folder}; omit for no link.

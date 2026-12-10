@@ -11,6 +11,7 @@ pub struct Config {
     pub database: PathBuf,
     pub allow_writes: bool,
     pub classifier: Option<ClassifierConfig>,
+    pub decider: Option<stagecoach_judge::DeciderConfig>,
     pub scorer: Option<ScorerConfig>,
     pub notify: stagecoach_notify::Config,
     pub folders: Vec<String>,
@@ -150,6 +151,7 @@ impl Default for Config {
             database: "stagecoach.sqlite3".into(),
             allow_writes: false,
             classifier: None,
+            decider: None,
             scorer: None,
             notify: stagecoach_notify::Config::default(),
             folders: vec![],
@@ -227,6 +229,9 @@ impl Config {
             resolve_path(base, &mut classifier.key_file);
             resolve_path(base, &mut classifier.policy_file);
         }
+        if let Some(d) = &mut config.decider {
+            resolve_path(base, &mut d.key_file);
+        }
         if let Some(scorer) = &mut config.scorer {
             resolve_path(base, &mut scorer.key_file);
         }
@@ -249,7 +254,10 @@ impl Config {
             store,
             self.folders.clone(),
         )
-        .with_policy(self.auto_move.clone(), self.scorer.is_some());
+        .with_policy(
+            self.auto_move.clone(),
+            self.scorer.is_some() || self.decider.is_some(),
+        );
         if self.matters.enabled {
             core = core
                 .with_list_groups(self.matters.groups.clone())
@@ -326,6 +334,28 @@ impl Config {
                 return Err("classifier owner_addresses must be nonempty email addresses".into());
             }
         }
+        if let Some(d) = &self.decider {
+            if self.classifier.is_none() {
+                return Err("decider requires [classifier]".into());
+            }
+            validate_service(
+                "decider",
+                &d.base_url,
+                &d.model,
+                &d.key_file,
+                d.timeout_seconds,
+                d.body_chars,
+            )?;
+            if d.folder_descriptions
+                .iter()
+                .any(|(folder, desc)| !self.folders.contains(folder) || desc.trim().is_empty())
+            {
+                return Err(
+                    "decider folder_descriptions keys must appear in folders with nonempty text"
+                        .into(),
+                );
+            }
+        }
         if let Some(scorer) = &self.scorer {
             validate_service(
                 "scorer",
@@ -391,7 +421,11 @@ impl Config {
     pub fn sync(&self) -> stagecoach_sync::run::Config {
         stagecoach_sync::run::Config {
             matters_enabled: self.matters.enabled,
-            scorer_enabled: self.scorer.is_some(),
+            events_enabled: self
+                .calendar
+                .as_ref()
+                .is_some_and(|c| c.event_calendar.is_some()),
+            scorer_enabled: self.scorer.is_some() || self.decider.is_some(),
             batch_cap: self.batch_cap,
             auto_move: self.auto_move.clone(),
             ..stagecoach_sync::run::Config::default()
@@ -423,6 +457,17 @@ impl Config {
         })
         .and_then(|judge| {
             judge.validate_credentials()?;
+            if let Some(d) = &self.decider {
+                let decider = stagecoach_judge::SystemOneDecider::new(
+                    d.clone(),
+                    self.folders.clone(),
+                    c.owner_addresses.clone(),
+                )?;
+                return Ok(Some(
+                    Box::new(stagecoach_judge::CascadeJudge::new(decider, judge))
+                        as Box<dyn stagecoach_types::Judge>,
+                ));
+            }
             Ok(Some(Box::new(judge) as Box<dyn stagecoach_types::Judge>))
         })
         .map_err(|error| error.to_string())

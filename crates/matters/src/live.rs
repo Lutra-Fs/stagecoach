@@ -100,6 +100,10 @@ impl<'a> Session<'a> {
         );
         Ok(())
     }
+    pub fn guard(&self) -> &OpLockGuard<'a> {
+        &self.store
+    }
+
     pub fn used(&self) -> usize {
         self.writes
     }

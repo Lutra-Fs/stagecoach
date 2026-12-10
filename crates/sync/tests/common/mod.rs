@@ -31,6 +31,7 @@ pub fn good() -> VerdictBody {
         suggest_delete: false,
         next_step: String::new(),
         deadline: None,
+        events: vec![],
         attachment_unread: false,
     }
 }

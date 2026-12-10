@@ -40,6 +40,7 @@ fn escaping_heavy_presentation_text_shortens_the_page_instead_of_failing() {
                 suggest_delete: false,
                 next_step: q.clone(),
                 deadline: None,
+                events: vec![],
                 attachment_unread: false,
             },
             1 => VerdictBody::Judged {
@@ -49,6 +50,7 @@ fn escaping_heavy_presentation_text_shortens_the_page_instead_of_failing() {
                 suggest_delete: false,
                 next_step: q.clone(),
                 deadline: None,
+                events: vec![],
                 attachment_unread: false,
             },
             2 => VerdictBody::Unjudgeable {
@@ -109,6 +111,7 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
                 suggest_delete: false,
                 next_step: "Next".into(),
                 deadline: None,
+                events: vec![],
                 attachment_unread: false,
             },
             1 => VerdictBody::Judged {
@@ -118,6 +121,7 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
                 suggest_delete: false,
                 next_step: "Wait".into(),
                 deadline: None,
+                events: vec![],
                 attachment_unread: false,
             },
             2 => VerdictBody::Unjudgeable {

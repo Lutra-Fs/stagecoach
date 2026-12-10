@@ -7,13 +7,18 @@ pub(crate) fn schema(folders: &[String]) -> Value {
     let mut choices: Vec<Value> = folders.iter().map(|f| json!(f)).collect();
     choices.push(Value::Null);
     json!({"type":"object", "additionalProperties":false,
-    "required":["kind","folder","content_class","suggest_delete","next_step","deadline"],
+    "required":["kind","folder","content_class","suggest_delete","next_step","deadline","events"],
     "properties":{
         "kind":{"type":"string","enum":KINDS},
         "folder":{"type":["string","null"],"enum":choices},
         "content_class":{"type":"string","enum":CLASSES},
         "suggest_delete":{"type":"boolean"},"next_step":{"type":"string"},
-        "deadline":{"type":["string","null"]}
+        "deadline":{"type":["string","null"]},
+        "events":{"type":"array","items":{"type":"object","additionalProperties":false,
+          "required":["title","start","end","location","confirmed","has_attendees","change_kind"],
+          "properties":{"title":{"type":"string"},"start":{"type":"string"},"end":{"type":["string","null"]},
+           "location":{"type":["string","null"]},"confirmed":{"type":"boolean"},"has_attendees":{"type":"boolean"},
+           "change_kind":{"type":"string","enum":["create","reschedule","cancel"]}}}}
     }})
 }
 pub(crate) fn truncate(text: &str, limit: usize) -> String {

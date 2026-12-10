@@ -532,6 +532,7 @@ fn scorer_is_called_for_cached_verdict_and_fails_closed() {
                     suggest_delete: true,
                     next_step: String::new(),
                     deadline: None,
+                    events: vec![],
                     attachment_unread: false,
                 },
                 model: judge.model(),
@@ -892,6 +893,7 @@ fn public_undo_closes_published_matter_set_before_first_receipt() {
             folder: None,
             deadline: None,
             suggest_delete: false,
+            events: vec![],
             attachment_unread: false,
             content_class: "action".into(),
         },
@@ -964,3 +966,30 @@ fn briefing_reports_the_last_observed_outside_calendar_from_older_records() {
 
 #[path = "command/matter_actions.rs"]
 mod matter_actions;
+
+#[test]
+fn configured_cascade_persists_decider_score_without_calling_classifier_or_scorer() {
+    let dir = setup(false);
+    let server = Server::new(vec![(
+        200,
+        json!({"answers":{
+            "owes_action":{"noul":0.12},"waiting_on_other":{"noul":0.0},"confirmed_event":{"noul":0.0},
+            "merchant_promo":{"noul":1.0},"is_disposable_noise":{"noul":0.9},
+            "has_retainable_personal_value":{"noul":0.01},"content_class":{"choice":"merchant_promotion"},
+            "has_business_folder":{"noul":0.01},"business_folder":{"choice":"Finance"}
+        }}),
+    )]);
+    configure_classifier(dir.path(), "http://127.0.0.1:1", true);
+    append_config(dir.path(),&format!("\n[decider]\nbase_url='{}/v1'\nmodel='openrouter/~perplexity/pplx-decider-latest:free'\nkey_file='dummy.key'\ntimeout_seconds=2\nbody_chars=8000\n[scorer]\nbase_url='http://127.0.0.1:1'\nkey_file='dummy.key'\n",server.url));
+    let report = value(command(dir.path(), &["sync", "--json"]), 0);
+    assert_eq!(report["executed"], 1);
+    let store = SqliteStore::open_read_only(dir.path().join("state.db")).unwrap();
+    let cached = store
+        .verdict(&MailKey("one@example.test".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.score, Some(0.12));
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].0.starts_with("POST /v1/systemone "));
+}

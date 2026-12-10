@@ -1,5 +1,7 @@
 //! Blocking mail classification. No mailbox writes or tool calls.
 mod deadline;
+mod decider;
+pub use decider::{CascadeJudge, DeciderConfig, DeciderScores, SystemOneDecider};
 pub mod eval;
 mod http;
 mod llm;

@@ -43,6 +43,7 @@ fn body(kind: Kind, folder: Option<&str>) -> VerdictBody {
         suggest_delete: false,
         next_step: String::new(),
         deadline: None,
+        events: vec![],
         attachment_unread: false,
     }
 }
@@ -1233,11 +1234,12 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
             &store,
             &mail,
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: "Tasks",
                     waiting: "Waiting",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "Australia/Sydney",
                 owners: &[],
                 mem: &Default::default(),
@@ -1330,11 +1332,12 @@ fn recover_published_inputs() {
             &consumer,
             &mail,
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: "Tasks",
                     waiting: "Waiting",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "UTC",
                 owners: &[],
                 mem: &Default::default(),
@@ -1420,11 +1423,12 @@ fn sent_failure_reports_the_verified_matter_and_undo_set() {
         &s,
         &mail,
         stagecoach_sync::matters::Config {
-            lists: stagecoach_matters::live::ListScope {
+            event_calendar: None,
+            lists: Some(stagecoach_matters::live::ListScope {
                 action: "Tasks",
                 waiting: "Waiting",
                 groups: &Default::default()
-            },
+            }),
             zone: "UTC",
             owners: &[],
             mem: &Default::default()
@@ -1482,11 +1486,12 @@ fn matter_preview_has_a_separate_budget_and_replaces_old_pending_judgments() {
             &s,
             &mail,
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: "Tasks",
                     waiting: "Waiting",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "UTC",
                 owners: &[],
                 mem: &Default::default(),
@@ -1590,11 +1595,12 @@ fn repaired_himalaya_read_retries_the_same_sent_page() {
             &store,
             &adapter,
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: "Tasks",
                     waiting: "Waiting",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "UTC",
                 owners: &[],
                 mem: &Default::default(),
@@ -1668,11 +1674,12 @@ fn lost_calendar_response_and_revision_refusal_fail_sync() {
             &store,
             &FakeMail::default(),
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: "Tasks",
                     waiting: "Waiting",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "UTC",
                 owners: &[],
                 mem: &Default::default(),
@@ -1706,11 +1713,12 @@ fn lost_calendar_response_and_revision_refusal_fail_sync() {
                 &store,
                 &FakeMail::default(),
                 stagecoach_sync::matters::Config {
-                    lists: stagecoach_matters::live::ListScope {
+                    event_calendar: None,
+                    lists: Some(stagecoach_matters::live::ListScope {
                         action: "Tasks",
                         waiting: "Waiting",
                         groups: &Default::default(),
-                    },
+                    }),
                     zone: "UTC",
                     owners: &[],
                     mem: &Default::default(),
@@ -1785,11 +1793,12 @@ fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
             &store,
             &mail,
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: "Tasks",
                     waiting: "Waiting",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "UTC",
                 owners: &[],
                 mem: &Default::default(),
@@ -1828,11 +1837,12 @@ fn missing_create_readback_warns_until_next_census_claims_it() {
             &store,
             &FakeMail::default(),
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: "Tasks",
                     waiting: "Waiting",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "UTC",
                 owners: &[],
                 mem: &Default::default(),
@@ -2020,11 +2030,12 @@ fn mailbox_census_reconciles_deferred_mail_and_undoes_only_verified_cancellation
             &store,
             &mail,
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: "Tasks",
                     waiting: "Waiting",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "UTC",
                 owners: &[],
                 mem: &Default::default(),
@@ -2095,4 +2106,350 @@ fn mailbox_census_reconciles_deferred_mail_and_undoes_only_verified_cancellation
         backend.events.borrow()[0].status.as_deref(),
         Some("CANCELLED")
     );
+}
+
+#[test]
+fn sync_trash_move_has_a_set_and_undo_restores_inbox() {
+    let mail = FakeMail::new([message(1)]);
+    let store = SqliteStore::in_memory().unwrap();
+    let mut v = body(Kind::OptionalReading, None);
+    let VerdictBody::Judged { suggest_delete, .. } = &mut v else {
+        panic!()
+    };
+    *suggest_delete = true;
+    let judge = ScriptedJudge::new([(1, v)]);
+    let mut config = cfg();
+    config.auto_move.allow_trash = true;
+    let report = run_sync(
+        stagecoach_sync::Services {
+            mail: &mail,
+            store: &store,
+            judge: &judge,
+            scorer: &DisabledScorer,
+            notify: &Alerts::default(),
+        },
+        &config,
+        false,
+        &[],
+    );
+    assert_eq!(report.exit_code(), 0, "{:?}", report.errors);
+    let key = message(1).envelope.key;
+    assert!(mail.find(TRASH, &key).unwrap().is_some());
+    let record = store.last_move(&key).unwrap().unwrap();
+    assert!(record.set_id.is_some());
+    assert_eq!(
+        store
+            .changes(record.set_id.as_deref(), "cli")
+            .unwrap()
+            .len(),
+        1
+    );
+    Mover::new(&mail, &store, Vec::<String>::new())
+        .undo(record.id, "cli")
+        .unwrap();
+    assert!(mail.find(INBOX, &key).unwrap().is_some());
+    assert!(store.is_hands_off(&key).unwrap());
+}
+
+#[test]
+fn calendar_intake_creates_private_events_alongside_action_and_reviews_sensitive_changes() {
+    let m = message(1);
+    let store = SqliteStore::in_memory().unwrap();
+    let mail = FakeMail::new([m.clone()]);
+    let cal = matter_calendar();
+    let mut v = body(Kind::UserAction, None);
+    let VerdictBody::Judged {
+        events, next_step, ..
+    } = &mut v
+    else {
+        panic!()
+    };
+    *next_step = "Confirm booking".into();
+    let visit = MailEventCandidate {
+        title: "Visit".into(),
+        start: "2026-12-11".into(),
+        end: None,
+        location: Some("Office".into()),
+        confirmed: true,
+        has_attendees: false,
+        change_kind: EventChangeKind::Create,
+    };
+    events.extend([
+        visit.clone(),
+        MailEventCandidate {
+            title: "Return flight".into(),
+            ..visit.clone()
+        },
+        MailEventCandidate {
+            has_attendees: true,
+            ..visit.clone()
+        },
+        MailEventCandidate {
+            change_kind: EventChangeKind::Reschedule,
+            ..visit.clone()
+        },
+        MailEventCandidate {
+            change_kind: EventChangeKind::Cancel,
+            ..visit.clone()
+        },
+        MailEventCandidate {
+            confirmed: false,
+            ..visit
+        },
+    ]);
+    let judge = ScriptedJudge::new([(1, v)]);
+    let cfg = Config {
+        matters_enabled: true,
+        ..cfg()
+    };
+    let run = |dry| {
+        run_sync(
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default(),
+            },
+            &cfg,
+            dry,
+            &[],
+        )
+    };
+    let apply = |dry, report: &mut stagecoach_sync::run::Report| {
+        stagecoach_sync::matters::apply(
+            &cal,
+            &store,
+            &mail,
+            stagecoach_sync::matters::Config {
+                event_calendar: Some("Tasks"),
+                lists: Some(stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                }),
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
+            dry,
+            report,
+        )
+        .unwrap()
+    };
+    let mut preview = run(true);
+    apply(true, &mut preview);
+    assert!(preview.errors.is_empty(), "{:?}", preview.errors);
+    assert!(cal.events.borrow().is_empty());
+    let mut live = run(false);
+    let cached = store.verdict(&m.envelope.key).unwrap().unwrap();
+    apply(false, &mut live);
+    assert!(live.errors.is_empty(), "{:?}", live.errors);
+    assert_eq!(preview.matter_plan, live.matter_plan);
+    for reason in ["attendees", "reschedule", "cancellation", "unconfirmed"] {
+        assert!(live.matter_plan.iter().any(|line| line.contains(reason)));
+    }
+    assert_eq!(cal.events.borrow().len(), 3);
+    let set = live.matter_set.as_deref().unwrap();
+    store.publish_matter_mail(&m, &cached, set).unwrap();
+    let mut again = run(false);
+    apply(false, &mut again);
+    assert!(again.errors.is_empty(), "{:?}", again.errors);
+    let receipts: Vec<_> = store
+        .calendar_changes()
+        .unwrap()
+        .into_iter()
+        .filter(|r| {
+            r.proposed
+                .as_ref()
+                .is_some_and(|p| p.event.component == calendar::Component::Event)
+        })
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    for r in receipts {
+        let snapshot = r.proposed.unwrap();
+        assert!(snapshot.source.contains("CLASS:PRIVATE"));
+        assert!(snapshot.event.attendees.is_empty());
+        assert_eq!(r.set_id.as_deref(), Some(set));
+        stagecoach_journal::calendar::execute(
+            &cal,
+            &store,
+            stagecoach_journal::calendar::Write::Undo(r.id),
+        )
+        .unwrap();
+    }
+    assert_eq!(cal.events.borrow().len(), 1);
+}
+
+#[test]
+fn event_only_sync_hands_off_full_set_and_finishes_remaining_events_once() {
+    let mail = FakeMail::new([message(1), message(2)]);
+    let store = SqliteStore::in_memory().unwrap();
+    let cal = matter_calendar();
+    let mut booking = body(Kind::Reference, None);
+    let VerdictBody::Judged { events, .. } = &mut booking else {
+        panic!()
+    };
+    for i in 0..=SET_CAPACITY {
+        events.push(MailEventCandidate {
+            title: format!("Visit {i}"),
+            start: "2026-12-11T10:00:00+11:00".into(),
+            end: Some("2026-12-11T10:30:00+11:00".into()),
+            location: None,
+            confirmed: true,
+            has_attendees: false,
+            change_kind: EventChangeKind::Create,
+        });
+    }
+    let judge = ScriptedJudge::new([(1, booking), (2, body(Kind::UserAction, None))]);
+    let config = Config {
+        events_enabled: true,
+        ..cfg()
+    };
+    let run = |dry| {
+        run_sync(
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &Alerts::default(),
+            },
+            &config,
+            dry,
+            &[],
+        )
+    };
+    let apply = |dry, r: &mut stagecoach_sync::run::Report| {
+        stagecoach_sync::matters::apply(
+            &cal,
+            &store,
+            &mail,
+            stagecoach_sync::matters::Config {
+                lists: None,
+                event_calendar: Some("Tasks"),
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
+            dry,
+            r,
+        )
+        .unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+    };
+    let mut preview = run(true);
+    assert_eq!(preview.preview_mails.len(), 1);
+    apply(true, &mut preview);
+    assert!(cal.events.borrow().is_empty());
+    let mut live = run(false);
+    assert_eq!(store.matter_inputs().unwrap().len(), 1);
+    apply(false, &mut live);
+    assert_eq!(preview.matter_plan, live.matter_plan);
+    assert_eq!(cal.events.borrow().len(), SET_CAPACITY);
+    assert_eq!(
+        store
+            .changes(live.matter_set.as_deref(), "cli")
+            .unwrap()
+            .len(),
+        SET_CAPACITY
+    );
+    assert!(store.matter_inputs().unwrap()[0].2.is_none());
+    let mut again = run(false);
+    apply(false, &mut again);
+    assert_eq!(cal.events.borrow().len(), SET_CAPACITY + 1);
+    assert_eq!(
+        store
+            .changes(again.matter_set.as_deref(), "cli")
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(store.matter_inputs().unwrap().is_empty());
+    assert!(cal.todo_reads.borrow().is_empty());
+}
+
+#[test]
+fn queued_event_requires_exact_readback_before_finishing_or_enabling_undo() {
+    let m = message(1);
+    let mail = FakeMail::new([m.clone()]);
+    let store = SqliteStore::in_memory().unwrap();
+    let cal = matter_calendar();
+    let mut b = body(Kind::Reference, None);
+    let VerdictBody::Judged { events, .. } = &mut b else {
+        panic!()
+    };
+    events.push(MailEventCandidate {
+        title: "Visit".into(),
+        start: "2026-12-12".into(),
+        end: None,
+        location: None,
+        confirmed: true,
+        has_attendees: false,
+        change_kind: EventChangeKind::Create,
+    });
+    let v = Verdict {
+        body: b,
+        key: m.envelope.key.clone(),
+        model: "test".into(),
+        policy: "test".into(),
+        score: None,
+        at: 0,
+    };
+    store
+        .publish_matter_mail(&m, &v, "events-original")
+        .unwrap();
+    let apply = |dry| {
+        let mut r = stagecoach_sync::run::Report {
+            matter_set: Some("events-current".into()),
+            ..Default::default()
+        };
+        stagecoach_sync::matters::apply(
+            &cal,
+            &store,
+            &mail,
+            stagecoach_sync::matters::Config {
+                lists: None,
+                event_calendar: Some("Tasks"),
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
+            dry,
+            &mut r,
+        )
+        .unwrap();
+        r
+    };
+    cal.next_mutation
+        .replace(Some(Ok(calendar::CalendarMutation::Queued {
+            object_id: "queued.ics".into(),
+        })));
+    assert!(!apply(false).errors.is_empty());
+    assert!(!apply(false).errors.is_empty());
+    assert_eq!(store.matter_inputs().unwrap().len(), 1);
+    let receipts = store.calendar_changes().unwrap();
+    assert_eq!(receipts.len(), 1);
+    let snapshot = receipts[0].proposed.clone().unwrap();
+    let mut observed = snapshot.event;
+    observed.id = "queued.ics".into();
+    observed.revision = Some("\"r1\"".into());
+    observed.source = Some(snapshot.source);
+    cal.events.borrow_mut().push(observed);
+    assert!(apply(true).errors.is_empty());
+    assert!(store.calendar_changes().unwrap()[0].undo.is_none());
+    assert!(apply(false).errors.is_empty());
+    assert!(store.matter_inputs().unwrap().is_empty());
+    let verified = store.calendar_changes().unwrap();
+    assert_eq!(verified.len(), 1);
+    assert!(verified[0].undo.is_some());
+    stagecoach_journal::calendar::execute(
+        &cal,
+        &store,
+        stagecoach_journal::calendar::Write::Undo(verified[0].id),
+    )
+    .unwrap();
+    store.publish_matter_mail(&m, &v, "events-retry").unwrap();
+    assert!(apply(false).errors.is_empty());
+    assert!(cal.events.borrow().is_empty());
 }

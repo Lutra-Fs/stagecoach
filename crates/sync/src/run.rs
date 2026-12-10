@@ -47,6 +47,7 @@ pub struct Deps<'a> {
 
 pub struct Config {
     pub matters_enabled: bool,
+    pub events_enabled: bool,
     pub now: i64,
     pub batch_cap: usize,
     /// Must match scorer configuration; defaults to enabled to fail closed.
@@ -65,6 +66,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             matters_enabled: false,
+            events_enabled: false,
             now: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -209,8 +211,13 @@ pub fn sync(deps: Deps<'_>, cfg: &Config, dry_run: bool) -> Report {
         ..deps
     };
     let mut report = Report::default();
-    if cfg.matters_enabled {
-        report.matter_set = Some(format!("matters-{set_id}"));
+    if cfg.matters_enabled || cfg.events_enabled {
+        let role = if cfg.matters_enabled {
+            "matters"
+        } else {
+            "events"
+        };
+        report.matter_set = Some(format!("{role}-{set_id}"));
         report.mail_set = Some(set_id.clone());
     }
     if let Err(error) = pass(&deps, cfg, dry_run, &mut report) {
@@ -252,7 +259,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         .into_iter()
         .filter(|m| keys.insert(m.key.clone()))
         .collect();
-    if cfg.matters_enabled && cfg.inbox_limit == usize::MAX {
+    if report.matter_set.is_some() && cfg.inbox_limit == usize::MAX {
         report.matter_inbox = Some(keys);
     }
     report.seen = inbox.len();
@@ -326,6 +333,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             }
         };
         let retry = retry_keys.contains(&mail.key);
+        let mut calibration = None;
         let mut body = if retry {
             verdicts[&mail.key].body.clone()
         } else {
@@ -335,7 +343,13 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 .map_err(|e| e.to_string())?;
             report.attempts += 1;
             let start = Instant::now();
-            let result = deps.judge.judge(&message, &examples);
+            let result = deps
+                .judge
+                .judge_with_score(&message, &examples)
+                .map(|(body, score)| {
+                    calibration = score;
+                    body
+                });
             report.timings.judge.record(start);
             match result {
                 Err(JudgeError::Configuration(e)) => {
@@ -389,7 +403,9 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         }
         let score = if cfg.scorer_enabled && matches!(body, VerdictBody::Judged { .. }) {
             let start = Instant::now();
-            let result = deps.scorer.score(&message);
+            let result = calibration
+                .map(Score::Ok)
+                .unwrap_or_else(|| deps.scorer.score(&message));
             report.timings.score.record(start);
             match result {
                 Score::Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
@@ -426,6 +442,9 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 cfg.now
             },
         };
+        let enqueue = cfg.matters_enabled
+            || (cfg.events_enabled
+                && matches!(&verdict.body, VerdictBody::Judged{events,..} if !events.is_empty()));
         if !dry_run {
             // Publication must not race an authorized move or overwrite a
             // verdict published while this run was classifying the message.
@@ -440,11 +459,15 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             if retry {
                 deps.store.put_verdict(&verdict)
             } else {
-                let input = report.matter_set.as_deref().map(|set| (&message, set));
+                let input = report
+                    .matter_set
+                    .as_deref()
+                    .filter(|_| enqueue)
+                    .map(|set| (&message, set));
                 deps.store.publish_judgment(&verdict, input)
             }
             .map_err(|e| e.to_string())?;
-        } else if cfg.matters_enabled && !retry {
+        } else if enqueue && !retry {
             report
                 .preview_mails
                 .push((message.clone(), verdict.clone()));

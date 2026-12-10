@@ -30,17 +30,22 @@ pub fn sync_matters(
         store,
         mail,
         stagecoach_sync::matters::Config {
-            lists: stagecoach_matters::live::ListScope {
-                action: c
-                    .todo_list
-                    .as_deref()
-                    .ok_or("configure calendar.todo_list")?,
-                waiting: c
-                    .waiting_list
-                    .as_deref()
-                    .ok_or("configure calendar.waiting_list")?,
-                groups: &cfg.matters.groups,
+            lists: if cfg.matters.enabled {
+                Some(stagecoach_matters::live::ListScope {
+                    action: c
+                        .todo_list
+                        .as_deref()
+                        .ok_or("configure calendar.todo_list")?,
+                    waiting: c
+                        .waiting_list
+                        .as_deref()
+                        .ok_or("configure calendar.waiting_list")?,
+                    groups: &cfg.matters.groups,
+                })
+            } else {
+                None
             },
+            event_calendar: c.event_calendar.as_deref(),
             zone: &c.timezone,
             owners,
             mem: &cfg.mem,

@@ -118,7 +118,7 @@ fn execute() -> Result<i32, String> {
                 "not configured"
             });
             value["allow_writes"] = serde_json::json!(cfg.allow_writes);
-            value["scorer"] = serde_json::json!(if cfg.scorer.is_some() {
+            value["scorer"] = serde_json::json!(if cfg.scorer.is_some() || cfg.decider.is_some() {
                 "configured"
             } else {
                 "disabled"

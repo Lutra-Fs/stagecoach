@@ -325,6 +325,7 @@ fn live_matter_intake_link_complete_and_undo() {
             suggest_delete: false,
             next_step: "Review the fixture".into(),
             deadline: None,
+            events: vec![],
             attachment_unread: false,
         },
     };
@@ -339,11 +340,12 @@ fn live_matter_intake_link_complete_and_undo() {
             &store,
             &mail,
             stagecoach_sync::matters::Config {
-                lists: stagecoach_matters::live::ListScope {
+                event_calendar: None,
+                lists: Some(stagecoach_matters::live::ListScope {
                     action: calendar,
                     waiting: "stagecoach-test",
                     groups: &Default::default(),
-                },
+                }),
                 zone: "UTC",
                 owners: &[],
                 mem: &Default::default(),

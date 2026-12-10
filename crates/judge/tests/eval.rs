@@ -22,6 +22,7 @@ impl Judge for Fake {
             suggest_delete: false,
             next_step: String::new(),
             deadline: None,
+            events: vec![],
             attachment_unread: false,
         })
     }

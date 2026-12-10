@@ -75,7 +75,8 @@ fn create_not_visible(
 
 /// Configuration shared by the matter census and incoming mail processing.
 pub struct Config<'a> {
-    pub lists: stagecoach_matters::live::ListScope<'a>,
+    pub lists: Option<stagecoach_matters::live::ListScope<'a>>,
+    pub event_calendar: Option<&'a str>,
     pub zone: &'a str,
     pub owners: &'a [String],
     pub mem: &'a stagecoach_matters::mem::Config,
@@ -92,6 +93,7 @@ pub fn apply(
 ) -> Result<(), String> {
     let Config {
         lists,
+        event_calendar,
         zone,
         owners,
         mem,
@@ -100,9 +102,16 @@ pub fn apply(
         .matter_set
         .as_deref()
         .ok_or("missing matter change set")?;
-    let headers = stagecoach_matters::live::read_sent(store, mail, dry);
-    let mut session = stagecoach_matters::live::Session::open(calendar, store, lists, set, dry)?;
-    report.matter_plan.append(&mut session.plan);
+    let headers = lists.map(|_| stagecoach_matters::live::read_sent(store, mail, dry));
+    let mut session = lists
+        .map(|lists| stagecoach_matters::live::Session::open(calendar, store, lists, set, dry))
+        .transpose()?;
+    let event_lock = if let Some(session) = &mut session {
+        report.matter_plan.append(&mut session.plan);
+        None
+    } else {
+        Some(stagecoach_types::OpLockGuard::acquire(store).map_err(|e| e.to_string())?)
+    };
     let mut pending = store.matter_inputs().map_err(|e| e.to_string())?;
     for (message, verdict) in report.preview_mails.drain(..) {
         pending.retain(|(_, old, _)| old.key != verdict.key);
@@ -130,6 +139,14 @@ pub fn apply(
     });
     let mut simulated = HashMap::new();
     for (mut message, verdict, owner) in pending {
+        // Keep previously queued matter work intact while its lists are disabled.
+        if lists.is_none()
+            && owner
+                .as_deref()
+                .is_some_and(|id| id.starts_with("matters-"))
+        {
+            continue;
+        }
         let owner = owner.as_deref().unwrap_or(set);
         if store.set_is_closed(owner).map_err(|e| e.to_string())? {
             if !dry {
@@ -172,39 +189,75 @@ pub fn apply(
                 }
             }
         }
-        session.select_set(owner, "cli", simulated.get(owner).copied().unwrap_or(0))?;
-        let today = stagecoach_matters::local_day(verdict.at, zone)?;
-        let outcome = match session.intake(&message, &verdict, today, owners) {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let deferred = match &error {
-                    IntakeError::Calendar(CalendarError::Unverified { receipt_id, .. }) => {
-                        create_not_visible(calendar, store, &message.envelope.key, *receipt_id)?
+        let mut used = simulated.get(owner).copied().unwrap_or(0);
+        let mut plan = Vec::new();
+        let mut outcome = if let Some(session) = &mut session {
+            session.select_set(owner, "cli", used)?;
+            let today = stagecoach_matters::local_day(verdict.at, zone)?;
+            let result = match session.intake(&message, &verdict, today, owners) {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    let deferred = match &error {
+                        IntakeError::Calendar(CalendarError::Unverified { receipt_id, .. }) => {
+                            create_not_visible(calendar, store, &message.envelope.key, *receipt_id)?
+                        }
+                        _ => false,
+                    };
+                    if deferred {
+                        report.deferred_todo_creates += 1;
+                    } else {
+                        report.errors.push(error.to_string());
                     }
-                    _ => false,
-                };
-                if deferred {
-                    report.deferred_todo_creates += 1;
-                } else {
-                    report.errors.push(error.to_string());
+                    session
+                        .plan
+                        .push(format!("Defer {}: {error}", message.envelope.key.0));
+                    IntakeOutcome::Deferred
                 }
-                session
-                    .plan
-                    .push(format!("Defer {}: {error}", message.envelope.key.0));
-                IntakeOutcome::Deferred
-            }
+            };
+            used = session.used();
+            plan.append(&mut session.plan);
+            result
+        } else {
+            IntakeOutcome::Applied
         };
+        if let Some(destination) = event_calendar {
+            let guard = session
+                .as_ref()
+                .map(|s| s.guard())
+                .or(event_lock.as_ref())
+                .expect("intake lock");
+            let intake = crate::events::EventIntake {
+                backend: calendar,
+                guard,
+                destination,
+                zone,
+                set: owner,
+                dry,
+            };
+            match intake.apply(&verdict, &mut used, &mut plan) {
+                Ok(IntakeOutcome::Capacity) if outcome == IntakeOutcome::Applied => {
+                    outcome = IntakeOutcome::Capacity
+                }
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("Defer events from {}: {error}", verdict.key.0));
+                    outcome = IntakeOutcome::Deferred;
+                }
+                _ => {}
+            }
+        }
         if let IntakeOutcome::Refused(reason) = &outcome {
             report.errors.push(reason.clone());
         }
         if owner != set {
-            for line in &mut session.plan {
+            for line in &mut plan {
                 *line = format!("[{owner}] {line}");
             }
         }
-        report.matter_plan.append(&mut session.plan);
+        report.matter_plan.append(&mut plan);
         if dry {
-            simulated.insert(owner.to_owned(), session.used());
+            simulated.insert(owner.to_owned(), used);
         } else if outcome == IntakeOutcome::Applied {
             store
                 .finish_matter_mail(&message.envelope.key)
@@ -215,6 +268,9 @@ pub fn apply(
                 .map_err(|e| e.to_string())?;
         }
     }
+    let (Some(mut session), Some(headers)) = (session, headers) else {
+        return Ok(());
+    };
     session.select_set(set, "cli", simulated.get(set).copied().unwrap_or(0))?;
     let sent = headers.and_then(|(h, unreadable)| {
         if unreadable > 0 {

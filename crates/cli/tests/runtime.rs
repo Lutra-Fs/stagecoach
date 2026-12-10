@@ -65,6 +65,7 @@ impl Judge for JudgeFake {
             content_class: "merchant_promotion".into(),
             next_step: "Review offer".into(),
             deadline: None,
+            events: vec![],
             attachment_unread: false,
             suggest_delete: false,
         })
@@ -181,6 +182,7 @@ fn cached_scored_mail_has_only_timing_totals_and_counts() {
                     content_class: "merchant_promotion".into(),
                     next_step: String::new(),
                     deadline: None,
+                    events: vec![],
                     attachment_unread: false,
                     suggest_delete: false,
                 },
@@ -280,6 +282,7 @@ fn thousand_cached_missing_scores_with_zero_batch_do_no_body_reads_or_scores() {
                     content_class: "merchant_promotion".into(),
                     next_step: String::new(),
                     deadline: None,
+                    events: vec![],
                     attachment_unread: false,
                     suggest_delete: false,
                 },

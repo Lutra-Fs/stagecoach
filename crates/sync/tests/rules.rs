@@ -9,6 +9,7 @@ fn verdict(kind: Kind, folder: Option<&str>, unread: bool) -> VerdictBody {
         suggest_delete: true,
         next_step: String::new(),
         deadline: None,
+        events: vec![],
         attachment_unread: unread,
     }
 }
@@ -16,6 +17,7 @@ fn scope() -> AutoMove {
     AutoMove {
         folders: vec!["Finance".into()],
         classes: vec!["voucher".into()],
+        allow_trash: false,
         require_seen: false, // Explicit legacy scope; production defaults require seen mail.
         score_low: 0.3,
         score_high: 0.7,
@@ -310,4 +312,77 @@ fn default_scope_requires_seen_promotions_with_or_without_scorer() {
         }),
         Decision::Move { to: ARCHIVE.into() }
     );
+}
+
+#[test]
+fn trash_requires_explicit_authorization_and_all_local_guards() {
+    let event = MailEventCandidate {
+        title: "Visit".into(),
+        start: "2026-12-11".into(),
+        end: None,
+        location: None,
+        confirmed: true,
+        has_attendees: false,
+        change_kind: EventChangeKind::Create,
+    };
+    for veto in [
+        "none",
+        "disabled",
+        "flagged",
+        "hands_off",
+        "attachment",
+        "action",
+        "waiting",
+        "folder",
+        "event",
+        "score",
+        "failed_score",
+        "class",
+        "seen",
+        "suggestion",
+    ] {
+        let mut policy = scope();
+        policy.require_seen = true;
+        policy.allow_trash = veto != "disabled";
+        let mut v = verdict(Kind::OptionalReading, None, false);
+        let VerdictBody::Judged {
+            kind,
+            folder,
+            attachment_unread,
+            suggest_delete,
+            events,
+            content_class,
+            ..
+        } = &mut v
+        else {
+            panic!()
+        };
+        match veto {
+            "action" => *kind = Kind::UserAction,
+            "waiting" => *kind = Kind::Waiting,
+            "folder" => *folder = Some("Finance".into()),
+            "event" => events.push(event.clone()),
+            "attachment" => *attachment_unread = true,
+            "suggestion" => *suggest_delete = false,
+            "class" => *content_class = "general".into(),
+            _ => {}
+        }
+        let decision = decide(Input {
+            flagged: veto == "flagged",
+            hands_off: veto == "hands_off",
+            seen: veto != "seen",
+            verdict: Some(&v),
+            score: match veto {
+                "score" => Score::Ok(policy.score_low),
+                "failed_score" => Score::Failing,
+                _ => Score::Disabled,
+            },
+            auto_move: &policy,
+        });
+        assert_eq!(
+            decision == Decision::Move { to: TRASH.into() },
+            veto == "none",
+            "{veto}"
+        );
+    }
 }
