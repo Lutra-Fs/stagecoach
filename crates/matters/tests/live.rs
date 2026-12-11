@@ -56,19 +56,73 @@ fn verdict(m: &Message, kind: Kind) -> Verdict {
         score: None,
     }
 }
-fn session<'a>(b: &'a FakeCalendar, s: &'a SqliteStore, set: &'a str, dry: bool) -> Session<'a> {
+fn session<'a>(b: &'a FakeCalendar, s: &'a SqliteStore, set: &str, dry: bool) -> Session<'a> {
+    scoped(b, s, &Default::default(), set, dry)
+}
+/// A live or preview session over `action`/`waiting` plus the configured group lists.
+fn scoped<'a>(
+    b: &'a FakeCalendar,
+    s: &'a SqliteStore,
+    groups: &stagecoach_matters::live::ListGroups,
+    set: &str,
+    dry: bool,
+) -> Session<'a> {
+    try_scoped(b, s, groups, set, dry).unwrap()
+}
+fn try_scoped<'a>(
+    b: &'a FakeCalendar,
+    s: &'a SqliteStore,
+    groups: &stagecoach_matters::live::ListGroups,
+    set: &str,
+    dry: bool,
+) -> Result<Session<'a>, String> {
     Session::open(
         b,
         s,
         stagecoach_matters::live::ListScope {
             action: "action",
             waiting: "waiting",
-            groups: &Default::default(),
+            groups,
         },
         set,
         dry,
     )
-    .unwrap()
+}
+/// A message already in Sent, as the Sent scan hands it to the session.
+fn sent_mail(key: &str, parent: &str) -> Message {
+    let mut m = fixture(key, Some(parent));
+    m.envelope.at.folder = "Sent".into();
+    m
+}
+/// Write a script that stands in for an external binary.
+fn executable(dir: &std::path::Path, name: &str, source: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, source).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path
+}
+/// Poll until `ready` holds; the deadline turns a lost wakeup into a failure, not a hang.
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(4),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+/// Block until another process waits on the flock of `path`, as `/proc/locks` reports it.
+fn wait_for_lock_waiter(path: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt;
+    let inode = std::fs::metadata(path).unwrap().ino();
+    wait_for("a second connection queued on the lock", || {
+        std::fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .any(|line| line.contains("-> ") && line.contains(&format!(":{inode} ")))
+    });
 }
 fn correct(b: &FakeCalendar, s: &dyn Store, set: &str) -> Result<(), String> {
     let rows = s.changes(Some(set), "owner").unwrap();
@@ -82,8 +136,9 @@ fn correct(b: &FakeCalendar, s: &dyn Store, set: &str) -> Result<(), String> {
         &rows,
     )
 }
+/// A preview plans only, and a closed set accepts nothing further: neither writes anywhere.
 #[test]
-fn dry_run_links_to_its_planned_create_and_leaves_every_store_empty() {
+fn dry_run_and_closed_set_sessions_leave_every_store_untouched() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "dry", true);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
@@ -94,7 +149,24 @@ fn dry_run_links_to_its_planned_create_and_leaves_every_store_empty() {
     assert!(s.matters().unwrap().is_empty());
     assert!(s.calendar_changes().unwrap().is_empty());
     assert!(b.events.borrow().is_empty());
+    drop(run);
+    let mut run = session(&b, &s, "one", false);
+    intake(&mut run, &fixture("one", None), Kind::UserAction);
+    s.close_set("one", "cli", 0).unwrap();
+    assert!(run.apply_sent(vec![sent_mail("sent", "one")]).is_err());
+    let m = fixture("new", None);
+    assert!(run
+        .intake(
+            &m,
+            &verdict(&m, Kind::Waiting),
+            "2026-11-25".parse().unwrap(),
+            &[]
+        )
+        .is_err());
+    assert_eq!(s.changes(Some("one"), "cli").unwrap().len(), 2);
+    assert_eq!(b.events.borrow().len(), 1);
 }
+
 #[test]
 fn undo_censuses_both_lists_once_for_consecutive_independent_matters() {
     let (backend, store) = (calendar(), SqliteStore::in_memory().unwrap());
@@ -236,8 +308,7 @@ fn quoted_alias_and_sent_references_ask_once_and_link_the_next_reply() {
             .text,
         REPLIED
     );
-    let mut sent = fixture("sent", Some("unknown"));
-    sent.envelope.at.folder = "Sent".into();
+    let mut sent = sent_mail("sent", "unknown");
     sent.references = vec![MailKey("first".into())];
     let mail = FakeMail::new([sent]);
     run.apply_sent(
@@ -267,58 +338,6 @@ fn quoted_alias_and_sent_references_ask_once_and_link_the_next_reply() {
     assert_eq!(r.cache.mails[2].folder.as_deref(), Some("Sent"));
 }
 #[test]
-fn memory_retry_keeps_closed_state_and_supersedes_the_previous_outcome() {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    intake(
-        &mut session(&b, &s, "one", false),
-        &fixture("first", None),
-        Kind::UserAction,
-    );
-    let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("nmem");
-    let cfg = stagecoach_matters::mem::Config {
-        nmem: Some(binary.clone()),
-        space: "fixture".into(),
-    };
-    b.events.borrow_mut()[0].status = Some("COMPLETED".into());
-    assert!(session(&b, &s, "two", false).memories(&cfg).is_err());
-    let mut record = s.matters().unwrap().pop().unwrap();
-    assert_eq!(record.matter.state, State::Done);
-    assert!(!record.cache.outcomes.is_empty());
-    record.mem_pointer = Some("older".into());
-    s.save_matter(&record).unwrap();
-    fs::write(&binary,r#"#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-a=sys.argv[1:]
-assert a[:2]==["--json","m"] and a[-2:]==["--space","fixture"] and os.environ["NMEM_AGENT_ID"]=="stagecoach"
-with Path(__file__).with_suffix(".log").open("a") as f: print(json.dumps(a),file=f)
-if a[2]=="search": print(json.dumps({"memories":[{"id":"older","labels":[a[3]]}]}))
-elif a[2]=="add":
- assert a[a.index("--importance")+1]=="0.6" and a[a.index("--unit-type")+1]=="event"
- print('{"id":"newer"}')
-else:
- assert a[2:5]==["supersede","older","newer"]
- print('{}')
-"#).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    session(&b, &s, "three", false).memories(&cfg).unwrap();
-    session(&b, &s, "four", false).memories(&cfg).unwrap();
-    assert_eq!(
-        fs::read_to_string(binary.with_extension("log"))
-            .unwrap()
-            .lines()
-            .count(),
-        3
-    );
-    assert_eq!(
-        s.matters().unwrap()[0].mem_pointer.as_deref(),
-        Some("newer")
-    );
-}
-
-#[test]
 fn later_runs_take_deferred_matters_without_exceeding_the_undo_cap() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "full", false);
@@ -341,111 +360,388 @@ fn later_runs_take_deferred_matters_without_exceeding_the_undo_cap() {
     assert_eq!(s.matters().unwrap().len(), 11);
 }
 
+/// A phone edit that races a step update defers the list move without copying the card, and
+/// after a restart the update is planned again while the phone's own text stays.
 #[test]
-fn stale_phone_revision_defers_the_list_move_without_creating_a_copy() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    intake(
-        &mut session(&b, &s, "first", false),
-        &fixture("first", None),
-        Kind::Waiting,
-    );
-    let mut run = session(&b, &s, "conflict", false);
-    b.events.borrow_mut()[0].revision = Some("phone-revision".into());
-    let m = fixture("reply", Some("first"));
-    let v = Verdict {
-        key: m.envelope.key.clone(),
-        body: VerdictBody::Judged {
-            kind: Kind::UserAction,
-            folder: None,
-            content_class: "action".into(),
-            next_step: "Check".into(),
-            deadline: None,
-            suggest_delete: false,
-            events: vec![],
-            attachment_unread: false,
+fn phone_revision_conflict_defers_without_a_copy_and_replans_after_restart() {
+    for (kind, list) in [(Kind::Waiting, "waiting"), (Kind::UserAction, "action")] {
+        let b = calendar();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let s = SqliteStore::open(&path).unwrap();
+        assert!(intake(
+            &mut session(&b, &s, "first", false),
+            &fixture("first", None),
+            kind
+        ));
+        let m = fixture("reply", Some("first"));
+        let mut v = verdict(&m, Kind::UserAction);
+        if let VerdictBody::Judged { next_step, .. } = &mut v.body {
+            *next_step = "changed request".into();
+        }
+        let today = "2026-11-26".parse().unwrap();
+        let mut run = session(&b, &s, "conflict", false);
+        b.events.borrow_mut()[0].description = Some("phone step".into());
+        b.events.borrow_mut()[0].revision = Some("phone revision".into());
+        assert!(run.intake(&m, &v, today, &[]).unwrap() != IntakeOutcome::Applied);
+        assert_eq!(b.events.borrow().len(), 1);
+        assert_eq!(b.events.borrow()[0].calendar, list);
+        assert_eq!(s.matters().unwrap()[0].cache.mails.len(), 1);
+        assert!(intake(&mut run, &fixture("other", None), Kind::UserAction));
+        drop(run);
+        drop(s);
+        let s = SqliteStore::open(&path).unwrap();
+        let mut run = session(&b, &s, "later", false);
+        assert!(run.intake(&m, &v, today, &[]).unwrap() == IntakeOutcome::Applied);
+        assert_eq!(
+            b.events.borrow()[0].description.as_deref(),
+            Some("phone step")
+        );
+        assert_eq!(s.matters().unwrap()[0].matter.mails.len(), 2);
+    }
+}
+
+/// A card to-do from before matters is adopted by its mail only while it is listed exactly
+/// once in scope, keeping its identity and the owner's text; a completed card reopens for a
+/// distinct ask.
+#[test]
+fn card_parents_are_adopted_once_they_are_listed_once_and_reopen_for_a_new_ask() {
+    struct Case {
+        name: &'static str,
+        set: &'static str,
+        /// (uid, list, step) of each pre-matter card to-do.
+        cards: &'static [(&'static str, &'static str, &'static str)],
+        /// The phone moved this card: (index, list, resource id).
+        moved: Option<(usize, &'static str, &'static str)>,
+        completed: bool,
+        /// A second reference that makes the parent ambiguous before it is dropped.
+        ambiguous: Option<&'static str>,
+        /// The mail that arrives: (key, parent).
+        mail: (&'static str, Option<&'static str>),
+        /// The original mail, linked after the reply.
+        original: Option<&'static str>,
+        /// The adopted (uid, calendar, step).
+        adopted: (&'static str, &'static str, &'static str),
+        events: usize,
+        mails: usize,
+        owner_changes: Option<usize>,
+        status: Option<&'static str>,
+    }
+    for case in [
+        Case {
+            name: "legacy card todo",
+            set: "new",
+            cards: &[("stagecoach-mail-first", "waiting", "Leave this note")],
+            moved: None,
+            completed: false,
+            ambiguous: None,
+            mail: ("first", None),
+            original: None,
+            adopted: ("stagecoach-mail-first", "waiting", "Leave this note"),
+            events: 1,
+            mails: 1,
+            owner_changes: Some(1),
+            status: None,
         },
-        score: None,
-        at: 0,
-        model: "fixture".into(),
-        policy: "fixture".into(),
-    };
-    assert!(
-        run.intake(&m, &v, "2026-11-25".parse().unwrap(), &[])
-            .unwrap()
-            != IntakeOutcome::Applied
-    );
-    assert_eq!(b.events.borrow().len(), 1);
-    assert_eq!(b.events.borrow()[0].calendar, "waiting");
-    assert_eq!(s.matters().unwrap()[0].cache.mails.len(), 1);
+        Case {
+            name: "phone-moved card",
+            set: "sync",
+            cards: &[
+                ("stagecoach-mail-first", "waiting", "Owner step"),
+                ("stagecoach-mail-second", "waiting", "Owner step"),
+            ],
+            moved: Some((0, "action", "phone.ics")),
+            completed: false,
+            ambiguous: Some("second"),
+            mail: ("reply", Some("first")),
+            original: Some("first"),
+            adopted: ("stagecoach-mail-first", "action", "Owner step"),
+            events: 2,
+            mails: 2,
+            owner_changes: None,
+            status: None,
+        },
+        Case {
+            name: "completed card",
+            set: "reply",
+            cards: &[("stagecoach-mail-parent", "action", "Owner step")],
+            moved: None,
+            completed: true,
+            ambiguous: None,
+            mail: ("new", Some("parent")),
+            original: None,
+            adopted: ("stagecoach-mail-parent", "action", "Owner step"),
+            events: 1,
+            mails: 1,
+            owner_changes: None,
+            status: Some("NEEDS-ACTION"),
+        },
+    ] {
+        let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+        for (uid, list, step) in case.cards {
+            let todo: Event = serde_json::from_value(json!({"id":"","uid":uid,"recurring":false,"sequence":0,"component":"todo","calendar":list,"title":"Owner title","description":step,"attendees":[],"busy":false})).unwrap();
+            execute_in_set(&b, &s, Write::Create(todo), Some("card")).unwrap();
+        }
+        if let Some((index, list, id)) = case.moved {
+            let mut moved = b.events.borrow_mut()[index].clone();
+            moved.calendar = list.into();
+            moved.id = id.into();
+            b.events.borrow_mut()[index] = moved;
+        }
+        if case.completed {
+            let mut done = b.events.borrow()[0].clone();
+            done.status = Some("COMPLETED".into());
+            done.completed = Some("2026-11-25T09:00:00Z".into());
+            execute_in_set(
+                &b,
+                &s,
+                Write::Update {
+                    revision: done.revision.clone().unwrap(),
+                    event: done,
+                },
+                Some("phone"),
+            )
+            .unwrap();
+        }
+        let mut run = session(&b, &s, case.set, false);
+        let mut mail = fixture(case.mail.0, case.mail.1);
+        let v = verdict(&mail, Kind::UserAction);
+        if let Some(other) = case.ambiguous {
+            mail.references.push(MailKey(other.into()));
+            assert!(
+                run.intake(&mail, &v, "2026-11-25".parse().unwrap(), &[])
+                    .unwrap()
+                    != IntakeOutcome::Applied,
+                "{}",
+                case.name
+            );
+            mail.references.clear();
+            assert!(intake(&mut run, &mail, Kind::UserAction), "{}", case.name);
+            assert!(
+                intake(
+                    &mut run,
+                    &fixture(case.original.unwrap(), None),
+                    Kind::UserAction
+                ),
+                "{}",
+                case.name
+            );
+        } else {
+            assert!(intake(&mut run, &mail, Kind::UserAction), "{}", case.name);
+        }
+        let r = s.matters().unwrap().pop().unwrap();
+        assert_eq!(r.matter.uid, case.adopted.0, "{}", case.name);
+        assert_eq!(r.calendar, case.adopted.1, "{}", case.name);
+        assert_eq!(
+            r.details().next_step.as_deref(),
+            Some(case.adopted.2),
+            "{}",
+            case.name
+        );
+        assert_eq!(r.matter.state, State::Open, "{}", case.name);
+        assert_eq!(r.cache.mails.len(), case.mails, "{}", case.name);
+        assert_eq!(b.events.borrow().len(), case.events, "{}", case.name);
+        if let Some(status) = case.status {
+            assert_eq!(
+                b.events.borrow()[0].status.as_deref(),
+                Some(status),
+                "{}",
+                case.name
+            );
+        }
+        if let Some(count) = case.owner_changes {
+            assert_eq!(
+                s.changes(Some(case.set), "owner").unwrap().len(),
+                count,
+                "{}",
+                case.name
+            );
+        }
+    }
 }
 
+/// Every delivery goes through one process contract: search by label, add with the owner's
+/// importance, then supersede the previous outcome or link the decision. A failed run is
+/// retried and a closed matter stays closed, a space change reuses the id added before the
+/// failure, and an answer links the memory the search found.
 #[test]
-fn legacy_card_todo_is_adopted_without_changing_its_uid_or_owner_fields() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let source = fixture("first", None);
-    // Make a VTODO with the identity used by the pre-matter card action.
-    let mut old:Event=serde_json::from_value(json!({"id":"","uid":"stagecoach-mail-first","recurrence_id":null,"recurring":false,"component":"todo","timezone":null,"organizer":null,"sequence":0,"status":null,"transparency":null,"calendar":"waiting","title":"Owner title","description":"Leave this note","attendees":[],"busy":false})).unwrap();
-    old.priority = Some(4);
-    execute_in_set(&b, &s, Write::Create(old), Some("old-card")).unwrap();
-    assert!(intake(
-        &mut session(&b, &s, "new", false),
-        &source,
-        Kind::UserAction
-    ));
-    assert_eq!(b.events.borrow().len(), 1);
-    let record = s.matters().unwrap().pop().unwrap();
-    assert_eq!(record.matter.uid, "stagecoach-mail-first");
-    assert_eq!(record.calendar, "waiting");
-    assert_eq!(
-        record.details().next_step.as_deref(),
-        Some("Leave this note")
+fn memory_delivery_retries_and_supersedes_or_links_through_the_nmem_process() {
+    struct Script {
+        log: &'static str,
+        check: &'static str,
+        search: &'static str,
+        unit_type: &'static str,
+        /// The add reply, as a quoted Python literal.
+        added: &'static str,
+        third: (&'static str, &'static str),
+        fail_first_supersede: bool,
+    }
+    type Plan<'a> = (
+        &'a str,
+        bool,
+        Option<(&'a str, Option<&'a str>)>,
+        &'a str,
+        &'a [(&'a str, bool)],
+        &'a str,
+        Option<usize>,
+        &'a str,
+        Option<&'a str>,
+        Script,
     );
-    assert_eq!(s.changes(Some("new"), "owner").unwrap().len(), 1);
-}
-
-#[test]
-fn an_answer_links_a_decision_to_the_existing_memory_found_by_search() {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let mut run = session(&b, &s, "decision", false);
-    intake(&mut run, &fixture("first", None), Kind::UserAction);
-    intake(&mut run, &fixture("reply", Some("first")), Kind::Waiting);
-    let r = s.matters().unwrap().pop().unwrap();
-    run.answer(
-        &r.matter.uid,
-        &r.question.unwrap().prompt.id,
-        Answer::KeepOpen,
-    )
-    .unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let binary = dir.path().join("nmem");
-    fs::write(&binary,r#"#!/usr/bin/env python3
-import json, sys
+    let plans: Vec<Plan> = vec![
+        (
+            "retry keeps the closed state and supersedes the previous outcome",
+            false,
+            Some(("older", None)),
+            "fixture",
+            &[("three", false), ("four", false)],
+            "",
+            Some(3),
+            "newer",
+            Some("fixture"),
+            Script {
+                log: "json.dumps(a)",
+                check: r#"assert a[-2:] == ["--space", "fixture"]"#,
+                search: r#"[{"id":"older","labels":[a[3]]}]"#,
+                unit_type: "event",
+                added: r#"'{"id":"newer"}'"#,
+                third: ("a[2:5]", r#"["supersede","older","newer"]"#),
+                fail_first_supersede: false,
+            },
+        ),
+        (
+            "an answer links the decision to the memory found by search",
+            true,
+            None,
+            "fixture",
+            &[("deliver", false)],
+            "search\nadd\nlink\n",
+            None,
+            "decision-id",
+            Some("fixture"),
+            Script {
+                log: "a[2]",
+                check: "",
+                search: r#"[{"id":"unrelated","labels":["other"]},{"id":"source","labels":[a[3]]}]"#,
+                unit_type: "decision",
+                added: r#"'{"id":"decision-id"}'"#,
+                third: ("a[2:6]", r#"["link","add","decision-id","source"]"#),
+                fail_first_supersede: false,
+            },
+        ),
+        (
+            "a space change with a partial failure reuses the added id",
+            false,
+            Some(("other-space-id", Some("old-space"))),
+            "new-space",
+            &[("one", true), ("two", false)],
+            "search\nadd\nsupersede\nsearch\nsupersede\n",
+            None,
+            "made",
+            Some("new-space"),
+            Script {
+                log: "a[2]",
+                check: r#"assert a[-1] == "new-space""#,
+                search: r#"[{"id":"local","labels":[a[3]]}]"#,
+                unit_type: "event",
+                added: r#"'{"id":"made"}'"#,
+                third: ("a[2:5]", r#"["supersede","local","made"]"#),
+                fail_first_supersede: true,
+            },
+        ),
+    ];
+    for (name, decision, previous, space, runs, log, lines, pointer, mem_space, script) in plans {
+        let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+        let mut run = session(&b, &s, "one", false);
+        intake(&mut run, &fixture("first", None), Kind::UserAction);
+        if decision {
+            intake(&mut run, &fixture("reply", Some("first")), Kind::Waiting);
+            let r = s.matters().unwrap().pop().unwrap();
+            run.answer(
+                &r.matter.uid,
+                &r.question.unwrap().prompt.id,
+                Answer::KeepOpen,
+            )
+            .unwrap();
+        } else {
+            b.events.borrow_mut()[0].status = Some("COMPLETED".into());
+        }
+        drop(run);
+        let dir = tempfile::tempdir().unwrap();
+        let config = stagecoach_matters::mem::Config {
+            nmem: Some(dir.path().join("nmem")),
+            space: space.into(),
+        };
+        if let Some((pointer, prior_space)) = previous {
+            // Without the binary the delivery fails; the closed state and outcome survive.
+            assert!(
+                session(&b, &s, "two", false).memories(&config).is_err(),
+                "{name}"
+            );
+            let mut record = s.matters().unwrap().pop().unwrap();
+            assert_eq!(record.matter.state, State::Done, "{name}");
+            assert!(!record.cache.outcomes.is_empty(), "{name}");
+            record.mem_pointer = Some(pointer.into());
+            record.cache.mem_space = prior_space.map(String::from);
+            s.save_matter(&record).unwrap();
+        }
+        executable(
+            dir.path(),
+            "nmem",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
 from pathlib import Path
-a=sys.argv[1:]
-with Path(__file__).with_suffix(".log").open("a") as f: print(a[2], file=f)
-if a[2]=="search": print(json.dumps({"memories":[{"id":"unrelated","labels":["other"]},{"id":"source","labels":[a[3]]}]}))
-elif a[2]=="add":
- assert a[a.index("--unit-type")+1]=="decision"
- print('{"id":"decision-id"}')
+a = sys.argv[1:]
+assert a[:2] == ["--json", "m"] and os.environ["NMEM_AGENT_ID"] == "stagecoach"
+with Path(__file__).with_suffix(".log").open("a") as f:
+    print({log}, file=f)
+{check}
+if a[2] == "search":
+    print(json.dumps({{"memories": {search}}}))
+elif a[2] == "add":
+    assert a[a.index("--importance") + 1] == "0.6" and a[a.index("--unit-type") + 1] == "{unit_type}"
+    print({added})
 else:
- assert a[2:6]==["link","add","decision-id","source"]
- print('{}')
-"#).unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-    run.memories(&stagecoach_matters::mem::Config {
-        nmem: Some(binary.clone()),
-        space: "fixture".into(),
-    })
-    .unwrap();
-    assert_eq!(
-        fs::read_to_string(binary.with_extension("log")).unwrap(),
-        "search\nadd\nlink\n"
-    );
-    assert_eq!(
-        s.matters().unwrap()[0].mem_pointer.as_deref(),
-        Some("decision-id")
-    );
+    assert {third} == {third_expected}
+    if {fail_first} and Path(__file__).with_suffix(".log").read_text().count("supersede") == 1:
+        sys.exit(1)
+    print("{{}}")
+"#,
+                log = script.log,
+                check = script.check,
+                search = script.search,
+                unit_type = script.unit_type,
+                added = script.added,
+                third = script.third.0,
+                third_expected = script.third.1,
+                fail_first = if script.fail_first_supersede {
+                    "True"
+                } else {
+                    "False"
+                },
+            ),
+        );
+        for (set, fails) in runs {
+            let outcome = session(&b, &s, set, false).memories(&config);
+            assert_eq!(
+                outcome.is_err(),
+                *fails,
+                "{name} {set}: {:?}",
+                outcome.as_ref().err()
+            );
+        }
+        let written = std::fs::read_to_string(dir.path().join("nmem.log")).unwrap();
+        if let Some(lines) = lines {
+            assert_eq!(written.lines().count(), lines, "{name}");
+        }
+        if !log.is_empty() {
+            assert_eq!(written, log, "{name}");
+        }
+        let r = s.matters().unwrap().pop().unwrap();
+        assert_eq!(r.mem_pointer.as_deref(), Some(pointer), "{name}");
+        assert_eq!(r.cache.mem_space.as_deref(), mem_space, "{name}");
+    }
 }
 
 #[test]
@@ -476,18 +772,7 @@ fn interrupted_request_does_not_replay_or_block_an_unrelated_create() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let s = stagecoach_store::SqliteStore::open(&path).unwrap();
-        let mut run = Session::open(
-            &b,
-            &s,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &Default::default(),
-            },
-            "one",
-            false,
-        )
-        .unwrap();
+        let mut run = session(&b, &s, "one", false);
         b.panic_after_write.set(true);
         assert!(catch_unwind(AssertUnwindSafe(|| intake(
             &mut run,
@@ -501,18 +786,7 @@ fn interrupted_request_does_not_replay_or_block_an_unrelated_create() {
         drop(run);
         drop(s);
         let s = stagecoach_store::SqliteStore::open(&path).unwrap();
-        let mut next = Session::open(
-            &b,
-            &s,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &Default::default(),
-            },
-            "next",
-            false,
-        )
-        .unwrap();
+        let mut next = session(&b, &s, "next", false);
         assert!(intake(
             &mut next,
             &fixture("unrelated", None),
@@ -540,18 +814,21 @@ fn reconfiguration_freezes_old_list_with_or_without_a_phone_copy() {
         let mut replacement = b.calendars[0].clone();
         replacement.id = "new".into();
         b.calendars.push(replacement);
-        let mut run = Session::open(
-            &b,
-            &s,
-            stagecoach_matters::live::ListScope {
-                action: "new",
-                waiting: "waiting",
-                groups: &Default::default(),
-            },
-            "next",
-            false,
-        )
-        .unwrap();
+        let renamed = |set: &str| {
+            Session::open(
+                &b,
+                &s,
+                stagecoach_matters::live::ListScope {
+                    action: "new",
+                    waiting: "waiting",
+                    groups: &Default::default(),
+                },
+                set,
+                false,
+            )
+            .unwrap()
+        };
+        let mut run = renamed("next");
         assert!(run.plan[0].contains("outside"));
         for answer in [Answer::Cancel, Answer::Restore] {
             assert!(run
@@ -571,18 +848,7 @@ fn reconfiguration_freezes_old_list_with_or_without_a_phone_copy() {
         drop(run);
         if present {
             b.events.borrow_mut()[0].calendar = "new".into();
-            let mut back = Session::open(
-                &b,
-                &s,
-                stagecoach_matters::live::ListScope {
-                    action: "new",
-                    waiting: "waiting",
-                    groups: &Default::default(),
-                },
-                "back",
-                false,
-            )
-            .unwrap();
+            let mut back = renamed("back");
             assert!(intake(
                 &mut back,
                 &fixture("ask", Some("first")),
@@ -639,30 +905,57 @@ fn unresolved_replies_preserve_the_deletion_choice_and_unrelated_intake() {
     assert_eq!(b.events.borrow().len(), 1);
 }
 
+/// The wait question is withdrawn by a newer ask or by a phone edit of the step: either answer
+/// is refused before and after a refresh, no waiting copy remains, and the action to-do carries
+/// the new step.
 #[test]
-fn new_owner_ask_withdraws_the_old_wait_answer() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let mut run = session(&b, &s, "one", false);
-    intake(&mut run, &fixture("first", None), Kind::UserAction);
-    intake(&mut run, &fixture("waiting", Some("first")), Kind::Waiting);
-    let r = s.matters().unwrap().pop().unwrap();
-    let mut later = fixture("later", Some("first"));
-    later.envelope.date = "2026-11-26T09:00:00Z".into();
-    let mut new_ask = verdict(&later, Kind::UserAction);
-    if let VerdictBody::Judged { next_step, .. } = &mut new_ask.body {
-        *next_step = "Send the payment receipt".into();
+fn stale_wait_questions_are_refused_after_a_new_ask_or_a_phone_edit() {
+    for (cause, step) in [
+        ("newer ask", "Send the payment receipt"),
+        ("phone edit", "Sign NEW contract"),
+    ] {
+        let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+        let mut run = session(&b, &s, "ask", false);
+        intake(&mut run, &fixture("one", None), Kind::UserAction);
+        intake(&mut run, &fixture("two", Some("one")), Kind::Waiting);
+        let r = s.matters().unwrap().pop().unwrap();
+        let q = r.question.unwrap();
+        if cause == "newer ask" {
+            let mut later = fixture("later", Some("one"));
+            later.envelope.date = "2026-11-26T09:00:00Z".into();
+            let mut new_ask = verdict(&later, Kind::UserAction);
+            if let VerdictBody::Judged { next_step, .. } = &mut new_ask.body {
+                *next_step = step.into();
+            }
+            run.intake(&later, &new_ask, "2026-11-26".parse().unwrap(), &[])
+                .unwrap();
+        } else {
+            b.events.borrow_mut()[0].description = Some(step.into());
+            b.events.borrow_mut()[0].revision = Some("phone".into());
+        }
+        for answer in [Answer::KeepOpen, Answer::Wait] {
+            assert!(
+                run.answer(&r.matter.uid, &q.prompt.id, answer).is_err(),
+                "{cause}"
+            );
+        }
+        drop(run);
+        let mut run = session(&b, &s, "refresh", false);
+        assert!(s.matters().unwrap()[0].question.is_none(), "{cause}");
+        for answer in [Answer::KeepOpen, Answer::Wait] {
+            assert!(
+                run.answer(&r.matter.uid, &q.prompt.id, answer).is_err(),
+                "{cause}"
+            );
+        }
+        assert_eq!(
+            matter::reference::body(b.events.borrow()[0].description.as_deref()),
+            Some(step),
+            "{cause}"
+        );
+        assert!(b.todos("waiting").unwrap().todos.is_empty(), "{cause}");
+        assert_eq!(b.todos("action").unwrap().todos.len(), 1, "{cause}");
     }
-    run.intake(&later, &new_ask, "2026-11-26".parse().unwrap(), &[])
-        .unwrap();
-    assert_eq!(
-        matter::reference::body(b.events.borrow()[0].description.as_deref()),
-        Some("Send the payment receipt")
-    );
-    assert!(run
-        .answer(&r.matter.uid, &r.question.unwrap().prompt.id, Answer::Wait)
-        .is_err());
-    assert_eq!(b.todos("waiting").unwrap().todos.len(), 0);
-    assert_eq!(b.todos("action").unwrap().todos.len(), 1);
 }
 
 #[test]
@@ -696,39 +989,14 @@ fn preview_matches_capacity_and_preserved_phone_fields() {
 }
 
 #[test]
-fn revised_phone_step_refuses_both_old_answers() {
-    for answer in [Answer::KeepOpen, Answer::Wait] {
-        let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-        let mut run = session(&b, &s, "ask", false);
-        intake(&mut run, &fixture("one", None), Kind::UserAction);
-        intake(&mut run, &fixture("two", Some("one")), Kind::Waiting);
-        let r = s.matters().unwrap().pop().unwrap();
-        b.events.borrow_mut()[0].description = Some("Sign NEW contract".into());
-        b.events.borrow_mut()[0].revision = Some("phone".into());
-        let q = r.question.unwrap();
-        assert!(run.answer(&r.matter.uid, &q.prompt.id, answer).is_err());
-        drop(run);
-        let mut run = session(&b, &s, "refresh", false);
-        assert!(s.matters().unwrap()[0].question.is_none());
-        assert!(run.answer(&r.matter.uid, &q.prompt.id, answer).is_err());
-        assert_eq!(
-            b.todos("action").unwrap().todos[0].description.as_deref(),
-            Some("Sign NEW contract")
-        );
-        assert!(b.todos("waiting").unwrap().todos.is_empty());
-    }
-}
-
-#[test]
 fn failed_sent_reads_retry_and_successful_headers_are_read_once() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let sent = |key: &str, parent: &str| {
-        let mut m = fixture(key, Some(parent));
-        m.envelope.at.folder = "Sent".into();
-        m
-    };
-    let bad = sent("1", "first");
-    let mail = FakeMail::new([bad.clone(), sent("2", "first"), sent("3", "later")]);
+    let bad = sent_mail("1", "first");
+    let mail = FakeMail::new([
+        bad.clone(),
+        sent_mail("2", "first"),
+        sent_mail("3", "later"),
+    ]);
     mail.unreadable(bad.envelope.at.clone());
     let mut run = session(&b, &s, "first", false);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
@@ -754,118 +1022,18 @@ fn failed_sent_reads_retry_and_successful_headers_are_read_once() {
 }
 
 #[test]
-fn reply_first_adopts_phone_moved_card_and_refuses_two_candidates() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let old:Event=serde_json::from_value(json!({"id":"","uid":"stagecoach-mail-first","recurrence_id":null,"recurring":false,"component":"todo","timezone":null,"organizer":null,"sequence":0,"status":null,"transparency":null,"calendar":"waiting","title":"Owner title","description":"Owner step","attendees":[],"busy":false})).unwrap();
-    let mut second = old.clone();
-    second.uid = "stagecoach-mail-second".into();
-    for item in [old, second] {
-        execute_in_set(&b, &s, Write::Create(item), Some("card")).unwrap();
-    }
-    b.events.borrow_mut()[0].calendar = "action".into();
-    b.events.borrow_mut()[0].id = "phone.ics".into();
-    let mut run = session(&b, &s, "sync", false);
-    let mut reply = fixture("reply", Some("first"));
-    reply.references.push(MailKey("second".into()));
-    assert!(
-        run.intake(
-            &reply,
-            &verdict(&reply, Kind::UserAction),
-            "2026-11-25".parse().unwrap(),
-            &[]
-        )
-        .unwrap()
-            != IntakeOutcome::Applied
-    );
-    reply.references.clear();
-    intake(&mut run, &reply, Kind::UserAction);
-    intake(&mut run, &fixture("first", None), Kind::UserAction);
-    let r = s.matters().unwrap().pop().unwrap();
-    assert_eq!(b.events.borrow().len(), 2);
-    assert_eq!(r.matter.uid, "stagecoach-mail-first");
-    assert_eq!(r.calendar, "action");
-    assert_eq!(r.details().next_step.as_deref(), Some("Owner step"));
-    assert_eq!(r.cache.mails.len(), 2);
-}
-
-#[test]
-fn memory_space_change_and_partial_link_retry_reuse_the_added_id() {
-    use std::{fs, os::unix::fs::PermissionsExt};
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    intake(
-        &mut session(&b, &s, "first", false),
-        &fixture("first", None),
-        Kind::UserAction,
-    );
-    let mut r = s.matters().unwrap().pop().unwrap();
-    r.mem_pointer = Some("other-space-id".into());
-    r.cache.mem_space = Some("old-space".into());
-    s.save_matter(&r).unwrap();
-    b.events.borrow_mut()[0].status = Some("COMPLETED".into());
-    let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("nmem");
-    fs::write(
-        &bin,
-        r#"#!/usr/bin/env python3
-import json,sys
-from pathlib import Path
-a=sys.argv[1:]
-p=Path(__file__).with_suffix(".log")
-with p.open("a") as f: print(a[2],file=f)
-assert a[-1]=="new-space"
-if a[2]=="search": print(json.dumps({"memories":[{"id":"local","labels":[a[3]]}]}))
-elif a[2]=="add": print('{"id":"made"}')
-else:
- assert a[2:5]==["supersede","local","made"]
- if p.read_text().count("supersede")==1: sys.exit(1)
- print("{}")
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let config = stagecoach_matters::mem::Config {
-        nmem: Some(bin.clone()),
-        space: "new-space".into(),
-    };
-    assert!(session(&b, &s, "one", false).memories(&config).is_err());
-    session(&b, &s, "two", false).memories(&config).unwrap();
-    assert_eq!(
-        fs::read_to_string(bin.with_extension("log")).unwrap(),
-        "search\nadd\nsupersede\nsearch\nsupersede\n"
-    );
-    let r = s.matters().unwrap().pop().unwrap();
-    assert_eq!(r.cache.mem_space.as_deref(), Some("new-space"));
-    assert_eq!(r.mem_pointer.as_deref(), Some("made"));
-}
-
-#[test]
 fn stalled_memory_process_times_out_outside_the_operation_lock() {
-    use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
     let b = calendar();
     let dir = tempfile::tempdir().unwrap();
     let s = stagecoach_store::SqliteStore::open(dir.path().join("state")).unwrap();
-    let mut run = Session::open(
-        &b,
-        &s,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "first",
-        false,
-    )
-    .unwrap();
+    let mut run = session(&b, &s, "first", false);
     intake(&mut run, &fixture("first", None), Kind::UserAction);
     drop(run);
     b.events.borrow_mut()[0].status = Some("COMPLETED".into());
-    let bin = dir.path().join("nmem");
-    fs::write(
-        &bin,
+    let bin = executable(
+        dir.path(),
+        "nmem",
         r#"#!/usr/bin/env python3
 from pathlib import Path
 import fcntl,time
@@ -875,26 +1043,13 @@ with (d/"state.lock").open("r+") as lock:
  (d/"acquired").touch()
 time.sleep(60)
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let config = stagecoach_matters::mem::Config {
         nmem: Some(bin),
         space: "test".into(),
     };
     let start = Instant::now();
-    let run = Session::open(
-        &b,
-        &s,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "mem",
-        false,
-    )
-    .unwrap();
+    let run = session(&b, &s, "mem", false);
     assert!(run.memories(&config).unwrap_err().contains("timed out"));
     assert!(start.elapsed() < Duration::from_secs(12));
     assert!(dir.path().join("acquired").exists());
@@ -939,18 +1094,7 @@ fn mixed_set_phone_edit_preserves_briefing_link_across_restart() {
         .with_set(Some("mixed"), None)
         .move_mail(&m.envelope.key, INBOX, ARCHIVE, "sync")
         .unwrap();
-    let mut run = Session::open(
-        &b,
-        &s,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "mixed",
-        false,
-    )
-    .unwrap();
+    let mut run = session(&b, &s, "mixed", false);
     intake(&mut run, &m, Kind::UserAction);
     drop(run);
     drop(s);
@@ -1042,12 +1186,7 @@ fn transfer_and_undo_use_no_deletes_even_if_phone_removes_a_copy() {
 #[test]
 fn sent_scan_never_backfills_beyond_newest_sixty() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let sent = |key: &str| {
-        let mut m = fixture(key, Some("first"));
-        m.envelope.at.folder = "Sent".into();
-        m
-    };
-    let mail = FakeMail::new((0..70).map(|i| sent(&format!("k{i:02}"))));
+    let mail = FakeMail::new((0..70).map(|i| sent_mail(&format!("k{i:02}"), "first")));
     let mut run = session(&b, &s, "first", false);
     run.apply_sent(
         stagecoach_matters::live::read_sent(&s, &mail, false)
@@ -1057,7 +1196,7 @@ fn sent_scan_never_backfills_beyond_newest_sixty() {
     .unwrap();
     assert_eq!(mail.read_calls().len(), 60);
     drop(run);
-    let mut backdated = sent("late");
+    let mut backdated = sent_mail("late", "first");
     backdated.envelope.date = "2026-11-01T00:00:00Z".into();
     mail.insert(backdated);
     let mut run = session(&b, &s, "second", false);
@@ -1071,18 +1210,16 @@ fn sent_scan_never_backfills_beyond_newest_sixty() {
     assert!(s.get_setting("matters.sent.header.late").unwrap().is_none());
 }
 
+/// A queued create keeps its mail bound to the first destination: a later run to another
+/// list repeats the original refusal instead of resubmitting, in preview and live, and a
+/// full set defers before it even checks that pending create.
 #[test]
-fn pending_create_blocks_the_same_mail_in_a_new_destination() {
+fn pending_create_blocks_the_same_mail_in_a_new_destination_before_or_after_capacity() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let mail = fixture("first", None);
-    let judge = |kind, set, dry| {
-        session(&b, &s, set, dry).intake(
-            &mail,
-            &verdict(&mail, kind),
-            "2026-11-25".parse().unwrap(),
-            &[],
-        )
-    };
+    let mail = fixture("pending", None);
+    let today = "2026-11-25".parse().unwrap();
+    let judge =
+        |kind, set, dry| session(&b, &s, set, dry).intake(&mail, &verdict(&mail, kind), today, &[]);
     b.next_mutation.replace(Some(Ok(CalendarMutation::Queued {
         object_id: "queued.ics".into(),
     })));
@@ -1097,7 +1234,6 @@ fn pending_create_blocks_the_same_mail_in_a_new_destination() {
         "in set original; inspect receipt {}",
         receipts[0].id
     )));
-
     for dry in [true, false] {
         assert_eq!(
             judge(Kind::UserAction, "replacement", dry)
@@ -1108,6 +1244,24 @@ fn pending_create_blocks_the_same_mail_in_a_new_destination() {
         assert_eq!(json!(s.calendar_changes().unwrap()), json!(receipts));
         assert!(s.matters().unwrap().is_empty());
         assert!(b.events.borrow().is_empty());
+    }
+    for n in 0..10 {
+        assert!(intake(
+            &mut session(&b, &s, "full", false),
+            &fixture(&format!("other-{n}"), None),
+            Kind::UserAction
+        ));
+    }
+    let receipts = s.calendar_changes().unwrap();
+    for dry in [true, false] {
+        let mut run = session(&b, &s, "full", dry);
+        assert_eq!(
+            run.intake(&mail, &verdict(&mail, Kind::UserAction), today, &[])
+                .unwrap(),
+            IntakeOutcome::Capacity
+        );
+        assert!(run.plan.last().unwrap().contains("stays undoable"));
+        assert_eq!(json!(s.calendar_changes().unwrap()), json!(receipts));
     }
 }
 
@@ -1197,8 +1351,7 @@ fn older_sent_and_quoted_replies_cannot_ask_about_a_newer_step_in_either_deliver
         let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
         let mut run = session(&b, &s, "intake", false);
         intake(&mut run, &fixture("initial", None), Kind::UserAction);
-        let mut old = fixture("sent", Some("initial"));
-        old.envelope.at.folder = "Sent".into();
+        let old = sent_mail("sent", "initial");
         let mail = FakeMail::new([old]);
         let mut latest = fixture("new", Some("initial"));
         latest.envelope.date = "2026-11-26T12:00:00Z".into();
@@ -1244,21 +1397,9 @@ fn sent_consumption_survives_receipt_undo_and_two_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
     let s = stagecoach_store::SqliteStore::open(&path).unwrap();
-    let mut m = fixture("sent", Some("one"));
-    m.envelope.at.folder = "Sent".into();
+    let m = sent_mail("sent", "one");
     let mail = FakeMail::new([m]);
-    let mut run = Session::open(
-        &b,
-        &s,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "intake",
-        false,
-    )
-    .unwrap();
+    let mut run = session(&b, &s, "intake", false);
     intake(&mut run, &fixture("one", None), Kind::UserAction);
     run.select_set("sent", "cli", 0).unwrap();
     run.apply_sent(
@@ -1273,24 +1414,13 @@ fn sent_consumption_survives_receipt_undo_and_two_restarts() {
     drop(s);
     for _ in 0..2 {
         let s = stagecoach_store::SqliteStore::open(&path).unwrap();
-        Session::open(
-            &b,
-            &s,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &Default::default(),
-            },
-            "next",
-            false,
-        )
-        .unwrap()
-        .apply_sent(
-            stagecoach_matters::live::read_sent(&s, &mail, false)
-                .unwrap()
-                .0,
-        )
-        .unwrap();
+        session(&b, &s, "next", false)
+            .apply_sent(
+                stagecoach_matters::live::read_sent(&s, &mail, false)
+                    .unwrap()
+                    .0,
+            )
+            .unwrap();
         let r = s.matters().unwrap().pop().unwrap();
         assert!(r.question.is_none());
         assert_eq!(r.matter.mails.len(), 1);
@@ -1298,61 +1428,26 @@ fn sent_consumption_survives_receipt_undo_and_two_restarts() {
     assert_eq!(mail.read_calls().len(), 1);
 }
 
+/// Undo during the memory search withdraws the delivered outcome once the search resumes, and
+/// undo after delivery survives a failed final commit: either way the restart converges on the
+/// withdrawal and an empty queue.
 #[test]
-fn a_closed_set_refuses_new_metadata_and_calendar_requests() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let mut run = session(&b, &s, "one", false);
-    intake(&mut run, &fixture("one", None), Kind::UserAction);
-    s.close_set("one", "cli", 0).unwrap();
-    let mut sent = fixture("sent", Some("one"));
-    sent.envelope.at.folder = "Sent".into();
-    assert!(run.apply_sent(vec![sent]).is_err());
-    let m = fixture("new", None);
-    assert!(run
-        .intake(
-            &m,
-            &verdict(&m, Kind::Waiting),
-            "2026-11-25".parse().unwrap(),
-            &[]
-        )
-        .is_err());
-    assert_eq!(s.changes(Some("one"), "cli").unwrap().len(), 2);
-    assert_eq!(b.events.borrow().len(), 1);
+fn undo_around_a_memory_delivery_is_superseded_after_restart() {
+    for (name, undo_during_search) in [
+        ("undo during the search", true),
+        ("undo across a failed final commit", false),
+    ] {
+        memory_undo(undo_during_search, name);
+    }
 }
 
-#[test]
-fn undo_during_memory_search_is_superseded_after_restart() {
-    memory_undo(true);
-}
-
-#[test]
-fn delivered_decision_withdraws_after_restart_across_a_failed_final_commit() {
-    memory_undo(false);
-}
-
-fn memory_undo(undo_during_search: bool) {
-    use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
-        thread,
-        time::{Duration, Instant},
-    };
+fn memory_undo(undo_during_search: bool, name: &str) {
+    use std::{fs, thread};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let b = calendar();
-    let mut run = Session::open(
-        &b,
-        &s,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "intake",
-        false,
-    )
-    .unwrap();
+    let mut run = session(&b, &s, "intake", false);
     intake(&mut run, &fixture("one", None), Kind::UserAction);
     intake(&mut run, &fixture("wait", Some("one")), Kind::Waiting);
     let r = s.matters().unwrap().pop().unwrap();
@@ -1365,9 +1460,9 @@ fn memory_undo(undo_during_search: bool) {
     .unwrap();
     drop(run);
     let receipt = s.calendar_changes().unwrap().pop().unwrap();
-    let script = dir.path().join("nmem");
-    fs::write(
-        &script,
+    let script = executable(
+        dir.path(),
+        "nmem",
         r#"#!/usr/bin/env python3
 import json,sys,time
 from pathlib import Path
@@ -1386,9 +1481,7 @@ else:
  (d/'superseded').write_text(a[4]+' '+a[5])
  print('{}')
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let config = stagecoach_matters::mem::Config {
         nmem: Some(script),
         space: "fixture".into(),
@@ -1398,11 +1491,9 @@ else:
             let client = stagecoach_store::SqliteStore::open(&path).unwrap();
             stagecoach_matters::live::flush_memories(&client, &config).unwrap();
         });
-        let start = Instant::now();
-        while !dir.path().join("searching").exists() {
-            assert!(start.elapsed() < Duration::from_secs(4));
-            thread::sleep(Duration::from_millis(10));
-        }
+        wait_for("the memory search", || {
+            dir.path().join("searching").exists()
+        });
         if undo_during_search {
             correct(&b, &s, receipt.set_id.as_deref().unwrap()).unwrap();
         }
@@ -1422,64 +1513,13 @@ else:
     stagecoach_matters::live::flush_memories(&s, &config).unwrap();
     let superseded = fs::read_to_string(dir.path().join("superseded")).unwrap();
     let (original, withdrawal) = superseded.split_once(' ').unwrap();
-    assert_eq!(withdrawal, format!("withdrawn-{original}"));
+    assert_eq!(withdrawal, format!("withdrawn-{original}"), "{name}");
     assert_eq!(
         s.matters().unwrap()[0].mem_pointer.as_deref(),
-        Some(withdrawal)
+        Some(withdrawal),
+        "{name}"
     );
-    assert!(s.matter_deliveries().unwrap().is_empty());
-}
-
-#[test]
-fn a_refused_update_replans_after_restart_and_keeps_the_phone_step() {
-    let b = calendar();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
-    let mut run = Session::open(
-        &b,
-        &s,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "first",
-        false,
-    )
-    .unwrap();
-    intake(&mut run, &fixture("first", None), Kind::UserAction);
-    let m = fixture("new", Some("first"));
-    let mut v = verdict(&m, Kind::UserAction);
-    if let VerdictBody::Judged { next_step, .. } = &mut v.body {
-        *next_step = "changed request".into();
-    }
-    let today = "2026-11-26".parse().unwrap();
-    b.events.borrow_mut()[0].description = Some("phone step".into());
-    b.events.borrow_mut()[0].revision = Some("new revision".into());
-    assert!(run.intake(&m, &v, today, &[]).unwrap() != IntakeOutcome::Applied);
-    assert!(intake(&mut run, &fixture("other", None), Kind::UserAction));
-    drop(run);
-    drop(s);
-    let s = stagecoach_store::SqliteStore::open(&path).unwrap();
-    let mut run = Session::open(
-        &b,
-        &s,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "later",
-        false,
-    )
-    .unwrap();
-    assert!(run.intake(&m, &v, today, &[]).unwrap() == IntakeOutcome::Applied);
-    assert_eq!(
-        b.events.borrow()[0].description.as_deref(),
-        Some("phone step")
-    );
-    assert_eq!(s.matters().unwrap()[0].matter.mails.len(), 2);
+    assert!(s.matter_deliveries().unwrap().is_empty(), "{name}");
 }
 
 #[test]
@@ -1518,18 +1558,7 @@ fn interrupted_transfer_freezes_all_replies_without_publishing_a_closure() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state");
         let store = stagecoach_store::SqliteStore::open(&path).unwrap();
-        let mut run = Session::open(
-            &b,
-            &store,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &Default::default(),
-            },
-            "first",
-            false,
-        )
-        .unwrap();
+        let mut run = session(&b, &store, "first", false);
         intake(&mut run, &fixture("first", None), Kind::Waiting);
         let transfer = fixture("transfer", Some("first"));
         if after_cancellation {
@@ -1558,18 +1587,7 @@ fn interrupted_transfer_freezes_all_replies_without_publishing_a_closure() {
         drop(run);
         drop(store);
         let store = stagecoach_store::SqliteStore::open(&path).unwrap();
-        let mut run = Session::open(
-            &b,
-            &store,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &Default::default(),
-            },
-            "next",
-            false,
-        )
-        .unwrap();
+        let mut run = session(&b, &store, "next", false);
         let copy = b.events.borrow()[1].uid.clone();
         assert!(run
             .plan
@@ -1599,10 +1617,8 @@ fn sent_own_id_and_parent_must_agree_before_consumption() {
     intake(&mut run, &fixture("A", Some("S")), Kind::UserAction);
     intake(&mut run, &fixture("B", None), Kind::UserAction);
     intake(&mut run, &fixture("C", None), Kind::UserAction);
-    let mut conflict = fixture("S", Some("B"));
-    conflict.envelope.at.folder = "Sent".into();
-    let mut other = fixture("independent", Some("C"));
-    other.envelope.at.folder = "Sent".into();
+    let conflict = sent_mail("S", "B");
+    let other = sent_mail("independent", "C");
     run.apply_sent(vec![conflict, other]).unwrap();
     assert!(run.plan.iter().any(|s| s.contains("Sent reply S")
         && s.contains("stagecoach-matter-A")
@@ -1674,7 +1690,7 @@ fn undo_wait_reissues_question_and_allows_a_fresh_transfer() {
 
 #[test]
 fn completion_reversal_withdraws_delivered_and_suppresses_pending_memory() {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
     for delivered in [false, true] {
         let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
         intake(
@@ -1699,9 +1715,9 @@ fn completion_reversal_withdraws_delivered_and_suppresses_pending_memory() {
         drop(session(&b, &s, "observe", false));
         let delivery = s.matter_deliveries().unwrap().pop().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("nmem");
-        fs::write(
-            &binary,
+        let binary = executable(
+            dir.path(),
+            "nmem",
             r#"#!/bin/sh
 case "$3" in
 search) printf '{"memories":[{"id":"closed","labels":["%s"]}]}' "$4";;
@@ -1709,9 +1725,7 @@ add) printf '{"id":"withdrawal"}';;
 supersede) echo "$4 $5" > "$0.log"; echo '{}';;
 esac
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let cfg = stagecoach_matters::mem::Config {
             nmem: Some(binary.clone()),
             space: "test".into(),
@@ -1741,48 +1755,19 @@ esac
 
 #[test]
 fn overlapping_memory_flushes_publish_one_outcome() {
-    use std::{
-        fs,
-        os::unix::fs::PermissionsExt,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{fs, thread};
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("state");
-    let store = stagecoach_store::SqliteStore::open(&db).unwrap();
+    let store = SqliteStore::open(&db).unwrap();
     let b = calendar();
-    let mut run = Session::open(
-        &b,
-        &store,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "one",
-        false,
-    )
-    .unwrap();
+    let mut run = session(&b, &store, "one", false);
     intake(&mut run, &fixture("one", None), Kind::UserAction);
     drop(run);
     b.events.borrow_mut()[0].status = Some("COMPLETED".into());
-    drop(
-        Session::open(
-            &b,
-            &store,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &Default::default(),
-            },
-            "observe",
-            false,
-        )
-        .unwrap(),
-    );
-    let binary = dir.path().join("nmem");
-    fs::write(
-        &binary,
+    drop(session(&b, &store, "observe", false));
+    let binary = executable(
+        dir.path(),
+        "nmem",
         r#"#!/bin/sh
 echo "$3" >> "$0.log"
 case "$3" in
@@ -1792,31 +1777,23 @@ add) echo '{"id":"finished"}';;
 supersede) echo '{}';;
 esac
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let config = stagecoach_matters::mem::Config {
         nmem: Some(binary.clone()),
         space: "test".into(),
     };
     let flush = || {
-        let client = stagecoach_store::SqliteStore::open(&db).unwrap();
+        let client = SqliteStore::open(&db).unwrap();
         stagecoach_matters::live::flush_memories(&client, &config).unwrap();
     };
     thread::scope(|scope| {
+        // The first connection holds the delivery lock while its search waits for `resume`.
         let first = scope.spawn(flush);
-        let start = Instant::now();
-        while !binary.with_extension("log").exists() {
-            assert!(start.elapsed() < Duration::from_secs(4));
-            thread::sleep(Duration::from_millis(10));
-        }
-        let (ready, started) = std::sync::mpsc::channel();
-        let second = scope.spawn(move || {
-            ready.send(()).unwrap();
-            flush()
-        });
-        started.recv().unwrap();
-        thread::sleep(Duration::from_millis(150));
+        wait_for("the first search", || binary.with_extension("log").exists());
+        let second = scope.spawn(flush);
+        // Deterministic overlap: the second connection is queued on that lock in the kernel
+        // before the first search is allowed to finish.
+        wait_for_lock_waiter(&db.with_extension("mem.lock"));
         fs::write(binary.with_extension("resume"), "").unwrap();
         first.join().unwrap();
         second.join().unwrap();
@@ -1887,20 +1864,7 @@ fn grouped_census_tracks_phone_moves_and_freezes_unlisted_objects() {
         action_lists: Some(vec!["action".into(), "school".into()]),
         waiting_lists: Some(vec!["waiting".into(), "later".into()]),
     };
-    let open = || {
-        Session::open(
-            &b,
-            &s,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &groups,
-            },
-            "run",
-            false,
-        )
-        .unwrap()
-    };
+    let open = || scoped(&b, &s, &groups, "run", false);
     let mut run = open();
     assert!(intake(&mut run, &fixture("first", None), Kind::UserAction));
     assert!(intake(&mut run, &fixture("other", None), Kind::Waiting));
@@ -2002,36 +1966,6 @@ fn an_unconfirmed_create_does_not_reserve_a_related_mail() {
             related.envelope.key
         );
     }
-}
-
-#[test]
-fn completed_card_parent_reopens_for_a_distinct_ask() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let old: Event = serde_json::from_value(json!({"id":"","uid":"stagecoach-mail-parent","recurring":false,"component":"todo","sequence":0,"calendar":"action","title":"Owner title","description":"Owner step","attendees":[],"busy":false})).unwrap();
-    execute_in_set(&b, &s, Write::Create(old), Some("card")).unwrap();
-    let mut completed = b.events.borrow()[0].clone();
-    completed.status = Some("COMPLETED".into());
-    completed.completed = Some("2026-11-25T09:00:00Z".into());
-    execute_in_set(
-        &b,
-        &s,
-        Write::Update {
-            revision: completed.revision.clone().unwrap(),
-            event: completed,
-        },
-        Some("phone"),
-    )
-    .unwrap();
-    assert!(intake(
-        &mut session(&b, &s, "reply", false),
-        &fixture("new", Some("parent")),
-        Kind::UserAction
-    ));
-    let r = &s.matters().unwrap()[0];
-    assert_eq!(r.matter.state, State::Open);
-    assert_eq!(r.details().next_step.as_deref(), Some("Owner step"));
-    assert_eq!(b.events.borrow()[0].status.as_deref(), Some("NEEDS-ACTION"));
-    assert_eq!(r.matter.mails.len(), 1);
 }
 
 #[test]
@@ -2141,41 +2075,113 @@ fn incomplete_outside_lookup_withdraws_deletion_and_allows_independent_intake() 
     assert_eq!(b.events.borrow().len(), 1);
 }
 
+/// Where the card parent is decides what a reply does: a parent missing from every list is
+/// replaced after one census and one outside lookup; a parent outside the configured lists
+/// defers the reply until it returns, whether that list can be read or not; two listed copies
+/// defer; and a parent that appears in the confirmation read is adopted, not replaced.
 #[test]
-fn outside_card_parent_defers_reply_until_original_returns() {
-    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    b.calendars.push(Calendar {
-        id: "personal".into(),
-        name: "Personal".into(),
-        timezone: None,
-        components: None,
-    });
-    let uid = "stagecoach-mail-parent";
-    let old:Event = serde_json::from_value(json!({"id":"","uid":uid,"recurring":false,"sequence":0,"component":"todo","calendar":"action","title":"Card to-do","attendees":[],"busy":false})).unwrap();
-    execute_in_set(&b, &s, Write::Create(old), Some("card")).unwrap();
-    b.events.borrow_mut()[0].calendar = "personal".into();
-    let reply = fixture("reply", Some("parent"));
-    for incomplete in [false, true] {
-        b.unavailable_todo_list = incomplete.then(|| "personal".into());
+fn card_parent_location_decides_between_replacing_adopting_and_deferring() {
+    for location in [
+        "missing",
+        "outside",
+        "outside, list unreadable",
+        "listed twice",
+        "appears during the confirmation read",
+    ] {
+        let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+        let uid = "stagecoach-mail-parent";
+        let reply = fixture("reply", Some("parent"));
+        let mut kind = Kind::UserAction;
+        if location.starts_with("outside") || location == "missing" {
+            b.calendars.push(Calendar {
+                id: "personal".into(),
+                name: "Personal".into(),
+                timezone: None,
+                components: None,
+            });
+        }
+        match location {
+            "missing" => {
+                card_parent(&b, &s, "action");
+                b.events.borrow_mut().clear();
+                b.todo_reads.borrow_mut().clear();
+            }
+            "outside" | "outside, list unreadable" => {
+                card_parent(&b, &s, "action");
+                b.events.borrow_mut()[0].calendar = "personal".into();
+                if location == "outside, list unreadable" {
+                    b.unavailable_todo_list = Some("personal".into());
+                }
+            }
+            "listed twice" => {
+                card_parent(&b, &s, "action");
+                let mut copy = b.events.borrow()[0].clone();
+                copy.calendar = "waiting".into();
+                b.events.borrow_mut().push(copy);
+            }
+            _ => {
+                intake(
+                    &mut session(&b, &s, "unrelated", false),
+                    &fixture("other", None),
+                    Kind::UserAction,
+                );
+                b.events.borrow_mut().clear();
+                card_parent(&b, &s, "waiting");
+                b.after_todo_read.replace(Some(Box::new(|b| {
+                    b.events.borrow_mut()[0].calendar = "action".into();
+                })));
+                kind = Kind::Reference;
+            }
+        }
+        let before = b.events.borrow().clone();
+        let receipts = json!(s.calendar_changes().unwrap());
         let mut run = session(&b, &s, "reply", false);
-        assert!(!intake(&mut run, &reply, Kind::UserAction));
-        assert!(run.plan.last().unwrap().contains(if incomplete {
-            "unresolved"
-        } else {
-            "personal"
-        }));
-        assert!(s.matters().unwrap().is_empty());
-        assert_eq!(b.events.borrow().len(), 1);
+        let applied = intake(&mut run, &reply, kind);
+        let records = s.matters().unwrap();
+        match location {
+            "missing" => {
+                assert!(applied);
+                assert_eq!(&*b.todo_reads.borrow(), &["action", "waiting", "personal"]);
+                assert_eq!(b.events.borrow()[0].uid, "stagecoach-matter-reply");
+            }
+            "outside" | "outside, list unreadable" => {
+                assert!(!applied);
+                assert!(run.plan.last().unwrap().contains(if location == "outside" {
+                    "personal"
+                } else {
+                    "unresolved"
+                }));
+                assert!(records.is_empty());
+                assert_eq!(b.events.borrow().len(), 1);
+                // Back in scope, the same reply adopts the original card.
+                drop(run);
+                b.unavailable_todo_list = None;
+                b.events.borrow_mut()[0].calendar = "action".into();
+                assert!(intake(
+                    &mut session(&b, &s, "returned", false),
+                    &reply,
+                    kind
+                ));
+                assert_eq!(b.events.borrow().len(), 1);
+                assert_eq!(s.matters().unwrap()[0].todo_uid(), uid);
+            }
+            "listed twice" => {
+                assert!(!applied);
+                assert!(run.plan.last().unwrap().contains("Which copy"));
+                assert!(records.is_empty());
+                assert_eq!(*b.events.borrow(), before);
+                assert_eq!(json!(s.calendar_changes().unwrap()), receipts);
+            }
+            _ => {
+                assert!(applied);
+                assert_eq!(b.events.borrow().len(), 1);
+                let parent = records.iter().find(|r| r.todo_uid() == uid).unwrap();
+                assert_eq!(parent.matter.mails[0].key.0, "reply");
+                let other = records.iter().find(|r| r.todo_uid() != uid).unwrap();
+                assert_eq!(other.question.as_ref().unwrap().prompt.text, DELETED);
+            }
+        }
     }
-    b.unavailable_todo_list = None;
-    b.events.borrow_mut()[0].calendar = "action".into();
-    assert!(intake(
-        &mut session(&b, &s, "returned", false),
-        &reply,
-        Kind::UserAction
-    ));
-    assert_eq!(b.events.borrow().len(), 1);
-    assert_eq!(s.matters().unwrap()[0].todo_uid(), uid);
 }
 
 #[test]
@@ -2264,114 +2270,16 @@ fn card_parent(b: &FakeCalendar, s: &SqliteStore, list: &str) {
     execute_in_set(b, s, Write::Create(event), Some("card")).unwrap();
 }
 
+/// A scope change freezes matters that leave it and releases those that return, even when the
+/// calendar id never changed; a preview publishes nothing, and an interrupted refresh keeps
+/// the previous briefing until it is retried.
 #[test]
-fn missing_card_parent_is_replaced_after_one_census_and_one_outside_lookup() {
-    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    b.calendars.push(Calendar {
-        id: "personal".into(),
-        name: "Personal".into(),
-        timezone: None,
-        components: None,
-    });
-    card_parent(&b, &s, "action");
-    b.events.borrow_mut().clear();
-    b.todo_reads.borrow_mut().clear();
-    let mut run = session(&b, &s, "reply", false);
-    assert!(intake(
-        &mut run,
-        &fixture("reply", Some("parent")),
-        Kind::UserAction
-    ));
-    assert_eq!(&*b.todo_reads.borrow(), &["action", "waiting", "personal"]);
-    assert_eq!(b.events.borrow()[0].uid, "stagecoach-matter-reply");
-}
-
-#[test]
-fn reply_adopts_card_parent_seen_in_the_absence_confirmation_read() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    intake(
-        &mut session(&b, &s, "unrelated", false),
-        &fixture("other", None),
-        Kind::UserAction,
-    );
-    b.events.borrow_mut().clear();
-    let uid = "stagecoach-mail-parent";
-    card_parent(&b, &s, "waiting");
-    b.after_todo_read.replace(Some(Box::new(|b| {
-        b.events.borrow_mut()[0].calendar = "action".into();
-    })));
-    let mut run = session(&b, &s, "reply", false);
-    assert!(intake(
-        &mut run,
-        &fixture("reply", Some("parent")),
-        Kind::Reference
-    ));
-    assert_eq!(b.events.borrow().len(), 1);
-    let records = s.matters().unwrap();
-    let parent = records.iter().find(|r| r.todo_uid() == uid).unwrap();
-    assert_eq!(parent.matter.mails[0].key.0, "reply");
-    let other = records.iter().find(|r| r.todo_uid() != uid).unwrap();
-    assert_eq!(other.question.as_ref().unwrap().prompt.text, DELETED);
-}
-
-#[test]
-fn full_set_defers_before_checking_the_pending_create_in_preview_and_live() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let mail = fixture("pending", None);
-    let today = "2026-11-25".parse().unwrap();
-    b.next_mutation.replace(Some(Ok(CalendarMutation::Queued {
-        object_id: "queued.ics".into(),
-    })));
-    assert!(session(&b, &s, "original", false)
-        .intake(&mail, &verdict(&mail, Kind::Waiting), today, &[])
-        .unwrap_err()
-        .to_string()
-        .contains("original"));
-    for n in 0..10 {
-        assert!(intake(
-            &mut session(&b, &s, "full", false),
-            &fixture(&format!("other-{n}"), None),
-            Kind::UserAction
-        ));
-    }
-    let receipts = s.calendar_changes().unwrap();
-    for dry in [true, false] {
-        let mut run = session(&b, &s, "full", dry);
-        assert_eq!(
-            run.intake(&mail, &verdict(&mail, Kind::UserAction), today, &[])
-                .unwrap(),
-            IntakeOutcome::Capacity
-        );
-        assert!(run.plan.last().unwrap().contains("stays undoable"));
-        assert_eq!(json!(s.calendar_changes().unwrap()), json!(receipts));
-    }
-}
-
-#[test]
-fn same_verified_parent_uid_in_two_listed_calendars_defers_the_reply() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    card_parent(&b, &s, "action");
-    let mut copy = b.events.borrow()[0].clone();
-    copy.calendar = "waiting".into();
-    b.events.borrow_mut().push(copy);
-    let before = b.events.borrow().clone();
-    let receipts = s.calendar_changes().unwrap();
-    let mut run = session(&b, &s, "reply", false);
-    assert!(!intake(
-        &mut run,
-        &fixture("reply", Some("parent")),
-        Kind::UserAction
-    ));
-    assert!(run.plan.last().unwrap().contains("Which copy"));
-    assert!(s.matters().unwrap().is_empty());
-    assert_eq!(*b.events.borrow(), before);
-    assert_eq!(json!(s.calendar_changes().unwrap()), json!(receipts));
-}
-
-#[test]
-fn removing_a_group_freezes_a_matter_even_when_its_calendar_did_not_change() {
+fn scope_changes_freeze_and_release_matters_atomically() {
     use stagecoach_matters::live::ListGroups;
-    let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let mut b = calendar();
     b.calendars.push(Calendar {
         id: "school-id".into(),
         name: "School".into(),
@@ -2382,113 +2290,34 @@ fn removing_a_group_freezes_a_matter_even_when_its_calendar_did_not_change() {
         action_lists: Some(vec!["action".into(), "School".into()]),
         waiting_lists: None,
     };
-    assert!(intake(
-        &mut session(&b, &s, "first", false),
-        &fixture("first", None),
-        Kind::UserAction
-    ));
+    let mut run = session(&b, &store, "first", false);
+    assert!(intake(&mut run, &fixture("first", None), Kind::UserAction));
+    drop(run);
     b.events.borrow_mut()[0].calendar = "school-id".into();
-    drop(
-        Session::open(
-            &b,
-            &s,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &groups,
-            },
-            "included",
-            false,
-        )
-        .unwrap(),
-    );
+    drop(scoped(&b, &store, &groups, "included", false));
     assert_eq!(
-        briefing(&s).unwrap()["user_action"]
+        briefing(&store).unwrap()["user_action"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
-    drop(session(&b, &s, "preview", true));
-    assert!(briefing(&s).unwrap().get("frozen").is_none());
-    drop(session(&b, &s, "removed", false));
-    let view = briefing(&s).unwrap();
-    assert_eq!(view["frozen"][0]["calendar"], "school-id");
-    assert_eq!(view["user_action"], json!([]));
-}
+    drop(session(&b, &store, "preview", true));
+    assert!(briefing(&store).unwrap().get("frozen").is_none());
+    drop(session(&b, &store, "removed", false));
+    let frozen = briefing(&store).unwrap();
+    assert_eq!(frozen["frozen"][0]["calendar"], "school-id");
+    assert_eq!(frozen["user_action"], json!([]));
 
-#[test]
-fn interrupted_scope_change_keeps_the_previous_briefing_until_retry() {
-    use stagecoach_matters::live::ListGroups;
-    use stagecoach_store::SqliteStore;
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("state.db");
-    let store = SqliteStore::open(&path).unwrap();
-    let mut b = calendar();
-    b.calendars.push(Calendar {
-        id: "school".into(),
-        name: "School".into(),
-        timezone: None,
-        components: None,
-    });
-    let mut run = Session::open(
-        &b,
-        &store,
-        stagecoach_matters::live::ListScope {
-            action: "action",
-            waiting: "waiting",
-            groups: &Default::default(),
-        },
-        "first",
-        false,
-    )
-    .unwrap();
-    assert!(intake(&mut run, &fixture("first", None), Kind::UserAction));
-    drop(run);
-    b.events.borrow_mut()[0].calendar = "school".into();
-    drop(
-        Session::open(
-            &b,
-            &store,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &Default::default(),
-            },
-            "outside",
-            false,
-        )
-        .unwrap(),
-    );
-    let before = briefing(&store).unwrap();
-    assert_eq!(before["frozen"][0]["calendar"], "school");
     b.events.borrow_mut()[0].title = "New school title".into();
-
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch("CREATE TRIGGER interrupt_scope BEFORE UPDATE ON settings
         WHEN NEW.key = 'matters.list_scope' BEGIN SELECT RAISE(ABORT, 'injected interruption'); END;").unwrap();
-    let groups = ListGroups {
-        action_lists: Some(vec!["action".into(), "School".into()]),
-        waiting_lists: None,
-    };
-    let refresh = || {
-        Session::open(
-            &b,
-            &store,
-            stagecoach_matters::live::ListScope {
-                action: "action",
-                waiting: "waiting",
-                groups: &groups,
-            },
-            "included",
-            false,
-        )
-    };
+    let refresh = || try_scoped(&b, &store, &groups, "included", false);
     assert!(refresh().err().unwrap().contains("injected interruption"));
     assert_eq!(
         briefing(&SqliteStore::open_read_only(&path).unwrap()).unwrap(),
-        before
+        frozen
     );
 
     db.execute_batch("DROP TRIGGER interrupt_scope").unwrap();
@@ -2596,87 +2425,86 @@ fn completion_resolves_duplicate_uids_from_one_read_of_each_configured_list() {
     assert_eq!(&*backend.todo_reads.borrow(), &["action", "waiting"]);
 }
 
+/// Recovery of an unconfirmed create needs a complete census, and of an unconfirmed update the
+/// original resource id; until then the receipt stays unconfirmed.
 #[test]
-fn recovery_of_an_unknown_create_waits_for_a_complete_census() {
-    let mut calendar = calendar();
-    let store = SqliteStore::in_memory().unwrap();
-    let todo = stagecoach_matters::live::mail_todo(
-        "ambiguous".into(),
-        "action".into(),
-        "Follow up".into(),
-        String::new(),
-        None,
-    );
-    calendar
-        .next_mutation
-        .replace(Some(Ok(CalendarMutation::Unconfirmed { object_id: None })));
-    let receipt = execute_in_set(&calendar, &store, Write::Create(todo), Some("original")).unwrap();
-    let proposal = receipt.proposed.unwrap();
-    let mut observed = proposal.event;
-    observed.revision = Some("server".into());
-    observed.id = "visible.ics".into();
-    observed.source = Some(proposal.source);
-    calendar.events.borrow_mut().push(observed);
-    calendar.unreadable_todos.push("unreadable.ics".into());
-    drop(session(&calendar, &store, "scan", false));
-    assert!(matches!(
-        store.calendar_change(receipt.id).unwrap().unwrap().mutation,
-        Some(CalendarMutation::Unconfirmed { .. })
-    ));
-    calendar.unreadable_todos.clear();
-    drop(session(&calendar, &store, "scan", false));
-    assert!(matches!(
-        store.calendar_change(receipt.id).unwrap().unwrap().mutation,
-        Some(CalendarMutation::Applied { .. })
-    ));
-}
-
-#[test]
-fn recovery_of_an_update_requires_the_original_resource_id() {
-    let calendar = calendar();
-    let store = SqliteStore::in_memory().unwrap();
-    let todo = stagecoach_matters::live::mail_todo(
-        "edited".into(),
-        "action".into(),
-        "Follow up".into(),
-        String::new(),
-        None,
-    );
-    execute_in_set(&calendar, &store, Write::Create(todo), Some("original")).unwrap();
-    let mut updated = calendar.events.borrow()[0].clone();
-    let original_id = updated.id.clone();
-    let revision = updated.revision.clone().unwrap();
-    updated.title = "Updated".into();
-    calendar
-        .next_mutation
-        .replace(Some(Ok(CalendarMutation::Unconfirmed { object_id: None })));
-    let receipt = execute_in_set(
-        &calendar,
-        &store,
-        Write::Update {
-            event: updated,
-            revision,
-        },
-        Some("edit"),
-    )
-    .unwrap();
-    let proposal = receipt.proposed.unwrap();
-    let mut observed = proposal.event;
-    observed.id = "replacement.ics".into();
-    observed.revision = Some("server".into());
-    observed.source = Some(proposal.source);
-    *calendar.events.borrow_mut() = vec![observed];
-    drop(session(&calendar, &store, "scan", false));
-    assert!(matches!(
-        store.calendar_change(receipt.id).unwrap().unwrap().mutation,
-        Some(CalendarMutation::Unconfirmed { .. })
-    ));
-    calendar.events.borrow_mut()[0].id = original_id;
-    drop(session(&calendar, &store, "scan", false));
-    assert!(matches!(
-        store.calendar_change(receipt.id).unwrap().unwrap().mutation,
-        Some(CalendarMutation::Applied { .. })
-    ));
+fn recovery_waits_for_a_complete_census_and_the_original_resource_id() {
+    for (operation, uid) in [("create", "ambiguous"), ("update", "edited")] {
+        let mut calendar = calendar();
+        let store = SqliteStore::in_memory().unwrap();
+        let todo = stagecoach_matters::live::mail_todo(
+            uid.into(),
+            "action".into(),
+            "Follow up".into(),
+            String::new(),
+            None,
+        );
+        let mut original_id = String::new();
+        let receipt = if operation == "create" {
+            calendar
+                .next_mutation
+                .replace(Some(Ok(CalendarMutation::Unconfirmed { object_id: None })));
+            execute_in_set(&calendar, &store, Write::Create(todo), Some("original")).unwrap()
+        } else {
+            execute_in_set(&calendar, &store, Write::Create(todo), Some("original")).unwrap();
+            let mut updated = calendar.events.borrow()[0].clone();
+            original_id = updated.id.clone();
+            let revision = updated.revision.clone().unwrap();
+            updated.title = "Updated".into();
+            calendar
+                .next_mutation
+                .replace(Some(Ok(CalendarMutation::Unconfirmed { object_id: None })));
+            execute_in_set(
+                &calendar,
+                &store,
+                Write::Update {
+                    event: updated,
+                    revision,
+                },
+                Some("edit"),
+            )
+            .unwrap()
+        };
+        let proposal = receipt.proposed.unwrap();
+        let mut observed = proposal.event;
+        observed.revision = Some("server".into());
+        observed.id = if operation == "create" {
+            "visible.ics"
+        } else {
+            "replacement.ics"
+        }
+        .into();
+        observed.source = Some(proposal.source);
+        if operation == "create" {
+            // A census that cannot read every todo cannot confirm the create.
+            calendar.events.borrow_mut().push(observed);
+            calendar.unreadable_todos.push("unreadable.ics".into());
+        } else {
+            // The same content under another resource id cannot verify the update.
+            *calendar.events.borrow_mut() = vec![observed];
+        }
+        drop(session(&calendar, &store, "scan", false));
+        assert!(
+            matches!(
+                store.calendar_change(receipt.id).unwrap().unwrap().mutation,
+                Some(CalendarMutation::Unconfirmed { .. })
+            ),
+            "{operation}"
+        );
+        if operation == "create" {
+            calendar.unreadable_todos.clear();
+        } else {
+            calendar.events.borrow_mut()[0].id = original_id;
+        }
+        drop(session(&calendar, &store, "scan", false));
+        assert!(
+            matches!(
+                store.calendar_change(receipt.id).unwrap().unwrap().mutation,
+                Some(CalendarMutation::Applied { .. })
+            ),
+            "{operation}"
+        );
+    }
 }
 
 #[test]
@@ -2713,8 +2541,7 @@ fn v2_sent_reply_receipt_survives_reopen() {
     let calendar = calendar();
     let mut run = session(&calendar, &store, "first", false);
     intake(&mut run, &fixture("original", None), Kind::UserAction);
-    let mut reply = fixture("sent", Some("original"));
-    reply.envelope.at.folder = "Sent".into();
+    let reply = sent_mail("sent", "original");
     let mail = FakeMail::new([reply]);
     run.apply_sent(
         stagecoach_matters::live::read_sent(&store, &mail, false)
@@ -2882,49 +2709,58 @@ fn phone_removing_footer_keeps_binding_and_transfer_preserves_notes_and_referenc
     );
 }
 
+/// The mailbox reconciliation skips bindings it cannot resolve and matters frozen outside the
+/// lists, cancelling nothing; with one surviving link it keeps the matter open and records
+/// where that mail is without touching the calendar.
 #[test]
-fn missing_mail_never_cancels_an_unresolved_or_frozen_todo() {
-    for frozen in [false, true] {
+fn mail_reconciliation_skips_unresolved_bindings_and_tracks_a_surviving_link() {
+    for unresolved in ["unreadable list", "frozen outside", "one link left"] {
         let (mut b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-        intake(
-            &mut session(&b, &s, "create", false),
-            &fixture("first", None),
-            Kind::UserAction,
-        );
-        if frozen {
-            b.calendars.push(Calendar {
-                id: "outside".into(),
-                name: "outside".into(),
-                timezone: None,
-                components: None,
-            });
-            b.events.borrow_mut()[0].calendar = "outside".into();
-        } else {
-            b.events.borrow_mut().clear();
-            b.unreadable_todos.push("unreadable".into());
+        let mut run = session(&b, &s, "create", false);
+        intake(&mut run, &fixture("first", None), Kind::UserAction);
+        if unresolved == "one link left" {
+            intake(&mut run, &fixture("second", Some("first")), Kind::Reference);
         }
-        session(&b, &s, "mailbox", false)
-            .reconcile_mail_locations(|_| panic!("unresolved and frozen bindings must be skipped"))
+        drop(run);
+        match unresolved {
+            "frozen outside" => {
+                b.calendars.push(Calendar {
+                    id: "outside".into(),
+                    name: "outside".into(),
+                    timezone: None,
+                    components: None,
+                });
+                b.events.borrow_mut()[0].calendar = "outside".into();
+            }
+            "unreadable list" => {
+                b.events.borrow_mut().clear();
+                b.unreadable_todos.push("unreadable".into());
+            }
+            _ => {}
+        }
+        let revision = b.events.borrow().first().map(|e| e.revision.clone());
+        let set = if unresolved == "one link left" {
+            "check"
+        } else {
+            "mailbox"
+        };
+        session(&b, &s, set, false)
+            .reconcile_mail_locations(|key| match unresolved {
+                "one link left" => Ok((key.0 == "second").then(|| "Archive".to_owned())),
+                _ => panic!("unresolved and frozen bindings must be skipped"),
+            })
             .unwrap();
-        assert_eq!(s.matters().unwrap()[0].matter.state, State::Open);
-        assert!(s.changes(Some("mailbox"), "cli").unwrap().is_empty());
+        let record = &s.matters().unwrap()[0];
+        assert_eq!(record.matter.state, State::Open, "{unresolved}");
+        if unresolved == "one link left" {
+            assert_eq!(record.cache.mails[0].folder, None);
+            assert_eq!(record.cache.mails[1].folder.as_deref(), Some("Archive"));
+            assert_eq!(b.events.borrow()[0].revision, revision.unwrap());
+        } else {
+            assert!(
+                s.changes(Some(set), "cli").unwrap().is_empty(),
+                "{unresolved}"
+            );
+        }
     }
-}
-
-#[test]
-fn one_surviving_link_keeps_the_open_matter_and_updates_its_mail_references() {
-    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
-    let mut run = session(&b, &s, "create", false);
-    intake(&mut run, &fixture("first", None), Kind::UserAction);
-    intake(&mut run, &fixture("second", Some("first")), Kind::Reference);
-    drop(run);
-    let first_revision = b.events.borrow()[0].revision.clone();
-    session(&b, &s, "check", false)
-        .reconcile_mail_locations(|key| Ok((key.0 == "second").then(|| "Archive".to_owned())))
-        .unwrap();
-    let record = &s.matters().unwrap()[0];
-    assert_eq!(record.matter.state, State::Open);
-    assert_eq!(record.cache.mails[0].folder, None);
-    assert_eq!(record.cache.mails[1].folder.as_deref(), Some("Archive"));
-    assert_eq!(b.events.borrow()[0].revision, first_revision);
 }

@@ -82,7 +82,7 @@ pub fn configured(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stagecoach_journal::testing::{FakeMail, MoveFault};
+    use stagecoach_journal::testing::FakeMail;
     use stagecoach_store::SqliteStore;
 
     fn fixture(
@@ -138,67 +138,6 @@ mod tests {
         for value in ["", "0", "-1", "--json", " 42", "9223372036854775808"] {
             assert!(value.parse::<Target>().is_err(), "{value}");
         }
-    }
-
-    #[test]
-    fn set_restores_both_messages_and_replay_writes_nothing() {
-        let (_dir, mail, store, core) = fixture(vec![message(1), message(2)]);
-        let mover = Mover::new(&mail, &store, Vec::<String>::new()).with_set(Some("source"), None);
-        for id in 1..=2 {
-            mover
-                .move_mail(&message(id).envelope.key, INBOX, ARCHIVE, "sync")
-                .unwrap();
-        }
-        let (result, code) = execute_set(&core, "source").unwrap();
-        assert_eq!(code, 0);
-        assert_eq!(result["changes"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            store
-                .changes(result["set_id"].as_str(), "cli")
-                .unwrap()
-                .len(),
-            2
-        );
-        assert!(store
-            .changes(result["set_id"].as_str(), "cli")
-            .unwrap()
-            .iter()
-            .all(|r| matches!(r, ChangeRecord::Move(m) if m.via == "cli")));
-        let text = crate::output::human("undo", &result);
-        assert!(!text.contains("move null"));
-        for id in 1..=2 {
-            assert!(mail
-                .find(INBOX, &message(id).envelope.key)
-                .unwrap()
-                .is_some());
-        }
-        let (replay, code) = execute_set(&core, "source").unwrap();
-        assert_eq!(code, 0);
-        assert!(replay["changes"].as_array().unwrap().is_empty());
-        assert_eq!(store.recent_moves(10).unwrap().len(), 4);
-    }
-
-    #[test]
-    fn dependent_undo_stops_on_failure_and_can_be_retried() {
-        let (_dir, mail, store, core) = fixture(vec![message(1)]);
-        let folders = vec!["Work".to_owned()];
-        let mover = Mover::new(&mail, &store, folders.clone()).with_set(Some("chain"), None);
-        let key = message(1).envelope.key;
-        let first = mover
-            .move_mail(&key, INBOX, ARCHIVE, "sync")
-            .unwrap()
-            .move_id
-            .unwrap();
-        mover.move_mail(&key, ARCHIVE, "Work", "sync").unwrap();
-        mail.script(MoveFault::Noop);
-        let (failed, code) = execute_set(&core, "chain").unwrap();
-        assert_eq!(code, 1);
-        assert_eq!(failed["changes"].as_array().unwrap().len(), 1);
-        assert!(store.get_move(first).unwrap().unwrap().undone_by.is_none());
-        let (done, code) = execute_set(&core, "chain").unwrap();
-        assert_eq!(code, 0);
-        assert_eq!(done["changes"].as_array().unwrap().len(), 2);
-        assert!(mail.find(INBOX, &key).unwrap().is_some());
     }
 
     #[test]

@@ -50,41 +50,46 @@ pub fn quotes_owner(body: &str, addresses: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A configured address is recognised whole, in either language, by its display name; a
+    /// look-alike local part, a forged domain or a bare body mention is not the owner.
     #[test]
-    fn standalone_student_alias_and_complete_attribution_addresses() {
-        let owners = [
-            "12345@student.example.test".into(),
-            "lee.chen@example.test".into(),
-        ];
-        assert!(quotes_owner("> 12345@student.example.test", &owners));
-        for other in [
-            "> x12345@student.example.test",
-            "From: outsider.lee.chen@example.test",
-            "From: owner_address",
-            "On Thursday, lee.chen@example.test.other.invalid wrote:",
+    fn owner_attribution_matches_whole_addresses_and_display_names_only() {
+        for (owners, quoted, other) in [
+            (
+                ["12345@student.example.test", "lee.chen@example.test"].as_slice(),
+                ["> 12345@student.example.test"].as_slice(),
+                [
+                    "> x12345@student.example.test",
+                    "From: outsider.lee.chen@example.test",
+                    "From: owner_address",
+                    "On Thursday, lee.chen@example.test.other.invalid wrote:",
+                ]
+                .as_slice(),
+            ),
+            (
+                ["lee.chen@example.test", "alias@example.test"].as_slice(),
+                [
+                    "On Friday, Lee Chen wrote:",
+                    "> 寄件者：Lee Chen",
+                    "发件人： Lee Chen <alias@example.test>",
+                    "Lee Chen <alias@example.test> 写道：",
+                    "On Friday, <ALIAS@example.test> wrote:",
+                ]
+                .as_slice(),
+                [
+                    "Forward these notes to alias@example.test",
+                    "From: Other <fakealias@example.test>",
+                ]
+                .as_slice(),
+            ),
         ] {
-            assert!(!quotes_owner(other, &owners), "{other}");
+            let owners: Vec<String> = owners.iter().map(|s| s.to_string()).collect();
+            for line in quoted {
+                assert!(quotes_owner(line, &owners), "{line}");
+            }
+            for line in other {
+                assert!(!quotes_owner(line, &owners), "{line}");
+            }
         }
-    }
-    #[test]
-    fn multilingual_attribution_uses_configured_owner_only() {
-        let owners = ["lee.chen@example.test".into(), "alias@example.test".into()];
-        for line in [
-            "On Friday, Lee Chen wrote:",
-            "> 寄件者：Lee Chen",
-            "发件人： Lee Chen <alias@example.test>",
-            "Lee Chen <alias@example.test> 写道：",
-            "On Friday, <ALIAS@example.test> wrote:",
-        ] {
-            assert!(quotes_owner(line, &owners), "{line}");
-        }
-        assert!(!quotes_owner(
-            "Forward these notes to alias@example.test",
-            &owners
-        ));
-        assert!(!quotes_owner(
-            "From: Other <fakealias@example.test>",
-            &owners
-        ));
     }
 }

@@ -1,3 +1,5 @@
+use crate::common::{completion, Server};
+use serde_json::{json, Value};
 use stagecoach_cli::config::Config;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::*;
@@ -8,7 +10,9 @@ use std::{
     process::{Command, Output},
 };
 
-fn command(dir: &Path, args: &[&str]) -> Output {
+mod matter_actions;
+
+pub(crate) fn command(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_stagecoach"))
         .current_dir(dir)
         .args(args)
@@ -42,221 +46,22 @@ folders = ["Finance"]
     )
     .unwrap();
     let script = dir.path().join("himalaya-fake");
-    fs::write(&script, include_str!("fixtures/himalaya.py")).unwrap();
+    fs::write(&script, include_str!("../fixtures/himalaya.py")).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
-
-#[test]
-fn dry_run_uses_configured_local_backend_and_reports_missing_classifier() {
-    let dir = setup(false);
-    let output = command(
-        dir.path(),
-        &["sync", "--dry-run", "--config", "stagecoach.toml"],
-    );
-    assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("seen=1"), "{stdout}");
-    assert!(stdout.contains("executed=0"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no classifier configured"));
-    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-    assert!(calls.contains("--account=fixture"));
-    assert!(calls.contains("message read"));
-    assert!(!calls.contains("--seen") && !calls.contains("message move"));
-    assert!(!dir.path().join("state.db").exists());
-}
-
-#[test]
-fn empty_inbox_cannot_hide_missing_classifier() {
-    let dir = setup(true);
-    let output = command(dir.path(), &["sync", "--dry-run"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("seen=0"));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no classifier configured"));
-}
-
-#[test]
-fn writable_sync_refuses_before_backend_or_database_access() {
-    let dir = setup(false);
-    let output = command(dir.path(), &["sync"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("requires --dry-run"));
-    assert!(!dir.path().join("calls").exists());
-    assert!(!dir.path().join("state.db").exists());
-}
-
-#[test]
-fn status_reports_protective_state_and_retry_details_without_mailbox_access() {
-    let dir = setup(false);
-    let db = dir.path().join("state.db");
-    let store = SqliteStore::open(&db).unwrap();
-    let key = MailKey("one@example.test".into());
-    let id = store
-        .begin_move(
-            stagecoach_types::MoveIntent {
-                key: &key,
-                from: INBOX,
-                to: ARCHIVE,
-                via: "sync",
-                at: 0,
-                set_id: None,
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    store
-        .put_verdict(&Verdict {
-            score: None,
-            key,
-            body: VerdictBody::Unjudgeable {
-                error: "invalid twice".into(),
-                fail_count: 2,
-                retry_after: 1234,
-            },
-            model: "fixture".into(),
-            policy: "p1".into(),
-            at: 0,
-        })
-        .unwrap();
-    let output = command(dir.path(), &["status", "--json"]);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["unjudgeable"][0]["body"]["retry_after"], 1234);
-    assert_eq!(value["open_intents"][0]["id"], id);
-    assert_eq!(value["recent_moves"][0]["state"], "intent");
-    assert_eq!(
-        store.get_move(id).unwrap().unwrap().state,
-        MoveState::Intent
-    );
-    assert!(!dir.path().join("calls").exists());
-}
-
-#[test]
-fn config_defaults_validation_and_paths_are_explicit() {
-    let dir = setup(false);
-    let file = dir.path().join("stagecoach.toml");
-    let config = Config::load(Some(&file)).unwrap();
-    assert_eq!(config.database, dir.path().join("state.db"));
-    assert_eq!(config.batch_cap, 3);
-    assert_eq!(config.auto_move.classes, ["merchant_promotion"]);
-    assert!(config.auto_move.require_seen);
-    assert_eq!(config.backend().account.as_deref(), Some("fixture"));
-    for invalid in [
-        "batch_cap = 0",
-        "batch_cp = 3",
-        "[classifier]\nmodel='x'",
-        "[himalaya]\ntimeout_seconds=0",
-        "[auto_move]\nscore_low=0.9\nscore_high=0.2",
-        "[auto_move]\nfolders=['Unknown']",
-        "[auto_move]\nrequire_seem=false",
-    ] {
-        fs::write(&file, invalid).unwrap();
-        assert!(Config::load(Some(&file)).is_err(), "{invalid}");
-    }
-    fs::write(&file, "[auto_move]\nrequire_seen=false\nclasses=[]").unwrap();
-    let config = Config::load(Some(&file)).unwrap();
-    assert!(!config.auto_move.require_seen);
-    assert!(config.auto_move.classes.is_empty());
-}
-
-#[test]
-fn bad_arguments_and_missing_config_fail_before_any_backend_call() {
-    let dir = setup(false);
-    for args in [
-        vec!["sync", "--dry-run", "--config"],
-        vec!["status", "--dry-run"],
-        vec!["sync", "--dry-run", "--config", "missing.toml"],
-        vec!["sync", "--dry-run", "--dry-run"],
-    ] {
-        assert!(!command(dir.path(), &args).status.success());
-    }
-    assert!(!dir.path().join("calls").exists());
-    assert!(command(dir.path(), &["--help"]).status.success());
-}
-
-#[test]
-fn json_sync_is_one_object_and_dry_run_never_notifies() {
-    let dir = setup(true);
-    let mut config = fs::read_to_string(dir.path().join("stagecoach.toml")).unwrap();
-    config.push_str("\n[notify]\nbackend='webhook'\nurl='http://127.0.0.1:1'\nstate_file='alerts.json'\nwindow_seconds=30\ntimeout_seconds=1\n");
-    fs::write(dir.path().join("stagecoach.toml"), config).unwrap();
-    let output = command(dir.path(), &["sync", "--dry-run", "--json"]);
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["seen"], 0, "{value}");
-    assert_eq!(value["exit_code"], 1);
-    assert!(!dir.path().join("alerts.json").exists());
-}
-
-#[test]
-fn status_shows_recent_move_ids_for_undo_without_mailbox_access() {
-    let dir = setup(true);
-    let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
-    let first = store
-        .begin_move(
-            stagecoach_types::MoveIntent {
-                key: &MailKey("first".into()),
-                from: INBOX,
-                to: ARCHIVE,
-                via: "test",
-                at: 1,
-                set_id: None,
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    let second = store
-        .begin_move(
-            stagecoach_types::MoveIntent {
-                key: &MailKey("second".into()),
-                from: INBOX,
-                to: ARCHIVE,
-                via: "test",
-                at: 2,
-                set_id: None,
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    store.finish_move(first, MoveState::Executed).unwrap();
-    store.finish_move(second, MoveState::Executed).unwrap();
-    let result = value(command(dir.path(), &["status", "--json"]), 0);
-    assert_eq!(result["recent_moves"][0]["id"], second);
-    assert_eq!(result["recent_moves"][1]["id"], first);
-    assert!(!command(dir.path(), &["moves"]).status.success());
-    let output = command(dir.path(), &["status"]);
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("Open intents:\n  none\n"));
-    let recent = text.split_once("Recent moves:\n").unwrap().1;
-    assert!(recent.contains(&format!("#{second} second: Inbox -> Archive (executed)")));
-    assert!(
-        recent.find(&format!("#{second} ")).unwrap() < recent.find(&format!("#{first} ")).unwrap()
-    );
-    let output = command(dir.path(), &["undo", "999", "--json"]);
-    assert_eq!(output.status.code(), Some(1));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["state"], "rejected");
-    assert!(!dir.path().join("calls").exists());
-    for args in [
-        vec!["moves", "--limit", "-1"],
-        vec!["undo"],
-        vec!["undo", "0"],
-    ] {
-        assert!(!command(dir.path(), &args).status.success());
+/// An Inbox-to-Archive intent as the sync and the tests record it.
+fn intent<'a>(key: &'a MailKey, via: &'a str, at: i64) -> MoveIntent<'a> {
+    MoveIntent {
+        key,
+        from: INBOX,
+        to: ARCHIVE,
+        via,
+        at,
+        set_id: None,
+        label: None,
     }
 }
-
-mod common;
-use common::{completion, Server};
-use serde_json::{json, Value};
-
 fn configure_classifier(dir: &Path, url: &str, allow: bool) {
     let file = dir.join("stagecoach.toml");
     let old = fs::read_to_string(&file).unwrap();
@@ -288,44 +93,296 @@ fn value(output: Output, expected_code: i32) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// Without a classifier a dry run still lists the inbox and reports the gap: through the
+/// configured account and backend without marking or moving anything or opening a database;
+/// on an empty inbox without hiding behind `seen=0`; and as one JSON object carrying the
+/// exit code, with a configured webhook that is never called and nothing cached.
+#[test]
+fn dry_run_uses_configured_local_backend_and_reports_missing_classifier() {
+    let dir = setup(false);
+    let output = command(
+        dir.path(),
+        &["sync", "--dry-run", "--config", "stagecoach.toml"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("seen=1"), "{stdout}");
+    assert!(stdout.contains("executed=0"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no classifier configured"));
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("--account=fixture"));
+    assert!(calls.contains("message read"));
+    assert!(!calls.contains("--seen") && !calls.contains("message move"));
+    assert!(!dir.path().join("state.db").exists());
+    let dir = setup(true);
+    let output = command(dir.path(), &["sync", "--dry-run"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("seen=0"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no classifier configured"));
+    append_config(dir.path(), "\n[notify]\nbackend='webhook'\nurl='http://127.0.0.1:1'\nstate_file='alerts.json'\nwindow_seconds=30\ntimeout_seconds=1\n");
+    let reply = value(command(dir.path(), &["sync", "--dry-run", "--json"]), 1);
+    assert_eq!(reply["seen"], 0, "{reply}");
+    assert_eq!(reply["exit_code"], 1);
+    assert_eq!(reply["service_failure"], "no classifier configured");
+    assert!(!dir.path().join("alerts.json").exists());
+    // With existing state the same failure is reported in JSON and poisons nothing.
+    let dir = setup(false);
+    let path = dir.path().join("state.db");
+    drop(SqliteStore::open(&path).unwrap());
+    let reply = value(command(dir.path(), &["sync", "--dry-run", "--json"]), 1);
+    assert_eq!(reply["service_failure"], "no classifier configured");
+    assert_eq!(
+        (reply["seen"].as_u64(), reply["executed"].as_u64()),
+        (Some(1), Some(0))
+    );
+    assert_eq!(reply["exit_code"], 1);
+    let store = SqliteStore::open_read_only(&path).unwrap();
+    assert!(store
+        .verdict(&MailKey("one@example.test".into()))
+        .unwrap()
+        .is_none());
+    assert!(store.recent_moves(10).unwrap().is_empty());
+}
+
+/// `status` reports the protective state — the open intent, the unjudgeable verdict with its
+/// retry time, the recent moves newest-first with the ids undo takes — in JSON and in text,
+/// without touching the mailbox; the retired `moves` command and malformed undo arguments fail.
+#[test]
+fn status_reports_protective_state_and_recent_move_ids_without_mailbox_access() {
+    let dir = setup(false);
+    let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
+    let key = MailKey("one@example.test".into());
+    let id = store.begin_move(intent(&key, "sync", 0), None).unwrap();
+    store
+        .put_verdict(&Verdict {
+            score: None,
+            key,
+            body: VerdictBody::Unjudgeable {
+                error: "invalid twice".into(),
+                fail_count: 2,
+                retry_after: 1234,
+            },
+            model: "fixture".into(),
+            policy: "p1".into(),
+            at: 0,
+        })
+        .unwrap();
+    let output = command(dir.path(), &["status", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(state["unjudgeable"][0]["body"]["retry_after"], 1234);
+    assert_eq!(state["open_intents"][0]["id"], id);
+    assert_eq!(state["recent_moves"][0]["state"], "intent");
+    assert_eq!(
+        store.get_move(id).unwrap().unwrap().state,
+        MoveState::Intent
+    );
+    assert_eq!(state["recent_moves"].as_array().unwrap().len(), 1);
+    assert!(!dir.path().join("calls").exists());
+    let dir = setup(true);
+    let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
+    let first = store
+        .begin_move(intent(&MailKey("first".into()), "test", 1), None)
+        .unwrap();
+    let second = store
+        .begin_move(intent(&MailKey("second".into()), "test", 2), None)
+        .unwrap();
+    store.finish_move(first, MoveState::Executed).unwrap();
+    store.finish_move(second, MoveState::Executed).unwrap();
+    let result = value(command(dir.path(), &["status", "--json"]), 0);
+    assert_eq!(result["recent_moves"][0]["id"], second);
+    assert_eq!(result["recent_moves"][1]["id"], first);
+    assert!(!command(dir.path(), &["moves"]).status.success());
+    let output = command(dir.path(), &["status"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Open intents:\n  none\n"));
+    let recent = text.split_once("Recent moves:\n").unwrap().1;
+    assert!(recent.contains(&format!("#{second} second: Inbox -> Archive (executed)")));
+    assert!(
+        recent.find(&format!("#{second} ")).unwrap() < recent.find(&format!("#{first} ")).unwrap()
+    );
+    let rejected = value(command(dir.path(), &["undo", "999", "--json"]), 1);
+    assert_eq!(rejected["state"], "rejected");
+    assert!(!dir.path().join("calls").exists());
+    for args in [
+        vec!["moves", "--limit", "-1"],
+        vec!["undo"],
+        vec!["undo", "0"],
+    ] {
+        assert!(!command(dir.path(), &args).status.success());
+    }
+}
+
+/// Configuration is explicit: defaults, relative paths, the folder allowlist and every
+/// validation reject a misspelled key, an unsafe destination or a malformed URL, with or
+/// without a classifier; and the shipped example loads.
+#[test]
+fn config_defaults_paths_validation_and_example_are_explicit() {
+    let dir = setup(false);
+    let file = dir.path().join("stagecoach.toml");
+    let config = Config::load(Some(&file)).unwrap();
+    assert_eq!(config.database, dir.path().join("state.db"));
+    assert_eq!(config.batch_cap, 3);
+    assert_eq!(config.auto_move.classes, ["merchant_promotion"]);
+    assert!(config.auto_move.require_seen);
+    assert_eq!(config.backend().account.as_deref(), Some("fixture"));
+    for invalid in [
+        "batch_cap = 0",
+        "batch_cp = 3",
+        "[classifier]\nmodel='x'",
+        "[himalaya]\ntimeout_seconds=0",
+        "[auto_move]\nscore_low=0.9\nscore_high=0.2",
+        "[auto_move]\nfolders=['Unknown']",
+        "[auto_move]\nrequire_seem=false",
+    ] {
+        fs::write(&file, invalid).unwrap();
+        assert!(Config::load(Some(&file)).is_err(), "{invalid}");
+    }
+    fs::write(&file, "[auto_move]\nrequire_seen=false\nclasses=[]").unwrap();
+    let config = Config::load(Some(&file)).unwrap();
+    assert!(!config.auto_move.require_seen);
+    assert!(config.auto_move.classes.is_empty());
+    let dir = setup(false);
+    configure_classifier(dir.path(), "http://127.0.0.1:1", false);
+    let file = dir.path().join("stagecoach.toml");
+    let original = fs::read_to_string(&file).unwrap();
+    for text in [
+        original.replace("allow_writes = false", "allow_write = true"),
+        original.replace("timeout_seconds=2", "timeout_seconds=0"),
+        original.replace("timeout_seconds=2", "timeout_seconds=2\nbody_chars=0"),
+        original.replace("timeout_seconds=2", "timeout_seconds=2\nfolders=['Trash']"),
+        original.replace("[auto_move]", "[auto_move]\nclasses=['typo']"),
+        original.replace("folders = [\"Finance\"]", "folders = [\"Trash\"]"),
+        original.replace("folders = [\"Finance\"]", "folders = [\"INBOX\"]"),
+        original.replace("http://127.0.0.1:1", "http://[invalid"),
+    ] {
+        fs::write(&file, &text).unwrap();
+        assert!(
+            Config::load(Some(&file)).is_err(),
+            "{}",
+            text.lines().last().unwrap()
+        );
+    }
+    let dir = setup(true);
+    configure_classifier(dir.path(), "http://127.0.0.1:1", false);
+    append_config(dir.path(), "[scorer]\nbase_url='http://127.0.0.1:1'\nkey_file='score.key'\n[notify]\nbackend='command'\nprogram='./scripts/notify'\n");
+    let config = Config::load(Some(&dir.path().join("stagecoach.toml"))).unwrap();
+    let c = config.classifier.as_ref().unwrap();
+    assert_eq!(c.key_file, dir.path().join("dummy.key"));
+    assert_eq!(c.policy_file, dir.path().join("policy.md"));
+    assert_eq!(c.body_chars, 8000);
+    assert_eq!(
+        config.scorer.as_ref().unwrap().key_file,
+        dir.path().join("score.key")
+    );
+    assert_eq!(config.scorer.as_ref().unwrap().model, "jev-latest");
+    assert_eq!(
+        config.notify.state_file,
+        dir.path().join("notify-state.json")
+    );
+    let stagecoach_notify::Backend::Command { program } = &config.notify.backend else {
+        panic!("command backend expected")
+    };
+    assert_eq!(program, &dir.path().join("./scripts/notify"));
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stagecoach.example.toml");
+    let config = Config::load(Some(&example)).unwrap();
+    assert!(!config.allow_writes);
+    assert!(config.classifier.is_some());
+    assert!(config.scorer.is_none());
+}
+
+#[test]
+fn bad_arguments_and_missing_config_fail_before_any_backend_call() {
+    let dir = setup(false);
+    for args in [
+        vec!["sync", "--dry-run", "--config"],
+        vec!["status", "--dry-run"],
+        vec!["sync", "--dry-run", "--config", "missing.toml"],
+        vec!["sync", "--dry-run", "--dry-run"],
+    ] {
+        assert!(!command(dir.path(), &args).status.success());
+    }
+    assert!(!dir.path().join("calls").exists());
+    assert!(command(dir.path(), &["--help"]).status.success());
+}
+
+/// A writable sync needs both the classifier and `allow_writes`: any other combination is
+/// refused before the backend, the database, its lock or the notifier is touched, in JSON and
+/// in text.
 #[test]
 fn write_gate_requires_both_settings_before_any_io() {
-    for classifier in [false, true] {
-        for allow in [false, true] {
-            if classifier && allow {
-                continue;
-            }
-            let dir = setup(false);
-            if classifier {
-                configure_classifier(dir.path(), "http://127.0.0.1:1", allow);
-                fs::remove_file(dir.path().join("policy.md")).unwrap();
-                fs::remove_file(dir.path().join("dummy.key")).unwrap();
+    for (classifier, allow, json) in [
+        (false, false, true),
+        (false, true, true),
+        (true, false, true),
+        (false, false, false),
+    ] {
+        let dir = setup(false);
+        if classifier {
+            configure_classifier(dir.path(), "http://127.0.0.1:1", allow);
+            fs::remove_file(dir.path().join("policy.md")).unwrap();
+            fs::remove_file(dir.path().join("dummy.key")).unwrap();
+        } else {
+            let file = dir.path().join("stagecoach.toml");
+            let old = fs::read_to_string(&file).unwrap();
+            fs::write(file, format!("allow_writes = {allow}\n{old}")).unwrap();
+        }
+        let output = command(
+            dir.path(),
+            if json {
+                &["sync", "--json"][..]
             } else {
-                let file = dir.path().join("stagecoach.toml");
-                let old = fs::read_to_string(&file).unwrap();
-                fs::write(file, format!("allow_writes = {allow}\n{old}")).unwrap();
-            }
-            let reply = value(command(dir.path(), &["sync", "--json"]), 1);
+                &["sync"][..]
+            },
+        );
+        assert_eq!(output.status.code(), Some(1));
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(said.contains("requires --dry-run"), "{said}");
+        if json {
+            let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert!(reply["error"].as_str().unwrap().contains("[classifier]"));
             assert!(reply["error"]
                 .as_str()
                 .unwrap()
                 .contains("allow_writes = true"));
-            for name in ["calls", "state.db", "state.db.lock", "notify-state.json"] {
-                assert!(!dir.path().join(name).exists(), "{name}");
-            }
+        }
+        for name in ["calls", "state.db", "state.db.lock", "notify-state.json"] {
+            assert!(!dir.path().join(name).exists(), "{name}");
         }
     }
 }
 
+/// A configured dry run judges and plans through the classifier's documented request, and
+/// changes nothing: not one byte of the database, not the pending intent already recorded,
+/// not the notifier.
 #[test]
 fn configured_dry_run_judges_and_plans_without_persisting_or_notifying() {
     let dir = setup(false);
     let server = Server::new(vec![completion(Some("Finance"))]);
     configure_classifier(dir.path(), &server.url, false);
+    let notifier = Server::new(vec![]);
+    append_config(
+        dir.path(),
+        &format!(
+            "\n[notify]\nbackend='webhook'\nurl={:?}\nstate_file='alerts.json'\n",
+            notifier.url
+        ),
+    );
     let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
     store
         .put_setting("last_run", "{\"marker\":\"earlier\"}")
+        .unwrap();
+    let pending = store
+        .begin_move(intent(&MailKey("one@example.test".into()), "sync", 0), None)
         .unwrap();
     drop(store);
     let before = fs::read(dir.path().join("state.db")).unwrap();
@@ -347,11 +404,15 @@ fn configured_dry_run_judges_and_plans_without_persisting_or_notifying() {
         store.get_setting("last_run").unwrap().as_deref(),
         Some("{\"marker\":\"earlier\"}")
     );
-    assert!(store.recent_moves(10).unwrap().is_empty());
+    assert_eq!(store.recent_moves(10).unwrap().len(), 1);
+    assert_eq!(
+        store.get_move(pending).unwrap().unwrap().state,
+        MoveState::Intent
+    );
     assert!(!fs::read_to_string(dir.path().join("calls"))
         .unwrap()
         .contains("message move"));
-    assert!(!dir.path().join("notify-state.json").exists());
+    assert!(!dir.path().join("alerts.json").exists());
     let requests = server.finish();
     assert!(requests[0].0.starts_with("POST /chat/completions "));
     assert_eq!(requests[0].1["model"], "fixture-model");
@@ -359,8 +420,11 @@ fn configured_dry_run_judges_and_plans_without_persisting_or_notifying() {
         requests[0].1["response_format"]["json_schema"]["schema"]["properties"]["folder"]["enum"],
         json!(["Finance", null])
     );
+    assert!(notifier.finish().is_empty());
 }
 
+/// A writable sync moves the mail; undo then records a distinct, durable reversal set that
+/// names the original move, restores the Inbox and lets the next sync leave the mail alone.
 #[test]
 fn writable_cli_moves_then_undo_protects_against_next_sync() {
     let dir = setup(false);
@@ -380,8 +444,11 @@ fn writable_cli_moves_then_undo_protects_against_next_sync() {
     assert_eq!(status["last_run"]["exit_code"], 0);
     assert!(status["last_run"]["completed_at"].as_u64().unwrap() > 0);
     assert!(status["last_run"].get("plan").is_none());
-    let moves = value(command(dir.path(), &["status", "--json"]), 0);
-    let id = moves["recent_moves"][0]["id"].as_i64().unwrap();
+    let id = status["recent_moves"][0]["id"].as_i64().unwrap();
+    let source = status["recent_moves"][0]["set_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let config_path = dir.path().join("stagecoach.toml");
     let original = fs::read_to_string(&config_path).unwrap();
     fs::write(
@@ -400,19 +467,28 @@ fn writable_cli_moves_then_undo_protects_against_next_sync() {
         fs::read_to_string(dir.path().join("location")).unwrap(),
         INBOX
     );
+    let store = SqliteStore::open_read_only(dir.path().join("state.db")).unwrap();
+    let reverse = undone["set_id"].as_str().unwrap();
+    assert_ne!(Some(reverse), Some(source.as_str()));
+    let rows = store.changes(Some(reverse), "owner").unwrap();
+    let [ChangeRecord::Move(row)] = rows.as_slice() else {
+        panic!("one reversal move expected")
+    };
+    assert_eq!(row.reverses, Some(id));
+    assert!(row.label.as_deref().unwrap().starts_with("Undo, "));
+    assert_eq!(undone["move_id"], row.id);
+    assert_eq!(
+        store.get_move(id).unwrap().unwrap().undone_by,
+        undone["move_id"].as_i64()
+    );
     fs::write(&config_path, original).unwrap();
     let next = value(command(dir.path(), &["sync", "--verbose", "--json"]), 0);
     assert_eq!(next["judged"], 0);
     assert_eq!(next["executed"], 0);
     assert_eq!(next["plan"][0]["decision"]["verdict"], "hands_off");
-    let store = SqliteStore::open_read_only(dir.path().join("state.db")).unwrap();
     assert!(store
         .is_hands_off(&MailKey("one@example.test".into()))
         .unwrap());
-    assert_eq!(
-        store.get_move(id).unwrap().unwrap().undone_by,
-        undone["move_id"].as_i64()
-    );
 }
 
 #[test]
@@ -584,36 +660,6 @@ fn classifier_startup_and_key_failures_are_loud_without_caching() {
 }
 
 #[test]
-fn config_paths_and_example_are_valid() {
-    let dir = setup(true);
-    configure_classifier(dir.path(), "http://127.0.0.1:1", false);
-    append_config(dir.path(), "[scorer]\nbase_url='http://127.0.0.1:1'\nkey_file='score.key'\n[notify]\nbackend='command'\nprogram='./scripts/notify'\n");
-    let config = Config::load(Some(&dir.path().join("stagecoach.toml"))).unwrap();
-    let c = config.classifier.as_ref().unwrap();
-    assert_eq!(c.key_file, dir.path().join("dummy.key"));
-    assert_eq!(c.policy_file, dir.path().join("policy.md"));
-    assert_eq!(c.body_chars, 8000);
-    assert_eq!(
-        config.scorer.as_ref().unwrap().key_file,
-        dir.path().join("score.key")
-    );
-    assert_eq!(config.scorer.as_ref().unwrap().model, "jev-latest");
-    assert_eq!(
-        config.notify.state_file,
-        dir.path().join("notify-state.json")
-    );
-    let stagecoach_notify::Backend::Command { program } = &config.notify.backend else {
-        panic!("command backend expected")
-    };
-    assert_eq!(program, &dir.path().join("./scripts/notify"));
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stagecoach.example.toml");
-    let config = Config::load(Some(&example)).unwrap();
-    assert!(!config.allow_writes);
-    assert!(config.classifier.is_some());
-    assert!(config.scorer.is_none());
-}
-
-#[test]
 fn empty_configured_inbox_succeeds_without_contacting_classifier() {
     let dir = setup(true);
     configure_classifier(dir.path(), "http://127.0.0.1:1", false);
@@ -669,27 +715,9 @@ fn invalid_model_content_is_cached_with_backoff_and_reported_by_status() {
     assert_eq!(next["executed"], 0);
 }
 
-#[test]
-fn unsafe_or_misspelled_configuration_is_rejected() {
-    let dir = setup(false);
-    configure_classifier(dir.path(), "http://127.0.0.1:1", false);
-    let file = dir.path().join("stagecoach.toml");
-    let original = fs::read_to_string(&file).unwrap();
-    for text in [
-        original.replace("allow_writes = false", "allow_write = true"),
-        original.replace("timeout_seconds=2", "timeout_seconds=0"),
-        original.replace("timeout_seconds=2", "timeout_seconds=2\nbody_chars=0"),
-        original.replace("timeout_seconds=2", "timeout_seconds=2\nfolders=['Trash']"),
-        original.replace("[auto_move]", "[auto_move]\nclasses=['typo']"),
-        original.replace("folders = [\"Finance\"]", "folders = [\"Trash\"]"),
-        original.replace("folders = [\"Finance\"]", "folders = [\"INBOX\"]"),
-        original.replace("http://127.0.0.1:1", "http://[invalid"),
-    ] {
-        fs::write(&file, text).unwrap();
-        assert!(Config::load(Some(&file)).is_err());
-    }
-}
-
+/// An automatic set id goes through the CLI: every message returns to the Inbox under the
+/// CLI's name in one durable reversal set, a replay writes nothing, and an unknown set is a
+/// harmless no-op.
 #[test]
 fn cli_undo_accepts_automatic_set_id_and_restores_both_messages() {
     let dir = setup(false);
@@ -734,7 +762,13 @@ fn cli_undo_accepts_automatic_set_id_and_restores_both_messages() {
             .undone_by
             .is_some());
     }
-    assert_eq!(store.changes(Some(reverse_set), "cli").unwrap().len(), 2);
+    let reversals = store.changes(Some(reverse_set), "cli").unwrap();
+    assert_eq!(reversals.len(), 2);
+    assert!(reversals
+        .iter()
+        .all(|r| matches!(r, ChangeRecord::Move(m) if m.via == "cli")));
+    let text = stagecoach_cli::output::human("undo", &result);
+    assert!(!text.contains("move null"));
     let replay = value(command(dir.path(), &["undo", set, "--json"]), 0);
     assert!(replay["changes"].as_array().unwrap().is_empty());
     assert_eq!(store.recent_moves(10).unwrap().len(), 4);
@@ -743,7 +777,6 @@ fn cli_undo_accepts_automatic_set_id_and_restores_both_messages() {
         .success());
 }
 
-/// Config values are private: a parse fault names the line and the key, never the source text or the value.
 #[test]
 fn config_faults_never_quote_values() {
     let dir = tempfile::tempdir().unwrap();
@@ -773,8 +806,11 @@ fn config_faults_never_quote_values() {
     }
 }
 
+/// `matters --json` opens the state read-only and never contacts the mailbox: with no
+/// database it lists nothing, and matters stay off until enabled with their prerequisites; a
+/// record last seen outside every configured calendar is reported frozen from the stored record.
 #[test]
-fn briefing_opens_read_only_and_matters_default_off() {
+fn briefing_opens_read_only_reports_frozen_records_and_defaults_matters_off() {
     let dir = setup(true);
     let cfg = Config::load(Some(&dir.path().join("stagecoach.toml"))).unwrap();
     assert!(!cfg.matters.enabled);
@@ -791,6 +827,22 @@ fn briefing_opens_read_only_and_matters_default_off() {
     )
     .unwrap();
     assert!(Config::load(Some(&dir.path().join("stagecoach.toml"))).is_err());
+    let dir = setup(true);
+    let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
+    let record = serde_json::from_value(json!({
+        "matter": {"uid":"thread","title":"Sign","kind":"waiting","state":"open","keys":[],"mails":[]},
+        "calendar":"personal","question":null,"mem_pointer":null,
+        "cache":{"todo":{"id":"item.ics","uid":"thread","calendar":"waiting","title":"Sign",
+                        "component":"todo","sequence":0,"recurring":false,"attendees":[],"busy":false},
+                 "mails":[],"outcomes":[]}
+    })).unwrap();
+    store.save_matter(&record).unwrap();
+    let result = value(command(dir.path(), &["matters", "--json"]), 0);
+    assert_eq!(result["frozen"][0]["uid"], "thread");
+    assert_eq!(result["frozen"][0]["calendar"], "personal");
+    assert_eq!(result["frozen"][0]["frozen"], true);
+    assert_eq!(result["waiting"], json!([]));
+    assert!(!dir.path().join("calls").exists());
 }
 
 #[test]
@@ -810,16 +862,12 @@ fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
     .unwrap();
     fs::write(path.join("location"), "Archive").unwrap();
     let store = SqliteStore::open(path.join("state.db")).unwrap();
+    let key = MailKey("one@example.test".into());
     let move_id = store
         .begin_move(
-            stagecoach_types::MoveIntent {
-                key: &MailKey("one@example.test".into()),
-                from: INBOX,
-                to: ARCHIVE,
-                via: "sync",
-                at: 0,
+            MoveIntent {
                 set_id: Some("partial"),
-                label: None,
+                ..intent(&key, "sync", 0)
             },
             None,
         )
@@ -943,29 +991,6 @@ waiting_lists = ["Waiting"]
     groups.waiting_lists = Some(vec![]);
     assert!(groups.resolve(&calendars, "Tasks", "Waiting").is_err());
 }
-
-#[test]
-fn briefing_reports_the_last_observed_outside_calendar_from_older_records() {
-    let dir = setup(true);
-    let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
-    let record = serde_json::from_value(json!({
-        "matter": {"uid":"thread","title":"Sign","kind":"waiting","state":"open","keys":[],"mails":[]},
-        "calendar":"personal","question":null,"mem_pointer":null,
-        "cache":{"todo":{"id":"item.ics","uid":"thread","calendar":"waiting","title":"Sign",
-                        "component":"todo","sequence":0,"recurring":false,"attendees":[],"busy":false},
-                 "mails":[],"outcomes":[]}
-    })).unwrap();
-    store.save_matter(&record).unwrap();
-    let result = value(command(dir.path(), &["matters", "--json"]), 0);
-    assert_eq!(result["frozen"][0]["uid"], "thread");
-    assert_eq!(result["frozen"][0]["calendar"], "personal");
-    assert_eq!(result["frozen"][0]["frozen"], true);
-    assert_eq!(result["waiting"], json!([]));
-    assert!(!dir.path().join("calls").exists());
-}
-
-#[path = "command/matter_actions.rs"]
-mod matter_actions;
 
 #[test]
 fn configured_cascade_persists_decider_score_without_calling_classifier_or_scorer() {

@@ -1,5 +1,4 @@
 use serde_json::{json, Value};
-pub use stagecoach_sync::health::record_run;
 use stagecoach_sync::run::Report;
 use stagecoach_types::*;
 
@@ -13,18 +12,6 @@ pub fn status(store: &dyn Store) -> Result<Value, String> {
     }))
 }
 
-pub fn undo(
-    mail: &dyn MailBackend,
-    store: &dyn Store,
-    folders: &[String],
-    id: i64,
-) -> Result<(Value, i32), String> {
-    crate::undo::execute(mail, store, folders, id)
-}
-
-pub fn sync(report: &Report) -> Value {
-    sync_verbose(report, false)
-}
 pub fn sync_verbose(report: &Report, verbose: bool) -> Value {
     let mut value = report.summary();
     if report.matter_set.is_some() {

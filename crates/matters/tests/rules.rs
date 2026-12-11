@@ -52,6 +52,13 @@ fn context() -> Context {
         quotes_owner: false,
     }
 }
+fn context_with(platform_mirror: bool, quotes_owner: bool) -> Context {
+    Context {
+        platform_mirror,
+        quotes_owner,
+        ..context()
+    }
+}
 fn key(kind: KeyKind, value: &str) -> MatterKey {
     MatterKey {
         kind,
@@ -82,6 +89,12 @@ fn prior_mail() -> LinkedMail {
         sent_at: Some("2026-11-23T12:00:00Z".parse().unwrap()),
     }
 }
+fn link(task: &Matter, m: &Message, v: &Verdict, ctx: &Context) -> Link {
+    let Decision::Link(link) = decide(std::slice::from_ref(task), m, v, ctx) else {
+        panic!("{:?}", decide(std::slice::from_ref(task), m, v, ctx))
+    };
+    link
+}
 
 #[test]
 fn mid_includes_own_parents_and_references_once_and_excludes_fallbacks() {
@@ -97,8 +110,14 @@ fn mid_includes_own_parents_and_references_once_and_excludes_fallbacks() {
         expected
     );
     m.envelope.key = MailKey(format!("sha256:{}", "0".repeat(64)));
-    assert_eq!(keys(&m, &v).len(), 2);
+    let remaining: Vec<_> = keys(&m, &v).iter().map(ToString::to_string).collect();
+    assert_eq!(
+        remaining,
+        ["mid:parent@x", "mid:first@x"],
+        "a content-hash fallback is not an identity; the parents stay"
+    );
 }
+
 fn business(prefix: &str, valid: &str, short: &str) {
     for invalid in [short.to_owned(), format!("A{valid}"), format!("{valid}X")] {
         for (subject, step) in [(invalid.as_str(), ""), ("", invalid.as_str())] {
@@ -117,21 +136,17 @@ fn business(prefix: &str, valid: &str, short: &str) {
         assert_eq!(result, [format!("{prefix}:{valid}")]);
     }
 }
+/// Every business identifier is matched whole, in the subject or the step alike.
 #[test]
-fn order_key() {
-    business("order", "123-1234567-7654321", "123-123456-7654321");
-}
-#[test]
-fn ticket_key() {
-    business("ticket", "PTN 123456", "PTN 1234");
-}
-#[test]
-fn quote_key() {
-    business("quote", "QTEN123456", "QTEN12345");
-}
-#[test]
-fn request_key() {
-    business("request", "REQ1234-12345", "REQ1234-123");
+fn business_ids_match_exact_boundaries_in_subject_and_step() {
+    for (prefix, valid, short) in [
+        ("order", "123-1234567-7654321", "123-123456-7654321"),
+        ("ticket", "PTN 123456", "PTN 1234"),
+        ("quote", "QTEN123456", "QTEN12345"),
+        ("request", "REQ1234-12345", "REQ1234-123"),
+    ] {
+        business(prefix, valid, short);
+    }
 }
 
 #[test]
@@ -158,137 +173,273 @@ fn survey_reminders_share_sender_and_closing_date_or_open() {
     );
     assert_eq!(keys(&m, &v).len(), 1);
 }
+
+/// Nothing is created, linked or asked for mail the platform already mirrors, mail that
+/// matches no matter or cannot be judged, and a mail already linked under another policy.
 #[test]
-fn platform_mirror_neither_creates_nor_links() {
-    let ctx = Context {
-        platform_mirror: true,
-        ..context()
+fn nothing_for_mirror_unmatched_unjudgeable_or_already_linked_mail() {
+    let mut unjudgeable = verdict(Kind::UserAction, "Pay", None);
+    unjudgeable.body = VerdictBody::Unjudgeable {
+        error: "bad".into(),
+        fail_count: 1,
+        retry_after: 1,
     };
-    let v = verdict(Kind::UserAction, "Review", None);
-    assert_eq!(decide(&[], &reply(), &v, &ctx), Decision::Nothing);
-    assert_eq!(
-        decide(
-            &[matter(MatterKind::Waiting, State::Done)],
-            &reply(),
-            &v,
-            &ctx
+    let mut revised = verdict(Kind::Waiting, "Wait", None);
+    revised.policy = "revised".into();
+    let mut linked = matter(MatterKind::UserAction, State::Open);
+    linked.mails.push(LinkedMail {
+        key: reply().envelope.key,
+        ..prior_mail()
+    });
+    let mut same_message_id = linked.clone();
+    same_message_id.mails[0].key = MailKey("other-source".into());
+    same_message_id.mails[0].message_id = Some(reply().envelope.key.0);
+    let review = verdict(Kind::UserAction, "Review", None);
+    for (name, matters, v, ctx) in [
+        (
+            "platform mirror without a matter",
+            vec![],
+            review.clone(),
+            context_with(true, false),
         ),
-        Decision::Nothing
-    );
+        (
+            "platform mirror with a matter",
+            vec![matter(MatterKind::Waiting, State::Done)],
+            review,
+            context_with(true, false),
+        ),
+        (
+            "unmatched reference",
+            vec![],
+            verdict(Kind::Reference, "", None),
+            context(),
+        ),
+        (
+            "unmatched reading suggestion",
+            vec![],
+            verdict(Kind::OptionalReading, "", None),
+            context(),
+        ),
+        (
+            "unjudgeable mail",
+            vec![matter(MatterKind::Waiting, State::Open)],
+            unjudgeable,
+            context(),
+        ),
+        (
+            "linked mail rejudged under a new policy",
+            vec![linked],
+            revised.clone(),
+            context(),
+        ),
+        (
+            "linked message-id rejudged under a new policy",
+            vec![same_message_id],
+            revised,
+            context(),
+        ),
+    ] {
+        assert_eq!(
+            decide(&matters, &reply(), &v, &ctx),
+            Decision::Nothing,
+            "{name}"
+        );
+    }
 }
+
+/// A current action supplies the step and due; an unreadable or absent due keeps the
+/// existing one, and only the explicit action changes whose turn it is.
 #[test]
-fn rejudging_a_linked_mail_under_a_new_policy_changes_nothing() {
-    let mut v = verdict(Kind::Waiting, "Wait", None);
-    let mut task = matter(MatterKind::UserAction, State::Open);
-    let mut old = prior_mail();
-    old.key = reply().envelope.key;
-    task.mails.push(old);
-    v.policy = "revised".into();
-    assert_eq!(
-        decide(&[task.clone()], &reply(), &v, &context()),
-        Decision::Nothing
-    );
-    task.mails[0].key = MailKey("other-source".into());
-    task.mails[0].message_id = Some(reply().envelope.key.0);
-    assert_eq!(decide(&[task], &reply(), &v, &context()), Decision::Nothing);
-}
-#[test]
-fn new_action_updates_turn_step_and_due_and_claims_new_keys() {
-    let v = verdict(Kind::UserAction, "Sign QTEN123456", Some("2026-11-30"));
-    let Decision::Link(link) = decide(
-        &[matter(MatterKind::Waiting, State::Open)],
-        &reply(),
-        &v,
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(
-        link.changes,
-        Changes {
-            kind: Some(MatterKind::UserAction),
-            next_step: Some("Sign QTEN123456".into()),
-            due: Some(EventTime::Date("2026-11-30".into()))
-        }
-    );
-    assert_eq!(
-        link.new_keys,
-        [
-            key(KeyKind::Mid, "new@example.test"),
-            key(KeyKind::Quote, "QTEN123456")
-        ]
-    );
-}
-#[test]
-fn unreadable_due_keeps_existing_due() {
+fn link_changes_follow_the_step_and_due_and_claim_new_keys() {
+    let mut with_ask = matter(MatterKind::Waiting, State::Open);
+    with_ask.mails.push(prior_mail());
+    let own_key = [key(KeyKind::Mid, "new@example.test")];
+    let mut rows = vec![
+        (
+            "dated action turns a waiting matter",
+            matter(MatterKind::Waiting, State::Open),
+            "Sign QTEN123456",
+            "2026-11-30",
+            Changes {
+                kind: Some(MatterKind::UserAction),
+                next_step: Some("Sign QTEN123456".into()),
+                due: Some(EventTime::Date("2026-11-30".into())),
+            },
+            vec![
+                key(KeyKind::Mid, "new@example.test"),
+                key(KeyKind::Quote, "QTEN123456"),
+            ],
+        ),
+        (
+            "undated action only turns the matter",
+            with_ask,
+            "",
+            "",
+            Changes {
+                kind: Some(MatterKind::UserAction),
+                ..Changes::default()
+            },
+            own_key.to_vec(),
+        ),
+    ];
     for bad in [
         "2026-02-30",
         "soon",
         "2026-11-30T09:00:00",
         "2026-11-30 09:00:00Z",
     ] {
-        let Decision::Link(link) = decide(
-            &[matter(MatterKind::UserAction, State::Open)],
-            &reply(),
-            &verdict(Kind::UserAction, "Pay", Some(bad)),
-            &context(),
-        ) else {
-            panic!()
-        };
-        assert_eq!(link.changes.due, None);
-        assert_eq!(link.changes.next_step.as_deref(), Some("Pay"));
+        rows.push((
+            bad,
+            matter(MatterKind::UserAction, State::Open),
+            "Pay",
+            bad,
+            Changes {
+                next_step: Some("Pay".into()),
+                ..Changes::default()
+            },
+            own_key.to_vec(),
+        ));
     }
-}
-#[test]
-fn waiting_on_owner_action_asks_before_changing_turn() {
-    let Decision::Ask { link, question } = decide(
-        &[matter(MatterKind::UserAction, State::Open)],
-        &reply(),
-        &verdict(Kind::Waiting, "Wait", None),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(link.changes, Changes::default());
-    assert_eq!(question, "Is your step done? Then I'll move it to waiting.");
-}
-#[test]
-fn business_and_thread_keys_identifying_different_matters_defer() {
-    let mut other = matter(MatterKind::Waiting, State::Open);
-    other.uid = "second".into();
-    other.keys = vec![key(KeyKind::Order, "123-1234567-1234567")];
-    let mut m = reply();
-    m.envelope.subject = "123-1234567-1234567".into();
-    let Decision::Ambiguous(ids) = decide(
-        &[other, matter(MatterKind::UserAction, State::Open)],
-        &m,
-        &verdict(Kind::Reference, "", None),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(ids, ["second", "todo"]);
+    for (name, task, step, deadline, changes, new_keys) in rows {
+        let found = link(
+            &task,
+            &reply(),
+            &verdict(
+                Kind::UserAction,
+                step,
+                Some(deadline).filter(|d| !d.is_empty()),
+            ),
+            &context(),
+        );
+        assert_eq!(found.changes, changes, "{name}");
+        assert_eq!(found.new_keys, new_keys, "{name}");
+    }
 }
 
+/// Changing the turn of the owner's action asks first, with the question for the trigger;
+/// the same mail to a waiting matter only links.
 #[test]
-fn older_ask_links_as_news() {
-    let mut task = matter(MatterKind::Waiting, State::Open);
-    task.mails.push(prior_mail());
-    let mut m = reply();
-    m.envelope.date = "2026-11-23T19:00:00+11:00".into();
-    for state in [State::Open, State::Done] {
-        task.state = state;
-        let Decision::Link(link) = decide(
-            std::slice::from_ref(&task),
-            &m,
-            &verdict(Kind::UserAction, "Earlier", None),
-            &context(),
-        ) else {
-            panic!()
-        };
-        assert_eq!(link.changes, Changes::default());
+fn owner_turn_changes_ask_before_linking() {
+    for (kind, quotes_owner, incoming, step, question) in [
+        (
+            MatterKind::UserAction,
+            false,
+            Kind::Waiting,
+            "Wait",
+            Some("Is your step done? Then I'll move it to waiting."),
+        ),
+        (
+            MatterKind::UserAction,
+            true,
+            Kind::Reference,
+            "",
+            Some("You replied: is this step done?"),
+        ),
+        (MatterKind::Waiting, true, Kind::Reference, "", None),
+    ] {
+        let decision = decide(
+            &[matter(kind, State::Open)],
+            &reply(),
+            &verdict(incoming, step, None),
+            &context_with(false, quotes_owner),
+        );
+        match (decision, question) {
+            (
+                Decision::Ask {
+                    link,
+                    question: asked,
+                },
+                Some(expected),
+            ) => {
+                assert_eq!(asked, expected);
+                assert_eq!(link.changes, Changes::default());
+            }
+            (Decision::Link(_), None) => {}
+            (other, _) => panic!("{other:?}"),
+        }
     }
 }
+
+/// Matters matched through different keys defer together, naming every candidate in the
+/// order stored regardless of how the parents are listed.
+#[test]
+fn ambiguous_candidates_defer_with_stable_uid_order() {
+    let mut threaded = matter(MatterKind::Waiting, State::Open);
+    threaded.uid = "second".into();
+    threaded.keys = vec![key(KeyKind::Order, "123-1234567-1234567")];
+    let mut business = reply();
+    business.envelope.subject = "123-1234567-1234567".into();
+    let mut quoted = matter(MatterKind::UserAction, State::Open);
+    quoted.keys = vec![key(KeyKind::Quote, "QTEN123456")];
+    let mut done = matter(MatterKind::UserAction, State::Done);
+    done.uid = "done".into();
+    let mut quoted_reply = reply();
+    quoted_reply.envelope.subject = "Re: QTEN123456".into();
+    let mut other_parent = matter(MatterKind::Waiting, State::Open);
+    other_parent.uid = "second".into();
+    other_parent.keys = vec![key(KeyKind::Mid, "other@x")];
+    let mut two_parents = reply();
+    two_parents.in_reply_to.push(MailKey("other@x".into()));
+    for (name, tasks, mut m, ids, reverse) in [
+        (
+            "business key and thread",
+            vec![threaded, matter(MatterKind::UserAction, State::Open)],
+            business,
+            ["second", "todo"],
+            false,
+        ),
+        (
+            "open and done copies",
+            vec![done, quoted],
+            quoted_reply,
+            ["done", "todo"],
+            false,
+        ),
+        (
+            "two parents",
+            vec![matter(MatterKind::Waiting, State::Open), other_parent],
+            two_parents,
+            ["todo", "second"],
+            true,
+        ),
+    ] {
+        for _ in 0..1 + usize::from(reverse) {
+            let Decision::Ambiguous(found) =
+                decide(&tasks, &m, &verdict(Kind::Reference, "", None), &context())
+            else {
+                panic!("{name}")
+            };
+            assert_eq!(found, ids, "{name}");
+            if reverse {
+                m.in_reply_to.reverse();
+            }
+        }
+    }
+}
+
+/// Mail older than the latest ask, or without a date, links as news and never replaces it.
+#[test]
+fn older_or_undated_mail_links_without_replacing_the_ask() {
+    let mut task = matter(MatterKind::Waiting, State::Open);
+    task.mails.push(prior_mail());
+    for (state, date, step, deadline) in [
+        (State::Open, "2026-11-23T19:00:00+11:00", "Earlier", None),
+        (State::Done, "2026-11-23T19:00:00+11:00", "Earlier", None),
+        (State::Open, "", "Review", Some("2026-12-12")),
+    ] {
+        task.state = state;
+        let mut m = reply();
+        m.envelope.date = date.into();
+        let found = link(
+            &task,
+            &m,
+            &verdict(Kind::UserAction, step, deadline),
+            &context(),
+        );
+        assert_eq!(found.changes, Changes::default(), "{state:?} {date:?}");
+    }
+}
+
 #[test]
 fn done_reopens_then_applies_the_normal_link_rules() {
     let v = verdict(Kind::UserAction, "Sign", None);
@@ -323,8 +474,11 @@ fn done_reopens_then_applies_the_normal_link_rules() {
         Decision::Nothing
     );
 }
+
+/// A new matter takes its title, step and due from the mail; the description names only
+/// related open matters, and a waiting matter is never dated.
 #[test]
-fn new_action_uses_subject_step_and_due_and_only_names_related_open_matters() {
+fn creation_uses_subject_step_due_and_only_names_related_open_matters() {
     let mut task = matter(MatterKind::UserAction, State::Open);
     task.mails.push(prior_mail());
     let mut done = task.clone();
@@ -333,228 +487,119 @@ fn new_action_uses_subject_step_and_due_and_only_names_related_open_matters() {
     let mut unrelated = task.clone();
     unrelated.title = "Other sender".into();
     unrelated.mails[0].sender_domain = Some("other.test".into());
-    let m = message(&"界".repeat(125));
-    let v = verdict(Kind::UserAction, "Sign", Some("2026-11-30T10:00:00+11:00"));
-    let Decision::Create {
-        kind,
-        title,
-        description,
-        due,
-        mail,
-        keys,
-    } = decide(&[done, unrelated, task], &m, &v, &context())
-    else {
-        panic!()
-    };
-    assert_eq!(kind, MatterKind::UserAction);
-    assert_eq!(title, "界".repeat(120));
-    assert_eq!(description, "Sign\n\nPossibly related: Earlier task");
-    assert_eq!(
-        due,
-        Some(EventTime::DateTime("2026-11-30T10:00:00+11:00".into()))
-    );
-    assert_eq!(mail.ask.as_deref(), Some("Sign"));
-    assert_eq!(keys, [key(KeyKind::Mid, "new@example.test")]);
-}
-#[test]
-fn waiting_creation_is_undated() {
-    let v = verdict(Kind::Waiting, "Wait for receipt", Some("2001-01-01"));
-    let Decision::Create {
-        kind,
-        due,
-        description,
-        ..
-    } = decide(&[], &message("Receipt"), &v, &context())
-    else {
-        panic!()
-    };
-    assert_eq!(kind, MatterKind::Waiting);
-    assert_eq!(due, None);
-    assert_eq!(description, "Wait for receipt");
-}
-#[test]
-fn unmatched_news_and_unjudgeable_mail_do_nothing() {
-    for kind in [Kind::Reference, Kind::OptionalReading] {
-        assert_eq!(
-            decide(&[], &reply(), &verdict(kind, "", None), &context()),
-            Decision::Nothing
-        );
-    }
-    let mut v = verdict(Kind::UserAction, "Pay", None);
-    v.body = VerdictBody::Unjudgeable {
-        error: "bad".into(),
-        fail_count: 1,
-        retry_after: 1,
-    };
-    assert_eq!(
-        decide(
-            &[matter(MatterKind::Waiting, State::Open)],
-            &reply(),
-            &v,
-            &context()
+    let long = message(&"界".repeat(125));
+    for (name, matters, m, kind, step, deadline) in [
+        (
+            "dated action",
+            vec![done, unrelated, task],
+            long,
+            Kind::UserAction,
+            "Sign",
+            Some("2026-11-30T10:00:00+11:00"),
         ),
-        Decision::Nothing
-    );
-}
-#[test]
-fn quoted_owner_reply_asks_on_owner_action_only() {
-    let ctx = Context {
-        quotes_owner: true,
-        ..context()
-    };
-    let v = verdict(Kind::Reference, "", None);
-    let Decision::Ask { link, question } = decide(
-        &[matter(MatterKind::UserAction, State::Open)],
-        &reply(),
-        &v,
-        &ctx,
-    ) else {
-        panic!()
-    };
-    assert_eq!(link.changes, Changes::default());
-    assert_eq!(question, "You replied: is this step done?");
-    assert!(matches!(
-        decide(
-            &[matter(MatterKind::Waiting, State::Open)],
-            &reply(),
-            &v,
-            &ctx
+        (
+            "waiting",
+            vec![],
+            message("Receipt"),
+            Kind::Waiting,
+            "Wait for receipt",
+            Some("2001-01-01"),
         ),
-        Decision::Link(_)
-    ));
-}
-
-#[test]
-fn open_and_completed_candidates_defer_together() {
-    let mut open = matter(MatterKind::UserAction, State::Open);
-    open.keys = vec![key(KeyKind::Quote, "QTEN123456")];
-    let mut done = matter(MatterKind::UserAction, State::Done);
-    done.uid = "done".into();
-    let mut message = reply();
-    message.envelope.subject = "Re: QTEN123456".into();
-    let Decision::Ambiguous(ids) = decide(
-        &[done, open],
-        &message,
-        &verdict(Kind::Reference, "", None),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(ids, ["done", "todo"]);
-}
-
-#[test]
-fn news_with_a_reading_suggestion_cannot_supersede_an_ask() {
-    let mut task = matter(MatterKind::Waiting, State::Open);
-    let Decision::Link(news) = decide(
-        std::slice::from_ref(&task),
-        &reply(),
-        &verdict(Kind::OptionalReading, "Read when convenient", None),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(news.mail.ask, None);
-    task.mails.push(news.mail);
-    let mut action = reply();
-    action.envelope.key = MailKey("ask@example.test".into());
-    action.envelope.date = "2026-11-20T12:00:00Z".into();
-    let Decision::Link(link) = decide(
-        &[task],
-        &action,
-        &verdict(Kind::UserAction, "Sign", None),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(link.changes.kind, Some(MatterKind::UserAction));
-}
-
-#[test]
-fn older_action_cannot_replace_a_newer_empty_step_ask() {
-    let mut task = matter(MatterKind::UserAction, State::Open);
-    let Decision::Link(newer) = decide(
-        std::slice::from_ref(&task),
-        &reply(),
-        &verdict(Kind::UserAction, "", Some("2026-12-12")),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(
-        newer.changes,
-        Changes {
-            due: Some(EventTime::Date("2026-12-12".into())),
-            ..Changes::default()
-        }
-    );
-    assert_eq!(newer.mail.ask.as_deref(), Some(""));
-    task.mails.push(newer.mail);
-    let mut older = reply();
-    older.envelope.key = MailKey("older@x".into());
-    older.envelope.date = "2026-11-10T12:00:00Z".into();
-    let mut v = verdict(Kind::UserAction, "Older", Some("2026-11-11"));
-    v.key = older.envelope.key.clone();
-    let Decision::Link(link) = decide(&[task], &older, &v, &context()) else {
-        panic!()
-    };
-    assert_eq!(link.changes, Changes::default());
-}
-
-#[test]
-fn undated_action_links_without_replacing_a_dated_ask() {
-    let mut task = matter(MatterKind::Waiting, State::Open);
-    task.mails.push(prior_mail());
-    let mut m = reply();
-    m.envelope.date.clear();
-    let Decision::Link(link) = decide(
-        &[task],
-        &m,
-        &verdict(Kind::UserAction, "Review", Some("2026-12-12")),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(link.changes, Changes::default());
-}
-
-#[test]
-fn current_action_without_step_or_deadline_changes_only_the_turn() {
-    let mut task = matter(MatterKind::Waiting, State::Open);
-    task.mails.push(prior_mail());
-    let Decision::Link(link) = decide(
-        &[task],
-        &reply(),
-        &verdict(Kind::UserAction, "", None),
-        &context(),
-    ) else {
-        panic!()
-    };
-    assert_eq!(
-        link.changes,
-        Changes {
-            kind: Some(MatterKind::UserAction),
-            ..Changes::default()
-        }
-    );
-}
-
-#[test]
-fn ambiguous_parents_defer_in_either_order() {
-    let first = matter(MatterKind::Waiting, State::Open);
-    let mut second = first.clone();
-    second.uid = "second".into();
-    second.keys = vec![key(KeyKind::Mid, "other@x")];
-    let tasks = [first, second];
-    let mut m = reply();
-    m.in_reply_to.push(MailKey("other@x".into()));
-    for _ in 0..2 {
-        let Decision::Ambiguous(ids) =
-            decide(&tasks, &m, &verdict(Kind::Reference, "", None), &context())
+    ] {
+        let Decision::Create {
+            kind: made,
+            title,
+            description,
+            due,
+            mail,
+            keys,
+        } = decide(&matters, &m, &verdict(kind, step, deadline), &context())
         else {
-            panic!()
+            panic!("{name}")
         };
-        assert_eq!(ids, ["todo", "second"]);
-        m.in_reply_to.reverse();
+        let (expected_kind, expected_title, expected_description, expected_due) = match name {
+            "dated action" => (
+                MatterKind::UserAction,
+                "界".repeat(120),
+                "Sign\n\nPossibly related: Earlier task".to_owned(),
+                Some(EventTime::DateTime("2026-11-30T10:00:00+11:00".into())),
+            ),
+            _ => (
+                MatterKind::Waiting,
+                "Receipt".into(),
+                "Wait for receipt".into(),
+                None,
+            ),
+        };
+        assert_eq!(made, expected_kind, "{name}");
+        assert_eq!(title, expected_title, "{name}");
+        assert_eq!(description, expected_description, "{name}");
+        assert_eq!(due, expected_due, "{name}");
+        assert_eq!(mail.ask.as_deref(), Some(step), "{name}");
+        assert_eq!(keys, [key(KeyKind::Mid, "new@example.test")], "{name}");
+    }
+}
+
+/// A reading suggestion is news, so a later action still becomes the ask; an action older
+/// than the ask cannot replace it.
+#[test]
+fn older_actions_and_reading_suggestions_cannot_supersede_an_ask() {
+    for (kind, first, first_changes, ask, second, whole) in [
+        (
+            MatterKind::Waiting,
+            (
+                Kind::OptionalReading,
+                "Read when convenient",
+                None,
+                "2026-11-24T12:00:00Z",
+            ),
+            Changes::default(),
+            None,
+            (Kind::UserAction, "Sign", None, "2026-11-20T12:00:00Z"),
+            None,
+        ),
+        (
+            MatterKind::UserAction,
+            (
+                Kind::UserAction,
+                "",
+                Some("2026-12-12"),
+                "2026-11-24T12:00:00Z",
+            ),
+            Changes {
+                due: Some(EventTime::Date("2026-12-12".into())),
+                ..Changes::default()
+            },
+            Some(""),
+            (
+                Kind::UserAction,
+                "Older",
+                Some("2026-11-11"),
+                "2026-11-10T12:00:00Z",
+            ),
+            Some(Changes::default()),
+        ),
+    ] {
+        let mut task = matter(kind, State::Open);
+        let first_mail = reply();
+        let first_link = link(
+            &task,
+            &first_mail,
+            &verdict(first.0, first.1, first.2),
+            &context(),
+        );
+        assert_eq!(first_link.changes, first_changes);
+        assert_eq!(first_link.mail.ask.as_deref(), ask);
+        task.mails.push(first_link.mail);
+        let mut later = reply();
+        later.envelope.key = MailKey("later@x".into());
+        later.envelope.date = second.3.into();
+        let mut v = verdict(second.0, second.1, second.2);
+        v.key = later.envelope.key.clone();
+        let changes = link(&task, &later, &v, &context()).changes;
+        match whole {
+            Some(expected) => assert_eq!(changes, expected),
+            None => assert_eq!(changes.kind, Some(MatterKind::UserAction)),
+        }
     }
 }

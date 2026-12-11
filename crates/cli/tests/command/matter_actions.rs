@@ -73,40 +73,92 @@ fn objects(dir: &Path) -> Value {
     serde_json::from_slice(&fs::read(dir.join("calendar.json")).unwrap()).unwrap()
 }
 
+/// `complete` acts on the one open copy of the bound to-do — the copy the record points at, or
+/// the only one left — prints the set it created while holding the operation lock, and undo
+/// reopens exactly that copy.
 #[test]
-fn complete_resolves_current_step_and_undo_reopens_it() {
-    let step = item("transferred", "");
-    let dir = fixture(vec![item("stable", ""), step.clone()], vec![], vec![]);
-    let path = dir.path();
-    seed(path, "stable", "School", &step);
-    let receipt = value(
-        command(
-            path,
-            &[
-                "matters",
-                "complete",
-                "stable",
-                "--config",
-                "stagecoach.toml",
-                "--json",
-            ],
-        ),
-        0,
+fn complete_selects_the_only_open_copy_and_undo_reopens_it() {
+    type Case<'a> = (
+        &'a str,
+        Vec<Value>,
+        Vec<Value>,
+        Option<(&'a str, &'a str, Value)>,
+        &'a str,
+        &'a str,
+        usize,
     );
-    assert_eq!(receipt["incomplete"], false);
-    assert_eq!(receipt["calendar"][0]["operation"], "update");
-    let set = receipt["set_id"].as_str().unwrap();
-    let rows = objects(path);
-    assert!(rows["School"][1]["contents"]
-        .as_str()
-        .unwrap()
-        .contains("STATUS:COMPLETED"));
-    assert_eq!(rows["School"][0], item("stable", ""));
-    let undone = value(command(path, &["undo", set, "--json"]), 0);
-    assert_eq!(undone["incomplete"], false);
-    assert_eq!(objects(path)["School"][1]["contents"], step["contents"]);
+    let cases: Vec<Case> = vec![
+        (
+            "bound copy",
+            vec![item("stable", ""), item("transferred", "")],
+            vec![],
+            Some(("stable", "School", item("transferred", ""))),
+            "stable",
+            "School",
+            1,
+        ),
+        (
+            "only open copy",
+            vec![item("invoice", "STATUS:CANCELLED\r\n")],
+            vec![item("invoice", "")],
+            None,
+            "invoice",
+            "Waiting",
+            0,
+        ),
+    ];
+    for (name, school, waiting, bound, target, calendar, index) in cases {
+        let dir = fixture(school, waiting, vec![]);
+        let path = dir.path();
+        if let Some((uid, list, row)) = &bound {
+            seed(path, uid, list, row);
+        }
+        let before = objects(path);
+        fs::write(path.join("check-completion-lock"), "").unwrap();
+        let result = command(
+            path,
+            &["matters", "complete", target, "--config", "stagecoach.toml"],
+        );
+        assert!(
+            result.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !path.join("observed-lock-gap").exists(),
+            "{name}: completion released the operation lock"
+        );
+        let set = String::from_utf8(result.stdout).unwrap();
+        let store = SqliteStore::open(path.join("state.db")).unwrap();
+        let change = &store.calendar_changes().unwrap()[0];
+        assert_eq!(change.set_id.as_deref(), Some(set.trim()), "{name}");
+        assert_eq!(change.operation, "update", "{name}");
+        assert_eq!(change.calendar, calendar, "{name}");
+        let mut after = objects(path);
+        assert!(
+            after[calendar][index]["contents"]
+                .as_str()
+                .unwrap()
+                .contains("STATUS:COMPLETED"),
+            "{name}"
+        );
+        after[calendar][index] = before[calendar][index].clone();
+        assert_eq!(after, before, "{name}: only the completed copy changed");
+        let undone = value(command(path, &["undo", set.trim(), "--json"]), 0);
+        assert_eq!(undone["incomplete"], false, "{name}");
+        let mut reopened = objects(path);
+        assert_eq!(
+            reopened[calendar][index]["contents"], before[calendar][index]["contents"],
+            "{name}"
+        );
+        reopened[calendar][index] = before[calendar][index].clone();
+        assert_eq!(reopened, before, "{name}");
+    }
 }
 
+/// `complete` refuses a missing, closed, ambiguous, frozen or concurrently edited target with a
+/// one-line reason and changes nothing: neither the objects nor a receipt, in text or JSON, also
+/// when an in-scope copy carries the uid of a matter bound outside the lists.
 #[test]
 fn complete_refuses_absent_closed_ambiguous_frozen_and_changed_targets() {
     let dir = fixture(
@@ -140,14 +192,69 @@ fn complete_refuses_absent_closed_ambiguous_frozen_and_changed_targets() {
         .calendar_changes()
         .unwrap()
         .is_empty());
+    let row = item("step", "");
+    let dir = fixture(vec![row.clone()], vec![], vec![row.clone()]);
+    let path = dir.path();
+    seed(path, "stable", "Other", &row);
+    let snapshot = objects(path);
+    let error = value(
+        command(path, &["matters", "complete", "stable", "--json"]),
+        1,
+    );
+    assert!(error["error"].as_str().unwrap().contains("outside"));
+    assert_eq!(objects(path), snapshot);
+    assert!(SqliteStore::open(path.join("state.db"))
+        .unwrap()
+        .calendar_changes()
+        .unwrap()
+        .is_empty());
 }
 
+/// `answer` accepts only the question currently offered: a stale id, a value the question does
+/// not offer and a value that is no answer at all are each refused with their own reason and no
+/// receipt while the question stays; the offered answer clears the question and its undo offers
+/// it again; and once a phone edit changed the to-do the offered id is refused and withdrawn.
 #[test]
-fn briefing_answer_and_undo_use_the_offered_question() {
+fn answer_uses_only_the_offered_question_until_a_phone_edit() {
     let row = item("step", "");
     let dir = fixture(vec![row.clone()], vec![], vec![]);
     let path = dir.path();
     seed(path, "stable", "School", &row);
+    let no_receipt = || {
+        assert!(SqliteStore::open(path.join("state.db"))
+            .unwrap()
+            .calendar_changes()
+            .unwrap()
+            .is_empty())
+    };
+    for (id, answer, reason) in [
+        (
+            "old",
+            "keep_open",
+            "calendar write refused: the question changed; refresh the agenda",
+        ),
+        (
+            "question-1",
+            "restore",
+            "calendar write refused: the question changed; refresh the agenda",
+        ),
+        (
+            "question-1",
+            "bogus",
+            "choose a value from question.answers in matters --json",
+        ),
+    ] {
+        let refused = value(
+            command(path, &["matters", "answer", "stable", id, answer, "--json"]),
+            1,
+        );
+        assert_eq!(refused["error"], reason, "{id} {answer}");
+        no_receipt();
+    }
+    assert_eq!(
+        briefing(path)["user_action"][0]["question"]["id"],
+        "question-1"
+    );
     let read = briefing(path);
     let matter = &read["user_action"][0];
     assert_eq!(read["waiting"], json!([]));
@@ -201,34 +308,49 @@ fn briefing_answer_and_undo_use_the_offered_question() {
     assert!(!typed.incomplete);
     assert_eq!(typed.calendar[0].operation, "matter");
     assert_eq!(typed.calendar[0].set_id, typed.set_id);
-}
-
-#[test]
-fn answer_refuses_stale_question_and_unoffered_values_without_a_receipt() {
-    let row = item("step", "");
-    let dir = fixture(vec![row.clone()], vec![], vec![]);
-    let path = dir.path();
-    seed(path, "stable", "School", &row);
-    for (id, answer) in [
-        ("old", "keep_open"),
-        ("question-1", "restore"),
-        ("question-1", "bogus"),
-    ] {
-        let refused = value(
-            command(path, &["matters", "answer", "stable", id, answer, "--json"]),
-            1,
-        );
-        assert!(refused["error"].as_str().unwrap().contains("question"));
-    }
-    assert_eq!(
-        briefing(path)["user_action"][0]["question"]["id"],
-        "question-1"
-    );
-    assert!(SqliteStore::open(path.join("state.db"))
+    assert!(briefing(path)["user_action"][0]["question"].is_null());
+    let undo = value(command(path, &["undo", &typed.set_id, "--json"]), 0);
+    assert_eq!(undo["incomplete"], false);
+    let offered = briefing(path)["user_action"][0]["question"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(offered, again["id"].as_str().unwrap());
+    let receipts = SqliteStore::open(path.join("state.db"))
         .unwrap()
         .calendar_changes()
         .unwrap()
-        .is_empty());
+        .len();
+    let mut live = objects(path);
+    live["School"][0]["etag"] = json!("edited");
+    fs::write(path.join("calendar.json"), live.to_string()).unwrap();
+    let result = value(
+        command(
+            path,
+            &[
+                "matters",
+                "answer",
+                "stable",
+                &offered,
+                "keep_open",
+                "--json",
+            ],
+        ),
+        1,
+    );
+    assert_eq!(
+        result["error"],
+        "calendar write refused: the question changed; refresh the agenda"
+    );
+    assert!(briefing(path)["user_action"][0]["question"].is_null());
+    assert_eq!(
+        SqliteStore::open(path.join("state.db"))
+            .unwrap()
+            .calendar_changes()
+            .unwrap()
+            .len(),
+        receipts
+    );
 }
 
 #[test]
@@ -249,73 +371,6 @@ fn pending_completion_can_be_discarded_by_set_id() {
     let items = store.list_outbox(Some(&set.set_id), "cli").unwrap();
     assert_eq!(items[0].state, stagecoach_types::OutboxState::Discarded);
     assert_eq!(objects(path)["School"][0], row);
-}
-
-#[test]
-fn complete_selects_the_only_open_copy_and_prints_its_set_id() {
-    let open = item("invoice", "");
-    let closed = item("invoice", "STATUS:CANCELLED\r\n");
-    let dir = fixture(vec![closed.clone()], vec![open], vec![]);
-    let path = dir.path();
-    fs::write(path.join("check-completion-lock"), "").unwrap();
-    let result = command(path, &["matters", "complete", "invoice"]);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(
-        !path.join("observed-lock-gap").exists(),
-        "completion released the operation lock"
-    );
-    let set = String::from_utf8(result.stdout).unwrap();
-    let store = SqliteStore::open(path.join("state.db")).unwrap();
-    assert_eq!(
-        store.calendar_changes().unwrap()[0].set_id.as_deref(),
-        Some(set.trim())
-    );
-    assert_eq!(objects(path)["School"][0], closed);
-    assert!(objects(path)["Waiting"][0]["contents"]
-        .as_str()
-        .unwrap()
-        .contains("STATUS:COMPLETED"));
-}
-
-#[test]
-fn answer_refuses_previously_offered_question_after_a_phone_edit() {
-    let row = item("step", "");
-    let dir = fixture(vec![row.clone()], vec![], vec![]);
-    let path = dir.path();
-    seed(path, "stable", "School", &row);
-    let prior = briefing(path);
-    let q = &prior["user_action"][0]["question"];
-    let mut live = objects(path);
-    live["School"][0]["etag"] = json!("edited");
-    fs::write(path.join("calendar.json"), live.to_string()).unwrap();
-    let result = value(
-        command(
-            path,
-            &[
-                "matters",
-                "answer",
-                "stable",
-                q["id"].as_str().unwrap(),
-                "keep_open",
-                "--json",
-            ],
-        ),
-        1,
-    );
-    assert!(result["error"]
-        .as_str()
-        .unwrap()
-        .contains("question changed"));
-    assert!(briefing(path)["user_action"][0]["question"].is_null());
-    assert!(SqliteStore::open(path.join("state.db"))
-        .unwrap()
-        .calendar_changes()
-        .unwrap()
-        .is_empty());
 }
 
 #[test]
@@ -342,21 +397,6 @@ fn package_ships_the_linked_cli_guide_and_matter_rules() {
     ] {
         assert!(guide.contains(cmd), "{cmd}");
     }
-}
-
-#[test]
-fn frozen_binding_refuses_an_in_scope_copy_with_the_same_uid() {
-    let row = item("step", "");
-    let dir = fixture(vec![row.clone()], vec![], vec![row.clone()]);
-    let path = dir.path();
-    seed(path, "stable", "Other", &row);
-    let original = objects(path);
-    let error = value(
-        command(path, &["matters", "complete", "stable", "--json"]),
-        1,
-    );
-    assert!(error["error"].as_str().unwrap().contains("outside"));
-    assert_eq!(objects(path), original);
 }
 
 #[test]

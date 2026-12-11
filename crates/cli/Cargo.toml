@@ -4,6 +4,12 @@ default-run = "stagecoach"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# One integration binary: the suites share the HTTP stub and the link step.
+autotests = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
 
 [[bin]]
 name = "stagecoach"

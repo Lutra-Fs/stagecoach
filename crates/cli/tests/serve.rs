@@ -1,3 +1,4 @@
+use crate::command::command;
 use stagecoach_cli::config::Config;
 use std::{
     fs,
@@ -52,21 +53,21 @@ fn get(address: SocketAddr, path: &str) -> String {
     result
 }
 
+/// `serve` validates its configuration before creating the database: MCP must be configured
+/// for a non-public listener with a non-empty allowed subject, unknown fields are refused, and
+/// the calendar program, timezone and fields must be valid. Shipped defaults and relative paths
+/// resolve without contacting either service.
 #[test]
 fn serve_requires_valid_configuration_before_creating_database() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("stagecoach.toml");
+    let path = dir.path().join("config.toml");
     for text in [
-        "database = 'state.db'".into(),
+        "database = 'state.db'".to_owned(),
         config("0.0.0.0:8123".parse().unwrap()),
     ] {
-        fs::write(&path, text).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_stagecoach"))
-            .current_dir(dir.path())
-            .args(["serve", "--config", "stagecoach.toml"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
+        fs::write(&path, &text).unwrap();
+        let output = command(dir.path(), &["serve", "--config", "config.toml"]);
+        assert!(!output.status.success(), "{text}");
         assert!(!dir.path().join("state.db").exists());
         assert!(String::from_utf8_lossy(&output.stderr).contains("mcp"));
     }
@@ -75,7 +76,48 @@ fn serve_requires_valid_configuration_before_creating_database() {
         config("127.0.0.1:8123".parse().unwrap()) + "unknown = true\n",
     )
     .unwrap();
+    assert!(!command(dir.path(), &["serve", "--config", "config.toml"])
+        .status
+        .success());
     assert!(Config::load(Some(&path)).is_err());
+    assert!(!dir.path().join("state.db").exists());
+    let base = config("127.0.0.1:8123".parse().unwrap());
+    for line in ["", "allowed_subjects = []", "allowed_subjects = [\"\"]"] {
+        fs::write(&path, base.replace("allowed_subjects = [\"owner\"]", line)).unwrap();
+        let output = command(dir.path(), &["serve", "--config", "config.toml"]);
+        assert!(!output.status.success(), "{line}");
+        assert!(!dir.path().join("state.db").exists());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("allowed_subjects"));
+    }
+    fs::write(&path, "[calendar]\nbinary = './bin/calendula'\ntimezone = 'Australia/Sydney'\naccount = 'personal'\n").unwrap();
+    let loaded = Config::load(Some(&path)).unwrap();
+    assert_eq!(
+        Config::default().himalaya.binary,
+        std::path::PathBuf::from("/opt/stagecoach/tools/bin/himalaya")
+    );
+    let calendar = loaded.calendar.unwrap();
+    assert_eq!(calendar.binary, dir.path().join("./bin/calendula"));
+    assert_eq!(calendar.backend().timezone, "Australia/Sydney");
+    for text in [
+        "[calendar]\n",
+        "[calendar]\ntimezone='Unknown/Place'",
+        "[calendar]\ntimezone='UTC'\ntimeout_seconds=0",
+        "[calendar]\ntimezone='UTC'\nunknown=true",
+    ] {
+        fs::write(&path, text).unwrap();
+        let output = command(dir.path(), &["serve", "--config", "config.toml"]);
+        assert!(
+            !output.status.success() && Config::load(Some(&path)).is_err(),
+            "{text}"
+        );
+        assert!(!dir.path().join("state.db").exists());
+    }
+    fs::write(&path, "[calendar]\ntimezone='UTC'\n").unwrap();
+    assert_eq!(
+        Config::load(Some(&path)).unwrap().calendar.unwrap().binary,
+        std::path::PathBuf::from("/opt/stagecoach/tools/bin/calendula")
+    );
+    assert!(!dir.path().join("stagecoach.sqlite3").exists());
 }
 
 #[test]
@@ -134,56 +176,5 @@ fn serve_starts_with_shared_config_enforces_auth_and_stops_on_sigterm() {
             "SIGTERM did not stop serve"
         );
         std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-#[test]
-fn calendar_config_resolves_paths_and_validates_without_contacting_service() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("config.toml");
-    fs::write(&path, "[calendar]\nbinary = './bin/calendula'\ntimezone = 'Australia/Sydney'\naccount = 'personal'\n").unwrap();
-    let loaded = Config::load(Some(&path)).unwrap();
-    assert_eq!(
-        Config::default().himalaya.binary,
-        std::path::PathBuf::from("/opt/stagecoach/tools/bin/himalaya")
-    );
-    let calendar = loaded.calendar.unwrap();
-    assert_eq!(calendar.binary, dir.path().join("./bin/calendula"));
-    assert_eq!(calendar.backend().timezone, "Australia/Sydney");
-    for text in [
-        "[calendar]\n",
-        "[calendar]\ntimezone='Unknown/Place'",
-        "[calendar]\ntimezone='UTC'\ntimeout_seconds=0",
-        "[calendar]\ntimezone='UTC'\nunknown=true",
-    ] {
-        fs::write(&path, text).unwrap();
-        assert!(Config::load(Some(&path)).is_err(), "{text}");
-    }
-    fs::write(&path, "[calendar]\ntimezone='UTC'\n").unwrap();
-    assert_eq!(
-        Config::load(Some(&path)).unwrap().calendar.unwrap().binary,
-        std::path::PathBuf::from("/opt/stagecoach/tools/bin/calendula")
-    );
-    assert!(!dir.path().join("stagecoach.sqlite3").exists());
-}
-
-#[test]
-fn missing_or_empty_subjects_refuse_serve_before_database_creation() {
-    let dir = tempfile::tempdir().unwrap();
-    let base = config("127.0.0.1:8123".parse().unwrap());
-    for line in ["", "allowed_subjects = []", "allowed_subjects = [\"\"]"] {
-        fs::write(
-            dir.path().join("config.toml"),
-            base.replace("allowed_subjects = [\"owner\"]", line),
-        )
-        .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_stagecoach"))
-            .current_dir(dir.path())
-            .args(["serve", "--config", "config.toml"])
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(!dir.path().join("state.db").exists());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("allowed_subjects"));
     }
 }

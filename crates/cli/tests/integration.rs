@@ -1,10 +1,11 @@
-use stagecoach_cli::{run_sync, DisabledScorer, UnconfiguredJudge};
+use stagecoach_cli::DisabledScorer;
 use stagecoach_journal::{
     testing::{FakeMail, MoveFault},
     Mover,
 };
 use stagecoach_store::SqliteStore;
 use stagecoach_sync::run::{ActError, Config};
+use stagecoach_sync::run_sync;
 use stagecoach_types::*;
 use std::{
     cell::{Cell, RefCell},
@@ -92,79 +93,6 @@ fn cfg() -> Config {
     cfg
 }
 
-#[test]
-fn verdicts_plan_moves_undo_and_next_run_hands_off() {
-    let mail = FakeMail::new((1..=3).map(message));
-    let store = SqliteStore::in_memory().unwrap();
-    let judge = ScriptedJudge::new([
-        (1, body(Kind::Reference, None)),
-        (2, body(Kind::Reference, Some("Finance"))),
-        (3, body(Kind::UserAction, None)),
-    ]);
-    let notify = Alerts::default();
-    let cfg = cfg();
-    let folders = vec!["Finance".into()];
-    let report = run_sync(
-        stagecoach_sync::Services {
-            mail: &mail,
-            store: &store,
-            judge: &judge,
-            scorer: &DisabledScorer,
-            notify: &notify,
-        },
-        &cfg,
-        false,
-        &folders,
-    );
-    assert_eq!(
-        (
-            report.judged,
-            report.planned_moves,
-            report.executed,
-            report.exit_code()
-        ),
-        (3, 2, 2, 0)
-    );
-    let key = message(1).envelope.key;
-    let moved = store.last_move(&key).unwrap().unwrap();
-    assert_eq!(moved.state, MoveState::Executed);
-    assert_eq!(mail.find(ARCHIVE, &key).unwrap().unwrap().id, "moved-2");
-    assert!(mail
-        .find("Finance", &message(2).envelope.key)
-        .unwrap()
-        .is_some());
-    let undo = Mover::new(&mail, &store, folders.clone())
-        .undo(moved.id, "cli")
-        .unwrap();
-    assert_eq!(undo.state, MoveState::Executed);
-    assert_eq!(
-        store.get_move(moved.id).unwrap().unwrap().undone_by,
-        undo.move_id
-    );
-    let report = run_sync(
-        stagecoach_sync::Services {
-            mail: &mail,
-            store: &store,
-            judge: &judge,
-            scorer: &DisabledScorer,
-            notify: &notify,
-        },
-        &cfg,
-        false,
-        &folders,
-    );
-    assert_eq!(
-        (report.judged, report.executed, report.exit_code()),
-        (0, 0, 0)
-    );
-    assert_eq!(
-        report.plan.iter().find(|p| p.key == key).unwrap().decision,
-        Decision::HandsOff
-    );
-    assert_eq!(store.recent_moves(10).unwrap().len(), 3);
-    assert!(notify.0.borrow().is_empty());
-}
-
 struct ReconciledMail<'a> {
     first: Cell<bool>,
     mail: &'a FakeMail,
@@ -213,64 +141,163 @@ impl MailBackend for ReconciledMail<'_> {
     }
 }
 
+/// The next sync recovers every interrupted or failed move before it lists the inbox, and only
+/// then judges: a crash before the move rejects it and redoes it, a crash after it verifies it,
+/// and a lost, copied or service-failed move blocks new work and alerts.
 #[test]
-fn second_sync_recovers_each_crash_boundary_before_listing() {
-    for boundary in 0..3 {
+fn second_sync_recovers_crash_boundaries_and_failed_moves_before_listing() {
+    for (name, crash, fault, state, executed, exit, alerts) in [
+        (
+            "crash before the move",
+            Some(0),
+            None,
+            MoveState::Rejected,
+            1,
+            0,
+            0,
+        ),
+        (
+            "crash after the move",
+            Some(1),
+            None,
+            MoveState::Executed,
+            0,
+            0,
+            0,
+        ),
+        (
+            "crash before the finish",
+            Some(2),
+            None,
+            MoveState::Executed,
+            0,
+            0,
+            0,
+        ),
+        (
+            "lost move",
+            None,
+            Some(MoveFault::Lose),
+            MoveState::Unverified,
+            0,
+            1,
+            1,
+        ),
+        (
+            "copied move",
+            None,
+            Some(MoveFault::Copy),
+            MoveState::Unverified,
+            0,
+            1,
+            1,
+        ),
+        (
+            "service failed before the move",
+            None,
+            Some(MoveFault::ServiceBefore),
+            MoveState::Intent,
+            0,
+            1,
+            1,
+        ),
+    ] {
         let mail = FakeMail::new([message(1)]);
         let store = SqliteStore::in_memory().unwrap();
-        let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
-        match boundary {
-            0 => mail.script(MoveFault::CrashBefore),
-            1 => mail.script(MoveFault::CrashAfter),
-            _ => mail.crash_before_finish(),
-        }
-        assert!(catch_unwind(AssertUnwindSafe(|| run_sync(
-            stagecoach_sync::Services {
-                mail: &mail,
-                store: &store,
-                judge: &judge,
-                scorer: &DisabledScorer,
-                notify: &Alerts::default()
-            },
-            &cfg(),
-            false,
-            &[]
-        )))
-        .is_err());
-        let intent = store.open_intents().unwrap().pop().unwrap();
+        // After a crash the interrupted sync judged the mail once; a failed move must not be judged at all.
+        let judge = if crash.is_some() {
+            ScriptedJudge::new([(1, body(Kind::Reference, None))])
+        } else {
+            ScriptedJudge::default()
+        };
+        let intent = if let Some(boundary) = crash {
+            match boundary {
+                0 => mail.script(MoveFault::CrashBefore),
+                1 => mail.script(MoveFault::CrashAfter),
+                _ => mail.crash_before_finish(),
+            }
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| run_sync(
+                    stagecoach_sync::Services {
+                        mail: &mail,
+                        store: &store,
+                        judge: &judge,
+                        scorer: &DisabledScorer,
+                        notify: &Alerts::default()
+                    },
+                    &cfg(),
+                    false,
+                    &[]
+                )))
+                .is_err(),
+                "{name}"
+            );
+            store.open_intents().unwrap().pop().unwrap()
+        } else {
+            let id = store
+                .begin_move(
+                    stagecoach_types::MoveIntent {
+                        key: &message(1).envelope.key,
+                        from: INBOX,
+                        to: ARCHIVE,
+                        via: "sync",
+                        at: 0,
+                        set_id: None,
+                        label: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            mail.script(fault.unwrap());
+            let _ = mail.move_mail(&message(1).envelope.at, ARCHIVE);
+            if fault == Some(MoveFault::ServiceBefore) {
+                mail.fail_find_after(0);
+            }
+            store.get_move(id).unwrap().unwrap()
+        };
         let checked = ReconciledMail {
             first: Cell::new(true),
             mail: &mail,
             store: &store,
         };
+        let notify = Alerts::default();
         let report = run_sync(
             stagecoach_sync::Services {
                 mail: &checked,
                 store: &store,
                 judge: &judge,
                 scorer: &DisabledScorer,
-                notify: &Alerts::default(),
+                notify: &notify,
             },
             &cfg(),
             false,
             &[],
         );
-        assert_eq!(report.exit_code(), 0, "{report:?}");
-        assert!(store.open_intents().unwrap().is_empty());
+        assert_eq!(
+            (report.executed, report.exit_code(), notify.0.borrow().len()),
+            (executed, exit, alerts),
+            "{name}: {report:?}"
+        );
         assert_eq!(
             store.get_move(intent.id).unwrap().unwrap().state,
-            if boundary == 0 {
-                MoveState::Rejected
-            } else {
-                MoveState::Executed
-            }
+            state,
+            "{name}"
         );
-        assert_eq!(report.executed, usize::from(boundary == 0));
-        assert_eq!(judge.calls.get(), 1);
-        assert!(mail
-            .find(ARCHIVE, &message(1).envelope.key)
-            .unwrap()
-            .is_some());
+        if crash.is_some() {
+            assert!(store.open_intents().unwrap().is_empty(), "{name}");
+            assert_eq!(judge.calls.get(), 1, "{name}");
+            assert!(mail
+                .find(ARCHIVE, &message(1).envelope.key)
+                .unwrap()
+                .is_some());
+        } else {
+            assert_eq!((report.seen, judge.calls.get()), (0, 0), "{name}");
+            assert_eq!(
+                report.service_failure.is_some(),
+                fault == Some(MoveFault::ServiceBefore),
+                "{name}"
+            );
+        }
     }
 }
 
@@ -338,47 +365,75 @@ fn undo_crash_survives_database_reopen_and_sync_completes_link() {
     assert!(store.open_intents().unwrap().is_empty());
 }
 
+/// The mover preserves authorization and service errors and reports only a verified move as
+/// executed: a changed location, a no-op, a copy, a loss and a refusal each leave the mail
+/// unexecuted with no open intent, and a lost service leaves the intent for recovery.
 #[test]
-fn adapter_preserves_authorization_errors_and_rejects_changed_location() {
-    let mail = FakeMail::new([message(1)]);
-    let store = SqliteStore::in_memory().unwrap();
-    let act = Mover::new(&mail, &store, Vec::<String>::new());
-    let key = message(1).envelope.key;
-    for error in [
-        ActError::Service("offline".into()),
-        ActError::Rejected("hands off".into()),
-    ] {
-        assert_eq!(
-            act.move_authorized::<ActError>(&key, INBOX, ARCHIVE, "sync", &mut || Err(
-                error.clone()
-            )),
-            Err(error)
-        );
-        assert!(store.recent_moves(10).unwrap().is_empty());
+fn adapter_preserves_authorization_and_service_errors_and_reports_only_verified_execution() {
+    enum Expected {
+        Refused(ActError),
+        Stale,
+        Executed,
+        Unexecuted,
+        Service,
     }
-    assert!(
-        act.move_authorized::<ActError>(&key, INBOX, ARCHIVE, "sync", &mut || Ok(Location {
-            folder: INBOX.into(),
-            id: "stale".into(),
-        }))
-        .unwrap()
-        .state
-            != MoveState::Executed
-    );
-    assert!(mail.find(INBOX, &key).unwrap().is_some());
-    assert!(store.open_intents().unwrap().is_empty());
-}
-
-#[test]
-fn adapter_only_reports_verified_execution_and_preserves_service_errors() {
-    for fault in [
-        None,
-        Some(MoveFault::Noop),
-        Some(MoveFault::Copy),
-        Some(MoveFault::Lose),
-        Some(MoveFault::Refuse),
-        Some(MoveFault::ServiceBefore),
-        Some(MoveFault::ServiceAfter),
+    let key = message(1).envelope.key;
+    let stale = || Location {
+        folder: INBOX.into(),
+        id: "stale".into(),
+    };
+    let at = || message(1).envelope.at;
+    for (name, authorize, fault, expected) in [
+        (
+            "authorization service error",
+            Err(ActError::Service("offline".into())),
+            None,
+            Expected::Refused(ActError::Service("offline".into())),
+        ),
+        (
+            "authorization rejection",
+            Err(ActError::Rejected("hands off".into())),
+            None,
+            Expected::Refused(ActError::Rejected("hands off".into())),
+        ),
+        ("stale location", Ok(stale()), None, Expected::Stale),
+        ("verified move", Ok(at()), None, Expected::Executed),
+        (
+            "no-op",
+            Ok(at()),
+            Some(MoveFault::Noop),
+            Expected::Unexecuted,
+        ),
+        (
+            "copy",
+            Ok(at()),
+            Some(MoveFault::Copy),
+            Expected::Unexecuted,
+        ),
+        (
+            "loss",
+            Ok(at()),
+            Some(MoveFault::Lose),
+            Expected::Unexecuted,
+        ),
+        (
+            "refusal",
+            Ok(at()),
+            Some(MoveFault::Refuse),
+            Expected::Unexecuted,
+        ),
+        (
+            "service failed before the move",
+            Ok(at()),
+            Some(MoveFault::ServiceBefore),
+            Expected::Service,
+        ),
+        (
+            "service failed after the move",
+            Ok(at()),
+            Some(MoveFault::ServiceAfter),
+            Expected::Service,
+        ),
     ] {
         let mail = FakeMail::new([message(1)]);
         let store = SqliteStore::in_memory().unwrap();
@@ -386,166 +441,30 @@ fn adapter_only_reports_verified_execution_and_preserves_service_errors() {
             mail.script(fault);
         }
         let act = Mover::new(&mail, &store, Vec::<String>::new());
-        let result = act.move_authorized::<ActError>(
-            &message(1).envelope.key,
-            INBOX,
-            ARCHIVE,
-            "sync",
-            &mut || Ok(message(1).envelope.at),
-        );
-        if matches!(
-            fault,
-            Some(MoveFault::ServiceBefore | MoveFault::ServiceAfter)
-        ) {
-            assert!(matches!(result, Err(ActError::Service(_))));
-            assert_eq!(store.open_intents().unwrap().len(), 1);
-        } else {
-            assert_eq!(
-                result.unwrap().state == MoveState::Executed,
-                fault.is_none()
-            );
-            assert!(store.open_intents().unwrap().is_empty());
-        }
-    }
-}
-
-#[test]
-fn recovery_failures_and_ambiguous_moves_block_new_work_and_alert() {
-    for fault in [MoveFault::Lose, MoveFault::Copy, MoveFault::ServiceBefore] {
-        let mail = FakeMail::new([message(1), message(2)]);
-        let store = SqliteStore::in_memory().unwrap();
-        let id = store
-            .begin_move(
-                stagecoach_types::MoveIntent {
-                    key: &message(1).envelope.key,
-                    from: INBOX,
-                    to: ARCHIVE,
-                    via: "sync",
-                    at: 0,
-                    set_id: None,
-                    label: None,
-                },
-                None,
-            )
-            .unwrap();
-        mail.script(fault);
-        let _ = mail.move_mail(&message(1).envelope.at, ARCHIVE);
-        if fault == MoveFault::ServiceBefore {
-            mail.fail_find_after(0);
-        }
-        let judge = ScriptedJudge::default(); // Any classification would panic.
-        let notify = Alerts::default();
-        let report = run_sync(
-            stagecoach_sync::Services {
-                mail: &mail,
-                store: &store,
-                judge: &judge,
-                scorer: &DisabledScorer,
-                notify: &notify,
-            },
-            &cfg(),
-            false,
-            &[],
-        );
-        assert_eq!(
-            (report.seen, report.executed, report.exit_code()),
-            (0, 0, 1)
-        );
-        assert_eq!(notify.0.borrow().len(), 1);
-        assert_eq!(
-            store.get_move(id).unwrap().unwrap().state,
-            if fault == MoveFault::ServiceBefore {
-                MoveState::Intent
-            } else {
-                MoveState::Unverified
+        let result = act
+            .move_authorized::<ActError>(&key, INBOX, ARCHIVE, "sync", &mut || authorize.clone());
+        match expected {
+            Expected::Refused(error) => {
+                assert_eq!(result.as_ref(), Err(&error), "{name}");
+                assert!(store.recent_moves(10).unwrap().is_empty(), "{name}");
             }
-        );
-        assert_eq!(
-            report.service_failure.is_some(),
-            fault == MoveFault::ServiceBefore
-        );
+            Expected::Service => {
+                assert!(matches!(result, Err(ActError::Service(_))), "{name}");
+                assert_eq!(store.open_intents().unwrap().len(), 1, "{name}");
+            }
+            expected => {
+                assert_eq!(
+                    result.unwrap().state == MoveState::Executed,
+                    matches!(expected, Expected::Executed),
+                    "{name}"
+                );
+                assert!(store.open_intents().unwrap().is_empty(), "{name}");
+                if matches!(expected, Expected::Stale) {
+                    assert!(mail.find(INBOX, &key).unwrap().is_some(), "{name}");
+                }
+            }
+        }
     }
-}
-
-#[test]
-fn dry_run_previews_intents_and_verdicts_without_writing_or_notifying() {
-    let mail = FakeMail::new([message(1)]);
-    let store = SqliteStore::in_memory().unwrap();
-    let key = message(1).envelope.key;
-    let id = store
-        .begin_move(
-            stagecoach_types::MoveIntent {
-                key: &key,
-                from: INBOX,
-                to: ARCHIVE,
-                via: "sync",
-                at: 0,
-                set_id: None,
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    let notify = Alerts::default();
-    let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
-    let report = run_sync(
-        stagecoach_sync::Services {
-            mail: &mail,
-            store: &store,
-            judge: &judge,
-            scorer: &DisabledScorer,
-            notify: &notify,
-        },
-        &cfg(),
-        true,
-        &[],
-    );
-    assert_eq!(
-        (
-            report.judged,
-            report.planned_moves,
-            report.executed,
-            report.exit_code()
-        ),
-        (1, 1, 0, 0)
-    );
-    assert!(store.verdict(&key).unwrap().is_none());
-    assert_eq!(
-        store.get_move(id).unwrap().unwrap().state,
-        MoveState::Intent
-    );
-    assert_eq!(store.recent_moves(10).unwrap().len(), 1);
-    assert!(mail.find(INBOX, &key).unwrap().is_some());
-    assert!(notify.0.borrow().is_empty());
-}
-
-#[test]
-fn missing_classifier_lists_inbox_and_fails_without_poisoning_mail() {
-    let mail = FakeMail::new([message(1)]);
-    let store = SqliteStore::in_memory().unwrap();
-    let notify = Alerts::default();
-    let report = run_sync(
-        stagecoach_sync::Services {
-            mail: &mail,
-            store: &store,
-            judge: &UnconfiguredJudge,
-            scorer: &DisabledScorer,
-            notify: &notify,
-        },
-        &cfg(),
-        true,
-        &[],
-    );
-    assert_eq!(
-        report.service_failure.as_deref(),
-        Some("no classifier configured")
-    );
-    assert_eq!(
-        (report.seen, report.executed, report.exit_code()),
-        (1, 0, 1)
-    );
-    assert!(store.verdict(&message(1).envelope.key).unwrap().is_none());
-    assert!(store.recent_moves(10).unwrap().is_empty());
 }
 
 #[test]
@@ -666,9 +585,10 @@ fn authorization_and_verification_share_the_real_store_lock() {
     );
 }
 
+/// The undo handlers share one outcome vocabulary: an executed, rejected or unverified reversal
+/// maps to its exit code, status shows the same move, and the human text names the state.
 #[test]
 fn command_handlers_use_shared_fakes_for_undo_outcomes() {
-    use stagecoach_cli::output;
     for fault in [None, Some(MoveFault::Noop), Some(MoveFault::Copy)] {
         let mail = FakeMail::new([message(1)]);
         let store = SqliteStore::in_memory().unwrap();
@@ -680,7 +600,7 @@ fn command_handlers_use_shared_fakes_for_undo_outcomes() {
         if let Some(fault) = fault {
             mail.script(fault);
         }
-        let (value, code) = output::undo(&mail, &store, &[], original).unwrap();
+        let (value, code) = stagecoach_cli::undo::execute(&mail, &store, &[], original).unwrap();
         assert_eq!(code, i32::from(fault.is_some()));
         assert_eq!(
             value["state"],
@@ -690,17 +610,19 @@ fn command_handlers_use_shared_fakes_for_undo_outcomes() {
                 _ => "unverified",
             }
         );
-        let moves = output::status(&store).unwrap();
+        let moves = stagecoach_cli::output::status(&store).unwrap();
         assert_eq!(moves["recent_moves"][0]["id"], value["move_id"]);
-        assert!(output::human("undo", &value).contains(value["state"].as_str().unwrap()));
-        assert!(output::status(&store).unwrap()["open_intents"]
-            .as_array()
-            .unwrap()
-            .is_empty());
+        assert!(stagecoach_cli::output::human("undo", &value)
+            .contains(value["state"].as_str().unwrap()));
+        assert!(
+            stagecoach_cli::output::status(&store).unwrap()["open_intents"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
-mod common;
 #[test]
 fn real_judge_and_sync_share_attachment_protection_with_shared_fakes() {
     use std::{fs, os::unix::fs::PermissionsExt};
@@ -709,7 +631,7 @@ fn real_judge_and_sync_share_attachment_protection_with_shared_fakes() {
         ("application/pdf", None, true),
         ("application/pdf", Some("readable receipt"), false),
     ] {
-        let server = common::Server::new(vec![common::completion(None)]);
+        let server = crate::common::Server::new(vec![crate::common::completion(None)]);
         let dir = tempfile::tempdir().unwrap();
         let key = dir.path().join("dummy.key");
         let policy = dir.path().join("policy.md");
@@ -833,14 +755,34 @@ impl Scorer for LowScorer {
     }
 }
 
+/// A writable sync reads each mail it judges exactly once, lists before and after the batch,
+/// never moves more than the batch — and never moves at all when the destination already holds
+/// the mail or a refresh shows it flagged.
 #[test]
-fn writable_real_adapter_reads_once_and_only_finds_source_after_mutation() {
-    for (n, k) in [(1, 1), (100, 0), (100, 12)] {
+fn writable_sync_budgets_backend_calls_and_never_moves_into_duplicates_or_flagged_mail() {
+    #[derive(Debug, PartialEq)]
+    enum Guard {
+        None,
+        Duplicate,
+        Flagged,
+    }
+    for (n, k, guard) in [
+        (1, 1, Guard::None),
+        (100, 0, Guard::None),
+        (100, 12, Guard::None),
+        (1, 1, Guard::Duplicate),
+        (1, 1, Guard::Flagged),
+    ] {
         let mail = CountedMail {
             inner: FakeMail::new((1..=n).map(message)),
             calls: RefCell::new(vec![]),
-            flag_on_refresh: false,
+            flag_on_refresh: guard == Guard::Flagged,
         };
+        if guard == Guard::Duplicate {
+            let mut copy = message(1);
+            copy.envelope.at.folder = ARCHIVE.into();
+            mail.inner.insert(copy);
+        }
         let store = SqliteStore::in_memory().unwrap();
         let judge = ScriptedJudge::new((1..=n).map(|id| (id, body(Kind::Reference, None))));
         let mut config = cfg();
@@ -858,12 +800,41 @@ fn writable_real_adapter_reads_once_and_only_finds_source_after_mutation() {
             false,
             &[],
         );
-        assert_eq!(report.exit_code(), 0, "{:?}", report.errors);
-        assert_eq!((report.seen, report.judged, report.executed), (n, k, k));
+        assert_eq!(
+            report.exit_code(),
+            i32::from(guard != Guard::None),
+            "{guard:?}: {:?}",
+            report.errors
+        );
         let calls = mail.calls.borrow();
         let names: Vec<_> = calls.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names.iter().filter(|s| s.starts_with("read:")).count(), k);
-        assert_eq!(report.timings.read.count, k);
+        assert_eq!(report.timings.read.count, k, "{guard:?}");
+        assert_eq!(
+            names.iter().filter(|s| s.starts_with("read:")).count(),
+            k,
+            "{guard:?}"
+        );
+        assert!(store.open_intents().unwrap().is_empty(), "{guard:?}");
+        if guard != Guard::None {
+            assert_eq!(
+                (
+                    report.judged,
+                    report.planned_moves,
+                    report.executed,
+                    report.failed
+                ),
+                (1, 1, 0, 1),
+                "{guard:?}"
+            );
+            assert!(!names.iter().any(|s| s.starts_with("move:")), "{guard:?}");
+            assert!(mail
+                .inner
+                .find(INBOX, &message(1).envelope.key)
+                .unwrap()
+                .is_some());
+            continue;
+        }
+        assert_eq!((report.seen, report.judged, report.executed), (n, k, k));
         assert_eq!(names[0], "list:Inbox");
         assert!(names[1..1 + k].iter().all(|s| s.starts_with("read:")));
         if k > 0 {
@@ -875,12 +846,9 @@ fn writable_real_adapter_reads_once_and_only_finds_source_after_mutation() {
         } else {
             assert_eq!(names.len(), 1);
         }
-        assert!(store
-            .recent_moves(k)
-            .unwrap()
-            .iter()
-            .all(|m| m.state == MoveState::Executed));
-        assert!(store.open_intents().unwrap().is_empty());
+        let recorded = store.recent_moves(k).unwrap();
+        assert_eq!(recorded.len(), k, "exactly the batch is recorded");
+        assert!(recorded.iter().all(|m| m.state == MoveState::Executed));
         eprintln!(
             "Writable N={n} K={k}: {} backend calls in {:?}",
             names.len(),
@@ -892,135 +860,173 @@ fn writable_real_adapter_reads_once_and_only_finds_source_after_mutation() {
     }
 }
 
+/// A sync publishes one durable set per batch, whatever its destinations, that survives a
+/// reopen, is listed in words, and is undone through MCP with every mail read back in the
+/// Inbox; a replay writes nothing, and the next sync leaves the undone mails alone.
 #[test]
-fn writable_real_adapter_preserves_destination_and_fresh_flag_guards() {
-    for duplicate in [false, true] {
-        let mail = CountedMail {
-            inner: FakeMail::new([message(1)]),
-            calls: RefCell::new(vec![]),
-            flag_on_refresh: !duplicate,
-        };
-        if duplicate {
-            let mut copy = message(1);
-            copy.envelope.at.folder = ARCHIVE.into();
-            mail.inner.insert(copy);
-        }
-        let store = SqliteStore::in_memory().unwrap();
-        let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
+fn automatic_set_survives_reopen_and_mcp_undo_restores_every_mail_and_the_next_run_hands_off() {
+    use stagecoach_mcp::{
+        core::{Core, Ctx},
+        registry::{ActInput, ChangesInput, ReadInput},
+    };
+    for (name, destinations, actions, label) in [
+        ("same destination", vec![None, None], 0, "2 mails archived"),
+        (
+            "mixed destinations",
+            vec![None, Some("Finance")],
+            1,
+            "2 mails moved: 1 archived, 1 to Finance",
+        ),
+    ] {
+        let n = destinations.len() + actions;
+        let planned = destinations.len();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automatic.db");
+        let mail = FakeMail::new((1..=n).map(message));
+        let store = SqliteStore::open(&path).unwrap();
+        let judge = ScriptedJudge::new(
+            destinations
+                .iter()
+                .enumerate()
+                .map(|(i, folder)| (i + 1, body(Kind::Reference, *folder)))
+                .chain((destinations.len() + 1..=n).map(|i| (i, body(Kind::UserAction, None)))),
+        );
+        let notify = Alerts::default();
+        let folders = vec!["Finance".into()];
         let report = run_sync(
             stagecoach_sync::Services {
                 mail: &mail,
                 store: &store,
                 judge: &judge,
-                scorer: &LowScorer,
-                notify: &Alerts::default(),
+                scorer: &DisabledScorer,
+                notify: &notify,
             },
             &cfg(),
             false,
-            &[],
+            &folders,
         );
         assert_eq!(
             (
                 report.judged,
                 report.planned_moves,
                 report.executed,
-                report.failed
+                report.exit_code()
             ),
-            (1, 1, 0, 1)
+            (n, planned, planned, 0),
+            "{name}"
         );
-        assert_eq!(report.timings.read.count, 1);
-        let calls = mail.calls.borrow();
-        assert_eq!(
-            calls.iter().filter(|(s, _)| s.starts_with("read:")).count(),
-            1
-        );
-        assert!(!calls.iter().any(|(s, _)| s.starts_with("move:")));
-        assert!(mail
-            .inner
-            .find(INBOX, &message(1).envelope.key)
+        assert!(notify.0.borrow().is_empty(), "{name}");
+        for (id, destination) in destinations.iter().enumerate() {
+            assert!(
+                mail.find(
+                    destination.unwrap_or(ARCHIVE),
+                    &message(id + 1).envelope.key
+                )
+                .unwrap()
+                .is_some(),
+                "{name}"
+            );
+        }
+        drop(store);
+        let store = SqliteStore::open(&path).unwrap();
+        let moves: Vec<_> = store
+            .changes(None, "owner")
             .unwrap()
-            .is_some());
-        assert!(store.open_intents().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn automatic_set_survives_reopen_and_mcp_undo_restores_every_mail() {
-    use stagecoach_mcp::{
-        core::{Core, Ctx},
-        registry::{ActInput, ChangesInput, ReadInput},
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("automatic.db");
-    let mail = FakeMail::new((1..=2).map(message));
-    let store = SqliteStore::open(&path).unwrap();
-    let judge = ScriptedJudge::new((1..=2).map(|id| (id, body(Kind::Reference, None))));
-    let report = run_sync(
-        stagecoach_sync::Services {
-            mail: &mail,
-            store: &store,
-            judge: &judge,
-            scorer: &DisabledScorer,
-            notify: &Alerts::default(),
-        },
-        &cfg(),
-        false,
-        &[],
-    );
-    assert_eq!((report.executed, report.exit_code()), (2, 0));
-    drop(store);
-    let store = SqliteStore::open(&path).unwrap();
-    let records = store.changes(None, "owner").unwrap();
-    assert_eq!(records.len(), 2);
-    let moves: Vec<_> = records
-        .into_iter()
-        .map(|row| match row {
-            ChangeRecord::Move(row) => row,
-            _ => panic!("unexpected change"),
-        })
-        .collect();
-    let set = moves[0].set_id.clone().unwrap();
-    assert!(moves.iter().all(|row| row.set_id.as_deref() == Some(&set)));
-    assert!(moves[0]
-        .label
-        .as_deref()
-        .unwrap()
-        .starts_with("Automatic sorting, "));
-    assert_eq!(store.changes(Some(&set), "owner").unwrap().len(), 2);
-    let core = Core::new(mail, store, vec![]);
-    let ctx = Ctx::new("owner");
-    let listing = core.changes(ChangesInput::default(), &ctx).unwrap();
-    // The recent list says what the set is in words, with the time of its last item.
-    // These automatic moves carry no per-mail label, so a same-folder batch is counted.
-    assert_eq!(listing["sets"][0]["set_id"], serde_json::json!(set));
-    assert_eq!(
-        listing["sets"][0]["label"],
-        serde_json::json!("2 mails archived")
-    );
-    assert!(listing["sets"][0]["at"].as_i64().is_some());
-    core.act(
-        ActInput::Undo {
-            set_id: set.clone(),
-        },
-        &ctx,
-    )
-    .unwrap();
-    for id in 1..=2 {
-        core.read(ReadInput {
-            key: message(id).envelope.key.0,
-            folder: INBOX.into(),
-            part: None,
-        })
+            .into_iter()
+            .map(|row| match row {
+                ChangeRecord::Move(row) => row,
+                _ => panic!("unexpected change"),
+            })
+            .collect();
+        let set = moves[0].set_id.clone().unwrap();
+        assert!(moves
+            .iter()
+            .all(|row| row.state == MoveState::Executed && row.set_id.as_deref() == Some(&set)));
+        assert!(moves[0]
+            .label
+            .as_deref()
+            .unwrap()
+            .starts_with("Automatic sorting, "));
+        assert_eq!(store.changes(Some(&set), "owner").unwrap().len(), planned);
+        let core = Core::new(mail.clone(), store, folders.clone());
+        let ctx = Ctx::new("owner");
+        let listing = core.changes(ChangesInput::default(), &ctx).unwrap();
+        // The recent list says what the set is in words, with the time of its last item.
+        // These automatic moves carry no per-mail label, so the mails are counted per outcome.
+        assert_eq!(listing["sets"][0]["set_id"], serde_json::json!(set));
+        assert_eq!(
+            listing["sets"][0]["label"],
+            serde_json::json!(label),
+            "{name}"
+        );
+        assert!(listing["sets"][0]["at"].as_i64().is_some());
+        core.act(
+            ActInput::Undo {
+                set_id: set.clone(),
+            },
+            &ctx,
+        )
         .unwrap();
+        for id in 1..=n {
+            core.read(ReadInput {
+                key: message(id).envelope.key.0,
+                folder: INBOX.into(),
+                part: None,
+            })
+            .unwrap();
+        }
+        // Replaying an undo creates no further move records.
+        core.act(ActInput::Undo { set_id: set }, &Ctx::new("owner"))
+            .unwrap();
+        let store = SqliteStore::open(&path).unwrap();
+        let records = store.recent_moves(10).unwrap();
+        assert_eq!(records.len(), 2 * planned, "{name}");
+        assert_eq!(
+            records.iter().filter(|r| r.undone_by.is_some()).count(),
+            planned,
+            "{name}"
+        );
+        assert!(records.iter().all(|r| r.set_id.is_some()), "{name}");
+        for original in moves {
+            let reverse = store
+                .get_move(original.id)
+                .unwrap()
+                .unwrap()
+                .undone_by
+                .unwrap();
+            assert_eq!(
+                store.get_move(reverse).unwrap().unwrap().reverses,
+                Some(original.id),
+                "{name}"
+            );
+        }
+        let report = run_sync(
+            stagecoach_sync::Services {
+                mail: &mail,
+                store: &store,
+                judge: &judge,
+                scorer: &DisabledScorer,
+                notify: &notify,
+            },
+            &cfg(),
+            false,
+            &folders,
+        );
+        assert_eq!(
+            (report.judged, report.executed, report.exit_code()),
+            (0, 0, 0),
+            "{name}"
+        );
+        for id in 1..=planned {
+            let key = message(id).envelope.key;
+            assert_eq!(
+                report.plan.iter().find(|p| p.key == key).unwrap().decision,
+                Decision::HandsOff,
+                "{name}"
+            );
+        }
+        assert!(notify.0.borrow().is_empty(), "{name}");
     }
-    // Replaying an undo creates no further move records.
-    core.act(ActInput::Undo { set_id: set }, &Ctx::new("owner"))
-        .unwrap();
-    let store = SqliteStore::open(&path).unwrap();
-    let records = store.recent_moves(10).unwrap();
-    assert_eq!(records.len(), 4);
-    assert_eq!(records.iter().filter(|r| r.undone_by.is_some()).count(), 2);
-    assert!(records.iter().all(|r| r.set_id.is_some()));
 }
 
 #[test]
@@ -1116,42 +1122,8 @@ fn empty_staying_and_dry_runs_create_no_sets() {
     }
 }
 
-#[test]
-fn cli_undo_creates_a_distinct_durable_set() {
-    let mail = FakeMail::new([message(1)]);
-    let store = SqliteStore::in_memory().unwrap();
-    let judge = ScriptedJudge::new([(1, body(Kind::Reference, None))]);
-    assert_eq!(
-        run_sync(
-            stagecoach_sync::Services {
-                mail: &mail,
-                store: &store,
-                judge: &judge,
-                scorer: &DisabledScorer,
-                notify: &Alerts::default()
-            },
-            &cfg(),
-            false,
-            &[]
-        )
-        .executed,
-        1
-    );
-    let original = store.recent_moves(1).unwrap().remove(0);
-    let (result, code) = stagecoach_cli::output::undo(&mail, &store, &[], original.id).unwrap();
-    assert_eq!(code, 0);
-    let set = result["set_id"].as_str().unwrap();
-    assert_ne!(Some(set), original.set_id.as_deref());
-    let rows = store.changes(Some(set), "owner").unwrap();
-    assert_eq!(rows.len(), 1);
-    let ChangeRecord::Move(row) = &rows[0] else {
-        panic!("expected move")
-    };
-    assert_eq!(row.reverses, Some(original.id));
-    assert!(row.label.as_deref().unwrap().starts_with("Undo, "));
-    assert!(mail.find(INBOX, &original.key).unwrap().is_some());
-}
-
+/// A set undo walks dependent moves newest-first through the same receipt as MCP: when the
+/// second reversal fails the first is not even attempted, and a retry completes both in order.
 #[test]
 fn cli_set_undo_walks_dependent_moves_newest_first_and_retries_partial_failure() {
     use stagecoach_cli::undo::execute_set;
@@ -1278,7 +1250,7 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
     assert_eq!(&*backend.todo_reads.borrow(), &["Tasks", "Waiting"]);
     assert_eq!(again.judged, 0);
     assert!(store.matter_inputs().unwrap().is_empty());
-    let output = stagecoach_cli::output::sync(&live);
+    let output = stagecoach_cli::output::sync_verbose(&live, false);
     assert_eq!(output["mail_set_id"], serde_json::json!(live.mail_set));
     assert_ne!(output["mail_set_id"], output["set_id"]);
     let rows = store.changes(live.matter_set.as_deref(), "cli").unwrap();
@@ -1290,12 +1262,10 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
         .any(|m| m.set_id != live.matter_set));
 }
 
+/// Inputs published under one set keep it across connections; a full set hands the rest to a
+/// new set, and a closed set refuses further publication.
 #[test]
 fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
-    recover_published_inputs();
-}
-
-fn recover_published_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
     let publisher = SqliteStore::open(&path).unwrap();
@@ -1440,7 +1410,7 @@ fn sent_failure_reports_the_verified_matter_and_undo_set() {
         &mut r
     )
     .is_err());
-    let output = stagecoach_cli::output::sync(&r);
+    let output = stagecoach_cli::output::sync_verbose(&r, false);
     assert_eq!(output["set_id"], "A");
     assert!(output["matters"][0].as_str().unwrap().contains("create"));
     assert_eq!(s.changes(Some("A"), "cli").unwrap().len(), 2);
@@ -1854,7 +1824,7 @@ fn missing_create_readback_warns_until_next_census_claims_it() {
             &mut report,
         )
         .unwrap();
-        stagecoach_cli::output::record_run(&store, &mut report, &Alerts::default()).unwrap();
+        stagecoach_sync::health::record_run(&store, &mut report, &Alerts::default()).unwrap();
         assert_eq!(report.exit_code(), 0);
         report
     };
@@ -1930,7 +1900,7 @@ fn failed_sync_preserves_recovery_notice_until_a_successful_run() {
             false,
             &[],
         );
-        stagecoach_cli::output::record_run(&store, &mut report, &alerts).unwrap();
+        stagecoach_sync::health::record_run(&store, &mut report, &alerts).unwrap();
         (report.consecutive_service_failures, report.exit_code())
     };
     assert_eq!(run(&mail, cfg()), (1, 0));
@@ -1986,7 +1956,7 @@ fn concurrent_summary_updates_do_not_lose_or_duplicate_alerts() {
                     };
                     let alerts = Alerts::default();
                     barrier.wait();
-                    stagecoach_cli::output::record_run(&store, &mut report, &alerts).unwrap();
+                    stagecoach_sync::health::record_run(&store, &mut report, &alerts).unwrap();
                     (
                         report.consecutive_service_failures,
                         alerts.0.into_inner().len(),
