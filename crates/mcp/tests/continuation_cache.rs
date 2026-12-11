@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use serde_json::json;
 use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::core::Core;

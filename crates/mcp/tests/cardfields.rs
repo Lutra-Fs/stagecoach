@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use stagecoach_journal::testing::FakeMail;
 use stagecoach_journal::testing::MoveFault;
 use stagecoach_mcp::core::{Core, Ctx};
-use stagecoach_mcp::{output, run};
+use stagecoach_mcp::run;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::calendar::{Attendee, CalendarError};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -57,17 +57,7 @@ fn every_card_result_carries_a_strictly_growing_seq() {
         );
         seqs.push(seq);
     }
-    let sorted = {
-        let mut s = seqs.clone();
-        s.sort_unstable();
-        s
-    };
-    let mut deduped = sorted.clone();
-    deduped.dedup();
-    assert_eq!(
-        sorted, deduped,
-        "seq values must be distinct so two results of a kind always order"
-    );
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
     // Continuations carry it too. A cached continuation page (an oversized query return
     // value) keeps the seq it was made with on retry — a retry is the same result, not a newer
     // one — while the pages of one chain still grow past every earlier one.
@@ -126,25 +116,23 @@ fn every_card_result_carries_a_strictly_growing_seq() {
         second["seq"].as_u64().unwrap() > first_seq,
         "the chain keeps growing"
     );
-}
-
-/// Item 2, invariants of the number itself: strictly increasing under a frozen clock is not
-/// testable from outside, so pin the property the card relies on — no two results share one.
-#[test]
-fn seq_never_repeats_across_many_rapid_results() {
-    let c = Arc::new(Core::new(
-        FakeMail::new((0..3).map(message)),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let mut seen = std::collections::BTreeSet::new();
+    let page = call(
+        &c,
+        "query",
+        json!({"source":"return 'x'.repeat(40000);"}),
+        &x,
+    )
+    .unwrap();
+    let next = page["next"].as_object().unwrap();
+    let fragment = call(&c, next["tool"].as_str().unwrap(), next["args"].clone(), &x).unwrap();
+    assert!(fragment["seq"].as_u64().unwrap() > page["seq"].as_u64().unwrap());
+    let mut previous = *seqs.last().unwrap();
     for _ in 0..50 {
-        let v = call(&c, "changes", json!({}), &x).unwrap();
-        assert!(
-            seen.insert(v["seq"].as_u64().unwrap()),
-            "seq repeated within one millisecond"
-        );
+        let current = call(&c, "changes", json!({}), &x).unwrap()["seq"]
+            .as_u64()
+            .unwrap();
+        assert!(current > previous);
+        previous = current;
     }
 }
 
@@ -240,38 +228,142 @@ fn recent_sets_are_listed_in_words_with_their_last_time() {
     let mut sorted = at.clone();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     assert_eq!(at, sorted, "sets are newest first: {recent}");
-}
-
-/// Item 3, the undo shape: a reversed set says the mail came back.
-#[test]
-fn an_undone_set_is_said_in_words() {
-    let c = Arc::new(Core::new(
-        Mail(Arc::new(FakeMail::new([message(1)]))),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let archived = call(
-        &c,
-        "act",
-        json!({"action":"archive","folder":"Inbox","keys":["1@fixture"]}),
-        &x,
-    )
-    .unwrap();
-    let set = archived["set_id"].as_str().unwrap().to_owned();
-    call(&c, "act", json!({"action":"undo","set_id":set}), &x).unwrap();
-    let recent = call(&c, "changes", json!({}), &x).unwrap();
-    let row = recent["sets"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["set_id"] == set)
+    // an undone set is said in words.
+    {
+        let c = Arc::new(Core::new(
+            Mail(Arc::new(FakeMail::new([message(1)]))),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        let x = ctx();
+        let archived = call(
+            &c,
+            "act",
+            json!({"action":"archive","folder":"Inbox","keys":["1@fixture"]}),
+            &x,
+        )
         .unwrap();
-    assert_eq!(
-        row["label"],
-        json!("Subject moved back"),
-        "the reversal names the mail: {row}"
-    );
+        let set = archived["set_id"].as_str().unwrap().to_owned();
+        call(&c, "act", json!({"action":"undo","set_id":set}), &x).unwrap();
+        let recent = call(&c, "changes", json!({}), &x).unwrap();
+        let row = recent["sets"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["set_id"] == set)
+            .unwrap();
+        assert_eq!(
+            row["label"],
+            json!("Subject moved back"),
+            "the reversal names the mail: {row}"
+        );
+    }
+    // a batch to different folders is said per destination.
+    {
+        let c = Arc::new(Core::new(
+            FakeMail::new([message(1), message(2), message(3), message(4)]),
+            SqliteStore::in_memory().unwrap(),
+            vec!["Work".into(), "Receipts".into(), "Archive".into()],
+        ));
+        let x = ctx();
+        let r = run::execute(
+            c.clone(),
+            "await mail.act({action:'move',keys:['1@fixture'],folder:'Inbox',to:'Work'}); \
+             await mail.act({action:'move',keys:['2@fixture'],folder:'Inbox',to:'Receipts'}); return 1;",
+            &x,
+            false,
+        );
+        assert!(r.error.is_none(), "{:?}", serde_json::to_value(&r));
+        assert_eq!(
+            set_row(&c, &x)["label"],
+            json!("2 mails moved: 1 to Receipts, 1 to Work")
+        );
+
+        // A mix that includes Archive says the archived share instead of naming the folder.
+        let y = ctx();
+        let r = run::execute(
+            c.clone(),
+            "await mail.act({action:'move',keys:['3@fixture'],folder:'Inbox',to:'Archive'}); \
+             await mail.act({action:'move',keys:['4@fixture'],folder:'Inbox',to:'Work'}); return 1;",
+            &y,
+            false,
+        );
+        assert!(r.error.is_none(), "{:?}", serde_json::to_value(&r));
+        assert_eq!(
+            set_row(&c, &y)["label"],
+            json!("2 mails moved: 1 archived, 1 to Work")
+        );
+    }
+    // uncertain move sets keep a label.
+    {
+        let mail = FakeMail::new([message(1)]);
+        mail.script(MoveFault::ServiceAfter);
+        let c = Arc::new(Core::new(
+            Mail(Arc::new(mail)),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        let x = ctx();
+        let archived = call(
+            &c,
+            "act",
+            json!({"action":"archive","folder":"Inbox","keys":["1@fixture"]}),
+            &x,
+        )
+        .unwrap();
+        assert_eq!(
+            archived["incomplete"],
+            json!(true),
+            "the fixture makes the move uncertain"
+        );
+        assert_eq!(
+            set_row(&c, &x)["label"],
+            json!("Subject moved, outcome unverified"),
+            "an uncertain set keeps its label"
+        );
+    }
+    // move labels count mails not records.
+    {
+        let c = Arc::new(Core::new(
+            FakeMail::new([message(1)]),
+            SqliteStore::in_memory().unwrap(),
+            vec!["Work".into(), "Archive".into()],
+        ));
+        let x = ctx();
+        let r = run::execute(
+            c.clone(),
+            "await mail.act({action:'archive',keys:['1@fixture'],folder:'Inbox'}); \
+             await mail.act({action:'move',keys:['1@fixture'],folder:'Archive',to:'Work'}); return 1;",
+            &x,
+            false,
+        );
+        assert!(r.error.is_none(), "{:?}", serde_json::to_value(&r));
+        assert_eq!(
+            set_row(&c, &x)["label"],
+            json!("Subject moved to Work"),
+            "two records over one mail are one mail in its final place"
+        );
+    }
+    // refused move sets keep a label.
+    {
+        let mut flagged = message(1);
+        flagged.envelope.flagged = true;
+        let c = Arc::new(Core::new(
+            FakeMail::new([flagged]),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        let x = ctx();
+        let r = call(
+            &c,
+            "act",
+            json!({"action":"archive","folder":"Inbox","keys":["1@fixture"]}),
+            &x,
+        )
+        .unwrap();
+        assert_eq!(r["changes"]["items"][0]["state"], json!("rejected"), "{r}");
+        assert_eq!(set_row(&c, &x)["label"], json!("Subject not moved"));
+    }
 }
 
 /// Review finding 1: a calendar set's label states the actual outcome. A confirmed create is
@@ -473,45 +565,6 @@ fn pending_send_and_event_sets_are_named_by_their_contents() {
     );
 }
 
-/// Review finding 4: a batch moved to different folders in one set is described by what
-/// happened — per destination — and never as "archived" when nothing went to Archive.
-#[test]
-fn a_batch_to_different_folders_is_said_per_destination() {
-    let c = Arc::new(Core::new(
-        FakeMail::new([message(1), message(2), message(3), message(4)]),
-        SqliteStore::in_memory().unwrap(),
-        vec!["Work".into(), "Receipts".into(), "Archive".into()],
-    ));
-    let x = ctx();
-    let r = run::execute(
-        c.clone(),
-        "await mail.act({action:'move',keys:['1@fixture'],folder:'Inbox',to:'Work'}); \
-         await mail.act({action:'move',keys:['2@fixture'],folder:'Inbox',to:'Receipts'}); return 1;",
-        &x,
-        false,
-    );
-    assert!(r.error.is_none(), "{:?}", serde_json::to_value(&r));
-    assert_eq!(
-        set_row(&c, &x)["label"],
-        json!("2 mails moved: 1 to Receipts, 1 to Work")
-    );
-
-    // A mix that includes Archive says the archived share instead of naming the folder.
-    let y = ctx();
-    let r = run::execute(
-        c.clone(),
-        "await mail.act({action:'move',keys:['3@fixture'],folder:'Inbox',to:'Archive'}); \
-         await mail.act({action:'move',keys:['4@fixture'],folder:'Inbox',to:'Work'}); return 1;",
-        &y,
-        false,
-    );
-    assert!(r.error.is_none(), "{:?}", serde_json::to_value(&r));
-    assert_eq!(
-        set_row(&c, &y)["label"],
-        json!("2 mails moved: 1 archived, 1 to Work")
-    );
-}
-
 /// Review round 2, finding 1: a draft whose save (or deletion) never finished keeps its
 /// durable in-progress state; the recent-set label must never claim it was saved (or
 /// deleted) when the backend answer never came.
@@ -554,63 +607,6 @@ fn interrupted_draft_operations_are_not_said_as_done() {
             "in-progress draft state {state}"
         );
     }
-}
-
-/// Review round 2, finding 2: a set left with only uncertain moves (the service died
-/// mid-move) still says what it is — which mail, and that the outcome is unverified —
-/// instead of losing its label exactly when review is needed.
-#[test]
-fn uncertain_move_sets_keep_a_label() {
-    let mail = FakeMail::new([message(1)]);
-    mail.script(MoveFault::ServiceAfter);
-    let c = Arc::new(Core::new(
-        Mail(Arc::new(mail)),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let archived = call(
-        &c,
-        "act",
-        json!({"action":"archive","folder":"Inbox","keys":["1@fixture"]}),
-        &x,
-    )
-    .unwrap();
-    assert_eq!(
-        archived["incomplete"],
-        json!(true),
-        "the fixture makes the move uncertain"
-    );
-    assert_eq!(
-        set_row(&c, &x)["label"],
-        json!("Subject moved, outcome unverified"),
-        "an uncertain set keeps its label"
-    );
-}
-
-/// Review round 2, finding 3: records are not mails. One mail archived and then moved on is
-/// one mail that ended up in Work, named once — not two mails.
-#[test]
-fn move_labels_count_mails_not_records() {
-    let c = Arc::new(Core::new(
-        FakeMail::new([message(1)]),
-        SqliteStore::in_memory().unwrap(),
-        vec!["Work".into(), "Archive".into()],
-    ));
-    let x = ctx();
-    let r = run::execute(
-        c.clone(),
-        "await mail.act({action:'archive',keys:['1@fixture'],folder:'Inbox'}); \
-         await mail.act({action:'move',keys:['1@fixture'],folder:'Archive',to:'Work'}); return 1;",
-        &x,
-        false,
-    );
-    assert!(r.error.is_none(), "{:?}", serde_json::to_value(&r));
-    assert_eq!(
-        set_row(&c, &x)["label"],
-        json!("Subject moved to Work"),
-        "two records over one mail are one mail in its final place"
-    );
 }
 
 /// Review round 2, finding 4: a clipped set label follows the shared truncation contract —
@@ -691,134 +687,4 @@ fn search_and_read_carry_the_configured_folders_as_status_does() {
             "standard folders are never move targets: {folders:?}"
         );
     }
-}
-
-/// Item 5: a clipped pending body needs no separate `body_truncated` flag — `body_next`
-/// already marks it, and the serialized output carries no such field anywhere.
-#[test]
-fn pending_rows_mark_a_clipped_body_with_body_next_only() {
-    let c = Arc::new(Core::new(
-        Mail(Arc::new(FakeMail::default())),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let long = call(
-        &c,
-        "draft",
-        json!({"to":"person@example.test","subject":"Hello","body":"B".repeat(10_000)}),
-        &x,
-    )
-    .unwrap();
-    let row = &long["items"]["items"][0];
-    assert!(
-        row["body"].as_str().unwrap().ends_with('…'),
-        "the shown body is clipped: {row}"
-    );
-    assert!(
-        row["body_next"].is_object(),
-        "body_next marks the clip and names the recovery call: {row}"
-    );
-    assert!(
-        row.get("body_truncated").is_none(),
-        "no separate raw marker exists"
-    );
-    // The row carries no flag of its own: the page-level `truncated` is the shared output
-    // marker at the outcome level, never a property of the body.
-    // And the whole body is recoverable through the call `body_next` names.
-    let next = row["body_next"].as_object().unwrap();
-    let mut page = call(&c, next["tool"].as_str().unwrap(), next["args"].clone(), &x).unwrap();
-    let mut body = page["value"].as_str().unwrap_or_default().to_owned();
-    let mut steps = 0;
-    while let Some(n) = page.get("next").and_then(Value::as_object).cloned() {
-        page = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
-        body.push_str(page["value"].as_str().unwrap_or_default());
-        steps += 1;
-        assert!(steps < 10);
-    }
-    assert_eq!(body, "B".repeat(10_000));
-    // No leftover flag or comment claims otherwise anywhere in the crate.
-    let sources = [
-        "src/output.rs",
-        "src/output/changes.rs",
-        "src/output/mail.rs",
-        "src/registry.rs",
-        "src/confirmation.rs",
-    ];
-    for path in sources {
-        let text = std::fs::read_to_string(path).unwrap_or_else(|_| panic!("{path}"));
-        assert!(
-            !text.contains("body_truncated"),
-            "{path} still mentions a separate flag"
-        );
-    }
-}
-
-/// Item 2 again, at the wire edge: the seq is part of the typed output, so the advertised
-/// schemas include it (schema and output cannot drift).
-#[test]
-fn seq_is_part_of_the_typed_output_schema() {
-    let tools = stagecoach_mcp::registry::registry();
-    for name in ["status", "search", "read", "agenda", "changes"] {
-        let f = tools.iter().find(|f| f.name == name).unwrap();
-        let t = serde_json::to_value(f.tool()).unwrap();
-        let properties = t["outputSchema"]["properties"]
-            .as_object()
-            .expect("outcome schema");
-        assert!(
-            properties.contains_key("seq"),
-            "{name} output schema lacks seq"
-        );
-    }
-    // A continuation's fragment shape carries it too (the shared Outcome).
-    let c = Arc::new(Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let v = call(
-        &c,
-        "query",
-        json!({"source":"return 'x'.repeat(40000);"}),
-        &x,
-    )
-    .unwrap();
-    assert!(
-        v["seq"].as_u64().is_some(),
-        "the code view stamps seq on its first page: {v}"
-    );
-    let next = v["next"]
-        .as_object()
-        .cloned()
-        .expect("a fragment continuation");
-    let page = call(&c, next["tool"].as_str().unwrap(), next["args"].clone(), &x).unwrap();
-    assert!(
-        page["seq"].as_u64().is_some(),
-        "fragments carry seq: {page}"
-    );
-    let _ = output::check;
-}
-
-/// Review round 3: a set whose every move was refused (a flagged mail stays in Inbox) still
-/// says which mail and that it was not moved.
-#[test]
-fn refused_move_sets_keep_a_label() {
-    let mut flagged = message(1);
-    flagged.envelope.flagged = true;
-    let c = Arc::new(Core::new(
-        FakeMail::new([flagged]),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let r = call(
-        &c,
-        "act",
-        json!({"action":"archive","folder":"Inbox","keys":["1@fixture"]}),
-        &x,
-    )
-    .unwrap();
-    assert_eq!(r["changes"]["items"][0]["state"], json!("rejected"), "{r}");
-    assert_eq!(set_row(&c, &x)["label"], json!("Subject not moved"));
 }

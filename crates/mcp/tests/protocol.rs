@@ -224,10 +224,32 @@ async fn mrtr_is_content_subject_and_set_bound_and_single_use() {
         "{accepted}"
     );
     assert_eq!(mail.sent().len(), 1);
-    let replay = modern(&url, "tools/call", retry, caps, "owner").await;
+    let replay = modern(&url, "tools/call", retry, caps.clone(), "owner").await;
     assert_eq!(replay["result"]["isError"], true);
     assert_eq!(mail.sent().len(), 1);
     assert!(p["pending_id"].is_string());
+    let x = ctx();
+    let pending = core.send(draft(), &x).unwrap();
+    let id = pending["pending_id"].as_str().unwrap();
+    let mut stale = json!({"name":"changes","arguments":{"set_id":x.set_id}});
+    let prompt = modern(&url, "tools/call", stale.clone(), caps.clone(), "owner").await;
+    assert_eq!(prompt["result"]["resultType"], "input_required");
+    stale["requestState"] = prompt["result"]["requestState"].clone();
+    stale["inputResponses"] = json!({"confirm":{"action":"accept","content":{"confirm":true}}});
+    let token = core.confirmation_preview("owner", id).unwrap().1;
+    let replacement = core
+        .apply(
+            json!({"pending_id":id,"card_token":token,"action":"edit","body":"Replacement body"}),
+            &x,
+        )
+        .unwrap();
+    assert_ne!(replacement["pending_id"], pending["pending_id"]);
+    let rejected = modern(&url, "tools/call", stale, caps, "owner").await;
+    assert_eq!(rejected["result"]["isError"], true);
+    assert_eq!(mail.sent().len(), 1);
+    assert!(core
+        .confirmation_preview("owner", replacement["pending_id"].as_str().unwrap())
+        .is_ok());
     task.abort();
 }
 #[tokio::test]
@@ -393,27 +415,14 @@ async fn legacy_elicitation_confirms_or_discards_without_mrtr() {
         task.abort();
     }
 }
-#[tokio::test]
-async fn uncertain_run_is_an_http_tool_error_even_when_script_returns() {
-    let (url, mail, _, task) = start().await;
-    mail.script(stagecoach_journal::testing::MoveFault::ServiceAfter);
-    let r=modern(&url,"tools/call",json!({"name":"run","arguments":{"source":"await mail.act({action:'archive',keys:['1@fixture'],folder:'Inbox'}); return 'done';"}}),json!({}),"owner").await;
-    assert_eq!(r["result"]["isError"], true);
-    assert_eq!(r["result"]["structuredContent"]["result"], "done");
-    assert_eq!(r["result"]["structuredContent"]["ok"], false);
-    task.abort();
-}
+
 #[tokio::test]
 async fn oversized_pending_set_can_confirm_one_item_and_discard_the_other() {
     let (url, mail, core, task) = start().await;
     let x = ctx();
-    for _ in 0..2 {
-        core.send(
-            json!({"to":"a@example.test","subject":"large","body":"x".repeat(30000)}),
-            &x,
-        )
-        .unwrap();
-    }
+    let r=stagecoach_mcp::run::execute(core.clone(),"for(let i=0;i<2;i++) await mail.send({to:'a@example.test',subject:'large',body:'x'.repeat(30000)}); return 2;",&x,false);
+    assert_eq!(r.result.unwrap(), 2);
+    assert!(!r.incomplete);
     let summary = modern(
         &url,
         "tools/call",
@@ -426,6 +435,14 @@ async fn oversized_pending_set_can_confirm_one_item_and_discard_the_other() {
         .as_array()
         .unwrap();
     assert_eq!(refs.len(), 2);
+    assert!(summary["result"]["structuredContent"].to_string().len() < 24000);
+    for row in refs {
+        let detail = modern(&url,"tools/call",json!({"name":"changes","arguments":{"set_id":x.set_id,"pending_id":row["pending_id"]}}),json!({}),"owner").await;
+        let item = &detail["result"]["structuredContent"]["items"]["items"][0];
+        assert!(item["body"].as_str().unwrap().len() < 30000);
+        assert!(item["body_next"].is_object());
+    }
+    assert!(mail.sent().is_empty());
     let args = json!({"name":"changes","arguments":{"set_id":x.set_id,"pending_id":refs[0]["pending_id"]}});
     let shown = modern(
         &url,
@@ -509,6 +526,16 @@ async fn direct_uncertain_writes_are_errors_with_actionable_summaries() {
         assert!(summary.contains("Inspect changes before retrying"));
     }
     task.abort();
+    // uncertain run is an http tool error even when script returns.
+    {
+        let (url, mail, _, task) = start().await;
+        mail.script(stagecoach_journal::testing::MoveFault::ServiceAfter);
+        let r=modern(&url,"tools/call",json!({"name":"run","arguments":{"source":"await mail.act({action:'archive',keys:['1@fixture'],folder:'Inbox'}); return 'done';"}}),json!({}),"owner").await;
+        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(r["result"]["structuredContent"]["result"], "done");
+        assert_eq!(r["result"]["structuredContent"]["ok"], false);
+        task.abort();
+    }
 }
 
 #[tokio::test]
@@ -655,11 +682,11 @@ async fn rejected_confirmations_are_actionable_errors_for_apply_and_elicitation(
 async fn oversized_move_labels_preserve_bounded_outcomes_review_and_undo() {
     use stagecoach_types::{MailBackend, MailKey};
     // Cover ordinary long subjects, UTF-8 boundaries, and JSON escape expansion.
-    for text in ["x", "界", "\u{0001}"] {
+    for (text, size) in [("x", 60000), ("界", 3000), ("\u{0001}", 3000)] {
         let messages = (1..=20)
             .map(|n| {
                 let mut m = message(n);
-                m.envelope.subject = text.repeat(3000);
+                m.envelope.subject = text.repeat(size);
                 m.envelope.from_name = text.repeat(3000);
                 m.envelope.from_addr = "sender@example.test".repeat(3000);
                 m
@@ -681,6 +708,7 @@ async fn oversized_move_labels_preserve_bounded_outcomes_review_and_undo() {
         assert_eq!(result["isError"], false, "{moved}");
         assert!(result.to_string().len() <= 50_000);
         let data = &result["structuredContent"];
+        assert!(data.to_string().len() < 24_000);
         assert_eq!(data["changes"]["total"], 20);
         assert_eq!(data["incomplete"], false);
         let set_id = data["set_id"].as_str().unwrap();
@@ -729,6 +757,44 @@ async fn oversized_move_labels_preserve_bounded_outcomes_review_and_undo() {
             .unwrap()
             .iter()
             .all(|r| r["undone_by"].is_number()));
+        task.abort();
+    }
+    // undo rows keep the reversal link over the wire.
+    {
+        let (url, _, _, task) = start_with_messages(vec![message(1)]).await;
+        let archive = modern(&url,"tools/call",json!({"name":"act","arguments":{"action":"archive","folder":"Inbox","keys":["1@fixture"]}}),json!({}),"owner").await;
+        let archived = &archive["result"]["structuredContent"];
+        let original = &archived["changes"]["items"][0];
+        assert!(
+            original.get("reverses").is_none(),
+            "an archive is not a reversal"
+        );
+        let undo = modern(
+            &url,
+            "tools/call",
+            json!({"name":"act","arguments":{"action":"undo","set_id":archived["set_id"]}}),
+            json!({}),
+            "owner",
+        )
+        .await;
+        let undone = &undo["result"]["structuredContent"];
+        let reversals: Vec<_> = undone["changes"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["reverses"].is_number() && r["state"] == "executed")
+            .collect();
+        assert_eq!(
+            reversals.len(),
+            1,
+            "the archive was reversed once: {undone}"
+        );
+        assert_eq!(
+            reversals[0]["reverses"], original["id"],
+            "the reversal must name the move it reverses, or the card cannot pair them"
+        );
+        assert_eq!(reversals[0]["key"], original["key"]);
+        assert_eq!(reversals[0]["to"], original["from"], "undo moves it back");
         task.abort();
     }
 }

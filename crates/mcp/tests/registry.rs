@@ -1,5 +1,5 @@
+use crate::support;
 use rmcp::ServerHandler;
-mod support;
 use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{core::Core, registry, server::McpServer};
 use stagecoach_store::SqliteStore;
@@ -78,39 +78,185 @@ fn exact_tools_annotations_and_budgets() {
         query.description.len(),
         card.len()
     );
+    // status advertises one immutable continuation protocol.
+    {
+        let status = stagecoach_mcp::registry::registry()
+            .iter()
+            .find(|f| f.name == "status")
+            .unwrap()
+            .tool();
+        let properties = status.input_schema["properties"].as_object().unwrap();
+        assert_eq!(properties["_page"]["type"], "string");
+        assert!(!properties.contains_key("cursor"));
+        assert!(
+            serde_json::from_value::<stagecoach_mcp::registry::StatusInput>(
+                serde_json::json!({"cursor":"todos:1"})
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<stagecoach_mcp::registry::StatusInput>(serde_json::json!({}))
+                .is_ok()
+        );
+    }
+    // status and agenda carry global entry point metadata.
+    {
+        let tools = registry::registry();
+        for (name, title) in [
+            ("status", "Stagecoach inbox"),
+            ("agenda", "Stagecoach agenda"),
+        ] {
+            let f = tools.iter().find(|f| f.name == name).unwrap();
+            let t = serde_json::to_value(f.tool()).unwrap();
+            assert_eq!(t["title"], title, "{name} carries its entry-point title");
+            assert_eq!(
+                t["_meta"]["ui"]["resourceUri"],
+                registry::CARD_URI,
+                "{name} keeps the card resource uri beside the entry point"
+            );
+            assert_eq!(
+                t["_meta"]["openai/ui"]["entrypoints"],
+                serde_json::json!([{"type": "global"}]),
+                "{name} declares one global entry point"
+            );
+            assert!(
+                title.len() <= 60 && !title.contains("Stagecoach MCP"),
+                "titles stay short and host-free"
+            );
+        }
+        // The other card tools keep exactly their resource uri: no entry point, no extra fields.
+        for name in ["read", "changes"] {
+            let f = tools.iter().find(|f| f.name == name).unwrap();
+            let t = serde_json::to_value(f.tool()).unwrap();
+            assert!(t.get("title").is_none(), "{name} is not an entry point");
+            assert!(
+                t["_meta"].get("openai/ui").is_none(),
+                "{name} carries no entry points"
+            );
+            assert!(
+                t["_meta"]["ui"]["resourceUri"].is_string(),
+                "{name} keeps its card resource uri"
+            );
+        }
+        // Both still answer `{}` with a useful start (every input optional).
+        let mail = FakeMail::new((0..2).map(message));
+        let core = Arc::new(Core::new(
+            Mail(Arc::new(mail)),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        let ctx = stagecoach_mcp::core::Ctx::new("owner");
+        let status = call(&core, "status", serde_json::json!({}), &ctx).unwrap();
+        assert_eq!(status["view"], "status");
+        assert_eq!(status["ok"], true);
+        let agenda = call(&core, "agenda", serde_json::json!({}), &ctx).unwrap();
+        assert_eq!(agenda["view"], "agenda");
+    }
+    // emitted catalog publishes set capacity.
+    {
+        use stagecoach_types::SET_CAPACITY;
+
+        let catalog = registry::registry();
+        let tool = |name| {
+            serde_json::to_value(catalog.iter().find(|f| f.name == name).unwrap().tool()).unwrap()
+        };
+        let act = tool("act");
+        let schema = &act["inputSchema"];
+        for action in ["archive", "move"] {
+            let variant = schema["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["properties"]["action"]["const"] == action)
+                .unwrap();
+            assert_eq!(variant["properties"]["keys"]["maxItems"], SET_CAPACITY);
+        }
+        assert!(act["description"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("<={SET_CAPACITY} keys")));
+        assert!(tool("run")["description"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("Max {SET_CAPACITY} undoable records")));
+    }
 }
 #[test]
 fn only_confirmation_path_can_authorize_invitation_writes() {
-    let cal = include_str!("../src/calendar.rs");
-    let (direct, confirmation) = cal.split_once("fn confirm_locked(").unwrap();
-    assert!(!direct.contains("WriteIntent::Confirmed"));
-    assert_eq!(confirmation.matches("WriteIntent::Confirmed").count(), 1);
+    // The compiler restricts execute_calendar to confirmation. Clippy guards direct
+    // journal access. Exercise the direct and script paths against the same policy.
+    for scripted in [false, true] {
+        let c = Arc::new(
+            Core::new(
+                FakeMail::default(),
+                SqliteStore::in_memory().unwrap(),
+                vec![],
+            )
+            .with_calendar(Box::new(calendar()), "UTC".into()),
+        );
+        let mut e = event();
+        e.attendees.push(stagecoach_types::calendar::Attendee {
+            address: "mailto:guest@example.test".into(),
+            status: None,
+        });
+        let x = ctx();
+        let args = serde_json::json!({"event":e});
+        let pending = if scripted {
+            stagecoach_mcp::run::execute(
+                c.clone(),
+                &format!("return await calendar.create({args});"),
+                &x,
+                false,
+            )
+            .result
+            .unwrap()
+        } else {
+            c.calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(args)
+                    .unwrap()
+                    .into(),
+                &x,
+            )
+            .map(registry::CallResult::Calendar)
+            .unwrap()
+            .into_value()
+            .unwrap()
+        };
+        assert_eq!(pending["state"], "pending");
+        let id = pending["pending_id"].as_str().unwrap();
+        let history = || {
+            c.changes(
+                stagecoach_mcp::registry::ChangesInput {
+                    set_id: Some(x.set_id.clone()),
+                    pending_id: None,
+                },
+                &x,
+            )
+            .unwrap()
+        };
+        assert!(history()["calendar"].as_array().unwrap().is_empty());
+        assert!(c
+            .apply(
+                serde_json::json!({"pending_id":id,"card_token":"wrong","action":"confirm"}),
+                &x
+            )
+            .is_err());
+        assert!(history()["calendar"].as_array().unwrap().is_empty());
+        let token = c.confirmation_preview("owner", id).unwrap().1;
+        assert_eq!(
+            c.apply(
+                serde_json::json!({"pending_id":id,"card_token":token,"action":"confirm"}),
+                &x
+            )
+            .unwrap()["state"],
+            "confirmed"
+        );
+        assert_eq!(history()["calendar"].as_array().unwrap().len(), 1);
+    }
     assert!(!include_str!("../src/run.rs").contains("execute_in_set"));
     assert!(!include_str!("../../types/src/calendar.rs").contains("fn create_confirmed"));
 }
-#[test]
-fn schema_annotations_do_not_erase_event_properties() {
-    let functions = registry::functions();
-    let create = functions
-        .iter()
-        .find(|f| f.name == "calendar.create")
-        .unwrap();
-    let event = &create.input_schema["$defs"]["Event"];
-    assert_eq!(event["properties"]["title"]["type"], "string");
-    assert!(event["properties"].get("description").is_some());
-    let agenda = functions.iter().find(|f| f.name == "agenda").unwrap();
-    assert_eq!(
-        agenda.output_schema["$defs"]["AgendaEvent"]["properties"]["title"]["type"],
-        "string"
-    );
-    let catalog = stagecoach_mcp::run::description(&functions);
-    let event_line = catalog
-        .lines()
-        .find(|s| s.starts_with("type Event="))
-        .unwrap();
-    assert!(event_line.contains("title:string"));
-    assert!(event_line.contains("description"));
-}
+
 #[test]
 fn output_schemas_resolve_every_ref_and_validate_real_outcomes() {
     use serde_json::Value;
@@ -238,11 +384,14 @@ fn output_schemas_resolve_every_ref_and_validate_real_outcomes() {
         }
         for combinator in ["anyOf", "oneOf"] {
             if let Some(variants) = schema.get(combinator).and_then(Value::as_array) {
-                if !variants
+                let matches = variants
                     .iter()
-                    .any(|v| validate(v, value, path, defs).is_ok())
-                {
-                    return Err(format!("{path}: matched no {combinator} variant: {value}"));
+                    .filter(|v| validate(v, value, path, defs).is_ok())
+                    .count();
+                if matches == 0 || (combinator == "oneOf" && matches != 1) {
+                    return Err(format!(
+                        "{path}: matched {matches} {combinator} variants: {value}"
+                    ));
                 }
             }
         }
@@ -261,10 +410,11 @@ fn output_schemas_resolve_every_ref_and_validate_real_outcomes() {
         if let (Some(properties), Some(map)) = (schema.get("properties"), value.as_object()) {
             if schema.get("additionalProperties").and_then(Value::as_bool) == Some(false) {
                 for key in map.keys() {
-                    assert!(
-                        properties.as_object().unwrap().contains_key(key) || key == "view",
-                        "{path}: field {key} is absent from the advertised schema"
-                    );
+                    if !properties.as_object().unwrap().contains_key(key) && key != "view" {
+                        return Err(format!(
+                            "{path}: field {key} is absent from the advertised schema"
+                        ));
+                    }
                 }
             }
         }
@@ -289,6 +439,9 @@ fn output_schemas_resolve_every_ref_and_validate_real_outcomes() {
         }
         Ok(())
     }
+    let overlap = serde_json::json!({"oneOf":[{"type":"string"},{"const":"same"}]});
+    assert!(validate(&overlap, &serde_json::json!("same"), "$", &Value::Null).is_err());
+    assert!(validate(&overlap, &serde_json::json!("different"), "$", &Value::Null).is_ok());
 
     // Real serialized outcomes, one per view: status, search, read, agenda, changes, code,
     // and the shared continuation shapes (row, fragment).
@@ -359,90 +512,22 @@ fn output_schemas_resolve_every_ref_and_validate_real_outcomes() {
             panic!("deferred row fails its advertised outputSchema: {e}");
         }
     }
-}
-
-/// Lane Z, item 1: `status` and `agenda` are global entry points. The metadata is pinned
-/// exactly (title, `_meta.ui.resourceUri`, `_meta["openai/ui"].entrypoints`), both tools open
-/// with `{}`, and tools/list stays inside its budget.
-#[test]
-fn status_and_agenda_carry_global_entry_point_metadata() {
-    let tools = registry::registry();
-    for (name, title) in [
-        ("status", "Stagecoach inbox"),
-        ("agenda", "Stagecoach agenda"),
-    ] {
+    let tools = stagecoach_mcp::registry::registry();
+    for name in ["status", "search", "read", "agenda", "changes"] {
         let f = tools.iter().find(|f| f.name == name).unwrap();
         let t = serde_json::to_value(f.tool()).unwrap();
-        assert_eq!(t["title"], title, "{name} carries its entry-point title");
-        assert_eq!(
-            t["_meta"]["ui"]["resourceUri"],
-            registry::CARD_URI,
-            "{name} keeps the card resource uri beside the entry point"
-        );
-        assert_eq!(
-            t["_meta"]["openai/ui"]["entrypoints"],
-            serde_json::json!([{"type": "global"}]),
-            "{name} declares one global entry point"
-        );
+        let properties = t["outputSchema"]["properties"]
+            .as_object()
+            .expect("outcome schema");
         assert!(
-            title.len() <= 60 && !title.contains("Stagecoach MCP"),
-            "titles stay short and host-free"
+            properties.contains_key("seq"),
+            "{name} output schema lacks seq"
         );
     }
-    // The other card tools keep exactly their resource uri: no entry point, no extra fields.
-    for name in ["read", "changes"] {
-        let f = tools.iter().find(|f| f.name == name).unwrap();
-        let t = serde_json::to_value(f.tool()).unwrap();
-        assert!(t.get("title").is_none(), "{name} is not an entry point");
-        assert!(
-            t["_meta"].get("openai/ui").is_none(),
-            "{name} carries no entry points"
-        );
-        assert!(
-            t["_meta"]["ui"]["resourceUri"].is_string(),
-            "{name} keeps its card resource uri"
-        );
-    }
-    // Both still answer `{}` with a useful start (every input optional).
-    let mail = FakeMail::new((0..2).map(message));
-    let core = Arc::new(Core::new(
-        Mail(Arc::new(mail)),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let ctx = stagecoach_mcp::core::Ctx::new("owner");
-    let status = call(&core, "status", serde_json::json!({}), &ctx).unwrap();
-    assert_eq!(status["view"], "status");
-    assert_eq!(status["ok"], true);
-    let agenda = call(&core, "agenda", serde_json::json!({}), &ctx).unwrap();
-    assert_eq!(agenda["view"], "agenda");
-}
-
-#[test]
-fn emitted_catalog_publishes_set_capacity() {
-    use stagecoach_types::SET_CAPACITY;
-
-    let catalog = registry::registry();
-    let tool = |name| {
-        serde_json::to_value(catalog.iter().find(|f| f.name == name).unwrap().tool()).unwrap()
-    };
-    let act = tool("act");
-    let schema = &act["inputSchema"];
-    for action in ["archive", "move"] {
-        let variant = schema["oneOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|v| v["properties"]["action"]["const"] == action)
-            .unwrap();
-        assert_eq!(variant["properties"]["keys"]["maxItems"], SET_CAPACITY);
-    }
-    assert!(act["description"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("<={SET_CAPACITY} keys")));
-    assert!(tool("run")["description"]
-        .as_str()
-        .unwrap()
-        .contains(&format!("Max {SET_CAPACITY} undoable records")));
+    let functions = registry::functions();
+    let agenda = functions.iter().find(|f| f.name == "agenda").unwrap();
+    assert_eq!(
+        agenda.output_schema["$defs"]["AgendaEvent"]["properties"]["title"]["type"],
+        "string"
+    );
 }

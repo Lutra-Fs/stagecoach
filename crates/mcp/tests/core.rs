@@ -21,78 +21,6 @@ fn status_page(c: &Core) -> serde_json::Value {
     )
     .unwrap()
 }
-#[test]
-fn escaping_heavy_presentation_text_shortens_the_page_instead_of_failing() {
-    let q = "\"".repeat(160);
-    let mail = FakeMail::new((0..2000).map(|i| {
-        let mut m = message(i);
-        m.envelope.subject = q.clone();
-        m.envelope.from_name = q.clone();
-        m
-    }));
-    let store = SqliteStore::in_memory().unwrap();
-    for i in 0..2000 {
-        let body = match i % 4 {
-            0 => VerdictBody::Judged {
-                kind: Kind::UserAction,
-                folder: None,
-                content_class: "action".into(),
-                suggest_delete: false,
-                next_step: q.clone(),
-                deadline: None,
-                events: vec![],
-                attachment_unread: false,
-            },
-            1 => VerdictBody::Judged {
-                kind: Kind::Waiting,
-                folder: None,
-                content_class: "waiting".into(),
-                suggest_delete: false,
-                next_step: q.clone(),
-                deadline: None,
-                events: vec![],
-                attachment_unread: false,
-            },
-            2 => VerdictBody::Unjudgeable {
-                error: q.clone(),
-                fail_count: 1,
-                retry_after: 1,
-            },
-            _ => continue,
-        };
-        store
-            .put_verdict(&Verdict {
-                key: message(i).envelope.key,
-                body,
-                model: "fixture".into(),
-                policy: "fixture".into(),
-                at: 0,
-                score: None,
-            })
-            .unwrap();
-    }
-    let c = Core::new(mail, store, vec![]);
-    let v = status_page(&c);
-    assert!(v.to_string().len() < 18_000);
-    let mut shown = 0;
-    for group in ["todos", "waiting", "unsure", "unjudgeable"] {
-        assert_eq!(v["counts"][group], 500);
-        let n = v["groups"][group]["items"].as_array().unwrap().len();
-        shown += n;
-        // A truncated group always names its continuation: a cursor or a deferred-row chain.
-        assert!(
-            v["groups"][group]["next"].is_object() || v["groups"][group]["truncated"] != true,
-            "group {group} truncated without a continuation"
-        );
-    }
-    assert!(shown > 0, "at least some rows still fit");
-    // The advertised immutable handle continues the original census.
-    let next = &v["groups"]["todos"]["next"];
-    assert!(matches!(
-        stagecoach_mcp::output::resolve("status", &next["args"], "").unwrap(),
-        Some(stagecoach_mcp::output::Resolution::Output(_))
-    ));
-}
 
 #[test]
 fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
@@ -189,93 +117,80 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
         }
         assert_eq!(keys.len(), 500, "lost rows in {group}");
     }
-}
-#[test]
-fn search_defaults_max_and_read_parts_have_explicit_overflow() {
-    let mut messages: Vec<_> = (0..150).map(message).collect();
-    messages[0].body_text = "é".repeat(30000);
-    let c = Arc::new(Core::new(
-        FakeMail::new(messages),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let v = call(&c, "search", json!({"folder":"Inbox","query":""}), &x).unwrap();
-    assert_eq!(v["items"].as_array().unwrap().len(), 20);
-    assert_eq!(v["next"]["args"]["cursor"], "20");
-    assert!(call(
-        &c,
-        "search",
-        json!({"folder":"Inbox","query":"","limit":101}),
-        &x
-    )
-    .is_err());
-    let v = call(&c, "read", json!({"folder":"Inbox","key":"0@fixture"}), &x).unwrap();
-    assert!(v["next"].as_object().is_some_and(|n| n["tool"] == "read"));
-    assert!(v.to_string().len() < 24_000);
-    let part = v["next"]["args"]["part"].clone();
-    let next = call(
-        &c,
-        "read",
-        json!({"folder":"Inbox","key":"0@fixture","part":part}),
-        &x,
-    )
-    .unwrap();
-    // The next part always advances past the previous one.
-    if let Some(p2) = next["next"]["args"]["part"].as_str() {
-        assert!(
-            p2.parse::<usize>().unwrap()
-                > v["next"]["args"]["part"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<usize>()
-                    .unwrap()
-        );
-    }
-}
-#[test]
-fn moves_have_atomic_membership_and_survive_uncertain_return_and_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let mail = Arc::new(FakeMail::new([message(1)]));
-    mail.script(MoveFault::ServiceAfter);
-    let x = ctx();
+    // escaping heavy presentation text shortens the page instead of failing.
     {
-        let c = Core::new(
-            Mail(mail.clone()),
-            SqliteStore::open(&path).unwrap(),
-            vec![],
-        );
-        let v = c
-            .act(
-                ActInput::Archive {
-                    keys: vec!["1@fixture".into()],
-                    folder: "Inbox".into(),
+        let q = "\"".repeat(160);
+        let mail = FakeMail::new((0..2000).map(|i| {
+            let mut m = message(i);
+            m.envelope.subject = q.clone();
+            m.envelope.from_name = q.clone();
+            m
+        }));
+        let store = SqliteStore::in_memory().unwrap();
+        for i in 0..2000 {
+            let body = match i % 4 {
+                0 => VerdictBody::Judged {
+                    kind: Kind::UserAction,
+                    folder: None,
+                    content_class: "action".into(),
+                    suggest_delete: false,
+                    next_step: q.clone(),
+                    deadline: None,
+                    events: vec![],
+                    attachment_unread: false,
                 },
-                &x,
-            )
-            .unwrap();
-        assert_eq!(v["incomplete"], true);
+                1 => VerdictBody::Judged {
+                    kind: Kind::Waiting,
+                    folder: None,
+                    content_class: "waiting".into(),
+                    suggest_delete: false,
+                    next_step: q.clone(),
+                    deadline: None,
+                    events: vec![],
+                    attachment_unread: false,
+                },
+                2 => VerdictBody::Unjudgeable {
+                    error: q.clone(),
+                    fail_count: 1,
+                    retry_after: 1,
+                },
+                _ => continue,
+            };
+            store
+                .put_verdict(&Verdict {
+                    key: message(i).envelope.key,
+                    body,
+                    model: "fixture".into(),
+                    policy: "fixture".into(),
+                    at: 0,
+                    score: None,
+                })
+                .unwrap();
+        }
+        let c = Core::new(mail, store, vec![]);
+        let v = status_page(&c);
+        assert!(v.to_string().len() < 18_000);
+        let mut shown = 0;
+        for group in ["todos", "waiting", "unsure", "unjudgeable"] {
+            assert_eq!(v["counts"][group], 500);
+            let n = v["groups"][group]["items"].as_array().unwrap().len();
+            shown += n;
+            // A truncated group always names its continuation: a cursor or a deferred-row chain.
+            assert!(
+                v["groups"][group]["next"].is_object() || v["groups"][group]["truncated"] != true,
+                "group {group} truncated without a continuation"
+            );
+        }
+        assert!(shown > 0, "at least some rows still fit");
+        // The advertised immutable handle continues the original census.
+        let next = &v["groups"]["todos"]["next"];
+        assert!(matches!(
+            stagecoach_mcp::output::resolve("status", &next["args"], "").unwrap(),
+            Some(stagecoach_mcp::output::Resolution::Output(_))
+        ));
     }
-    let store = SqliteStore::open(&path).unwrap();
-    let intent = store.open_intents().unwrap().remove(0);
-    assert_eq!(intent.set_id.as_deref(), Some(x.set_id.as_str()));
-    assert!(intent.label.unwrap().contains("Subject"));
-    let c = Core::new(Mail(mail.clone()), store, vec![]);
-    let v = c
-        .act(
-            ActInput::Undo {
-                set_id: x.set_id.clone(),
-            },
-            &ctx(),
-        )
-        .unwrap();
-    assert_eq!(v["incomplete"], false);
-    assert!(mail
-        .find("Inbox", &MailKey("1@fixture".into()))
-        .unwrap()
-        .is_some());
 }
+
 #[test]
 fn query_omits_all_writes_and_oversized_results_are_clipped() {
     let c = Arc::new(Core::new(
@@ -310,8 +225,10 @@ fn query_omits_all_writes_and_oversized_results_are_clipped() {
     .unwrap();
     assert_eq!(v["truncated"], true);
     assert!(v.to_string().len() < 50000);
-    let v = run::execute(c, "return await help('mail.search');", &ctx(), true);
+    let v = run::execute(c.clone(), "return await help('mail.search');", &ctx(), true);
     assert!(v.result.unwrap()["input"].is_object());
+    let r = run::execute(c.clone(), "return 'x'.repeat(60000);", &ctx(), false);
+    assert!(r.error.is_none());
 }
 #[test]
 fn one_run_groups_draft_and_dependent_move_and_undo_restores_before_deletion() {
@@ -365,6 +282,48 @@ fn one_run_groups_draft_and_dependent_move_and_undo_restores_before_deletion() {
         .find("Archive", &MailKey("draft-1@fixture".into()))
         .unwrap()
         .is_none());
+    // reverse dependent moves newest first.
+    {
+        let mail = Arc::new(FakeMail::new([message(1)]));
+        let c = Arc::new(Core::new(
+            Mail(mail.clone()),
+            SqliteStore::in_memory().unwrap(),
+            vec!["Work".into()],
+        ));
+        let x = ctx();
+        let r=run::execute(c.clone(),"await mail.act({action:'archive',keys:['1@fixture'],folder:'Inbox'}); return await mail.act({action:'move',keys:['1@fixture'],folder:'Archive',to:'Work'});",&x,false);
+        assert!(r.error.is_none());
+        let r = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
+        assert_eq!(r["incomplete"], false);
+        assert!(mail
+            .find("Inbox", &MailKey("1@fixture".into()))
+            .unwrap()
+            .is_some());
+    }
+    // unresolved move still blocks draft deletion.
+    {
+        let mail = Arc::new(FakeMail::default());
+        let c = Core::new(
+            Mail(mail.clone()),
+            SqliteStore::in_memory().unwrap(),
+            vec!["Drafts".into()],
+        );
+        let x = ctx();
+        c.draft(draft(), &x).unwrap();
+        c.act(
+            ActInput::Archive {
+                keys: vec!["draft-1@fixture".into()],
+                folder: "Drafts".into(),
+            },
+            &x,
+        )
+        .unwrap();
+        mail.script(MoveFault::Noop);
+        let result = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
+        assert_eq!(result["incomplete"], true);
+        assert_eq!(mail.list("Archive", 100).unwrap().len(), 1);
+        assert!(mail.list("Trash", 100).unwrap().is_empty());
+    }
 }
 #[test]
 fn interruption_and_write_cap_leave_completed_writes_inspectable() {
@@ -393,30 +352,7 @@ fn interruption_and_write_cap_leave_completed_writes_inspectable() {
         20
     );
 }
-#[test]
-fn changed_uid_cannot_return_a_different_identity() {
-    let mail = Arc::new(FakeMail::new([message(1)]));
-    let c = Arc::new(Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    assert!(call(
-        &c,
-        "read",
-        json!({"key":"missing@fixture","folder":"Inbox"}),
-        &ctx()
-    )
-    .is_err());
-    let r = call(
-        &c,
-        "read",
-        json!({"key":"1@fixture","folder":"Inbox"}),
-        &ctx(),
-    )
-    .unwrap();
-    assert_eq!(r["untrusted_mail"]["headers"]["key"], "1@fixture");
-}
+
 #[test]
 fn crashes_at_move_boundaries_keep_intents_and_set_membership() {
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -456,76 +392,51 @@ fn crashes_at_move_boundaries_keep_intents_and_set_membership() {
             .unwrap()
             .is_some());
     }
+    // moves have atomic membership and survive uncertain return and restart.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mail = Arc::new(FakeMail::new([message(1)]));
+        mail.script(MoveFault::ServiceAfter);
+        let x = ctx();
+        {
+            let c = Core::new(
+                Mail(mail.clone()),
+                SqliteStore::open(&path).unwrap(),
+                vec![],
+            );
+            let v = c
+                .act(
+                    ActInput::Archive {
+                        keys: vec!["1@fixture".into()],
+                        folder: "Inbox".into(),
+                    },
+                    &x,
+                )
+                .unwrap();
+            assert_eq!(v["incomplete"], true);
+        }
+        let store = SqliteStore::open(&path).unwrap();
+        let intent = store.open_intents().unwrap().remove(0);
+        assert_eq!(intent.set_id.as_deref(), Some(x.set_id.as_str()));
+        assert!(intent.label.unwrap().contains("Subject"));
+        let c = Core::new(Mail(mail.clone()), store, vec![]);
+        let v = c
+            .act(
+                ActInput::Undo {
+                    set_id: x.set_id.clone(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(v["incomplete"], false);
+        assert!(mail
+            .find("Inbox", &MailKey("1@fixture".into()))
+            .unwrap()
+            .is_some());
+    }
 }
-#[test]
-fn reverse_dependent_moves_newest_first() {
-    let mail = Arc::new(FakeMail::new([message(1)]));
-    let c = Arc::new(Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec!["Work".into()],
-    ));
-    let x = ctx();
-    let r=run::execute(c.clone(),"await mail.act({action:'archive',keys:['1@fixture'],folder:'Inbox'}); return await mail.act({action:'move',keys:['1@fixture'],folder:'Archive',to:'Work'});",&x,false);
-    assert!(r.error.is_none());
-    let r = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
-    assert_eq!(r["incomplete"], false);
-    assert!(mail
-        .find("Inbox", &MailKey("1@fixture".into()))
-        .unwrap()
-        .is_some());
-}
-#[test]
-fn oversized_labels_remain_reviewable_while_search_and_run_enforce_budgets() {
-    let mut m = message(1);
-    m.envelope.subject = "x".repeat(60000);
-    let c = Arc::new(Core::new(
-        FakeMail::new([m]),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let searched = call(&c, "search", json!({"folder":"Inbox","query":""}), &x).unwrap();
-    // Display text is clipped; the row keeps its identity and a recovery call.
-    assert!(searched["items"][0]["subject"]
-        .as_str()
-        .unwrap()
-        .ends_with('…'));
-    assert!(searched["items"][0]["next"]
-        .as_object()
-        .is_some_and(|n| n["tool"] == "read"));
-    let moved = c
-        .act(
-            ActInput::Archive {
-                keys: vec!["1@fixture".into()],
-                folder: "Inbox".into(),
-            },
-            &x,
-        )
-        .unwrap();
-    assert_eq!(moved["incomplete"], false);
-    assert_eq!(moved["set_id"], x.set_id);
-    let moved = serde_json::to_value(support::render("act", &json!({}), moved).unwrap()).unwrap();
-    assert!(moved.to_string().len() < 24_000);
-    assert!(moved["changes"]["items"][0]["label"]
-        .as_str()
-        .unwrap()
-        .ends_with('…'));
-    let reviewed = c
-        .changes(
-            ChangesInput {
-                pending_id: None,
-                set_id: Some(x.set_id.clone()),
-            },
-            &ctx(),
-        )
-        .unwrap();
-    let reviewed =
-        serde_json::to_value(support::render("changes", &json!({}), reviewed).unwrap()).unwrap();
-    assert_eq!(reviewed["changes"], moved["changes"]);
-    let r = run::execute(c, "return 'x'.repeat(60000);", &ctx(), false);
-    assert!(r.error.is_none());
-}
+
 #[test]
 fn one_store_schema_has_no_presentation_or_workflow_tables() {
     let dir = tempfile::tempdir().unwrap();
@@ -539,6 +450,22 @@ fn one_store_schema_has_no_presentation_or_workflow_tables() {
     let r=run::execute(c,"await mail.draft({to:'a@example.test',subject:'draft',body:'body'}); return await mail.act({action:'archive',keys:['1@fixture'],folder:'Inbox'});",&x,false);
     assert!(r.error.is_none());
     let db = rusqlite::Connection::open(&path).unwrap();
+    for (table, state) in [
+        (
+            "moves",
+            serde_json::to_string(&MoveState::Executed).unwrap(),
+        ),
+        ("outbox", "saved".into()),
+    ] {
+        let count: i64 = db
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE set_id=? AND state=?"),
+                (&x.set_id, state),
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "{table}");
+    }
     let tables:Vec<String>=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap().query_map([],|r|r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(
         tables,
@@ -639,6 +566,30 @@ fn core_rejects_identity_change_between_resolution_and_read() {
         &ctx()
     )
     .is_err());
+    // changed uid cannot return a different identity.
+    {
+        let mail = Arc::new(FakeMail::new([message(1)]));
+        let c = Arc::new(Core::new(
+            Mail(mail.clone()),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        assert!(call(
+            &c,
+            "read",
+            json!({"key":"missing@fixture","folder":"Inbox"}),
+            &ctx()
+        )
+        .is_err());
+        let r = call(
+            &c,
+            "read",
+            json!({"key":"1@fixture","folder":"Inbox"}),
+            &ctx(),
+        )
+        .unwrap();
+        assert_eq!(r["untrusted_mail"]["headers"]["key"], "1@fixture");
+    }
 }
 #[test]
 fn ignored_incomplete_and_caught_write_errors_remain_incomplete() {
@@ -662,63 +613,6 @@ fn ignored_incomplete_and_caught_write_errors_remain_incomplete() {
         assert!(result.error.is_none());
         assert!(result.incomplete);
     }
-}
-#[test]
-fn large_pending_set_has_individually_reviewable_proposals() {
-    let mail = Arc::new(FakeMail::default());
-    let c = Arc::new(Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let x = ctx();
-    let r=run::execute(c.clone(),"for(let i=0;i<2;i++) await mail.send({to:'a@example.test',subject:'large',body:'x'.repeat(30000)}); return 2;",&x,false);
-    assert_eq!(r.result.unwrap(), 2);
-    assert!(!r.incomplete);
-    let summary = c
-        .changes(
-            ChangesInput {
-                set_id: Some(x.set_id.clone()),
-                pending_id: None,
-            },
-            &x,
-        )
-        .unwrap();
-    let summary = serde_json::to_value(
-        support::render("changes", &json!({"set_id":x.set_id}), summary).unwrap(),
-    )
-    .unwrap();
-    assert!(summary.to_string().len() < 24000);
-    assert_eq!(summary["items"]["items"].as_array().unwrap().len(), 2);
-    for p in summary["items"]["items"].as_array().unwrap().to_vec() {
-        let id = p["pending_id"].as_str().unwrap();
-        let shown = c
-            .changes(
-                ChangesInput {
-                    set_id: Some(x.set_id.clone()),
-                    pending_id: Some(id.into()),
-                },
-                &x,
-            )
-            .unwrap();
-        // The pending row shows a clipped preview and a fetch-authoritative-text call.
-        let shown_v = support::render(
-            "changes",
-            &json!({"set_id":x.set_id,"pending_id":id}),
-            shown,
-        )
-        .unwrap();
-        let row = &serde_json::to_value(&shown_v).unwrap()["items"]["items"][0];
-        assert!(row["body"].as_str().unwrap().len() < 30000);
-        assert!(row["body_next"].as_object().is_some());
-        let token = c.confirmation_preview("owner", id).unwrap().1;
-        c.apply(
-            json!({"pending_id":id,"card_token":token,"action":"discard"}),
-            &x,
-        )
-        .unwrap();
-    }
-    assert!(mail.sent().is_empty());
 }
 
 #[test]
@@ -763,6 +657,21 @@ fn edited_discarded_history_does_not_consume_undo_capacity() {
         c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap()["incomplete"],
         false
     );
+    // actual undo operations still have a twenty write cap.
+    {
+        let mail = Arc::new(FakeMail::default());
+        let c = Core::new(
+            Mail(mail.clone()),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        );
+        let x = ctx();
+        for _ in 0..21 {
+            c.draft(draft(), &x).unwrap();
+        }
+        assert!(c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).is_err());
+        assert_eq!(mail.list("Drafts", 100).unwrap().len(), 21);
+    }
 }
 
 #[test]
@@ -830,47 +739,6 @@ fn irreversible_items_do_not_block_independent_draft_undo() {
         );
         assert_eq!(mail.sent().len(), usize::from(!attendee));
     }
-}
-
-#[test]
-fn unresolved_move_still_blocks_draft_deletion() {
-    let mail = Arc::new(FakeMail::default());
-    let c = Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec!["Drafts".into()],
-    );
-    let x = ctx();
-    c.draft(draft(), &x).unwrap();
-    c.act(
-        ActInput::Archive {
-            keys: vec!["draft-1@fixture".into()],
-            folder: "Drafts".into(),
-        },
-        &x,
-    )
-    .unwrap();
-    mail.script(MoveFault::Noop);
-    let result = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
-    assert_eq!(result["incomplete"], true);
-    assert_eq!(mail.list("Archive", 100).unwrap().len(), 1);
-    assert!(mail.list("Trash", 100).unwrap().is_empty());
-}
-
-#[test]
-fn actual_undo_operations_still_have_a_twenty_write_cap() {
-    let mail = Arc::new(FakeMail::default());
-    let c = Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    let x = ctx();
-    for _ in 0..21 {
-        c.draft(draft(), &x).unwrap();
-    }
-    assert!(c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).is_err());
-    assert_eq!(mail.list("Drafts", 100).unwrap().len(), 21);
 }
 
 // ---------------------------------------------------------------- lane W: one undo walk
@@ -954,50 +822,92 @@ fn one_walk_undoes_a_move_calendar_change_draft_and_discards_a_pending_send() {
         )
         .is_err());
     assert!(mail.sent().is_empty());
-}
-
-/// Undoing a set twice: the second call is a no-op (not an error, nothing changes).
-#[test]
-fn undoing_twice_is_a_no_op() {
-    let mail = Arc::new(FakeMail::new([message(1)]));
-    let c = Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    let x = ctx();
-    c.act(
-        ActInput::Archive {
-            keys: vec!["1@fixture".into()],
-            folder: "Inbox".into(),
-        },
-        &x,
-    )
-    .unwrap();
-    let first = c
-        .act(
-            ActInput::Undo {
-                set_id: x.set_id.clone(),
+    // undoing twice is a no op.
+    {
+        let mail = Arc::new(FakeMail::new([message(1)]));
+        let c = Core::new(
+            Mail(mail.clone()),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        );
+        let x = ctx();
+        c.act(
+            ActInput::Archive {
+                keys: vec!["1@fixture".into()],
+                folder: "Inbox".into(),
             },
-            &ctx(),
+            &x,
         )
         .unwrap();
-    assert_eq!(first["incomplete"], false);
-    let drafts_before = mail.list("Trash", 100).unwrap().len();
-    let second = c
-        .act(
-            ActInput::Undo {
-                set_id: x.set_id.clone(),
-            },
-            &ctx(),
-        )
-        .unwrap();
-    assert_eq!(second["incomplete"], false, "an undone set stays undone");
-    assert_eq!(mail.list("Trash", 100).unwrap().len(), drafts_before);
-    assert!(mail
-        .find("Inbox", &MailKey("1@fixture".into()))
-        .unwrap()
-        .is_some());
+        let first = c
+            .act(
+                ActInput::Undo {
+                    set_id: x.set_id.clone(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(first["incomplete"], false);
+        let drafts_before = mail.list("Trash", 100).unwrap().len();
+        let second = c
+            .act(
+                ActInput::Undo {
+                    set_id: x.set_id.clone(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(second["incomplete"], false, "an undone set stays undone");
+        assert_eq!(mail.list("Trash", 100).unwrap().len(), drafts_before);
+        assert!(mail
+            .find("Inbox", &MailKey("1@fixture".into()))
+            .unwrap()
+            .is_some());
+    }
+    // undo survives a database reopen.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mail = Arc::new(FakeMail::new([message(1)]));
+        let x = ctx();
+        {
+            let c = Core::new(
+                Mail(mail.clone()),
+                SqliteStore::open(&path).unwrap(),
+                vec!["Drafts".into()],
+            );
+            c.act(
+                ActInput::Archive {
+                    keys: vec!["1@fixture".into()],
+                    folder: "Inbox".into(),
+                },
+                &x,
+            )
+            .unwrap();
+            c.draft(draft(), &x).unwrap();
+        }
+        // Reopen: a fresh process would see exactly this state.
+        let c = Core::new(
+            Mail(mail.clone()),
+            SqliteStore::open(&path).unwrap(),
+            vec!["Drafts".into()],
+        );
+        let result = c
+            .act(
+                ActInput::Undo {
+                    set_id: x.set_id.clone(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(result["incomplete"], false, "{result}");
+        assert!(mail
+            .find("Inbox", &MailKey("1@fixture".into()))
+            .unwrap()
+            .is_some());
+        assert!(mail.list("Drafts", 100).unwrap().is_empty());
+        assert_eq!(mail.list("Trash", 100).unwrap().len(), 1);
+    }
 }
 
 /// An uncertain item in the middle stops the walk: items made after it are still undone
@@ -1083,15 +993,69 @@ fn an_uncertain_item_in_the_middle_stops_the_walk() {
         .into_iter()
         .find(|f| f.name == "act")
         .unwrap();
-    let outcome = f.outcome(
+    let outcome = f.outcome_scoped(
         &json!({"action":"undo","set_id":x.set_id}),
         fixture_result(f.name, result.clone()).unwrap(),
+        &c.output_scope(&x.subject),
     );
     assert!(outcome.is_ok());
     assert!(
         outcome.unwrap().content("act").contains("unverified"),
         "the stop reason must be in the model-facing content"
     );
+    // a walk that stops immediately names its target.
+    {
+        let mail = Arc::new(FakeMail::new([message(1), message(2)]));
+        let c = Core::new(
+            Mail(mail.clone()),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        );
+        let x = ctx();
+        c.act(
+            ActInput::Archive {
+                keys: vec!["1@fixture".into()],
+                folder: "Inbox".into(),
+            },
+            &x,
+        )
+        .unwrap();
+        // The newest item is an unverified move.
+        mail.script(MoveFault::Copy);
+        c.act(
+            ActInput::Archive {
+                keys: vec!["2@fixture".into()],
+                folder: "Inbox".into(),
+            },
+            &x,
+        )
+        .unwrap();
+        let result = c
+            .act(
+                ActInput::Undo {
+                    set_id: x.set_id.clone(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(result["incomplete"], true, "{result}");
+        // This call's own set holds no reversals: the walk stopped at the first item.
+        assert_eq!(result["changes"].as_array().unwrap().len(), 0);
+        let note = result["undo_note"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("2@fixture"),
+            "the note names the blocking mail, not only a generic state: {note}"
+        );
+        assert!(
+            note.contains(&format!("changes({{set_id:{:?}", x.set_id)),
+            "the note carries the ready continuation into the set that holds it: {note}"
+        );
+        // The older, settled item was not touched: the walk stopped before it.
+        assert!(mail
+            .find("Archive", &MailKey("1@fixture".into()))
+            .unwrap()
+            .is_some());
+    }
 }
 
 /// A batch of five where sync already moved one: four archive, one is skipped, and the call
@@ -1147,53 +1111,6 @@ fn archive_of_five_where_sync_already_moved_one() {
             assert_eq!(*outcome, "done", "{result}");
         }
     }
-}
-
-/// The walk survives a database reopen between making the set and starting the undo: every
-/// record it reads is durable state, so a fresh process sees the same walk.
-#[test]
-fn undo_survives_a_database_reopen() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let mail = Arc::new(FakeMail::new([message(1)]));
-    let x = ctx();
-    {
-        let c = Core::new(
-            Mail(mail.clone()),
-            SqliteStore::open(&path).unwrap(),
-            vec!["Drafts".into()],
-        );
-        c.act(
-            ActInput::Archive {
-                keys: vec!["1@fixture".into()],
-                folder: "Inbox".into(),
-            },
-            &x,
-        )
-        .unwrap();
-        c.draft(draft(), &x).unwrap();
-    }
-    // Reopen: a fresh process would see exactly this state.
-    let c = Core::new(
-        Mail(mail.clone()),
-        SqliteStore::open(&path).unwrap(),
-        vec!["Drafts".into()],
-    );
-    let result = c
-        .act(
-            ActInput::Undo {
-                set_id: x.set_id.clone(),
-            },
-            &ctx(),
-        )
-        .unwrap();
-    assert_eq!(result["incomplete"], false, "{result}");
-    assert!(mail
-        .find("Inbox", &MailKey("1@fixture".into()))
-        .unwrap()
-        .is_some());
-    assert!(mail.list("Drafts", 100).unwrap().is_empty());
-    assert_eq!(mail.list("Trash", 100).unwrap().len(), 1);
 }
 
 /// Review P1: undoing a set whose own reversal never finished must not read as success.
@@ -1265,102 +1182,6 @@ fn undoing_a_failed_undo_set_reports_the_uncertain_reversal() {
         .find("Archive", &MailKey("1@fixture".into()))
         .unwrap()
         .is_some());
-}
-
-/// Review P2: when the newest item of a set is already uncertain, the walk stops before
-/// writing anything. The result must still say what and where to look — this call's own
-/// set is empty, so without the original set id the note would point at nothing.
-#[test]
-fn a_walk_that_stops_immediately_names_its_target() {
-    let mail = Arc::new(FakeMail::new([message(1), message(2)]));
-    let c = Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    let x = ctx();
-    c.act(
-        ActInput::Archive {
-            keys: vec!["1@fixture".into()],
-            folder: "Inbox".into(),
-        },
-        &x,
-    )
-    .unwrap();
-    // The newest item is an unverified move.
-    mail.script(MoveFault::Copy);
-    c.act(
-        ActInput::Archive {
-            keys: vec!["2@fixture".into()],
-            folder: "Inbox".into(),
-        },
-        &x,
-    )
-    .unwrap();
-    let result = c
-        .act(
-            ActInput::Undo {
-                set_id: x.set_id.clone(),
-            },
-            &ctx(),
-        )
-        .unwrap();
-    assert_eq!(result["incomplete"], true, "{result}");
-    // This call's own set holds no reversals: the walk stopped at the first item.
-    assert_eq!(result["changes"].as_array().unwrap().len(), 0);
-    let note = result["undo_note"].as_str().unwrap_or_default();
-    assert!(
-        note.contains("2@fixture"),
-        "the note names the blocking mail, not only a generic state: {note}"
-    );
-    assert!(
-        note.contains(&format!("changes({{set_id:{:?}", x.set_id)),
-        "the note carries the ready continuation into the set that holds it: {note}"
-    );
-    // The older, settled item was not touched: the walk stopped before it.
-    assert!(mail
-        .find("Archive", &MailKey("1@fixture".into()))
-        .unwrap()
-        .is_some());
-}
-
-/// The reviewer's exact P1 scenario, kept as a regression test.
-#[test]
-fn undoing_an_uncertain_reversal_is_not_a_success() {
-    let mail = Arc::new(FakeMail::new([message(1)]));
-    let c = Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    let a = ctx();
-    let b = ctx();
-    c.act(
-        ActInput::Archive {
-            keys: vec!["1@fixture".into()],
-            folder: "Inbox".into(),
-        },
-        &a,
-    )
-    .unwrap();
-    mail.script(MoveFault::Copy);
-    let failed = c.act(ActInput::Undo { set_id: a.set_id }, &b).unwrap();
-    assert_eq!(failed["incomplete"], true);
-    let retry = c
-        .act(
-            ActInput::Undo {
-                set_id: b.set_id.clone(),
-            },
-            &ctx(),
-        )
-        .unwrap();
-    assert_eq!(
-        retry["incomplete"], true,
-        "an uncertain reversal must not read as success: {retry}"
-    );
-    let note = retry["undo_note"].as_str().unwrap_or_default();
-    assert!(note.contains("1@fixture"), "{note}");
-    assert!(note.contains(&b.set_id), "{note}");
 }
 
 /// Review coverage note: an undo walk interrupted mid-way (its first backend write lost
@@ -2121,51 +1942,50 @@ fn ambiguous_move_reconciled_by_capacity_refuses_the_next_write() {
             .len(),
         1
     );
-}
-
-#[test]
-fn ambiguous_move_halts_the_run_after_a_caught_refusal() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("state.db");
-    let store = SqliteStore::open(&db).unwrap();
-    let set = ctx();
-    let id = store
-        .begin_move(
-            stagecoach_types::MoveIntent {
-                key: &MailKey("missing@fixture".into()),
-                from: "Inbox",
-                to: "Archive",
-                via: "mcp",
-                at: 1,
-                set_id: Some(&set.set_id),
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    let mail = Arc::new(FakeMail::new([message(1)]));
-    let core = Arc::new(Core::new(Mail(mail.clone()), store, vec![]));
-    let run = run::execute(
-        core,
-        "try { await mail.act({action:'archive',folder:'Inbox',keys:['1@fixture']}); } catch (e) {} await mail.act({action:'archive',folder:'Inbox',keys:['1@fixture']});",
-        &set,
-        false,
-    );
-    run.error.expect("the retried write must be refused");
-    assert!(mail.list("Archive", usize::MAX).unwrap().is_empty());
-    assert_eq!(mail.list("Inbox", usize::MAX).unwrap().len(), 1);
-    let store = SqliteStore::open(db).unwrap();
-    assert_eq!(
-        store.get_move(id).unwrap().unwrap().state,
-        MoveState::Unverified
-    );
-    assert_eq!(
-        store
-            .changes(Some(&set.set_id), &set.subject)
-            .unwrap()
-            .len(),
-        1
-    );
+    // ambiguous move halts the run after a caught refusal.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let store = SqliteStore::open(&db).unwrap();
+        let set = ctx();
+        let id = store
+            .begin_move(
+                stagecoach_types::MoveIntent {
+                    key: &MailKey("missing@fixture".into()),
+                    from: "Inbox",
+                    to: "Archive",
+                    via: "mcp",
+                    at: 1,
+                    set_id: Some(&set.set_id),
+                    label: None,
+                },
+                None,
+            )
+            .unwrap();
+        let mail = Arc::new(FakeMail::new([message(1)]));
+        let core = Arc::new(Core::new(Mail(mail.clone()), store, vec![]));
+        let run = run::execute(
+            core,
+            "try { await mail.act({action:'archive',folder:'Inbox',keys:['1@fixture']}); } catch (e) {} await mail.act({action:'archive',folder:'Inbox',keys:['1@fixture']});",
+            &set,
+            false,
+        );
+        run.error.expect("the retried write must be refused");
+        assert!(mail.list("Archive", usize::MAX).unwrap().is_empty());
+        assert_eq!(mail.list("Inbox", usize::MAX).unwrap().len(), 1);
+        let store = SqliteStore::open(db).unwrap();
+        assert_eq!(
+            store.get_move(id).unwrap().unwrap().state,
+            MoveState::Unverified
+        );
+        assert_eq!(
+            store
+                .changes(Some(&set.set_id), &set.subject)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -2311,18 +2131,4 @@ fn an_undo_of_another_sets_outbox_spends_only_the_items_it_changes() {
         .contains("run permits at most"));
     assert_eq!(mail.list("Drafts", 100).unwrap().len(), SET_CAPACITY - 2);
     assert_eq!(mail.list("Trash", 100).unwrap().len(), 1);
-}
-
-#[test]
-fn status_advertises_one_immutable_continuation_protocol() {
-    let status = stagecoach_mcp::registry::registry()
-        .iter()
-        .find(|f| f.name == "status")
-        .unwrap()
-        .tool();
-    let properties = status.input_schema["properties"].as_object().unwrap();
-    assert_eq!(properties["_page"]["type"], "string");
-    assert!(!properties.contains_key("cursor"));
-    assert!(serde_json::from_value::<StatusInput>(json!({"cursor":"todos:1"})).is_err());
-    assert!(serde_json::from_value::<StatusInput>(json!({})).is_ok());
 }

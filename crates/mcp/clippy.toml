@@ -1,0 +1,1 @@
+disallowed-methods = [{ path = "stagecoach_journal::calendar::execute_locked", reason = "MCP invitation writes require a claimed proposal in confirmation" }]

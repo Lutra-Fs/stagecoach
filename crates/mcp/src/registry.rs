@@ -451,13 +451,6 @@ pub struct Function {
     pub handler: Handler,
 }
 impl Function {
-    pub fn outcome(
-        &self,
-        args: &Value,
-        data: impl Into<CallResult>,
-    ) -> Result<crate::output::Outcome, FunctionError> {
-        self.outcome_scoped(args, data, "")
-    }
     pub fn outcome_scoped(
         &self,
         args: &Value,

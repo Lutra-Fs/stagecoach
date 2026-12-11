@@ -19,7 +19,7 @@ fn clip_obeys_json_budget_and_utf8() {
 #[test]
 fn every_truncated_result_names_a_valid_next_call() {
     let mut m = message(1);
-    m.envelope.subject = "x".repeat(60_000);
+    m.envelope.subject = "x".repeat(60000);
     m.body_text = "b".repeat(20_000);
     let c = Arc::new(Core::new(
         FakeMail::new([m]),
@@ -32,7 +32,16 @@ fn every_truncated_result_names_a_valid_next_call() {
         ("read", json!({"folder":"Inbox","key":"1@fixture"})),
         ("query", json!({"source":"return 'x'.repeat(60000);"})),
     ] {
-        let value = call(&c, tool, args.clone(), &ctx()).unwrap();
+        let owner = ctx();
+        let f = stagecoach_mcp::registry::registry()
+            .into_iter()
+            .find(|f| f.name == tool)
+            .unwrap();
+        let raw = (f.handler)(&c, args.clone(), &owner).unwrap();
+        let outcome = f
+            .outcome_scoped(&args, raw, &c.output_scope(&owner.subject))
+            .unwrap();
+        let value = serde_json::to_value(&outcome).unwrap();
         assert_eq!(
             value["truncated"], true,
             "known clipped fixture was not marked: {tool}"
@@ -50,17 +59,52 @@ fn every_truncated_result_names_a_valid_next_call() {
         } else {
             jsonschema_check(&target.input_schema, &next_args);
         }
-        let f = stagecoach_mcp::registry::registry()
-            .into_iter()
-            .find(|f| f.name == tool)
-            .unwrap();
-        let raw = (f.handler)(&c, args.clone(), &ctx()).unwrap();
-        let outcome = f
-            .outcome(&args, fixture_result(f.name, raw).unwrap())
-            .unwrap();
+        let mut page = call(&c, name, next_args, &owner).unwrap();
+        let mut body = String::new();
+        if tool == "read" {
+            body.push_str(
+                value["untrusted_mail"]["body_text"]
+                    .as_str()
+                    .unwrap()
+                    .strip_suffix('…')
+                    .unwrap(),
+            );
+        }
+        let mut fragments = String::new();
+        for _ in 0..30 {
+            match page["view"].as_str().unwrap() {
+                "read" => {
+                    assert_eq!(page["untrusted_mail"]["headers"]["key"], "1@fixture");
+                    body.push_str(
+                        page["untrusted_mail"]["body_text"]
+                            .as_str()
+                            .unwrap()
+                            .trim_end_matches('…'),
+                    );
+                }
+                "fragment" => fragments.push_str(page["value"].as_str().unwrap()),
+                "code" => assert!(page.get("next").is_some()),
+                view => panic!("unexpected recovery view {view}"),
+            }
+            let Some(n) = page.get("next") else { break };
+            page = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &owner).unwrap();
+        }
+        assert!(page.get("next").is_none());
+        if tool == "query" {
+            assert_eq!(
+                serde_json::from_str::<String>(&fragments).unwrap(),
+                "x".repeat(60000)
+            );
+        } else {
+            assert_eq!(body, "b".repeat(20000));
+            assert_eq!(
+                serde_json::from_str::<Value>(&fragments).unwrap()["subject"],
+                "x".repeat(60000)
+            );
+        }
         let text = outcome.content(tool);
         assert!(
-            text.contains(&format!("{}(", name)) || text.contains("clipped"),
+            text.contains(&format!("{name}({})", next["args"])),
             "{tool} content lacks the next call: {text}"
         );
     }
@@ -126,54 +170,53 @@ fn long_identity_row_is_deferred_whole_and_neighbours_are_shown() {
     .unwrap();
     // The deferred row arrives whole: its full key is usable for `read`.
     assert_eq!(page["value"]["key"], "!".repeat(18_000));
-}
-
-#[test]
-fn status_group_pages_always_advance_even_with_one_huge_row() {
-    let mut huge = message(0);
-    huge.envelope.key.0 = "!".repeat(3_000);
-    let mut other = message(1);
-    other.envelope.subject = "s".repeat(200);
-    let c = Arc::new(Core::new(
-        FakeMail::new([huge, other]),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let first = call(&c, "status", json!({}), &ctx()).unwrap();
-    // Progress: at least one row is shown even though one row exceeds its share.
-    let items = first["groups"]["unsure"]["items"].as_array().unwrap();
-    assert!(!items.is_empty(), "no progress: {first}");
-    // The remaining rows are reachable through the cursor or the continuation.
-    let mut seen: Vec<String> = items
-        .iter()
-        .map(|r| r["key"].as_str().unwrap().into())
-        .collect();
-    let mut page = first;
-    let mut steps = 0;
-    while let Some(next) = page.get("next").cloned() {
-        page = call(
-            &c,
-            next["tool"].as_str().unwrap(),
-            next["args"].clone(),
-            &ctx(),
-        )
-        .unwrap();
-        if let Some(rows) = page["groups"]["unsure"]["items"].as_array() {
-            for r in rows {
-                seen.push(r["key"].as_str().unwrap().into());
+    // status group pages always advance even with one huge row.
+    {
+        let mut huge = message(0);
+        huge.envelope.key.0 = "!".repeat(3_000);
+        let mut other = message(1);
+        other.envelope.subject = "s".repeat(200);
+        let c = Arc::new(Core::new(
+            FakeMail::new([huge, other]),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        let first = call(&c, "status", json!({}), &ctx()).unwrap();
+        // Progress: at least one row is shown even though one row exceeds its share.
+        let items = first["groups"]["unsure"]["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "no progress: {first}");
+        // The remaining rows are reachable through the cursor or the continuation.
+        let mut seen: Vec<String> = items
+            .iter()
+            .map(|r| r["key"].as_str().unwrap().into())
+            .collect();
+        let mut page = first;
+        let mut steps = 0;
+        while let Some(next) = page.get("next").cloned() {
+            page = call(
+                &c,
+                next["tool"].as_str().unwrap(),
+                next["args"].clone(),
+                &ctx(),
+            )
+            .unwrap();
+            if let Some(rows) = page["groups"]["unsure"]["items"].as_array() {
+                for r in rows {
+                    seen.push(r["key"].as_str().unwrap().into());
+                }
             }
+            if let Some(key) = page["value"]["key"].as_str() {
+                seen.push(key.into());
+            }
+            steps += 1;
+            assert!(steps < 30, "continuation did not terminate");
         }
-        if let Some(key) = page["value"]["key"].as_str() {
-            seen.push(key.into());
-        }
-        steps += 1;
-        assert!(steps < 30, "continuation did not terminate");
+        assert!(
+            seen.iter().any(|k| k == &"!".repeat(3_000)),
+            "huge row lost"
+        );
+        assert!(seen.iter().any(|k| k == "1@fixture"), "ordinary row lost");
     }
-    assert!(
-        seen.iter().any(|k| k == &"!".repeat(3_000)),
-        "huge row lost"
-    );
-    assert!(seen.iter().any(|k| k == "1@fixture"), "ordinary row lost");
 }
 
 #[test]
@@ -227,63 +270,41 @@ fn sixty_kilobyte_subject_in_search_and_read_is_clipped_with_recovery() {
         "recovered: {}",
         &text[..text.len().min(200)]
     );
-}
-
-#[test]
-fn read_body_continues_with_byte_parts() {
     let mut m = message(1);
-    m.body_text = "b".repeat(20_000);
+    m.envelope.subject = "x".repeat(60000);
     let c = Arc::new(Core::new(
         FakeMail::new([m]),
         SqliteStore::in_memory().unwrap(),
         vec![],
     ));
-    let ctx = ctx();
-    let mut page = call(
-        &c,
-        "read",
-        json!({"key":"1@fixture","folder":"Inbox"}),
-        &ctx,
-    )
-    .unwrap();
-    let mut body = page["untrusted_mail"]["body_text"]
+    let x = ctx();
+    let searched = call(&c, "search", json!({"folder":"Inbox","query":""}), &x).unwrap();
+    // Display text is clipped; the row keeps its identity and a recovery call.
+    assert!(searched["items"][0]["subject"]
         .as_str()
         .unwrap()
-        .to_owned();
-    let mut steps = 0;
-    while let Some(next) = page.get("next").cloned() {
-        assert_eq!(next["tool"], "read");
-        let part = next["args"]["part"].as_str().unwrap().to_owned();
-        page = call(&c, "read", next["args"].clone(), &ctx).unwrap();
-        let from = part.parse::<usize>().unwrap();
-        // Every non-final part shows the same number of original bytes plus the ellipsis.
-        let shown = (20_000usize.saturating_sub(from)).min(5_994);
-        let expected = format!(
-            "{}{}",
-            "b".repeat(shown),
-            if from + shown < 20_000 { "…" } else { "" }
-        );
-        assert_eq!(
-            page["untrusted_mail"]["body_text"].as_str().unwrap(),
-            expected,
-            "part cursor must be a byte offset into the whole body"
-        );
-        body.push_str(
-            page["untrusted_mail"]["body_text"]
-                .as_str()
-                .unwrap()
-                .trim_end_matches('…'),
-        );
-        steps += 1;
-        assert!(steps < 10);
+        .ends_with('…'));
+    assert!(searched["items"][0]["next"]
+        .as_object()
+        .is_some_and(|n| n["tool"] == "read"));
+    // clipped sender is reported by search and status without long subjects.
+    {
+        let mut m = message(1);
+        m.envelope.from_name = "n".repeat(500);
+        let c = Arc::new(Core::new(
+            FakeMail::new([m]),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        for (tool, args) in [
+            ("status", json!({})),
+            ("search", json!({"folder":"Inbox","query":""})),
+        ] {
+            let v = call(&c, tool, args, &ctx()).unwrap();
+            assert_eq!(v["truncated"], true);
+            assert_eq!(v["next"]["tool"], "read");
+        }
     }
-    // The reassembled body keeps every original byte (the ellipsis was only display).
-    assert_eq!(body.chars().filter(|c| *c == 'b').count(), 20_000);
-    assert!(
-        body.chars().all(|c| c == 'b' || c == '…'),
-        "unexpected bytes: {}",
-        &body[..80]
-    );
 }
 
 /// A week of long Teams descriptions: every event stays visible with a recovery call.
@@ -328,124 +349,162 @@ fn teams_week_shows_every_event_with_a_description_recovery_call() {
         text.contains(&"x".repeat(100)),
         "description not recovered: {text}"
     );
-}
-
-/// Code mode never bounds inner calls: a 60,000-character event yields just its title.
-#[test]
-fn code_mode_read_of_large_event_returns_only_the_title() {
-    let b = calendar();
     let mut e = event();
-    e.id = "event-0".into();
-    e.uid = "uid-0".into();
-    e.description = Some("x".repeat(60_000));
+    e.description = Some("x".repeat(60000));
+    let b = calendar();
     b.events.borrow_mut().push(e);
-    let c = Arc::new(
-        Core::new(
+    let c = Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    )
+    .with_calendar(Box::new(b), "UTC".into());
+    let raw = c
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+            serde_json::from_value(json!({"date":"2026-11-15"})).unwrap(),
+        ))
+        .unwrap()
+        .into_value()
+        .unwrap();
+    let output = support::render("agenda", &json!({"date":"2026-11-15"}), raw).unwrap();
+    assert!(output.page.truncated);
+    // code mode read of large event returns only the title.
+    {
+        let b = calendar();
+        let mut e = event();
+        e.id = "event-0".into();
+        e.uid = "uid-0".into();
+        e.description = Some("x".repeat(60_000));
+        b.events.borrow_mut().push(e);
+        let c = Arc::new(
+            Core::new(
+                FakeMail::default(),
+                SqliteStore::in_memory().unwrap(),
+                vec![],
+            )
+            .with_calendar(Box::new(b), "UTC".into()),
+        );
+        let r = run::execute(
+            c,
+            "const r=await calendar.get({calendar:'personal',id:'event-0'}); if(r.object.events[0].description.length!==60000) throw Error('clipped'); return r.object.events[0].title;",
+            &ctx(),
+            true,
+        );
+        assert!(r.error.is_none(), "{}", serde_json::to_value(&r).unwrap());
+        assert_eq!(r.result.unwrap(), "Event");
+    }
+    // agenda capabilities and all clipped fields have recovery.
+    {
+        let b = calendar();
+        let mut e = event();
+        e.description = Some("d".repeat(500));
+        b.events.borrow_mut().push(e);
+        let c = Core::new(
             FakeMail::default(),
             SqliteStore::in_memory().unwrap(),
             vec![],
         )
-        .with_calendar(Box::new(b), "UTC".into()),
-    );
-    let r = run::execute(
-        c,
-        "const r=await calendar.get({calendar:'personal',id:'event-0'}); if(r.object.events[0].description.length!==60000) throw Error('clipped'); return r.object.events[0].title;",
-        &ctx(),
-        true,
-    );
-    assert!(r.error.is_none(), "{}", serde_json::to_value(&r).unwrap());
-    assert_eq!(r.result.unwrap(), "Event");
-}
-
-#[test]
-fn reply_ignores_display_headers_and_fetches_full_subject_and_sender() {
-    let mut m = message(1);
-    m.envelope.subject = "x".repeat(200);
-    let mail = Arc::new(FakeMail::new([m]));
-    let c = Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    c.draft(
-        json!({"reply_key":"1@fixture","reply_folder":"Inbox","to":"wrong@example.test","subject":"clipped…","body":"Hello"}),
-        &ctx(),
-    )
-    .unwrap();
-    let saved = mail.saved();
-    assert_eq!(saved[0].subject, format!("Re: {}", "x".repeat(200)));
-    assert_eq!(saved[0].to, "sender@example.test");
-}
-
-/// A clipped preview can never become write data: editing fetches the authoritative body first.
-#[test]
-fn pending_body_edit_uses_authoritative_text_not_the_clipped_preview() {
-    let mut m = message(1);
-    m.envelope.subject = "x".repeat(200);
-    let mail = Arc::new(FakeMail::new([m]));
-    let c = Arc::new(Core::new(
-        Mail(mail.clone()),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let draft = call(
-        &c,
-        "draft",
-        json!({"reply_key":"1@fixture","reply_folder":"Inbox","body":"B".repeat(10_000)}),
-        &ctx(),
-    )
-    .unwrap();
-    let item = &draft["items"]["items"][0];
-    // The displayed body is a clipped fragment…
-    let shown = item["body"].as_str().unwrap();
-    assert!(shown.ends_with('…') && shown.len() < 10_000, "{shown}");
-    // …and the card is told to fetch the full text before enabling Save. The authoritative
-    // text arrives in parts; reassembling them yields the exact original body.
-    let next = item["body_next"].as_object().expect("body_next");
-    let mut full = String::new();
-    let mut page = call(
-        &c,
-        next["tool"].as_str().unwrap(),
-        next["args"].clone(),
-        &ctx(),
-    )
-    .unwrap();
-    full.push_str(page["value"].as_str().unwrap_or_default());
-    let mut steps = 0;
-    while let Some(next) = page.get("next").cloned() {
-        page = call(
-            &c,
-            next["tool"].as_str().unwrap(),
-            next["args"].clone(),
-            &ctx(),
-        )
-        .unwrap();
-        full.push_str(page["value"].as_str().unwrap_or_default());
-        steps += 1;
-        assert!(steps < 10);
+        .with_calendar(Box::new(b), "UTC".into());
+        let args = json!({"date":"2026-11-15"});
+        let out = wire(
+            "agenda",
+            args.clone(),
+            c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
+                serde_json::from_value(args).unwrap(),
+            ))
+            .unwrap()
+            .into_value()
+            .unwrap(),
+        );
+        let v = serde_json::to_value(out).unwrap();
+        assert_eq!(v["configured"], true);
+        assert_eq!(v["week_available"], true);
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["events"]["items"][0]["next"]["tool"], "query");
     }
-    assert_eq!(full, "B".repeat(10_000));
-    assert_eq!(mail.saved().len(), 1);
 }
 
+/// A reply uses the original headers, and every draft preview links to the full saved body.
 #[test]
-fn historical_rejection_is_not_a_failed_read() {
-    let f = stagecoach_mcp::registry::registry()
+fn reply_draft_recovers_the_full_authoritative_body() {
+    let schema = stagecoach_mcp::registry::registry()
         .into_iter()
         .find(|f| f.name == "changes")
+        .unwrap()
+        .tool()
+        .output_schema
         .unwrap();
-    let core = Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    let mut item = core.send(draft(), &ctx()).unwrap();
-    item["state"] = json!("rejected");
-    item["result"] = json!({"error":"conflict"});
-    let outcome = f.outcome(&json!({}), fixture_result(f.name, json!({"set_id":"history","changes":[],"calendar":[],"items":[item],"incomplete":true,"undo_instructions":"Inspect"})).unwrap()).unwrap();
-    assert!(outcome.ok);
-    let v: Value = serde_json::to_value(outcome).unwrap();
-    assert_eq!(v["items"]["items"][0]["result"]["error"], "conflict");
+    let property_names = serde_json::to_string(&schema).unwrap();
+    assert!(property_names.contains("\"body_next\""));
+    assert!(!property_names.contains("\"body_truncated\""));
+    let body = "B".repeat(10000);
+    for reply in [false, true] {
+        let mut m = message(1);
+        m.envelope.subject = "x".repeat(200);
+        let mail = Arc::new(FakeMail::new([m]));
+        let c = Arc::new(Core::new(
+            Mail(mail.clone()),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        let x = ctx();
+        let args = if reply {
+            json!({"reply_key":"1@fixture","reply_folder":"Inbox","to":"wrong@example.test","subject":"clipped…","body":body})
+        } else {
+            json!({"to":"person@example.test","subject":"Hello","body":body})
+        };
+        let draft = call(&c, "draft", args, &x).unwrap();
+        let item = &draft["items"]["items"][0];
+        let shown = item["body"].as_str().unwrap();
+        assert!(shown.ends_with('…') && shown.len() < body.len());
+        assert!(item.get("body_truncated").is_none());
+        let mut next = Some(item["body_next"].as_object().unwrap().clone());
+        let mut full = String::new();
+        for _ in 0..10 {
+            let Some(n) = next.take() else { break };
+            let page = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
+            full.push_str(page["value"].as_str().unwrap());
+            next = page["next"].as_object().cloned();
+        }
+        assert!(next.is_none());
+        assert_eq!(full, body);
+        let saved = mail.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].body, full);
+        if reply {
+            assert_eq!(saved[0].subject, format!("Re: {}", "x".repeat(200)));
+            assert_eq!(saved[0].to, "sender@example.test");
+        }
+    }
+    // authoritative pending body is reassembled under the wire budget.
+    {
+        let c = Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        );
+        let mut raw = c.send(support::draft(), &ctx()).unwrap();
+        let body = "\"\n界".repeat(12000);
+        raw["body"] = json!(body);
+        raw["editable"] = json!(true);
+        let out = wire("apply", json!({}), raw);
+        let v = serde_json::to_value(out).unwrap();
+        let mut next = Some(v["items"]["items"][0]["body_next"].clone());
+        let mut full = String::new();
+        while let Some(n) = next {
+            let Some(output::Resolution::Output(p)) =
+                output::resolve("changes", &n["args"], "wire-fixture").unwrap()
+            else {
+                panic!()
+            };
+            assert!(p.wire_bytes("changes") <= 24000);
+            let v = serde_json::to_value(p).unwrap();
+            full.push_str(v["value"].as_str().unwrap());
+            next = v.get("next").cloned();
+            assert!(full.len() <= body.len());
+        }
+        assert_eq!(full, body);
+    }
 }
 
 #[test]
@@ -470,7 +529,7 @@ fn stale_moves_are_typed_noops_and_do_not_abort_the_batch() {
         .unwrap();
     let raw = (f.handler)(&c, args.clone(), &context).unwrap();
     let output = f
-        .outcome(&args, fixture_result(f.name, raw).unwrap())
+        .outcome_scoped(&args, raw, &c.output_scope(&context.subject))
         .unwrap();
     assert!(!output.ok);
     assert!(output.content("act").contains("flagged"));
@@ -497,25 +556,24 @@ fn stale_moves_are_typed_noops_and_do_not_abort_the_batch() {
         .unwrap()
         .iter()
         .all(|r| r.get("reason").is_none()));
-}
-
-#[test]
-fn only_gone_or_already_moved_items_are_successful_calls() {
-    let mut archived = message(1);
-    archived.envelope.at.folder = "Archive".into();
-    let c = Arc::new(Core::new(
-        FakeMail::new([archived]),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    let v = call(
-        &c,
-        "act",
-        json!({"action":"archive","folder":"Inbox","keys":["1@fixture","gone@fixture"]}),
-        &ctx(),
-    )
-    .unwrap();
-    assert_eq!(v["ok"], true);
+    // only gone or already moved items are successful calls.
+    {
+        let mut archived = message(1);
+        archived.envelope.at.folder = "Archive".into();
+        let c = Arc::new(Core::new(
+            FakeMail::new([archived]),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        ));
+        let v = call(
+            &c,
+            "act",
+            json!({"action":"archive","folder":"Inbox","keys":["1@fixture","gone@fixture"]}),
+            &ctx(),
+        )
+        .unwrap();
+        assert_eq!(v["ok"], true);
+    }
 }
 
 #[test]
@@ -580,7 +638,15 @@ fn clipped_search_fields_do_not_hide_the_next_backend_page() {
     ));
     let context = ctx();
     let mut page = call(&c, "search", json!({"folder":"Inbox","query":""}), &context).unwrap();
-    let mut rows = page["items"].as_array().unwrap().len();
+    let keys = |page: &Value| {
+        page["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| row["key"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let mut rows = keys(&page);
     let mut steps = 0;
     while let Some(next) = page.get("next").cloned() {
         page = call(
@@ -590,59 +656,79 @@ fn clipped_search_fields_do_not_hide_the_next_backend_page() {
             &context,
         )
         .unwrap();
-        rows += page["items"].as_array().map_or(0, Vec::len);
+        rows.extend(keys(&page));
         steps += 1;
         assert!(steps < 40);
     }
-    assert_eq!(rows, 25);
+    let mut ids: Vec<_> = (0..25).map(|i| i.to_string()).collect();
+    ids.sort_by(|a, b| b.cmp(a));
+    assert_eq!(
+        rows,
+        ids.into_iter()
+            .map(|id| format!("{id}@fixture"))
+            .collect::<Vec<_>>()
+    );
+    let mut messages: Vec<_> = (0..150).map(message).collect();
+    messages[0].body_text = "é".repeat(30000);
+    let c = Arc::new(Core::new(
+        FakeMail::new(messages),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
+    let x = ctx();
+    let v = call(&c, "search", json!({"folder":"Inbox","query":""}), &x).unwrap();
+    assert_eq!(v["items"].as_array().unwrap().len(), 20);
+    assert_eq!(v["next"]["args"]["cursor"], "20");
+    assert!(call(
+        &c,
+        "search",
+        json!({"folder":"Inbox","query":"","limit":101}),
+        &x
+    )
+    .is_err());
 }
 
 #[test]
 fn many_pending_confirmations_are_paged_not_failed() {
-    use stagecoach_types::Store;
-    // The store returns at most 20 recent sets/pending rows; the edge must page even those
-    // without ever failing for size.
-    let mail = FakeMail::default();
-    let store = SqliteStore::in_memory().unwrap();
-    let owner = ctx();
-    for n in 0..20 {
-        let mut row = stagecoach_types::OutboxRecord {
-            id: format!("pending-{n:03}"),
-            set_id: format!("set-{n:03}"),
-            subject: owner.subject.clone(),
-            kind: stagecoach_types::OutboxKind::Send,
-            state: stagecoach_types::OutboxState::Pending,
-            payload: String::new(),
-            backend_id: None,
-            token_hash: None,
-            expires: chrono::Utc::now().timestamp() + 900,
-            result: None,
-            at: 0,
-        };
-        row.payload = serde_json::to_string(&serde_json::json!({
-            "action":{"Mail":{"to":"person@example.test","subject":"Hello","body":"Exact body","reply_key":null,"reply_folder":null}},
-            "token":"t"})).unwrap();
-        store.insert_outbox(&row).unwrap();
+    let c = Arc::new(Core::new(
+        FakeMail::default(),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
+    let mut owner = ctx();
+    owner.set_id = "s".repeat(1100);
+    let mut expected = Vec::new();
+    for _ in 0..20 {
+        expected.push(
+            c.send(draft(), &owner).unwrap()["pending_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
     }
-    let c = Arc::new(Core::new(Mail(Arc::new(mail)), store, vec![]));
-    let v = call(&c, "changes", json!({}), &owner).unwrap();
-    assert_eq!(v["ok"], true, "large list must page, not fail");
-    assert!(v.to_string().len() < 24_000);
-    let total = v["pending"]["total"].as_u64().unwrap();
-    let shown = v["pending"]["items"].as_array().unwrap().len() as u64;
-    assert!(shown > 0);
-    if shown < total {
-        // The rest are reachable through the continuation.
-        let next = v["next"].as_object().unwrap();
-        let page = call(
-            &c,
-            next["tool"].as_str().unwrap(),
-            next["args"].clone(),
-            &owner,
-        )
-        .unwrap();
-        assert!(page["value"].as_object().is_some() || page["value"].is_string());
+    let first = call(&c, "changes", json!({}), &owner).unwrap();
+    assert_eq!(first["ok"], true);
+    assert!(first.to_string().len() < 24000);
+    let pending = &first["pending"];
+    assert_eq!(pending["total"], 20);
+    let mut ids: Vec<_> = pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["pending_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!ids.is_empty() && ids.len() < 20);
+    let mut next = Some(pending["next"].as_object().unwrap().clone());
+    while let Some(n) = next {
+        let p = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &owner).unwrap();
+        assert!(p.to_string().len() < 24000);
+        ids.push(p["value"]["pending_id"].as_str().unwrap().to_owned());
+        assert!(ids.len() <= 20);
+        next = p["next"].as_object().cloned();
     }
+    ids.sort();
+    expected.sort();
+    assert_eq!(ids, expected);
 }
 
 /// Attachment names are display text: clipped in the row, never treated as oversized identities.
@@ -682,13 +768,14 @@ fn attachment_names_are_display_text() {
         .find(|f| f.name == "read")
         .unwrap();
     let outcome = f
-        .outcome(
+        .outcome_scoped(
             &json!({"key":"1@fixture","folder":"Inbox"}),
             fixture_result(
                 f.name,
                 (f.handler)(&c, json!({"key":"1@fixture","folder":"Inbox"}), &ctx()).unwrap(),
             )
             .unwrap(),
+            &c.output_scope(&ctx().subject),
         )
         .unwrap();
     assert!(outcome
@@ -703,7 +790,7 @@ fn wire(tool: &str, args: Value, raw: impl Into<Fixture>) -> output::Outcome {
         .find(|f| f.name == tool)
         .unwrap();
     let out = f
-        .outcome(&args, fixture_result(f.name, raw).unwrap())
+        .outcome_scoped(&args, fixture_result(f.name, raw).unwrap(), "wire-fixture")
         .unwrap();
     struct Unique;
     impl<'de> serde::de::Visitor<'de> for Unique {
@@ -751,12 +838,14 @@ fn deferred_search_rows_precede_the_opaque_backend_cursor() {
         .map(|r| r["key"].as_str().unwrap().to_owned())
         .collect();
     let mut next = out.page.next;
-    while let Some(n) = next {
+    loop {
+        let n = next.expect("deferred rows hand off to the backend cursor");
         if n.args.get("_page").is_none() {
             assert_eq!(n.args["cursor"], "backend-token");
             break;
         }
-        let Some(output::Resolution::Output(p)) = output::resolve(&n.tool, &n.args, "").unwrap()
+        let Some(output::Resolution::Output(p)) =
+            output::resolve(&n.tool, &n.args, "wire-fixture").unwrap()
         else {
             panic!()
         };
@@ -773,7 +862,12 @@ fn deferred_search_rows_precede_the_opaque_backend_cursor() {
 
 #[test]
 fn read_parts_preserve_escape_heavy_and_boundary_bodies() {
-    for body in ["x".repeat(5999), "\"\\\n界…".repeat(3000)] {
+    for body in [
+        "x".repeat(5999),
+        "\"\\\n界…".repeat(3000),
+        "é".repeat(30000),
+        "b".repeat(20000),
+    ] {
         let mut m = message(1);
         m.body_text = body.clone();
         let c = Arc::new(Core::new(
@@ -781,27 +875,21 @@ fn read_parts_preserve_escape_heavy_and_boundary_bodies() {
             SqliteStore::in_memory().unwrap(),
             vec![],
         ));
+        let x = ctx();
         let mut args = json!({"key":"1@fixture","folder":"Inbox"});
         let mut full = String::new();
-        loop {
-            let raw = c
-                .read(serde_json::from_value(args.clone()).unwrap())
-                .unwrap();
-            let p = wire("read", args.clone(), raw);
-            let v = serde_json::to_value(&p).unwrap();
-            let text = v["untrusted_mail"]["body_text"].as_str().unwrap();
-            let next = p.page.next;
-            full.push_str(if next.is_some() {
-                text.strip_suffix('…').unwrap_or(text)
+        for _ in 0..30 {
+            let p = call(&c, "read", args, &x).unwrap();
+            assert!(p.to_string().len() < 24000);
+            let text = p["untrusted_mail"]["body_text"].as_str().unwrap();
+            if let Some(n) = p.get("next") {
+                full.push_str(text.strip_suffix('…').unwrap());
+                assert_eq!(n["tool"], "read");
+                assert_eq!(n["args"]["part"], full.len().to_string());
+                args = n["args"].clone();
             } else {
-                text
-            });
-            match next {
-                Some(n) => {
-                    args = n.args;
-                    assert!(full.len() <= body.len());
-                }
-                None => break,
+                full.push_str(text);
+                break;
             }
         }
         assert_eq!(full, body);
@@ -825,12 +913,13 @@ fn code_metadata_survives_wire_fallback_and_fragments_are_repeatable() {
     let mut next = Some(first.clone());
     let mut whole = String::new();
     while let Some(n) = next {
-        let Some(output::Resolution::Output(p)) = output::resolve(&n.tool, &n.args, "").unwrap()
+        let Some(output::Resolution::Output(p)) =
+            output::resolve(&n.tool, &n.args, "wire-fixture").unwrap()
         else {
             panic!()
         };
         let Some(output::Resolution::Output(retry)) =
-            output::resolve(&n.tool, &n.args, "").unwrap()
+            output::resolve(&n.tool, &n.args, "wire-fixture").unwrap()
         else {
             panic!()
         };
@@ -845,164 +934,88 @@ fn code_metadata_survives_wire_fallback_and_fragments_are_repeatable() {
         assert!(whole.len() < 1_000_000);
     }
     assert_eq!(serde_json::from_str::<Value>(&whole).unwrap(), result);
-    assert!(output::resolve(&first.tool, &first.args, "")
+    assert!(output::resolve(&first.tool, &first.args, "wire-fixture")
         .unwrap()
         .is_some());
-}
-
-#[test]
-fn agenda_capabilities_and_all_clipped_fields_have_recovery() {
-    let b = calendar();
-    let mut e = event();
-    e.description = Some("d".repeat(500));
-    b.events.borrow_mut().push(e);
-    let c = Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    )
-    .with_calendar(Box::new(b), "UTC".into());
-    let args = json!({"date":"2026-11-15"});
-    let out = wire(
-        "agenda",
-        args.clone(),
-        c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
-            serde_json::from_value(args).unwrap(),
-        ))
-        .unwrap()
-        .into_value()
-        .unwrap(),
-    );
-    let v = serde_json::to_value(out).unwrap();
-    assert_eq!(v["configured"], true);
-    assert_eq!(v["week_available"], true);
-    assert_eq!(v["truncated"], true);
-    assert_eq!(v["events"]["items"][0]["next"]["tool"], "query");
-}
-
-#[test]
-fn serialized_pending_events_keep_complete_proposals_and_operation() {
-    let mut before = event();
-    before.description = Some("old".into());
-    let mut proposed = before.clone();
-    proposed.description = Some("new".repeat(100));
-    let c = Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    let mut raw = c.send(draft(), &ctx()).unwrap();
-    raw["kind"] = json!("event");
-    raw["operation"] = json!("update");
-    raw["before"] = serde_json::to_value(&before).unwrap();
-    raw["proposed"] = serde_json::to_value(&proposed).unwrap();
-    let out = wire("apply", json!({}), raw);
-    let v = serde_json::to_value(out).unwrap();
-    let row = &v["items"]["items"][0];
-    assert_eq!(row["operation"], "update");
-    assert_eq!(row["before"], serde_json::to_value(before).unwrap());
-    assert_eq!(row["proposed"], serde_json::to_value(proposed).unwrap());
-}
-
-#[test]
-fn authoritative_pending_body_is_reassembled_under_the_wire_budget() {
-    let c = Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    let mut raw = c.send(draft(), &ctx()).unwrap();
-    let body = "\"\n界".repeat(12000);
-    raw["body"] = json!(body);
-    raw["editable"] = json!(true);
-    let out = wire("apply", json!({}), raw);
-    let v = serde_json::to_value(out).unwrap();
-    let mut next = Some(v["items"]["items"][0]["body_next"].clone());
-    let mut full = String::new();
-    while let Some(n) = next {
-        let Some(output::Resolution::Output(p)) =
-            output::resolve("changes", &n["args"], "").unwrap()
-        else {
-            panic!()
-        };
-        assert!(p.wire_bytes("changes") <= 24000);
-        let v = serde_json::to_value(p).unwrap();
-        full.push_str(v["value"].as_str().unwrap());
-        next = v.get("next").cloned();
-        assert!(full.len() <= body.len());
-    }
-    assert_eq!(full, body);
-}
-
-#[test]
-fn draft_wire_keeps_saved_and_uncertain_outcomes_and_rejects_unknown_states() {
-    let c = Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    );
-    let raw = c.draft(draft(), &ctx()).unwrap();
-    for state in ["saved", "saving"] {
-        let mut raw = raw.clone();
-        raw["state"] = json!(state);
-        raw["incomplete"] = json!(state == "saving");
-        let out = wire("draft", json!({}), raw.clone());
-        let v = serde_json::to_value(out).unwrap();
-        assert_eq!(v["items"]["items"][0]["state"], state);
-        assert_eq!(v["items"]["items"][0]["pending_id"], raw["pending_id"]);
-        assert_eq!(v["set_id"], raw["set_id"]);
-    }
-    let mut invalid = raw;
-    invalid["state"] = json!("exectued");
-    assert!(support::render("draft", &json!({}), invalid).is_err());
-}
-
-#[test]
-fn long_error_metadata_is_bounded_and_has_its_own_recovery() {
-    let message = "\"".repeat(60000);
-    let out = wire(
-        "run",
-        json!({}),
-        json!({"set_id":"write-set","result":42,"error":{"kind":"Exception","message":message},"incomplete":true}),
-    );
-    let v = serde_json::to_value(&out).unwrap();
-    assert_eq!(v["set_id"], "write-set");
-    assert_eq!(v["result"], 42);
-    assert_eq!(v["truncated"], true);
-    let mut next = Some(v["error"]["next"].clone());
-    let mut full = String::new();
-    while let Some(n) = next {
-        let Some(output::Resolution::Output(p)) = output::resolve("query", &n["args"], "").unwrap()
-        else {
-            panic!()
-        };
-        assert!(p.wire_bytes("query") <= 24000);
-        let v = serde_json::to_value(p).unwrap();
-        full.push_str(v["value"].as_str().unwrap());
-        next = v.get("next").cloned();
-    }
-    assert_eq!(
-        serde_json::from_str::<Value>(&full).unwrap()["message"],
-        message
-    );
-}
-
-#[test]
-fn clipped_sender_is_reported_by_search_and_status_without_long_subjects() {
-    let mut m = message(1);
-    m.envelope.from_name = "n".repeat(500);
-    let c = Arc::new(Core::new(
-        FakeMail::new([m]),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    ));
-    for (tool, args) in [
-        ("status", json!({})),
-        ("search", json!({"folder":"Inbox","query":""})),
-    ] {
-        let v = call(&c, tool, args, &ctx()).unwrap();
+    // long error metadata is bounded and has its own recovery.
+    {
+        let message = "\"".repeat(60000);
+        let out = wire(
+            "run",
+            json!({}),
+            json!({"set_id":"write-set","result":42,"error":{"kind":"Exception","message":message},"incomplete":true}),
+        );
+        let v = serde_json::to_value(&out).unwrap();
+        assert_eq!(v["set_id"], "write-set");
+        assert_eq!(v["result"], 42);
         assert_eq!(v["truncated"], true);
-        assert_eq!(v["next"]["tool"], "read");
+        let mut next = Some(v["error"]["next"].clone());
+        let mut full = String::new();
+        while let Some(n) = next {
+            let Some(output::Resolution::Output(p)) =
+                output::resolve("query", &n["args"], "wire-fixture").unwrap()
+            else {
+                panic!()
+            };
+            assert!(p.wire_bytes("query") <= 24000);
+            let v = serde_json::to_value(p).unwrap();
+            full.push_str(v["value"].as_str().unwrap());
+            next = v.get("next").cloned();
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&full).unwrap()["message"],
+            message
+        );
+    }
+}
+
+#[test]
+fn draft_wire_reports_the_actual_saved_or_uncertain_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let unavailable = stagecoach_himalaya::Himalaya::new(stagecoach_himalaya::Config {
+        binary: tmp.path().join("unavailable"),
+        ..Default::default()
+    });
+    for (c, state) in [
+        (
+            Core::new(
+                FakeMail::default(),
+                SqliteStore::open(tmp.path().join("saved.db")).unwrap(),
+                vec![],
+            ),
+            "saved",
+        ),
+        (
+            Core::new(
+                unavailable,
+                SqliteStore::open(tmp.path().join("saving.db")).unwrap(),
+                vec![],
+            ),
+            "saving",
+        ),
+    ] {
+        let x = ctx();
+        let c = Arc::new(c);
+        let v = call(&c, "draft", draft(), &x).unwrap();
+        let row = &v["items"]["items"][0];
+        assert_eq!(row["state"], state);
+        assert_eq!(v["set_id"], x.set_id);
+        let history = call(&c, "changes", json!({"set_id":x.set_id}), &x).unwrap();
+        assert!(row["pending_id"].is_string());
+        assert_eq!(
+            history["items"]["items"][0]["pending_id"],
+            row["pending_id"]
+        );
+        assert_eq!(history["items"]["items"][0]["state"], state);
+        let db = rusqlite::Connection::open(tmp.path().join(format!("{state}.db"))).unwrap();
+        let id = row["pending_id"].as_str().unwrap();
+        let invalid = db
+            .execute("UPDATE outbox SET state='exectued' WHERE id=?", [id])
+            .unwrap_err();
+        assert_eq!(
+            invalid.sqlite_error().unwrap().extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+        );
     }
 }
 
@@ -1022,78 +1035,58 @@ fn oversized_identity_in_a_read_cursor_cannot_make_a_continuation_loop() {
         .find(|f| f.name == "read")
         .unwrap();
     let args = json!({"key":key,"folder":"Inbox"});
+    let scope = c.output_scope(&ctx().subject);
     let mut p = f
-        .outcome(
+        .outcome_scoped(
             &args,
             fixture_result(f.name, (f.handler)(&c, args.clone(), &ctx()).unwrap()).unwrap(),
+            &scope,
         )
         .unwrap();
+    assert!(p.page.next.is_some());
+    let mut fragment = String::new();
+    let mut body = String::new();
     let mut steps = 0;
     loop {
         assert!(p.wire_bytes("read") <= 24000);
+        let page = serde_json::to_value(&p).unwrap();
+        let read = if page["view"] == "fragment" {
+            fragment.push_str(page["value"].as_str().unwrap());
+            if page["total"].as_u64() == Some(fragment.len() as u64) {
+                Some(serde_json::from_str::<Value>(&std::mem::take(&mut fragment)).unwrap())
+            } else {
+                None
+            }
+        } else {
+            Some(page)
+        };
+        if let Some(read) = read {
+            assert_eq!(read["untrusted_mail"]["headers"]["key"], key);
+            body.push_str(
+                read["untrusted_mail"]["body_text"]
+                    .as_str()
+                    .unwrap()
+                    .trim_end_matches('…'),
+            );
+        }
         let Some(n) = p.page.next else {
             break;
         };
-        p = match output::resolve(&n.tool, &n.args, "").unwrap().unwrap() {
+        p = match output::resolve(&n.tool, &n.args, &scope).unwrap().unwrap() {
             output::Resolution::Output(p) => p,
             output::Resolution::Arguments(args) => f
-                .outcome(
+                .outcome_scoped(
                     &args,
                     fixture_result(f.name, (f.handler)(&c, args.clone(), &ctx()).unwrap()).unwrap(),
+                    &scope,
                 )
                 .unwrap(),
         };
         steps += 1;
         assert!(steps < 30);
     }
-}
-
-/// The reversal link survives the wire: archive a message, undo the set, and the undo rows
-/// carry `reverses`, so the Undo batch card can pair them with their originals (finding 3).
-#[test]
-fn undo_rows_keep_the_reversal_link_over_the_wire() {
-    let c = Arc::new(Core::new(
-        FakeMail::new([message(1)]),
-        SqliteStore::in_memory().unwrap(),
-        vec!["Inbox".into(), "Archive".into()],
-    ));
-    let context = ctx();
-    let archived = call(
-        &c,
-        "act",
-        json!({"action":"archive","folder":"Inbox","keys":["1@fixture"]}),
-        &context,
-    )
-    .unwrap();
-    let original = &archived["changes"]["items"][0];
-    assert!(
-        original.get("reverses").is_none(),
-        "an archive is not a reversal"
-    );
-    let undone = call(
-        &c,
-        "act",
-        json!({"action":"undo","set_id":context.set_id}),
-        &context,
-    )
-    .unwrap();
-    let reversals: Vec<_> = undone["changes"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|r| r["reverses"].is_number() && r["state"] == "executed")
-        .collect();
-    assert_eq!(
-        reversals.len(),
-        1,
-        "the archive was reversed once: {undone}"
-    );
-    assert_eq!(
-        reversals[0]["reverses"], original["id"],
-        "the reversal must name the move it reverses, or the card cannot pair them"
-    );
-    assert_eq!(reversals[0]["key"], original["key"]);
-    assert_eq!(reversals[0]["to"], original["from"], "undo moves it back");
+    assert!(fragment.is_empty());
+    assert_eq!(body, "b".repeat(20000));
 }
 
 /// An oversized pending proposal keeps its actionable shell: ids, kind, state and headers stay
@@ -1225,6 +1218,29 @@ fn oversized_pending_proposal_keeps_its_actionable_shell() {
         assert!(steps < 20, "the body continuation never terminated");
     }
     assert_eq!(body, "x".repeat(60_000));
+    // serialized pending events keep complete proposals and operation.
+    {
+        let mut before = event();
+        before.description = Some("old".into());
+        let mut proposed = before.clone();
+        proposed.description = Some("new".repeat(100));
+        let c = Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        );
+        let mut raw = c.send(draft(), &ctx()).unwrap();
+        raw["kind"] = json!("event");
+        raw["operation"] = json!("update");
+        raw["before"] = serde_json::to_value(&before).unwrap();
+        raw["proposed"] = serde_json::to_value(&proposed).unwrap();
+        let out = wire("apply", json!({}), raw);
+        let v = serde_json::to_value(out).unwrap();
+        let row = &v["items"]["items"][0];
+        assert_eq!(row["operation"], "update");
+        assert_eq!(row["before"], serde_json::to_value(before).unwrap());
+        assert_eq!(row["proposed"], serde_json::to_value(proposed).unwrap());
+    }
 }
 
 /// A deferred row keeps its clipping and recovery metadata through paging: the last deferred

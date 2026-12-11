@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use axum::{
     body::Body,
     http::{Request, StatusCode},
@@ -187,6 +187,26 @@ fn configuration_rejects_unsafe_bindings_and_urls() {
     let mut invalid = valid;
     invalid.public_base_url = "https://mail.example/path".into();
     assert!(invalid.validate().is_err());
+    // subject allowlist is required and nonempty in configuration.
+    {
+        let good = serde_json::json!({"listen":"127.0.0.1:8080","public_base_url":"https://mail.example","issuer":"https://auth.example","jwks_url":"https://auth.example/keys","resource":"https://mail.example/mcp","allowed_hosts":["mail.example"],"allowed_subjects":["owner"]});
+        let mut missing = good.clone();
+        missing.as_object_mut().unwrap().remove("allowed_subjects");
+        assert!(serde_json::from_value::<stagecoach_mcp::config::Config>(missing).is_err());
+        for subjects in [
+            json!([]),
+            json!([""]),
+            json!(["  "]),
+            json!(["owner", "\n"]),
+        ] {
+            let mut c = good.clone();
+            c["allowed_subjects"] = subjects;
+            assert!(serde_json::from_value::<stagecoach_mcp::config::Config>(c)
+                .unwrap()
+                .validate()
+                .is_err());
+        }
+    }
 }
 
 #[tokio::test]
@@ -195,6 +215,17 @@ async fn valid_tokens_for_other_subjects_cannot_call_any_mcp_method() {
     let cfg = config(url);
     let verifier = Arc::new(JwtVerifier::new(&cfg).unwrap());
     let app = router(cfg, Arc::new(core()), verifier).unwrap();
+    let request = Request::post("/mcp").header("host","mail.example")
+        .header("authorization",format!("Bearer {}", token("old",&claims())))
+        .header("accept","application/json, text/event-stream")
+        .header("content-type","application/json")
+        .header("mcp-protocol-version","2026-07-28")
+        .header("Mcp-Method","tools/list")
+        .body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}).to_string())).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(serde_json::from_slice::<Value>(&bytes).unwrap()["result"]["tools"].is_array());
     let mut other = claims();
     other["sub"] = json!("someone-else");
     let bearer = token("old", &other);

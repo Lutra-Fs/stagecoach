@@ -1,18 +1,8 @@
-mod common;
+use crate::common;
 use common::*;
 use serde_json::json;
 use stagecoach_mcp::auth::{JwtVerifier, TokenVerifier};
 use std::sync::atomic::Ordering;
-
-#[tokio::test]
-async fn good_token_caches_keys() {
-    let (url, _, calls) = jwks_server().await;
-    let verifier = JwtVerifier::new(&config(url)).unwrap();
-    let token = token("old", &claims());
-    verifier.verify(&token).await.unwrap();
-    verifier.verify(&token).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-}
 
 #[tokio::test]
 async fn invalid_claims_are_rejected() {
@@ -39,13 +29,45 @@ async fn invalid_claims_are_rejected() {
             "missing {field}"
         );
     }
+    // subject is required exact and independent of issuer and audience.
+    {
+        let (url, _, _) = jwks_server().await;
+        let mut config = config(url);
+        config.allowed_subjects = vec!["owner".into(), "second-owner-id".into()];
+        let verifier = JwtVerifier::new(&config).unwrap();
+        for subject in [json!("owner"), json!("second-owner-id")] {
+            let mut c = claims();
+            c["sub"] = subject;
+            verifier.verify(&token("old", &c)).await.unwrap();
+        }
+        for subject in [
+            json!("other-user"),
+            json!("Owner"),
+            json!("owner "),
+            json!(""),
+            json!(null),
+            json!(42),
+            json!(["owner"]),
+            json!({"id":"owner"}),
+        ] {
+            let mut c = claims();
+            c["sub"] = subject;
+            assert!(verifier.verify(&token("old", &c)).await.is_err());
+        }
+        let mut c = claims();
+        c.as_object_mut().unwrap().remove("sub");
+        assert!(verifier.verify(&token("old", &c)).await.is_err());
+    }
 }
 
 #[tokio::test]
 async fn unknown_kid_refreshes_then_rejects_if_still_absent() {
     let (url, keys, calls) = jwks_server().await;
     let verifier = JwtVerifier::new(&config(url)).unwrap();
-    verifier.verify(&token("old", &claims())).await.unwrap();
+    let cached = token("old", &claims());
+    verifier.verify(&cached).await.unwrap();
+    verifier.verify(&cached).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(31)).await;
     tokio::time::resume();
@@ -267,57 +289,6 @@ async fn failed_refresh_is_rate_limited_and_preserves_fresh_cached_keys() {
     server.abort();
 }
 
-#[tokio::test]
-async fn subject_is_required_exact_and_independent_of_issuer_and_audience() {
-    let (url, _, _) = jwks_server().await;
-    let mut config = config(url);
-    config.allowed_subjects = vec!["owner".into(), "second-owner-id".into()];
-    let verifier = JwtVerifier::new(&config).unwrap();
-    for subject in [json!("owner"), json!("second-owner-id")] {
-        let mut c = claims();
-        c["sub"] = subject;
-        verifier.verify(&token("old", &c)).await.unwrap();
-    }
-    for subject in [
-        json!("other-user"),
-        json!("Owner"),
-        json!("owner "),
-        json!(""),
-        json!(null),
-        json!(42),
-        json!(["owner"]),
-        json!({"id":"owner"}),
-    ] {
-        let mut c = claims();
-        c["sub"] = subject;
-        assert!(verifier.verify(&token("old", &c)).await.is_err());
-    }
-    let mut c = claims();
-    c.as_object_mut().unwrap().remove("sub");
-    assert!(verifier.verify(&token("old", &c)).await.is_err());
-}
-
-#[test]
-fn subject_allowlist_is_required_and_nonempty_in_configuration() {
-    let good = serde_json::json!({"listen":"127.0.0.1:8080","public_base_url":"https://mail.example","issuer":"https://auth.example","jwks_url":"https://auth.example/keys","resource":"https://mail.example/mcp","allowed_hosts":["mail.example"],"allowed_subjects":["owner"]});
-    let mut missing = good.clone();
-    missing.as_object_mut().unwrap().remove("allowed_subjects");
-    assert!(serde_json::from_value::<stagecoach_mcp::config::Config>(missing).is_err());
-    for subjects in [
-        json!([]),
-        json!([""]),
-        json!(["  "]),
-        json!(["owner", "\n"]),
-    ] {
-        let mut c = good.clone();
-        c["allowed_subjects"] = subjects;
-        assert!(serde_json::from_value::<stagecoach_mcp::config::Config>(c)
-            .unwrap()
-            .validate()
-            .is_err());
-    }
-}
-
 #[test]
 fn resource_derives_host_and_public_origin_without_changing_subjects() {
     let config: stagecoach_mcp::config::Config = serde_json::from_value(json!({
@@ -335,34 +306,45 @@ fn resource_derives_host_and_public_origin_without_changing_subjects() {
 
 #[tokio::test]
 async fn discovers_keys_from_exact_issuer_metadata() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", listener.local_addr().unwrap());
-    let metadata = json!({"issuer":issuer, "jwks_uri":format!("{issuer}/keys?version=fixture")});
-    let keys = json!({"keys":[common::jwk("old")]});
-    let app = axum::Router::new()
-        .route(
-            "/.well-known/openid-configuration",
-            axum::routing::get(move || {
-                let metadata = metadata.clone();
-                async move { axum::Json(metadata) }
-            }),
-        )
-        .route(
-            "/keys",
-            axum::routing::get(move || {
-                let keys = keys.clone();
-                async move { axum::Json(keys) }
-            }),
+    for matches in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let metadata_issuer = if matches {
+            issuer.clone()
+        } else {
+            format!("{issuer}/different")
+        };
+        let metadata =
+            json!({"issuer":metadata_issuer, "jwks_uri":format!("{issuer}/keys?version=fixture")});
+        let keys = json!({"keys":[common::jwk("old")]});
+        let app = axum::Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                axum::routing::get(move || {
+                    let metadata = metadata.clone();
+                    async move { axum::Json(metadata) }
+                }),
+            )
+            .route(
+                "/keys",
+                axum::routing::get(move || {
+                    let keys = keys.clone();
+                    async move { axum::Json(keys) }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = common::config(String::new());
+        config.issuer = issuer.clone();
+        let verifier = JwtVerifier::new(&config).unwrap();
+        let mut claims = common::claims();
+        claims["iss"] = json!(issuer);
+        assert_eq!(
+            verifier
+                .verify(&common::token("old", &claims))
+                .await
+                .is_ok(),
+            matches
         );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mut config = common::config(String::new());
-    config.issuer = issuer.clone();
-    let verifier = JwtVerifier::new(&config).unwrap();
-    let mut claims = common::claims();
-    claims["iss"] = json!(issuer);
-    assert!(verifier
-        .verify(&common::token("old", &claims))
-        .await
-        .is_ok());
-    server.abort();
+        server.abort();
+    }
 }

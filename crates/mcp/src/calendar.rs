@@ -1021,30 +1021,6 @@ fn write_locked(
         )
         .map(CalendarWriteOutput::Pending);
     }
-    writes::execute_locked(
-        backend,
-        guard,
-        write,
-        writes::WriteIntent::Direct {
-            set_id: Some(&ctx.set_id),
-        },
-    )
-    .map_err(calendar_error)
-    .map(public_change)
-    .map(CalendarWriteOutput::Applied)
-}
-pub(crate) fn confirm_locked(
-    backend: &dyn CalendarBackend,
-    store: &stagecoach_types::OpLockGuard<'_>,
-    write: Write,
-    set_id: &str,
-) -> Result<CalendarChangeOutput, FunctionError> {
-    writes::execute_locked(
-        backend,
-        store,
-        write,
-        writes::WriteIntent::Confirmed { set_id },
-    )
-    .map_err(calendar_error)
-    .map(public_change)
+    crate::confirmation::write_direct(backend, guard, write, &ctx.set_id)
+        .map(CalendarWriteOutput::Applied)
 }

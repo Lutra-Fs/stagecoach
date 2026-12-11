@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{core::Core, registry::ActInput, run};
 use stagecoach_store::SqliteStore;

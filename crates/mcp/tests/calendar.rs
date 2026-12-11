@@ -1,4 +1,6 @@
 mod support;
+#[path = "support/todo_lists.rs"]
+mod todo_lists;
 use serde_json::json;
 use stagecoach_journal::testing::FakeMail;
 use stagecoach_mcp::{
@@ -147,6 +149,48 @@ fn attendee_writes_in_run_are_pending_until_apply_then_not_undoable() {
         .unwrap();
     assert_eq!(shown["calendar"][0]["undo_available"], false);
     assert!(!shown.to_string().contains("BEGIN:VCALENDAR"));
+    // attendee todo writes wait for confirmation like events.
+    {
+        let c = todo_lists::core_with_lists(FakeMail::default(), SqliteStore::in_memory().unwrap());
+        let mut t = todo_lists::todo("invite", Some("2026-11-20"), None);
+        t.attendees.push(stagecoach_types::calendar::Attendee {
+            address: "mailto:guest@example.test".into(),
+            status: None,
+        });
+        let x = ctx();
+        let pending = c
+            .calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event": t}))
+                    .unwrap()
+                    .into(),
+                &x,
+            )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
+            .unwrap()
+            .into_value()
+            .unwrap();
+        assert_eq!(pending["state"], "pending");
+        let id = pending["pending_id"].as_str().unwrap().to_owned();
+        let token = c.confirmation_preview("owner", &id).unwrap().1;
+        let applied = c
+            .apply(
+                json!({"pending_id": id, "card_token": token, "action": "confirm"}),
+                &x,
+            )
+            .unwrap();
+        assert_eq!(applied["state"], "confirmed");
+        // Attendee writes have no undo, exactly as for events.
+        let shown = c
+            .changes(
+                ChangesInput {
+                    pending_id: None,
+                    set_id: Some(x.set_id),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(shown["calendar"][0]["undo_available"], false);
+    }
 }
 #[test]
 fn a_missing_calendar_backend_keeps_the_invitation_available_for_confirmation() {
@@ -227,45 +271,7 @@ fn queued_calendar_write_blocks_further_mutation() {
         .map(stagecoach_mcp::registry::CallResult::Calendar)
         .is_err());
 }
-#[test]
-fn recurrence_is_refused_and_agenda_budget_is_enforced() {
-    let mut e = event();
-    e.recurring = true;
-    let c = Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    )
-    .with_calendar(Box::new(calendar()), "UTC".into());
-    assert!(c
-        .calendar_write(
-            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":e}))
-                .unwrap()
-                .into(),
-            &ctx()
-        )
-        .map(stagecoach_mcp::registry::CallResult::Calendar)
-        .is_err());
-    let mut e = event();
-    e.description = Some("x".repeat(60000));
-    let b = calendar();
-    b.events.borrow_mut().push(e);
-    let c = Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    )
-    .with_calendar(Box::new(b), "UTC".into());
-    let raw = c
-        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Agenda(
-            serde_json::from_value(json!({"date":"2026-11-15"})).unwrap(),
-        ))
-        .unwrap()
-        .into_value()
-        .unwrap();
-    let output = support::render("agenda", &json!({"date":"2026-11-15"}), raw).unwrap();
-    assert!(output.page.truncated);
-}
+
 #[test]
 fn calendar_crash_keeps_private_snapshot_and_blocks_replay_after_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -466,72 +472,7 @@ fn dependent_calendar_updates_and_create_undo_as_one_set() {
         }
     }
 }
-#[test]
-fn dependent_undo_does_not_adopt_unrelated_edit_revision() {
-    let c = Core::new(
-        FakeMail::default(),
-        SqliteStore::in_memory().unwrap(),
-        vec![],
-    )
-    .with_calendar(Box::new(calendar()), "UTC".into());
-    let x = ctx();
-    let mut e = c
-        .calendar_write(
-            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
-                json!({"event":event()}),
-            )
-            .unwrap()
-            .into(),
-            &x,
-        )
-        .map(stagecoach_mcp::registry::CallResult::Calendar)
-        .unwrap()
-        .into_value()
-        .unwrap()["mutation"]["event"]
-        .clone();
-    e["title"] = json!("Set edit");
-    e = c
-        .calendar_write(
-            serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
-                json!({"event":e,"expected_revision":e["revision"]}),
-            )
-            .unwrap()
-            .into(),
-            &x,
-        )
-        .map(stagecoach_mcp::registry::CallResult::Calendar)
-        .unwrap()
-        .into_value()
-        .unwrap()["mutation"]["event"]
-        .clone();
-    e["title"] = json!("Unrelated edit");
-    let id = e["id"].clone();
-    c.calendar_write(
-        serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
-            json!({"event":e,"expected_revision":e["revision"]}),
-        )
-        .unwrap()
-        .into(),
-        &ctx(),
-    )
-    .map(stagecoach_mcp::registry::CallResult::Calendar)
-    .unwrap()
-    .into_value()
-    .unwrap();
-    assert_eq!(
-        c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap()["incomplete"],
-        true
-    );
-    assert_eq!(
-        c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
-            serde_json::from_value(json!({"calendar":"personal","id":id})).unwrap()
-        ))
-        .unwrap()
-        .into_value()
-        .unwrap()["object"]["events"][0]["title"],
-        "Unrelated edit"
-    );
-}
+
 #[test]
 fn event_constructed_using_help_contract_keeps_title_and_description() {
     let c = Arc::new(
@@ -554,6 +495,24 @@ fn event_constructed_using_help_contract_keeps_title_and_description() {
         result["mutation"]["event"]["description"],
         "Published description"
     );
+    // schema annotations do not erase event properties.
+    {
+        let functions = stagecoach_mcp::registry::functions();
+        let create = functions
+            .iter()
+            .find(|f| f.name == "calendar.create")
+            .unwrap();
+        let event = &create.input_schema["$defs"]["Event"];
+        assert_eq!(event["properties"]["title"]["type"], "string");
+        assert!(event["properties"].get("description").is_some());
+        let catalog = stagecoach_mcp::run::description(&functions);
+        let event_line = catalog
+            .lines()
+            .find(|s| s.starts_with("type Event="))
+            .unwrap();
+        assert!(event_line.contains("title:string"));
+        assert!(event_line.contains("description"));
+    }
 }
 #[test]
 fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
@@ -624,6 +583,72 @@ fn dependent_undo_resumes_from_persisted_reversal_after_reopen() {
         if unrelated {
             assert_eq!(events["events"][0]["title"], "Unrelated");
         }
+    }
+    // dependent undo does not adopt unrelated edit revision.
+    {
+        let c = Core::new(
+            FakeMail::default(),
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        )
+        .with_calendar(Box::new(calendar()), "UTC".into());
+        let x = ctx();
+        let mut e = c
+            .calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                    json!({"event":event()}),
+                )
+                .unwrap()
+                .into(),
+                &x,
+            )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
+            .unwrap()
+            .into_value()
+            .unwrap()["mutation"]["event"]
+            .clone();
+        e["title"] = json!("Set edit");
+        e = c
+            .calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                    json!({"event":e,"expected_revision":e["revision"]}),
+                )
+                .unwrap()
+                .into(),
+                &x,
+            )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
+            .unwrap()
+            .into_value()
+            .unwrap()["mutation"]["event"]
+            .clone();
+        e["title"] = json!("Unrelated edit");
+        let id = e["id"].clone();
+        c.calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::UpdateInput>(
+                json!({"event":e,"expected_revision":e["revision"]}),
+            )
+            .unwrap()
+            .into(),
+            &ctx(),
+        )
+        .map(stagecoach_mcp::registry::CallResult::Calendar)
+        .unwrap()
+        .into_value()
+        .unwrap();
+        assert_eq!(
+            c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap()["incomplete"],
+            true
+        );
+        assert_eq!(
+            c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Get(
+                serde_json::from_value(json!({"calendar":"personal","id":id})).unwrap()
+            ))
+            .unwrap()
+            .into_value()
+            .unwrap()["object"]["events"][0]["title"],
+            "Unrelated edit"
+        );
     }
 }
 
@@ -750,42 +775,41 @@ fn oversized_calendar_results_and_sets_remain_reviewable_and_undoable() {
             .iter()
             .all(|r| r["undone_by"].is_number()));
     }
-}
-
-#[test]
-fn calendar_identity_is_not_limited_by_the_presentation_budget() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let c = Core::new(
-        FakeMail::default(),
-        SqliteStore::open(&path).unwrap(),
-        vec![],
-    )
-    .with_calendar(Box::new(calendar()), "UTC".into());
-    let mut e = event();
-    e.uid = "x".repeat(300);
-    let result = c
-        .calendar_write(
-            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":e}))
-                .unwrap()
-                .into(),
-            &ctx(),
+    // calendar identity is not limited by the presentation budget.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let c = Core::new(
+            FakeMail::default(),
+            SqliteStore::open(&path).unwrap(),
+            vec![],
         )
-        .map(stagecoach_mcp::registry::CallResult::Calendar)
-        .unwrap()
-        .into_value()
-        .unwrap();
-    assert_eq!(result["mutation"]["event"]["uid"], "x".repeat(300));
-    assert_eq!(
-        SqliteStore::open(&path)
+        .with_calendar(Box::new(calendar()), "UTC".into());
+        let mut e = event();
+        e.uid = "x".repeat(300);
+        let result = c
+            .calendar_write(
+                serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(json!({"event":e}))
+                    .unwrap()
+                    .into(),
+                &ctx(),
+            )
+            .map(stagecoach_mcp::registry::CallResult::Calendar)
             .unwrap()
-            .calendar_changes()
-            .unwrap()
-            .len(),
-        1
-    );
-    let events = c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Events(serde_json::from_value(json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"})).unwrap())).unwrap().into_value().unwrap();
-    assert_eq!(events["events"][0]["uid"], "x".repeat(300));
+            .into_value()
+            .unwrap();
+        assert_eq!(result["mutation"]["event"]["uid"], "x".repeat(300));
+        assert_eq!(
+            SqliteStore::open(&path)
+                .unwrap()
+                .calendar_changes()
+                .unwrap()
+                .len(),
+            1
+        );
+        let events = c.calendar_read(stagecoach_mcp::calendar::ReadRequest::Events(serde_json::from_value(json!({"calendar":"personal","from":"2026-11-15T00:00:00Z","to":"2026-11-16T00:00:00Z"})).unwrap())).unwrap().into_value().unwrap();
+        assert_eq!(events["events"][0]["uid"], "x".repeat(300));
+    }
 }
 
 #[test]

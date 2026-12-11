@@ -1,12 +1,46 @@
 //! Durable, single-use confirmations shared by mail and calendar writes.
+use crate::calendar::{calendar_error, public_change, CalendarChangeOutput};
 use crate::registry::{FunctionError, ItemState, OutboxKind, PendingOutput};
 use rand::{rngs::OsRng, RngCore};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use stagecoach_types::OutboxState;
+use stagecoach_journal::calendar::{self as writes, Write, WriteIntent};
+use stagecoach_types::{calendar::CalendarBackend, OpLockGuard, OutboxState};
 use stagecoach_types::{MailBackend, MailComposition, OutboxRecord, SavedDraft, Store};
+
+pub(crate) fn write_direct(
+    backend: &dyn CalendarBackend,
+    guard: &OpLockGuard<'_>,
+    write: Write,
+    set_id: &str,
+) -> Result<CalendarChangeOutput, FunctionError> {
+    execute_calendar(
+        backend,
+        guard,
+        write,
+        WriteIntent::Direct {
+            set_id: Some(set_id),
+        },
+    )
+}
+
+// Only this module can choose an authorized intent after claiming the sealed proposal.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The MCP boundary for journal calendar writes"
+)]
+fn execute_calendar(
+    backend: &dyn CalendarBackend,
+    guard: &OpLockGuard<'_>,
+    write: Write,
+    intent: WriteIntent<'_>,
+) -> Result<CalendarChangeOutput, FunctionError> {
+    writes::execute_locked(backend, guard, write, intent)
+        .map_err(calendar_error)
+        .map(public_change)
+}
 
 pub fn new_id() -> String {
     let mut bytes = [0u8; 32];
@@ -513,14 +547,16 @@ impl MailWorkflow<'_> {
                     },
                     None,
                 ),
-                PendingAction::Calendar(c) => match crate::calendar::confirm_locked(
+                PendingAction::Calendar(c) => match execute_calendar(
                     backend
                         .as_deref()
                         .ok_or(FunctionError::CalendarUnavailable)?
                         .as_ref(),
                     &guard,
                     c.calendar_write,
-                    &row.set_id,
+                    WriteIntent::Confirmed {
+                        set_id: &row.set_id,
+                    },
                 ) {
                     Ok(v) => (
                         if v.incomplete {
