@@ -3,6 +3,12 @@ name = "stagecoach-judge"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# One integration binary: every suite shares the HTTP stub and the link step.
+autotests = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
 
 [dependencies]
 stagecoach-types.workspace = true

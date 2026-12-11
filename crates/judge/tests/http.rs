@@ -183,7 +183,7 @@ impl Fixture {
     }
 }
 #[test]
-fn happy_path_payload_and_attachment_protection() {
+fn happy_path_payload_schema_and_attachment_protection() {
     let server = Server::new(vec![
         success(output()),
         success(output()),
@@ -238,6 +238,17 @@ fn happy_path_payload_and_attachment_protection() {
     assert_eq!(p["model"], "test-model");
     assert_eq!(p["reasoning_effort"], "low");
     assert_eq!(p["response_format"]["type"], "json_schema");
+    // The strict schema sent on the wire names every required key, deadline included,
+    // with its nullable type: the model cannot drop or mistype it.
+    let schema = &p["response_format"]["json_schema"]["schema"];
+    assert!(schema["required"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("deadline")));
+    assert_eq!(
+        schema["properties"]["deadline"]["type"],
+        json!(["string", "null"])
+    );
     assert_eq!(p["messages"].as_array().unwrap().len(), 2);
     let evidence = p["messages"][1]["content"].as_str().unwrap();
     for expected in [
@@ -255,7 +266,8 @@ fn happy_path_payload_and_attachment_protection() {
     assert!(p.get("tools").is_none());
 }
 #[test]
-fn invalid_kind_folder_class_and_fields_retry_then_mail() {
+fn invalid_model_answers_retry_with_the_validation_error_then_end_in_mail() {
+    // One wrong field at a time, in an otherwise valid answer; then whole-shape faults.
     let mut bad = vec![];
     for (field, value) in [
         ("kind", json!("archive")),
@@ -266,36 +278,64 @@ fn invalid_kind_folder_class_and_fields_retry_then_mail() {
         ("deadline", json!(42)),
         ("deadline", json!("2026-11-30 09:00")),
         ("deadline", json!("2026-11-30T09:00:00")),
+        (
+            "events",
+            json!([{"title":"visit","start":"2026-02-30","confirmed":true,"has_attendees":false,"change_kind":"create"}]),
+        ),
+        (
+            "events",
+            json!([{"title":"visit","start":"2026-12-12T10:00:00","confirmed":true,"has_attendees":false,"change_kind":"create"}]),
+        ),
+        (
+            "events",
+            json!([{"title":"visit","start":"Friday","confirmed":true,"has_attendees":false,"change_kind":"create"}]),
+        ),
     ] {
         let mut v = output();
         v[field] = value;
-        bad.push(v);
+        bad.push(v.to_string());
     }
     let mut extra = output();
     extra["attachment_unread"] = json!(false);
-    bad.push(extra);
+    bad.push(extra.to_string());
     let mut missing = output();
     missing.as_object_mut().unwrap().remove("folder");
-    bad.push(missing);
+    bad.push(missing.to_string());
     let mut no_deadline = output();
     no_deadline.as_object_mut().unwrap().remove("deadline");
-    bad.push(no_deadline);
-    for value in bad {
-        let server = Server::new(vec![success(value.clone()), success(value)]);
+    bad.push(no_deadline.to_string());
+    for text in [
+        // Duplicate keys, non-objects and prose around the object are invalid JSON texts.
+        r#"{"kind":"reference","kind":"user_action","folder":null,"content_class":"general","suggest_delete":false,"next_step":""}"#.to_owned(),
+        "[]".to_owned(),
+        "null".to_owned(),
+        "Here is the JSON: {}".to_owned(),
+        "not JSON".to_owned(),
+    ] {
+        bad.push(text);
+    }
+    for text in bad {
+        let server = Server::new(vec![completion(&text), completion(&text)]);
         let f = Fixture::new(&server.url);
-        assert!(matches!(
-            f.judge().judge(&mail(), &[]),
-            Err(JudgeError::Mail(_))
-        ));
+        assert!(
+            matches!(f.judge().judge(&mail(), &[]), Err(JudgeError::Mail(_))),
+            "{text}"
+        );
         let req = server.finish();
+        assert_eq!(req.len(), 2, "{text}");
         assert!(req[1].1["messages"][2]["content"]
             .as_str()
             .unwrap()
             .starts_with("Validation error:"));
     }
+    // The retry is a real second chance: a valid answer to it is accepted.
+    let server = Server::new(vec![completion("not json"), success(output())]);
+    let f = Fixture::new(&server.url);
+    assert!(f.judge().judge(&mail(), &[]).is_ok());
+    assert_eq!(server.finish().len(), 2);
 }
 #[test]
-fn deadline_required_valid_and_only_for_user_action() {
+fn deadline_is_required_valid_and_only_kept_for_user_action() {
     // The key is required by the strict schema and validation: a missing, floating or
     // garbage value is an invalid answer (retried, then a mail error), never dropped.
     for good in [
@@ -329,10 +369,8 @@ fn deadline_required_valid_and_only_for_user_action() {
         assert_eq!(deadline, None, "deadline dropped for {kind}");
         drop(s);
     }
-}
-#[test]
-fn stored_verdicts_without_deadline_read_unchanged() {
-    // Old rows predate the field: they deserialize with no deadline and reserialize without it.
+    // Stored rows: old ones predate the field and reserialize without it; new ones
+    // round-trip it.
     let old = r#"{"score":null,"key":"m1","body":{"status":"judged","kind":"user_action","folder":null,"content_class":"receipt","suggest_delete":false,"next_step":"Pay","attachment_unread":false},"model":"m","policy":"p","at":0}"#;
     let verdict: stagecoach_types::Verdict = serde_json::from_str(old).unwrap();
     let VerdictBody::Judged {
@@ -348,33 +386,35 @@ fn stored_verdicts_without_deadline_read_unchanged() {
     assert!(!serde_json::to_string(&verdict)
         .unwrap()
         .contains("deadline"));
-    // New rows with a deadline round-trip it.
-    let with = serde_json::to_value(&verdict).unwrap();
     let back: stagecoach_types::Verdict =
         serde_json::from_value(serde_json::json!({"score":null,"key":"m1","body":{"status":"judged","kind":"user_action","folder":null,"content_class":"receipt","suggest_delete":false,"next_step":"Pay","deadline":"2026-11-30","attachment_unread":false},"model":"m","policy":"p","at":0})).unwrap();
-    let _ = with;
     let VerdictBody::Judged { deadline, .. } = back.body else {
         panic!("judged")
     };
     assert_eq!(deadline.as_deref(), Some("2026-11-30"));
 }
 #[test]
-fn owner_addresses_change_the_hash_and_add_nothing_to_the_request() {
-    let s = Server::new(vec![success(output())]);
-    let mut f = Fixture::new(&s.url);
+fn policy_hash_tracks_policy_folders_and_owner_addresses_and_leaks_none_of_them() {
+    let mut f = Fixture::new("http://127.0.0.1:1");
     let hash = f.judge().policy_hash();
+    assert_eq!(hash.len(), 64);
+    assert_eq!(hash, f.judge().policy_hash());
+    assert_eq!(f.judge().model(), "test-model");
+    f.config.folders.push("Other".into());
+    assert_ne!(hash, f.judge().policy_hash());
+    f.config.folders.pop();
+    std::fs::write(&f.config.policy_file, "Revised policy").unwrap();
+    assert_ne!(hash, f.judge().policy_hash());
+    std::fs::write(&f.config.policy_file, DEFAULT_POLICY).unwrap();
+    assert_eq!(hash, f.judge().policy_hash());
     f.config.owner_addresses = vec!["Owner@Example.TEST".into()];
     assert_ne!(hash, f.judge().policy_hash());
+    // Owner addresses change the hash yet never reach the request.
+    let s = Server::new(vec![success(output())]);
+    f.config.base_url = s.url.clone();
     f.judge().judge(&mail(), &[]).unwrap();
     let request = s.finish()[0].1.to_string();
     assert!(!request.to_ascii_lowercase().contains("owner@example.test"));
-}
-#[test]
-fn validation_retry_can_recover() {
-    let server = Server::new(vec![completion("not json"), success(output())]);
-    let f = Fixture::new(&server.url);
-    assert!(f.judge().judge(&mail(), &[]).is_ok());
-    assert_eq!(server.finish().len(), 2);
 }
 #[test]
 fn response_format_fallback_is_remembered_and_accepts_fenced_json() {
@@ -395,106 +435,179 @@ fn response_format_fallback_is_remembered_and_accepts_fenced_json() {
     assert!(req[2].1.get("response_format").is_none());
 }
 #[test]
-fn context_error_is_mail_and_unrelated_400_is_service() {
-    for (body, is_mail) in [
-        ("context_length_exceeded", true),
-        ("maximum context length with response_format", true),
-        ("unknown model", false),
+fn http_errors_are_classified_without_echoing_the_response_or_the_key() {
+    // (status, body, requests served, classification, text that must never surface).
+    let mut quota = json!({"message":"private fixture content"});
+    quota["code"] = json!("insufficient_quota");
+    let mut typed = json!({"message":"private fixture content"});
+    typed["type"] = json!("insufficient_quota");
+    let mut bad_key = json!({"message":"private fixture content"});
+    bad_key["code"] = json!("invalid_api_key");
+    let mut no_model = json!({"message":"private fixture content"});
+    no_model["code"] = json!("model_not_found");
+    for (status, body, served, configuration, secret) in [
+        (
+            401,
+            "stub-token sensitive response".to_owned(),
+            2,
+            true,
+            "sensitive",
+        ),
+        (
+            403,
+            "stub-token sensitive response".to_owned(),
+            1,
+            true,
+            "sensitive",
+        ),
+        (
+            429,
+            "stub-token sensitive response".to_owned(),
+            3,
+            false,
+            "sensitive",
+        ),
+        (
+            500,
+            "stub-token sensitive response".to_owned(),
+            1,
+            false,
+            "sensitive",
+        ),
+        (
+            502,
+            "stub-token sensitive response".to_owned(),
+            1,
+            false,
+            "sensitive",
+        ),
+        (
+            503,
+            "stub-token sensitive response".to_owned(),
+            1,
+            false,
+            "sensitive",
+        ),
+        (400, "context_length_exceeded".to_owned(), 1, false, ""),
+        (
+            400,
+            "maximum context length with response_format".to_owned(),
+            1,
+            false,
+            "",
+        ),
+        (400, "unknown model".to_owned(), 1, true, ""),
+        // The provider's own explicit refusals stop at once: no retry, no echoed body.
+        (
+            429,
+            json!({"error":quota}).to_string(),
+            1,
+            true,
+            "private fixture content",
+        ),
+        (
+            200,
+            json!({"error":typed}).to_string(),
+            1,
+            true,
+            "private fixture content",
+        ),
+        (
+            200,
+            json!({"error":bad_key}).to_string(),
+            1,
+            true,
+            "private fixture content",
+        ),
+        (
+            200,
+            json!({"error":no_model}).to_string(),
+            1,
+            true,
+            "private fixture content",
+        ),
     ] {
-        let s = Server::new(vec![step(400, body)]);
-        let f = Fixture::new(&s.url);
-        let err = f.judge().judge(&mail(), &[]).unwrap_err();
-        assert_eq!(matches!(err, JudgeError::Mail(_)), is_mail);
-        s.finish();
-    }
-}
-#[test]
-fn http_service_errors_do_not_echo_response_or_key() {
-    for status in [401, 403, 429, 500, 502, 503] {
-        let count = match status {
-            401 => 2,
-            429 => 3,
-            _ => 1,
-        };
-        let steps = (0..count)
+        let retry = matches!(status, 401 | 429);
+        let steps = (0..served)
             .map(|_| {
-                let mut s = step(status, "stub-token sensitive response");
-                s.headers = "Retry-After: 0\r\n".into();
+                let mut s = step(status, body.clone());
+                if retry {
+                    s.headers = "Retry-After: 0\r\n".into();
+                }
                 s
             })
             .collect();
         let s = Server::new(steps);
         let f = Fixture::new(&s.url);
         let err = f.judge().judge(&mail(), &[]).unwrap_err();
-        match status {
-            401 | 403 => assert!(matches!(err, JudgeError::Configuration(_))),
-            _ => assert!(matches!(err, JudgeError::Service(_))),
+        if status == 400 && !configuration && !body.starts_with('{') {
+            assert!(matches!(err, JudgeError::Mail(_)), "{status} {body}: {err}");
+        } else if configuration {
+            assert!(
+                matches!(err, JudgeError::Configuration(_)),
+                "{status} {body}: {err}"
+            );
+        } else {
+            assert!(
+                matches!(err, JudgeError::Service(_)),
+                "{status} {body}: {err}"
+            );
         }
-        assert!(!err.to_string().contains("stub-token"));
-        assert!(!err.to_string().contains("sensitive"));
-        assert_eq!(s.finish().len(), count);
+        assert!(!err.to_string().contains("stub-token"), "{status}");
+        if !secret.is_empty() {
+            assert!(!err.to_string().contains(secret), "{status}");
+        }
+        assert_eq!(s.finish().len(), served, "{status}");
     }
 }
 #[test]
-fn explicit_provider_configuration_errors_stop_without_retry_or_echoing_the_body() {
-    for (status, field, code) in [
-        (429, "code", "insufficient_quota"),
-        (200, "type", "insufficient_quota"),
-        (200, "code", "invalid_api_key"),
-        (200, "code", "model_not_found"),
-    ] {
-        let mut error = json!({"message":"private fixture content"});
-        error[field] = json!(code);
-        let server = Server::new(vec![step(status, json!({"error":error}).to_string())]);
-        let fixture = Fixture::new(&server.url);
-        let error = fixture.judge().judge(&mail(), &[]).unwrap_err();
-        assert!(matches!(error, JudgeError::Configuration(_)));
-        assert!(!error.to_string().contains("private fixture content"));
-        assert_eq!(server.finish().len(), 1);
-    }
-}
-
-#[test]
-fn a_truncated_quota_envelope_cannot_suppress_a_rate_limit_retry() {
+fn rate_limit_retries_recover_even_past_a_truncated_quota_envelope() {
+    // A 429 whose body carries the quota code but is cut off after 64 KiB cannot be read
+    // as a configuration refusal: the rate limit is retried, and the retry succeeds.
     let mut bytes = br#"{"error":{"code":"insufficient_quota"}}"#.to_vec();
     bytes.resize(65_536, b' ');
     bytes.extend_from_slice(b"invalid trailing data");
-    let mut limited = step(429, String::from_utf8(bytes).unwrap());
-    limited.headers = "Retry-After: 0\r\n".into();
-    let server = Server::new(vec![limited, success(output())]);
-    Fixture::new(&server.url)
-        .judge()
-        .judge(&mail(), &[])
-        .unwrap();
-    assert_eq!(server.finish().len(), 2);
-}
-
-#[test]
-fn rate_limit_retries_can_recover() {
-    let mut limited = step(429, "limited");
-    limited.headers = "Retry-After: 0\r\n".into();
-    let s = Server::new(vec![limited, success(output())]);
-    let f = Fixture::new(&s.url);
-    f.judge().judge(&mail(), &[]).unwrap();
-    assert_eq!(s.finish().len(), 2);
+    for body in ["limited".to_owned(), String::from_utf8(bytes).unwrap()] {
+        let mut limited = step(429, body);
+        limited.headers = "Retry-After: 0\r\n".into();
+        let s = Server::new(vec![limited, success(output())]);
+        let f = Fixture::new(&s.url);
+        f.judge().judge(&mail(), &[]).unwrap();
+        assert_eq!(s.finish().len(), 2);
+    }
 }
 #[test]
-fn key_rotation_rereads_once() {
+fn key_rotation_rereads_once_and_shares_the_retry_budget() {
     let mut f = Fixture::new("http://127.0.0.1:1");
     let path = f.config.key_file.clone();
+    let rotate = move || std::fs::write(path, "rotated-stub-token").unwrap();
     let mut unauthorized = step(401, "expired");
-    unauthorized.action = Some(Box::new(move || {
-        std::fs::write(path, "rotated-stub-token").unwrap()
-    }));
+    unauthorized.action = Some(Box::new(rotate.clone()));
     let s = Server::new(vec![unauthorized, success(output())]);
     f.config.base_url = s.url.clone();
     f.judge().judge(&mail(), &[]).unwrap();
     let requests = s.finish();
     assert!(requests[0].0.contains("Bearer stub-token"));
     assert!(requests[1].0.contains("Bearer rotated-stub-token"));
+    // The budget is one across rotation, schema fallback and validation: the second
+    // expired key is the end, after exactly these four requests.
+    let mut unauthorized = step(401, "expired");
+    unauthorized.action = Some(Box::new(rotate));
+    let server = Server::new(vec![
+        unauthorized,
+        step(400, "unsupported response_format"),
+        completion("invalid JSON"),
+        step(401, "expired again"),
+    ]);
+    let fixture = Fixture::new(&server.url);
+    assert!(matches!(
+        fixture.judge().judge(&mail(), &[]),
+        Err(JudgeError::Configuration(_))
+    ));
+    assert_eq!(server.finish().len(), 4);
 }
 #[test]
-fn key_permissions_missing_empty_and_symlink_are_service_errors() {
+fn key_permissions_missing_empty_and_symlink_are_configuration_errors() {
     let f = Fixture::new("http://127.0.0.1:1");
     for mode in [0o604, 0o640, 0o660, 0o644] {
         std::fs::set_permissions(&f.config.key_file, std::fs::Permissions::from_mode(mode))
@@ -546,7 +659,9 @@ fn network_and_timeout_are_service_failures() {
     s.finish();
 }
 #[test]
-fn truncation_unicode_and_injection_cannot_expand_schema() {
+fn truncation_and_injection_stay_user_data() {
+    // Body text cut at a character boundary, carrying an injection: the schema on the
+    // wire is unchanged and the truncated text is all that reaches the model.
     let mut bad = output();
     bad["kind"] = json!("delete_everything");
     let s = Server::new(vec![success(bad.clone()), success(bad)]);
@@ -564,9 +679,8 @@ fn truncation_unicode_and_injection_cannot_expand_schema() {
         requests[0].1["response_format"]["json_schema"]["schema"]["properties"]["kind"]["enum"],
         json!(["user_action", "waiting", "optional_reading", "reference"])
     );
-}
-#[test]
-fn injection_remains_user_data() {
+    // The full injection stays inside the one user message: the system message never
+    // carries it, and the end marker is escaped so it cannot close the evidence.
     let s = Server::new(vec![success(output())]);
     let f = Fixture::new(&s.url);
     let mut m = mail();
@@ -619,19 +733,6 @@ fn corrections_are_bounded_by_recency() {
     }
 }
 #[test]
-fn hash_tracks_policy_folders_and_is_stable() {
-    let mut f = Fixture::new("http://127.0.0.1:1");
-    let hash = f.judge().policy_hash();
-    assert_eq!(hash.len(), 64);
-    assert_eq!(hash, f.judge().policy_hash());
-    assert_eq!(f.judge().model(), "test-model");
-    f.config.folders.push("Other".into());
-    assert_ne!(hash, f.judge().policy_hash());
-    f.config.folders.pop();
-    std::fs::write(&f.config.policy_file, "Revised policy").unwrap();
-    assert_ne!(hash, f.judge().policy_hash());
-}
-#[test]
 fn jev_payload_and_numeric_score() {
     let s = Server::new(vec![step(
         200,
@@ -645,6 +746,21 @@ fn jev_payload_and_numeric_score() {
         requests[0].1,
         json!({"state":{"email":{"from":"a@example.test","subject":"A receipt","date":"2026-01-01T00:00:00Z","body":"Payment complete"}},"model":"jev-latest","questions":{"owes_step":{"type":"noul","instructions":QUESTION}}})
     );
+    // The body is trimmed before it is cut, and the cut lands on a character boundary.
+    let server = Server::new(vec![step(200, r#"{"answers":{"owes_step":{"noul":0.5}}}"#)]);
+    let fixture = Fixture::new(&server.url);
+    let scorer = JevScorer::new(JevConfig {
+        base_url: server.url.clone(),
+        key_file: fixture.config.key_file.clone(),
+        model: "jev-latest".into(),
+        timeout: Duration::from_secs(2),
+        body_chars: 3,
+    });
+    let mut message = mail();
+    message.body_text = " \n é🦀中rest \t".into();
+    assert_eq!(scorer.score(&message), Score::Ok(0.5));
+    let requests = server.finish();
+    assert_eq!(requests[0].1["state"]["email"]["body"], "é🦀中");
 }
 #[test]
 fn jev_all_failures_stay_failing() {
@@ -668,17 +784,17 @@ fn jev_all_failures_stay_failing() {
     std::fs::remove_file(&f.config.key_file).unwrap();
     assert_eq!(f.scorer().score(&mail()), Score::Failing);
 }
-
 #[test]
 fn retry_budget_is_shared_across_validation_and_format_fallback() {
-    let mut limited = step(429, "limited");
-    limited.headers = "Retry-After: 0\r\n".into();
-    let mut limited2 = step(429, "limited again");
-    limited2.headers = "Retry-After: 0\r\n".into();
+    let limited = || {
+        let mut limited = step(429, "limited");
+        limited.headers = "Retry-After: 0\r\n".into();
+        limited
+    };
     let server = Server::new(vec![
-        limited,
+        limited(),
         step(400, "unsupported response_format"),
-        limited2,
+        limited(),
         completion("invalid"),
         step(429, "exhausted"),
     ]);
@@ -689,28 +805,8 @@ fn retry_budget_is_shared_across_validation_and_format_fallback() {
     ));
     assert_eq!(server.finish().len(), 5);
 }
-
 #[test]
-fn duplicate_fields_and_non_objects_are_invalid() {
-    for text in [
-        r#"{"kind":"reference","kind":"user_action","folder":null,"content_class":"general","suggest_delete":false,"next_step":""}"#,
-        "[]",
-        "null",
-        "Here is the JSON: {}",
-    ] {
-        let response = json!({"choices":[{"message":{"content":text}}]}).to_string();
-        let server = Server::new(vec![step(200, response.clone()), step(200, response)]);
-        let f = Fixture::new(&server.url);
-        assert!(matches!(
-            f.judge().judge(&mail(), &[]),
-            Err(JudgeError::Mail(_))
-        ));
-        server.finish();
-    }
-}
-
-#[test]
-fn malformed_completion_envelopes_are_immediate_service_errors() {
+fn malformed_envelopes_and_unreadable_responses_are_immediate_service_errors() {
     for body in [
         "<html>maintenance stub-token</html>",
         r#"{"error":{"message":"stub-token upstream unavailable","type":"service_unavailable"}}"#,
@@ -725,43 +821,46 @@ fn malformed_completion_envelopes_are_immediate_service_errors() {
         let server = Server::new(vec![step(200, body)]);
         let fixture = Fixture::new(&server.url);
         let error = fixture.judge().judge(&mail(), &[]).unwrap_err();
-        assert!(matches!(error, JudgeError::Service(_)));
+        assert!(matches!(error, JudgeError::Service(_)), "{body}");
         assert!(!error.to_string().contains("stub-token"));
         assert_eq!(server.finish().len(), 1);
     }
+    // An error object beside a valid answer, a protocol failure after an invalid answer,
+    // and a declared length the body does not reach: all service, never a verdict.
     let mut response = json!({"choices":[{"message":{"content":output().to_string()}}]});
     response["error"] = json!({"message":"upstream unavailable"});
-    let server = Server::new(vec![step(200, response.to_string())]);
-    let fixture = Fixture::new(&server.url);
-    assert!(matches!(
-        fixture.judge().judge(&mail(), &[]),
-        Err(JudgeError::Service(_))
-    ));
-    assert_eq!(server.finish().len(), 1);
+    for steps in [
+        vec![step(200, response.to_string())],
+        vec![completion("not JSON"), step(200, "{}")],
+    ] {
+        let served = steps.len();
+        let server = Server::new(steps);
+        let fixture = Fixture::new(&server.url);
+        assert!(matches!(
+            fixture.judge().judge(&mail(), &[]),
+            Err(JudgeError::Service(_))
+        ));
+        assert_eq!(server.finish().len(), served);
+    }
+    let oversized = step(200, "x".repeat(2_097_153));
+    let mut incomplete = step(200, "short");
+    incomplete.declared_length = Some(100);
+    for (response, configuration, detail) in [
+        (oversized, true, "exceeds 2 MiB"),
+        (incomplete, false, "could not read endpoint response"),
+    ] {
+        let server = Server::new(vec![response]);
+        let fixture = Fixture::new(&server.url);
+        let error = fixture.judge().judge(&mail(), &[]).unwrap_err();
+        if configuration {
+            assert!(matches!(error, JudgeError::Configuration(_)));
+        } else {
+            assert!(matches!(error, JudgeError::Service(_)));
+        }
+        assert!(error.to_string().contains(detail));
+        assert_eq!(server.finish().len(), 1);
+    }
 }
-
-#[test]
-fn protocol_failure_after_invalid_model_answer_is_still_service() {
-    let server = Server::new(vec![completion("not JSON"), step(200, "{}")]);
-    let fixture = Fixture::new(&server.url);
-    assert!(matches!(
-        fixture.judge().judge(&mail(), &[]),
-        Err(JudgeError::Service(_))
-    ));
-    assert_eq!(server.finish().len(), 2);
-}
-
-#[test]
-fn invalid_content_in_valid_envelopes_retries_then_mail() {
-    let server = Server::new(vec![completion("not JSON"), completion("still not JSON")]);
-    let fixture = Fixture::new(&server.url);
-    assert!(matches!(
-        fixture.judge().judge(&mail(), &[]),
-        Err(JudgeError::Mail(_))
-    ));
-    assert_eq!(server.finish().len(), 2);
-}
-
 #[test]
 fn gateway_error_is_not_persisted_and_eval_can_resume() {
     use stagecoach_judge::eval;
@@ -803,7 +902,6 @@ fn gateway_error_is_not_persisted_and_eval_can_resume() {
     );
     assert_eq!(server.finish().len(), 3);
 }
-
 #[test]
 fn redirects_are_not_followed() {
     let destination = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -824,62 +922,6 @@ fn redirects_are_not_followed() {
         destination.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-}
-
-#[test]
-fn oversized_or_incomplete_response_is_service_failure() {
-    let oversized = step(200, "x".repeat(2_097_153));
-    let mut incomplete = step(200, "short");
-    incomplete.declared_length = Some(100);
-    for (response, configuration) in [(oversized, true), (incomplete, false)] {
-        let server = Server::new(vec![response]);
-        let fixture = Fixture::new(&server.url);
-        let error = fixture.judge().judge(&mail(), &[]).unwrap_err();
-        if configuration {
-            assert!(matches!(error, JudgeError::Configuration(_)));
-            assert!(error.to_string().contains("exceeds 2 MiB"));
-        } else {
-            assert!(matches!(error, JudgeError::Service(_)));
-            assert!(error
-                .to_string()
-                .contains("could not read endpoint response"));
-        }
-        assert_eq!(server.finish().len(), 1);
-    }
-}
-
-#[test]
-fn rotation_budget_spans_schema_fallback_and_validation() {
-    let server = Server::new(vec![
-        step(401, "expired"),
-        step(400, "unsupported response_format"),
-        completion("invalid JSON"),
-        step(401, "expired again"),
-    ]);
-    let fixture = Fixture::new(&server.url);
-    assert!(matches!(
-        fixture.judge().judge(&mail(), &[]),
-        Err(JudgeError::Configuration(_))
-    ));
-    assert_eq!(server.finish().len(), 4);
-}
-
-#[test]
-fn jev_trims_before_truncating_at_character_boundary() {
-    let server = Server::new(vec![step(200, r#"{"answers":{"owes_step":{"noul":0.5}}}"#)]);
-    let fixture = Fixture::new(&server.url);
-    let scorer = JevScorer::new(JevConfig {
-        base_url: server.url.clone(),
-        key_file: fixture.config.key_file.clone(),
-        model: "jev-latest".into(),
-        timeout: Duration::from_secs(2),
-        body_chars: 3,
-    });
-    let mut message = mail();
-    message.body_text = " \n é🦀中rest \t".into();
-    assert_eq!(scorer.score(&message), Score::Ok(0.5));
-    let requests = server.finish();
-    assert_eq!(requests[0].1["state"]["email"]["body"], "é🦀中");
 }
 
 fn decider_reply() -> Value {
@@ -908,7 +950,6 @@ fn cascade(f: &Fixture) -> stagecoach_judge::CascadeJudge {
     .unwrap();
     stagecoach_judge::CascadeJudge::new(d, f.judge())
 }
-
 #[test]
 fn cascade_fast_path_sends_one_structured_request_and_reuses_score() {
     let server = Server::new(vec![step(200, decider_reply().to_string())]);
@@ -945,19 +986,41 @@ fn cascade_fast_path_sends_one_structured_request_and_reuses_score() {
         "Records"
     );
 }
-
 #[test]
-fn disposable_and_retainable_thresholds_folder_class_and_attachment_veto_trash() {
-    for (qid, answer, unread) in [
-        ("is_disposable_noise", json!({"noul":0.799}), false),
+fn decider_thresholds_folder_class_and_attachment_veto_decide_trash() {
+    // One answer moved at a time off the baseline reply; the verdict stays optional
+    // reading, and only the thresholds, class and business folder move the trash
+    // decision. An unread attachment vetoes it whatever the decider said.
+    for (qid, answer, unread, suggest_delete, folder) in [
+        (
+            "is_disposable_noise",
+            json!({"noul":0.799}),
+            false,
+            false,
+            None,
+        ),
         (
             "has_retainable_personal_value",
             json!({"noul":0.151}),
             false,
+            false,
+            None,
         ),
-        ("has_business_folder", json!({"noul":0.7}), false),
-        ("content_class", json!({"choice":"receipt"}), false),
-        ("merchant_promo", json!({"noul":1.0}), true),
+        (
+            "has_business_folder",
+            json!({"noul":0.7}),
+            false,
+            false,
+            Some("Records"),
+        ),
+        (
+            "content_class",
+            json!({"choice":"receipt"}),
+            false,
+            false,
+            None,
+        ),
+        ("merchant_promo", json!({"noul":1.0}), true, false, None),
     ] {
         let mut reply = decider_reply();
         reply["answers"][qid] = answer;
@@ -972,94 +1035,18 @@ fn disposable_and_retainable_thresholds_folder_class_and_attachment_veto_trash()
         }
         let verdict = cascade(&Fixture::new(&server.url)).judge(&m, &[]).unwrap();
         let VerdictBody::Judged {
-            suggest_delete,
-            folder,
+            suggest_delete: deleted,
+            folder: placed,
             ..
         } = verdict
         else {
             panic!()
         };
-        assert!(!suggest_delete, "{qid}");
-        assert_eq!(folder.is_some(), qid == "has_business_folder");
+        assert_eq!(deleted, suggest_delete, "{qid}");
+        assert_eq!(placed.as_deref(), folder, "{qid}");
         server.finish();
     }
-}
-
-#[test]
-fn cascade_escalates_grey_action_waiting_and_event_signals() {
-    for (qid, prob) in [
-        ("owes_action", 0.3),
-        ("owes_action", 0.95),
-        ("waiting_on_other", 0.75),
-        ("confirmed_event", 0.9),
-    ] {
-        let mut reply = decider_reply();
-        reply["answers"][qid]["noul"] = json!(prob);
-        let mut v = output();
-        v["kind"] = json!("user_action");
-        v["events"] = json!([{"title":"Confirmed visit","start":"2026-12-11","end":null,"location":null,"confirmed":true,"has_attendees":false,"change_kind":"create"}]);
-        let server = Server::new(vec![step(200, reply.to_string()), success(v)]);
-        let (body, score) = cascade(&Fixture::new(&server.url))
-            .judge_with_score(&mail(), &[])
-            .unwrap();
-        assert!(
-            matches!(body,VerdictBody::Judged{kind:Kind::UserAction,events,..} if events.len()==1)
-        );
-        assert_eq!(
-            score,
-            Some(if qid == "owes_action" {
-                prob as f32
-            } else {
-                0.1
-            })
-        );
-        assert!(server.finish()[1]
-            .0
-            .starts_with("POST /v1/chat/completions "));
-    }
-}
-
-#[test]
-fn decider_http_and_invalid_answers_are_service_errors() {
-    for response in [
-        step(400, "{}"),
-        step(200, "{}"),
-        {
-            let mut reply = decider_reply();
-            reply["answers"]["confirmed_event"]["noul"] = json!(1.01);
-            step(200, reply.to_string())
-        },
-        {
-            let mut reply = decider_reply();
-            reply["answers"]["content_class"]["choice"] = json!("new-class");
-            step(200, reply.to_string())
-        },
-    ] {
-        let server = Server::new(vec![response]);
-        assert!(matches!(
-            cascade(&Fixture::new(&server.url)).judge(&mail(), &[]),
-            Err(JudgeError::Service(_))
-        ));
-        server.finish();
-    }
-}
-
-#[test]
-fn invalid_event_times_cannot_become_a_verdict() {
-    for start in ["2026-02-30", "2026-12-12T10:00:00", "Friday"] {
-        let mut v = output();
-        v["events"] = json!([{"title":"visit","start":start,"confirmed":true,"has_attendees":false,"change_kind":"create"}]);
-        let server = Server::new(vec![success(v.clone()), success(v)]);
-        assert!(matches!(
-            Fixture::new(&server.url).judge().judge(&mail(), &[]),
-            Err(JudgeError::Mail(_))
-        ));
-        server.finish();
-    }
-}
-
-#[test]
-fn decider_promo_discount_trash_and_custom_folder_descriptions() {
+    // Custom folder descriptions replace the default criteria text in the payload.
     let mut reply = decider_reply();
     reply["answers"]["merchant_promo"]["noul"] = json!(0.99);
     reply["answers"]["is_disposable_noise"]["noul"] = json!(0.99);
@@ -1100,7 +1087,63 @@ fn decider_promo_discount_trash_and_custom_folder_descriptions() {
         "Tenancy, lease, building/strata and facility notices."
     );
 }
-
+#[test]
+fn cascade_escalates_grey_action_waiting_and_event_signals() {
+    for (qid, prob) in [
+        ("owes_action", 0.3),
+        ("owes_action", 0.95),
+        ("waiting_on_other", 0.75),
+        ("confirmed_event", 0.9),
+    ] {
+        let mut reply = decider_reply();
+        reply["answers"][qid]["noul"] = json!(prob);
+        let mut v = output();
+        v["kind"] = json!("user_action");
+        v["events"] = json!([{"title":"Confirmed visit","start":"2026-12-11","end":null,"location":null,"confirmed":true,"has_attendees":false,"change_kind":"create"}]);
+        let server = Server::new(vec![step(200, reply.to_string()), success(v)]);
+        let (body, score) = cascade(&Fixture::new(&server.url))
+            .judge_with_score(&mail(), &[])
+            .unwrap();
+        assert!(
+            matches!(body,VerdictBody::Judged{kind:Kind::UserAction,events,..} if events.len()==1)
+        );
+        assert_eq!(
+            score,
+            Some(if qid == "owes_action" {
+                prob as f32
+            } else {
+                0.1
+            })
+        );
+        assert!(server.finish()[1]
+            .0
+            .starts_with("POST /v1/chat/completions "));
+    }
+}
+#[test]
+fn decider_http_and_invalid_answers_are_service_errors() {
+    for response in [
+        step(400, "{}"),
+        step(200, "{}"),
+        {
+            let mut reply = decider_reply();
+            reply["answers"]["confirmed_event"]["noul"] = json!(1.01);
+            step(200, reply.to_string())
+        },
+        {
+            let mut reply = decider_reply();
+            reply["answers"]["content_class"]["choice"] = json!("new-class");
+            step(200, reply.to_string())
+        },
+    ] {
+        let server = Server::new(vec![response]);
+        assert!(matches!(
+            cascade(&Fixture::new(&server.url)).judge(&mail(), &[]),
+            Err(JudgeError::Service(_))
+        ));
+        server.finish();
+    }
+}
 #[test]
 fn batch_judge_receives_eight_overlapping_requests_and_returns_input_order() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

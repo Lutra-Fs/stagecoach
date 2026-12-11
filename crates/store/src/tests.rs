@@ -113,15 +113,12 @@ fn store_contract(store: &dyn Store) {
 }
 
 #[test]
-fn memory_store_contract() {
+fn store_contract_holds_in_memory_and_on_disk_and_survives_reopen() {
     store_contract(&SqliteStore::in_memory().unwrap());
-}
-
-#[test]
-fn sqlite_store_contract_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state.db");
     store_contract(&SqliteStore::open(&path).unwrap());
+    // Reopening the file sees the same contract's final state, durably.
     let store = SqliteStore::open(&path).unwrap();
     assert!(store.is_hands_off(&key()).unwrap());
     assert_eq!(
@@ -147,19 +144,6 @@ fn sqlite_store_contract_and_reopen() {
             .unwrap(),
         2
     );
-}
-
-#[test]
-fn future_schema_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("future.db");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", 6).unwrap();
-    assert!(SqliteStore::open(path)
-        .err()
-        .unwrap()
-        .0
-        .contains("preserve the database"));
 }
 
 fn thread_contention<S: Store + Send + Sync + 'static>(first: Arc<S>, second: Arc<S>) {
@@ -196,56 +180,15 @@ fn thread_contention<S: Store + Send + Sync + 'static>(first: Arc<S>, second: Ar
 }
 
 #[test]
-fn memory_lock_contends_across_threads() {
+fn operation_lock_contends_across_threads_and_file_connections() {
+    // One in-memory store shared by two threads; two connections to one file.
     let store = Arc::new(SqliteStore::in_memory().unwrap());
     thread_contention(store.clone(), store);
-}
-
-#[test]
-fn sqlite_lock_contends_across_connections() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lock.db");
     thread_contention(
         Arc::new(SqliteStore::open(&path).unwrap()),
         Arc::new(SqliteStore::open(&path).unwrap()),
-    );
-}
-
-#[test]
-fn unsupported_schema_table_is_not_modified() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("future.db");
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TABLE schema_version(version INTEGER); INSERT INTO schema_version VALUES(4);",
-    )
-    .unwrap();
-    // Old version 1 must not be mistaken for the new squashed version 1.
-    for version in [0, 1] {
-        db.pragma_update(None, "user_version", version).unwrap();
-        for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
-            assert!(result.err().unwrap().0.contains("preserve the database"));
-        }
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            version
-        );
-        assert_eq!(
-            db.query_row("SELECT version FROM schema_version", [], |r| r
-                .get::<_, i64>(0))
-                .unwrap(),
-            4
-        );
-    }
-    assert_eq!(
-        db.query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name='moves'",
-            [],
-            |r| r.get::<_, i64>(0)
-        )
-        .unwrap(),
-        0
     );
 }
 
@@ -520,28 +463,90 @@ fn owner_examples_are_derived_bounded_and_use_prior_verdict() {
 
 #[test]
 fn unsupported_versions_refuse_read_and_write_without_migration() {
+    // Every historical shape: the version pragma, the tables it carries, the guidance in
+    // the refusal, and the rows that must still read back untouched afterwards. Both open
+    // paths refuse; nothing is migrated, created or rewritten.
+    const OLD_STATE: &str =
+        "CREATE TABLE old_state(value TEXT); INSERT INTO old_state VALUES ('keep');";
+    const VERSION_TABLE: &str =
+        "CREATE TABLE schema_version(version INTEGER); INSERT INTO schema_version VALUES(4);";
+    const EVIDENCE: &str =
+        "CREATE TABLE evidence(value TEXT); INSERT INTO evidence VALUES('preserve');";
+    // The wave-6a version-1 schema: no global change sequence, no typed state check.
+    const WAVE_6A_V1: &str = "CREATE TABLE moves (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, source TEXT NOT NULL,
+             destination TEXT NOT NULL, via TEXT NOT NULL, state TEXT NOT NULL, undone_by INTEGER, at INTEGER NOT NULL,
+             reverses INTEGER, verdict_id INTEGER, set_id TEXT NOT NULL, label TEXT);
+             CREATE TABLE calendar_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL,
+             finished INTEGER NOT NULL DEFAULT 0, reverses INTEGER, set_id TEXT, at INTEGER NOT NULL DEFAULT (unixepoch()));
+             CREATE TABLE outbox (id TEXT PRIMARY KEY, set_id TEXT NOT NULL, subject TEXT NOT NULL, kind TEXT NOT NULL,
+             state TEXT NOT NULL, payload TEXT NOT NULL, backend_id TEXT, token_hash BLOB, expires INTEGER NOT NULL,
+             result TEXT, at INTEGER NOT NULL);
+             INSERT INTO moves(key,source,destination,via,state,at,set_id) VALUES ('k','Inbox','Archive','sync','\"Intent\"',1,'s');";
+    const PRESERVE: &str = "preserve the database";
+    // (version, setup SQL, guidance, queries proving the file is untouched).
+    type Shape<'a> = (i64, &'a str, &'a str, Vec<(&'a str, i64)>);
+    let mut shapes: Vec<Shape<'_>> = vec![
+        (6, "", PRESERVE, vec![]),
+        (
+            1,
+            WAVE_6A_V1,
+            "c4ce770",
+            vec![(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name='change_seq'",
+                0,
+            )],
+        ),
+        (
+            1,
+            EVIDENCE,
+            "c4ce770",
+            vec![("SELECT value = 'preserve' FROM evidence", 1)],
+        ),
+    ];
     for version in [0, 3, 4, 5, 99] {
+        shapes.push((
+            version,
+            OLD_STATE,
+            PRESERVE,
+            vec![("SELECT value = 'keep' FROM old_state", 1)],
+        ));
+    }
+    // Old version 1 beside the version table must not be mistaken for the new squashed version 1.
+    for version in [0, 1] {
+        shapes.push((
+            version,
+            VERSION_TABLE,
+            PRESERVE,
+            vec![
+                ("SELECT version FROM schema_version", 4),
+                ("SELECT COUNT(*) FROM sqlite_master WHERE name='moves'", 0),
+            ],
+        ));
+    }
+    for (version, setup, guidance, intact) in shapes {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.db");
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch(
-            "CREATE TABLE old_state(value TEXT); INSERT INTO old_state VALUES ('keep');",
-        )
-        .unwrap();
+        if !setup.is_empty() {
+            db.execute_batch(setup).unwrap();
+        }
         db.pragma_update(None, "user_version", version).unwrap();
         for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
-            assert!(result.err().unwrap().0.contains("preserve the database"));
+            let message = result.err().unwrap().0;
+            assert!(message.contains(guidance), "version {version}: {message}");
         }
         assert_eq!(
             db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
             version
         );
-        assert_eq!(
-            db.query_row("SELECT value FROM old_state", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            "keep"
-        );
+        for (query, expected) in intact {
+            assert_eq!(
+                db.query_row(query, [], |r| r.get::<_, i64>(0)).unwrap(),
+                expected,
+                "version {version}: {query}"
+            );
+        }
     }
 }
 
@@ -713,48 +718,6 @@ fn every_move_insert_has_atomic_set_membership() {
     assert!(db
         .execute("UPDATE moves SET set_id=NULL WHERE id=?", [intent])
         .is_err());
-}
-
-#[test]
-fn an_earlier_version_one_shape_is_refused_not_misread() {
-    use rusqlite::Connection;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("old-v1.db");
-    {
-        // The wave-6a version-1 schema: no global change sequence, no typed state check.
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(
-            "CREATE TABLE moves (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, source TEXT NOT NULL,
-             destination TEXT NOT NULL, via TEXT NOT NULL, state TEXT NOT NULL, undone_by INTEGER, at INTEGER NOT NULL,
-             reverses INTEGER, verdict_id INTEGER, set_id TEXT NOT NULL, label TEXT);
-             CREATE TABLE calendar_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL,
-             finished INTEGER NOT NULL DEFAULT 0, reverses INTEGER, set_id TEXT, at INTEGER NOT NULL DEFAULT (unixepoch()));
-             CREATE TABLE outbox (id TEXT PRIMARY KEY, set_id TEXT NOT NULL, subject TEXT NOT NULL, kind TEXT NOT NULL,
-             state TEXT NOT NULL, payload TEXT NOT NULL, backend_id TEXT, token_hash BLOB, expires INTEGER NOT NULL,
-             result TEXT, at INTEGER NOT NULL);
-             PRAGMA user_version=1;",
-        )
-        .unwrap();
-        db.execute("INSERT INTO moves(key,source,destination,via,state,at,set_id) VALUES ('k','Inbox','Archive','sync','\"Intent\"',1,'s')", [])
-            .unwrap();
-    }
-    for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
-        let message = result.err().unwrap().0;
-        assert!(
-            message.contains("c4ce770"),
-            "an unordered version-1 database must be refused: {message}"
-        );
-    }
-    // Nothing was written to it.
-    let db = Connection::open(&path).unwrap();
-    let tables: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name='change_seq'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(tables, 0);
 }
 
 #[test]

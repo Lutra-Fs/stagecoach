@@ -109,28 +109,69 @@ fn at() -> Location {
     }
 }
 
-#[test]
-fn identity_normalizes_brackets_and_preserves_case() {
-    for id in ["<Ab.c+1@example.org>", " Ab.c+1@example.org "] {
-        assert_eq!(
-            mail_key(Some(id), "", "", ""),
-            MailKey("Ab.c+1@example.org".into())
-        );
+fn full_page() -> String {
+    let template: Value = serde_json::from_str(ENVELOPES).unwrap();
+    json!({"total":502,"nextPage":"2","errors":[],"envelopes":(0..500).map(|i| { let mut e=template["envelopes"][0].clone();e["id"]=json!(format!("uid-{i}"));e["messageId"]=json!(format!("mail-{i}@example.org"));e }).collect::<Vec<_>>()}).to_string()
+}
+fn last_page() -> CommandOutput {
+    let mut v: Value = serde_json::from_str(&full_page()).unwrap();
+    let extra: Value = serde_json::from_str(ENVELOPES).unwrap();
+    v["envelopes"]
+        .as_array_mut()
+        .unwrap()
+        .extend(extra["envelopes"].as_array().unwrap().clone());
+    v["nextPage"] = Value::Null;
+    output(&v.to_string())
+}
+/// A command that failed, as the himalaya CLI reports it: an error envelope on stdout
+/// with an optional machine code, or the diagnostic on stderr.
+fn failed(exit: i32, stdout: Value, stderr: &str) -> CommandOutput {
+    CommandOutput {
+        exit_code: Some(exit),
+        stdout: stdout.to_string().into_bytes(),
+        stderr: stderr.as_bytes().to_vec(),
     }
+}
+fn mailbox_list(output: CommandOutput) -> Himalaya<Fake> {
+    backend(vec![(args(&["mailbox", "list"]), output)])
+}
+
+#[test]
+fn mail_key_normalizes_parseable_ids_to_the_exact_identity() {
+    // Brackets and surrounding space go; case, quoting, comments and domain literals
+    // are read exactly, so two quoted local parts stay two identities.
     for literal in ["127.0.0.1", "IPv6:2001:db8::1"] {
         let id = format!("a@[{literal}]");
         assert_eq!(mail_key(Some(&format!("<{id}>")), "", "", ""), MailKey(id));
     }
+    for (raw, expected) in [
+        ("<Ab.c+1@example.org>", "Ab.c+1@example.org"),
+        (" Ab.c+1@example.org ", "Ab.c+1@example.org"),
+        (r#"<"a"@example.org>"#, r#""a"@example.org"#),
+        (r#"<"b"@example.org>"#, r#""b"@example.org"#),
+        (r#"<"a@b"@example.org>"#, r#""a@b"@example.org"#),
+        (r#"<"a\"b".c@example.org>"#, r#""a\"b".c@example.org"#),
+        (
+            "(outside) <a(nested (comment)) . b @ example (domain) . org> (end)",
+            "a.b@example.org",
+        ),
+        ("<a\r\n \t(comment)@example.org>", "a@example.org"),
+        ("<a@[]>", "a@[]"),
+    ] {
+        assert_eq!(mail_key(Some(raw), "", "", "").0, expected, "{raw}");
+    }
+    assert_ne!(
+        mail_key(Some(r#"<"a"@example.org>"#), "same", "same", "same"),
+        mail_key(Some(r#"<"b"@example.org>"#), "same", "same", "same")
+    );
 }
 #[test]
-fn identity_fallback_has_exact_separators() {
+fn mail_key_falls_back_to_a_digest_for_malformed_or_injected_ids() {
+    // The fallback is a digest of the envelope's other fields with exact separators.
     assert_eq!(
         mail_key(None, "date", "from", "subject").0,
         "sha256:54caba2b00b033ad4a447f29447c21f5c95349004b7bfeab68f2a1f48ac090f9"
     );
-}
-#[test]
-fn malformed_message_ids_fall_back() {
     let fallback = mail_key(None, "date", "from", "subject");
     for id in [
         "",
@@ -148,83 +189,63 @@ fn malformed_message_ids_fall_back() {
         "a..b@c",
         "a@b.",
         "<a@b> <c@d>",
+        r#"<"unterminated@example.org>"#,
+        "<a(unclosed@example.org>",
+        "<a)@example.org>",
+        "<a(comment)b@example.org>",
+        "<a@b> trailing",
+        "<a\r\n@b>",
+        "<a@b>\r\nSubject: injected",
+        "<a@[nested[domain]]>",
     ] {
         assert_eq!(
             mail_key(Some(id), "date", "from", "subject"),
             fallback,
-            "{id}"
+            "{id:?}"
         );
     }
 }
+
 #[test]
-fn recorded_list_maps_identity_flags_and_order() {
-    let h = backend(vec![(page(2, 1), output(ENVELOPES))]);
-    let rows = h.list("Inbox", 2).unwrap();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].at, at());
-    assert_eq!(rows[0].key.0, "garden-0@example.org");
-    assert_eq!(rows[0].from_addr, "alex@example.org");
-    assert!(rows[0].seen && !rows[0].flagged);
-    assert!(rows[1].flagged && !rows[1].seen);
-}
-#[test]
-fn zero_limit_does_not_spawn() {
-    assert!(backend(vec![]).list("Inbox", 0).unwrap().is_empty());
-}
-#[test]
-fn recorded_read_is_unseen_and_plain_text() {
-    let h = backend(vec![
-        (page(5000, 1), output(ENVELOPES)),
-        (read_args(), output(MESSAGE)),
-    ]);
-    let m = h.read(&at()).unwrap();
-    assert_eq!(m.body_text, "The community garden opens on Saturday.\n");
-    assert!(m.attachments.is_empty());
-    assert_eq!(m.envelope.at, at());
-}
-#[test]
-fn html_only_is_rendered_as_plain_text() {
-    let mut m: Value = serde_json::from_str(MESSAGE).unwrap();
-    m["text"] = Value::Null;
-    let h = backend(vec![
-        (page(5000, 1), output(ENVELOPES)),
-        (read_args(), output(&m.to_string())),
-    ]);
-    let m = h.read(&at()).unwrap();
-    assert!(m.body_text.contains("garden opens"));
-    assert!(!m.body_text.contains("<p>"));
-}
-#[test]
-fn attachment_metadata_survives_unreadable_payload() {
-    let mut m: Value = serde_json::from_str(MESSAGE).unwrap();
-    m["parts"].as_array_mut().unwrap().push(json!({
+fn recorded_read_renders_plain_html_and_attachments_with_the_census_metadata() {
+    // One wire fixture per MIME branch; the envelope always comes from the census.
+    let plain: Value = serde_json::from_str(MESSAGE).unwrap();
+    let mut html = plain.clone();
+    html["text"] = Value::Null;
+    let mut attached = plain.clone();
+    attached["parts"].as_array_mut().unwrap().push(json!({
         "id":"attachment-3", "role":"attachment", "mime":"application/pdf",
         "filename":"garden.pdf", "size":2, "contentId":null, "charset":null, "method":null
     }));
-    let h = backend(vec![
-        (page(5000, 1), output(ENVELOPES)),
-        (read_args(), output(&m.to_string())),
-    ]);
-    let m = h.read(&at()).unwrap();
-    assert!(m.envelope.has_attachment);
-    assert_eq!(m.attachments[0].filename, "garden.pdf");
-    assert_eq!(m.attachments[0].content_type, "application/pdf");
-    assert_eq!(m.attachments[0].text, None);
+    for (wire, body, attachments) in [
+        (&plain, "The community garden opens on Saturday.\n", 0),
+        (&html, "garden opens", 0),
+        (&attached, "The community garden opens on Saturday.\n", 1),
+    ] {
+        let h = backend(vec![
+            (page(5000, 1), output(ENVELOPES)),
+            (read_args(), output(&wire.to_string())),
+        ]);
+        let m = h.read(&at()).unwrap();
+        assert!(m.body_text.contains(body), "{body}");
+        assert!(!m.body_text.contains("<p>"));
+        assert_eq!(m.envelope.at, at());
+        assert_eq!(m.attachments.len(), attachments);
+        if attachments == 1 {
+            assert!(m.envelope.has_attachment);
+            assert_eq!(m.attachments[0].filename, "garden.pdf");
+            assert_eq!(m.attachments[0].content_type, "application/pdf");
+            assert_eq!(m.attachments[0].text, None);
+        }
+    }
 }
 #[test]
-fn missing_read_returns_not_found_without_reading_body() {
-    let h = backend(vec![(page(5000, 1), output("{\"envelopes\":[]}"))]);
-    assert!(matches!(h.read(&at()), Err(BackendError::NotFound(_))));
-}
-#[test]
-fn find_matches_exact_key_and_handles_absence() {
+fn find_matches_exact_or_fallback_key_and_handles_absence() {
     for (key, expected) in [("garden-0@example.org", Some(at())), ("garden", None)] {
         let h = backend(vec![(page(5000, 1), output(ENVELOPES))]);
         assert_eq!(h.find("Inbox", &MailKey(key.into())).unwrap(), expected);
     }
-}
-#[test]
-fn find_uses_fallback_key() {
+    // A message without a Message-ID is found through its fallback digest.
     let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
     v["envelopes"][0]["messageId"] = Value::Null;
     let e = &v["envelopes"][0];
@@ -237,12 +258,9 @@ fn find_uses_fallback_key() {
     let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
     assert_eq!(h.find("Inbox", &key).unwrap(), Some(at()));
 }
-fn full_page() -> String {
-    let template: Value = serde_json::from_str(ENVELOPES).unwrap();
-    json!({"total":502,"nextPage":"2","errors":[],"envelopes":(0..500).map(|i| { let mut e=template["envelopes"][0].clone();e["id"]=json!(format!("uid-{i}"));e["messageId"]=json!(format!("mail-{i}@example.org"));e }).collect::<Vec<_>>()}).to_string()
-}
 #[test]
-fn find_uses_total_to_request_one_complete_response() {
+fn complete_census_follows_the_total_and_stops_at_a_matching_full_page() {
+    // 500 of 502: the total asks for the rest; exactly 500 of 500 needs no offset page.
     let h = backend(vec![
         (page(5000, 1), output(&full_page())),
         (page(503, 1), last_page()),
@@ -252,32 +270,391 @@ fn find_uses_total_to_request_one_complete_response() {
             .unwrap(),
         Some(at())
     );
+    let mut v: Value = serde_json::from_str(&full_page()).unwrap();
+    v["total"] = json!(500);
+    let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
+    assert_eq!(h.list("Inbox", usize::MAX).unwrap().len(), 500);
 }
 #[test]
-fn find_rejects_duplicate_uids_in_complete_census() {
-    let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
-    v["envelopes"][1]["id"] = v["envelopes"][0]["id"].clone();
-    let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
-    assert!(matches!(
-        h.find("Inbox", &MailKey("absent@example.org".into())),
-        Err(BackendError::Other(_))
-    ));
+fn find_rejects_duplicate_uids_or_identities_in_a_complete_census() {
+    for (field, key) in [
+        ("id", "absent@example.org"),
+        ("messageId", "garden-0@example.org"),
+    ] {
+        let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
+        v["envelopes"][1][field] = v["envelopes"][0][field].clone();
+        let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
+        assert!(
+            matches!(
+                h.find("Inbox", &MailKey(key.into())),
+                Err(BackendError::Other(_))
+            ),
+            "duplicate {field}"
+        );
+    }
 }
 #[test]
-fn find_rejects_duplicate_identity() {
-    let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
-    v["envelopes"][1]["messageId"] = v["envelopes"][0]["messageId"].clone();
-    let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
-    assert!(matches!(
-        h.find("Inbox", &MailKey("garden-0@example.org".into())),
-        Err(BackendError::Other(_))
-    ));
+fn errors_classify_without_implying_missing_mail_or_disclosing_diagnostics() {
+    // (exit code, stdout envelope, stderr, classification, text that must not leak).
+    for diagnostic in [
+        "authentication failed",
+        "connection refused",
+        "rate limit 429",
+        "timeout",
+        "server 500",
+    ] {
+        let h = mailbox_list(failed(
+            1,
+            json!({"error":diagnostic,"code":null,"sources":[],"backtrace":null}),
+            "",
+        ));
+        assert!(
+            matches!(h.folders().unwrap_err(), BackendError::Service(_)),
+            "{diagnostic}"
+        );
+    }
+    for (diagnostic, code) in [
+        ("mailbox not found", "mailbox-not-found"),
+        ("message does not exist", "message-not-found"),
+    ] {
+        let h = mailbox_list(failed(
+            1,
+            json!({"error":diagnostic,"code":code,"sources":[],"backtrace":null}),
+            "",
+        ));
+        assert!(
+            matches!(h.folders().unwrap_err(), BackendError::NotFound(_)),
+            "{diagnostic}"
+        );
+    }
+    // A nested "not found" inside a service diagnostic is still an outage, and no
+    // sentinel from either stream or the diagnostic itself reaches the error text.
+    for diagnostic in [
+        "TLS certificate file not found",
+        "cannot list mailbox: caused by: no such file or directory",
+        "cannot read message: configuration file not found",
+        "mailbox not found: caused by: credential helper executable missing",
+        "message not found: TLS handshake: certificate verification failed",
+        "backend failed: object not found",
+    ] {
+        let secret = format!("{diagnostic}: PRIVATE_DIAGNOSTIC_SENTINEL");
+        let h = mailbox_list(failed(
+            1,
+            json!({"error":{"cause": secret}}),
+            "PRIVATE_STDERR_SENTINEL",
+        ));
+        let error = h.folders().unwrap_err();
+        assert!(matches!(error, BackendError::Service(_)), "{diagnostic}");
+        assert!(!error.to_string().contains("SENTINEL"));
+        assert!(!error.to_string().contains(diagnostic));
+    }
+    for diagnostic in [
+        "IMAP SELECT failed: NO [NONEXISTENT] Mailbox does not exist",
+        "cannot fetch UID: no such message",
+        "backend: folder not found",
+    ] {
+        let h = mailbox_list(failed(1, json!(null), diagnostic));
+        assert!(
+            matches!(h.folders().unwrap_err(), BackendError::Service(_)),
+            "{diagnostic}"
+        );
+    }
+    // Stable usage and limit codes are the caller's problem, not an outage.
+    for code in [
+        "usage-invalid",
+        "search-invalid",
+        "search-unsupported",
+        "message-too-complex",
+    ] {
+        let h = mailbox_list(output(
+            &json!({"error":"PRIVATE","code":code,"sources":[],"backtrace":null}).to_string(),
+        ));
+        assert!(
+            matches!(h.folders().unwrap_err(), BackendError::Other(_)),
+            "{code}"
+        );
+    }
+    // An error object on a successful exit is never an answer either.
+    let h = mailbox_list(output(r#"{"error":"authentication failed"}"#));
+    assert!(matches!(h.folders().unwrap_err(), BackendError::Service(_)));
 }
+#[test]
+fn invalid_success_output_is_not_an_empty_mailbox() {
+    for s in [
+        "not json",
+        "{}",
+        "{\"envelopes\":[{\"id\":12}]}",
+        "{\"envelopes\":[{\"id\":\"1\",\"flags\":false}]}",
+    ] {
+        let h = backend(vec![(page(1, 1), output(s))]);
+        assert!(
+            matches!(h.list("Inbox", 1), Err(BackendError::Other(_))),
+            "{s}"
+        );
+    }
+}
+#[test]
+fn unknown_total_or_a_missing_pagination_contract_never_establishes_a_census() {
+    // find and list alike: a null total (with or without a cursor) or a missing
+    // nextPage/total/errors key is refused before anything is concluded from it.
+    for cursor in [Value::Null, json!("opaque cursor")] {
+        let mut first: Value = serde_json::from_str(ENVELOPES).unwrap();
+        first["total"] = Value::Null;
+        first["nextPage"] = cursor.clone();
+        for find in [false, true] {
+            let h = backend(vec![(page(5000, 1), output(&first.to_string()))]);
+            let result = if find {
+                h.find("Inbox", &MailKey("absent@example.org".into()))
+                    .map(|_| ())
+            } else {
+                h.list("Inbox", usize::MAX).map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(BackendError::Other(_))),
+                "cursor {cursor}"
+            );
+        }
+    }
+    // Bypassing output(), which would fill the defaults in: a key must be present.
+    for field in ["nextPage", "total", "errors"] {
+        let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
+        v.as_object_mut().unwrap().remove(field);
+        let raw = serde_json::to_vec(&v).unwrap();
+        for find in [false, true] {
+            let h = backend(vec![(
+                page(5000, 1),
+                CommandOutput {
+                    exit_code: Some(0),
+                    stdout: raw.clone(),
+                    stderr: vec![],
+                },
+            )]);
+            let result = if find {
+                h.find("Inbox", &MailKey("absent@example.org".into()))
+                    .map(|_| ())
+            } else {
+                h.list("Inbox", usize::MAX).map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(BackendError::Other(_))),
+                "missing {field}"
+            );
+        }
+    }
+}
+#[test]
+fn malformed_wire_shapes_report_a_read_error() {
+    let plain: Value = serde_json::from_str(MESSAGE).unwrap();
+    let read = |wire: &Value| {
+        let h = backend(vec![
+            (page(5000, 1), output(ENVELOPES)),
+            (read_args(), output(&wire.to_string())),
+        ]);
+        h.read(&at())
+    };
+    // One broken path at a time: a message part role, a thread header value, a
+    // List-ID, then the headers container itself.
+    let mut wire = plain.clone();
+    wire["parts"][0]["role"] = json!("invalid");
+    assert!(matches!(read(&wire), Err(BackendError::Other(_))));
+    for value in [json!("<parent@example.org>"), json!([42])] {
+        let mut wire = plain.clone();
+        wire["headers"]["references"] = value;
+        assert!(matches!(read(&wire), Err(BackendError::Other(_))));
+    }
+    for field in [json!(42), json!("First line\r\nAnother: header")] {
+        let mut wire = plain.clone();
+        wire["headers"]["listId"] = field;
+        assert!(read(&wire).is_err());
+    }
+    for value in [
+        json!([]),
+        json!("invalid"),
+        Value::Null,
+        json!(false),
+        json!(42),
+    ] {
+        let mut wire = plain.clone();
+        wire["headers"] = value.clone();
+        assert!(
+            matches!(read(&wire), Err(BackendError::Other(reason)) if reason.contains("invalid himalaya headers JSON")),
+            "{value}"
+        );
+    }
+}
+#[test]
+fn later_page_failures_never_mean_absence_or_a_complete_census() {
+    // The second census response: a service failure, a changed total, a short or
+    // repeated page, a duplicate uid. find and list both refuse to conclude.
+    let mut short: Value = serde_json::from_str(ENVELOPES).unwrap();
+    short["total"] = json!(502);
+    short["envelopes"] = json!([]);
+    let mut repeated: Value = serde_json::from_str(ENVELOPES).unwrap();
+    repeated["total"] = json!(502);
+    repeated["nextPage"] = json!("2");
+    let mut duplicate: Value = serde_json::from_slice(&last_page().stdout).unwrap();
+    duplicate["total"] = json!(502);
+    duplicate["envelopes"][500]["id"] = json!("uid-0");
+    for (second, find, expected_service) in [
+        (
+            CommandOutput {
+                exit_code: Some(1),
+                stdout: vec![],
+                stderr: b"connection lost".to_vec(),
+            },
+            true,
+            true,
+        ),
+        (output(ENVELOPES), true, false),
+        (output(&short.to_string()), false, false),
+        (output(&repeated.to_string()), false, false),
+        (output(&duplicate.to_string()), false, false),
+    ] {
+        let h = backend(vec![
+            (page(5000, 1), output(&full_page())),
+            (page(503, 1), second),
+        ]);
+        let result = if find {
+            h.find("Inbox", &MailKey("garden-0@example.org".into()))
+                .map(|_| ())
+        } else {
+            h.list("Inbox", usize::MAX).map(|_| ())
+        };
+        if expected_service {
+            assert!(matches!(result, Err(BackendError::Service(_))));
+        } else {
+            assert!(matches!(result, Err(BackendError::Other(_))));
+        }
+    }
+}
+#[test]
+fn move_requires_one_immediate_success() {
+    // Empty, count 0, queued, or any item error: only `count 1, queued false, no
+    // errors` acknowledges the move. The empty receipt keeps its own error class.
+    for (response, empty) in [
+        ("", true),
+        (r#"{"count":0,"queued":false,"errors":[]}"#, false),
+        (r#"{"count":1,"queued":true,"errors":[]}"#, false),
+        (
+            r#"{"count":1,"queued":false,"errors":[{"code":"permission-denied"}]}"#,
+            false,
+        ),
+    ] {
+        let h = backend(vec![(
+            args(&[
+                "message",
+                "move",
+                "--from=Inbox",
+                "--to=Archive",
+                "--",
+                "101",
+            ]),
+            output(response),
+        )]);
+        let result = h.move_mail(&at(), "Archive");
+        if empty {
+            assert!(matches!(result, Err(BackendError::Other(_))));
+        } else {
+            assert!(result.is_err(), "{response}");
+        }
+    }
+}
+#[test]
+fn census_supplies_read_metadata_and_a_fresh_find_replaces_cached_flags() {
+    let b = backend(vec![
+        (page(5000, 1), output(ENVELOPES)),
+        (read_args(), output(MESSAGE)),
+    ]);
+    let listed = b.list("Inbox", usize::MAX).unwrap();
+    let message = b.read(&listed[0].at).unwrap();
+    assert_eq!(message.envelope.key, listed[0].key);
+    // The mover reads through a fresh find: a flag changed since the listing is seen.
+    let mut updated: Value = serde_json::from_str(ENVELOPES).unwrap();
+    updated["envelopes"][0]["flags"] = json!([{"raw": "\\Flagged", "iana": "flagged"}]);
+    let b = backend(vec![
+        (page(5000, 1), output(ENVELOPES)),
+        (page(5000, 1), output(&updated.to_string())),
+        (read_args(), output(MESSAGE)),
+    ]);
+    let listed = b.list("Inbox", usize::MAX).unwrap();
+    let at = b.find("Inbox", &listed[0].key).unwrap().unwrap();
+    assert!(b.read(&at).unwrap().envelope.flagged);
+}
+#[test]
+fn threading_headers_normalize_through_mail_key_and_default_to_empty_lists() {
+    let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
+    wire["headers"]["inReplyTo"] = json!(["<Parent@Example.org>", "second@example.org"]);
+    wire["headers"]["references"] = json!([
+        "(first) <root@example.org>",
+        "malformed",
+        "<Parent@Example.org>"
+    ]);
+    let h = backend(vec![
+        (page(5000, 1), output(ENVELOPES)),
+        (read_args(), output(&wire.to_string())),
+    ]);
+    let message = h.read(&at()).unwrap();
+    assert_eq!(
+        message.in_reply_to,
+        [
+            MailKey("Parent@Example.org".into()),
+            MailKey("second@example.org".into())
+        ]
+    );
+    assert_eq!(
+        message.references,
+        [
+            MailKey("root@example.org".into()),
+            MailKey("Parent@Example.org".into())
+        ]
+    );
+    // A message whose wire shape carries no headers at all reads as empty lists, and
+    // so does a stored message that predates the fields.
+    wire.as_object_mut().unwrap().remove("headers");
+    let h = backend(vec![
+        (page(5000, 1), output(ENVELOPES)),
+        (read_args(), output(&wire.to_string())),
+    ]);
+    let message = h.read(&at()).unwrap();
+    assert!(message.in_reply_to.is_empty() && message.references.is_empty());
+    let mut old = serde_json::to_value(message).unwrap();
+    old.as_object_mut().unwrap().remove("references");
+    old.as_object_mut().unwrap().remove("in_reply_to");
+    old.as_object_mut().unwrap().remove("list_id");
+    let message: stagecoach_types::Message = serde_json::from_value(old).unwrap();
+    assert_eq!(message.list_id, None);
+    assert!(message.in_reply_to.is_empty() && message.references.is_empty());
+}
+
+#[test]
+fn recorded_list_maps_identity_flags_and_order() {
+    let h = backend(vec![(page(2, 1), output(ENVELOPES))]);
+    let rows = h.list("Inbox", 2).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].at, at());
+    assert_eq!(rows[0].key.0, "garden-0@example.org");
+    assert_eq!(rows[0].from_addr, "alex@example.org");
+    assert!(rows[0].seen && !rows[0].flagged);
+    assert!(rows[1].flagged && !rows[1].seen);
+}
+
+#[test]
+fn zero_limit_does_not_spawn() {
+    assert!(backend(vec![]).list("Inbox", 0).unwrap().is_empty());
+}
+
+#[test]
+fn missing_read_returns_not_found_without_reading_body() {
+    let h = backend(vec![(page(5000, 1), output("{\"envelopes\":[]}"))]);
+    assert!(matches!(h.read(&at()), Err(BackendError::NotFound(_))));
+}
+
 #[test]
 fn folders_use_backend_ids() {
     let h = backend(vec![(args(&["mailbox", "list"]), output(FOLDERS))]);
     assert_eq!(h.folders().unwrap(), ["Inbox", "Archive", "Garden"]);
 }
+
 #[test]
 fn move_keeps_untrusted_arguments_literal() {
     let h = backend(vec![(
@@ -300,90 +677,21 @@ fn move_keeps_untrusted_arguments_literal() {
     )
     .unwrap();
 }
+
 #[test]
-fn service_errors_and_missing_objects_are_distinct() {
-    for s in [
-        "authentication failed",
-        "connection refused",
-        "rate limit 429",
-        "timeout",
-        "server 500",
-        "mailbox not found",
-        "message does not exist",
-    ] {
-        let h = backend(vec![(
-            args(&["mailbox", "list"]),
-            CommandOutput {
-                exit_code: Some(1),
-                stdout: json!({"error":s,"code": if s.contains("not found") { Some("mailbox-not-found") } else if s.contains("does not exist") { Some("message-not-found") } else {None},"sources":[],"backtrace":null}).to_string().into_bytes(),
-                stderr: vec![],
-            },
-        )]);
-        let err = h.folders().unwrap_err();
-        if s.contains("not found") || s.contains("does not exist") {
-            assert!(matches!(err, BackendError::NotFound(_)));
-        } else {
-            assert!(matches!(err, BackendError::Service(_)));
-        }
-    }
-}
-#[test]
-fn invalid_success_output_is_not_an_empty_mailbox() {
-    for s in [
-        "not json",
-        "{}",
-        "{\"envelopes\":[{\"id\":12}]}",
-        "{\"envelopes\":[{\"id\":\"1\",\"flags\":false}]}",
-    ] {
-        let h = backend(vec![(page(1, 1), output(s))]);
-        assert!(matches!(h.list("Inbox", 1), Err(BackendError::Other(_))));
-    }
-}
-#[test]
-fn malformed_message_part_role_fails() {
-    let mut m: Value = serde_json::from_str(MESSAGE).unwrap();
-    m["parts"][0]["role"] = json!("invalid");
-    let h = backend(vec![
-        (page(5000, 1), output(ENVELOPES)),
-        (read_args(), output(&m.to_string())),
-    ]);
-    assert!(matches!(h.read(&at()), Err(BackendError::Other(_))));
-}
-#[test]
-fn process_runner_captures_both_streams_and_exit_status() {
-    let o = ProcessRunner
-        .run(
-            Path::new("/bin/sh"),
-            &args(&["-c", "printf fixture; printf error >&2; exit 7"]),
-            Duration::from_secs(2),
-        )
-        .unwrap();
-    assert_eq!(o.exit_code, Some(7));
-    assert_eq!(o.stdout, b"fixture");
-    assert_eq!(o.stderr, b"error");
-}
-#[test]
-fn process_runner_times_out_even_with_inherited_pipes() {
-    let start = Instant::now();
-    let result = ProcessRunner.run(
-        Path::new("/bin/sh"),
-        &args(&["-c", "sleep 30 & wait"]),
-        Duration::from_millis(80),
+fn zero_timeout_is_rejected_before_spawning() {
+    let h = Himalaya::with_runner(
+        Config {
+            timeout: Duration::ZERO,
+            ..Config::default()
+        },
+        Fake {
+            responses: RefCell::new(VecDeque::new()),
+        },
     );
-    assert!(matches!(result, Err(BackendError::Service(_))));
-    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(matches!(h.folders(), Err(BackendError::Other(_))));
 }
-#[test]
-fn missing_binary_is_service_failure() {
-    assert!(matches!(
-        ProcessRunner.run(
-            Path::new("/nonexistent/stagecoach-test"),
-            &[],
-            Duration::from_secs(1)
-        ),
-        Err(BackendError::Service(_))
-    ));
-}
+
 #[test]
 #[ignore = "manual read-only real Inbox smoke test"]
 fn live_inbox() {
@@ -412,43 +720,6 @@ fn nullable_metadata_and_raw_flags_are_supported_conservatively() {
 }
 
 #[test]
-fn complete_list_uses_a_bounded_census_instead_of_maximum_page_size() {
-    let h = backend(vec![(
-        page(5000, 1),
-        output(include_str!("fixtures/envelopes.json")),
-    )]);
-    assert_eq!(h.list("Inbox", usize::MAX).unwrap().len(), 2);
-}
-
-#[test]
-fn error_objects_on_success_are_not_accepted() {
-    let h = backend(vec![(
-        args(&["mailbox", "list"]),
-        output(r#"{"error":"authentication failed"}"#),
-    )]);
-    assert!(matches!(h.folders(), Err(BackendError::Service(_))));
-}
-
-#[test]
-fn later_page_failure_never_means_absence() {
-    let h = backend(vec![
-        (page(5000, 1), output(&full_page())),
-        (
-            page(503, 1),
-            CommandOutput {
-                exit_code: Some(1),
-                stdout: vec![],
-                stderr: b"connection lost".to_vec(),
-            },
-        ),
-    ]);
-    assert!(matches!(
-        h.find("Inbox", &MailKey("absent@example.org".into())),
-        Err(BackendError::Service(_))
-    ));
-}
-
-#[test]
 fn empty_id_cannot_move() {
     assert!(matches!(
         backend(vec![]).move_mail(
@@ -468,159 +739,6 @@ fn oversized_page_is_rejected() {
         backend(vec![(page(1, 1), output(ENVELOPES))]).list("Inbox", 1),
         Err(BackendError::Other(_))
     ));
-}
-
-#[test]
-fn process_runner_drains_output_larger_than_pipe_capacity() {
-    let result = ProcessRunner
-        .run(
-            Path::new("/bin/sh"),
-            &args(&[
-                "-c",
-                "head -c 200000 /dev/zero; head -c 200000 /dev/zero >&2",
-            ]),
-            Duration::from_secs(3),
-        )
-        .unwrap();
-    assert_eq!(result.exit_code, Some(0));
-    assert_eq!(result.stdout.len(), 200000);
-    assert_eq!(result.stderr.len(), 200000);
-}
-
-#[test]
-fn move_rejects_success_without_acknowledgement() {
-    let h = backend(vec![(
-        args(&[
-            "message",
-            "move",
-            "--from=Inbox",
-            "--to=Archive",
-            "--",
-            "101",
-        ]),
-        output(""),
-    )]);
-    assert!(matches!(
-        h.move_mail(&at(), "Archive"),
-        Err(BackendError::Other(_))
-    ));
-}
-
-#[test]
-fn changed_total_between_probe_and_census_fails_closed() {
-    let h = backend(vec![
-        (page(5000, 1), output(&full_page())),
-        (page(503, 1), output(ENVELOPES)),
-    ]);
-    assert!(matches!(
-        h.find("Inbox", &MailKey("garden-0@example.org".into())),
-        Err(BackendError::Other(_))
-    ));
-}
-
-#[test]
-fn quoted_and_commented_ids_keep_distinct_identity() {
-    for (raw, expected) in [
-        (r#"<"a"@example.org>"#, r#""a"@example.org"#),
-        (r#"<"b"@example.org>"#, r#""b"@example.org"#),
-        (r#"<"a@b"@example.org>"#, r#""a@b"@example.org"#),
-        (r#"<"a\"b".c@example.org>"#, r#""a\"b".c@example.org"#),
-        (
-            "(outside) <a(nested (comment)) . b @ example (domain) . org> (end)",
-            "a.b@example.org",
-        ),
-        ("<a\r\n \t(comment)@example.org>", "a@example.org"),
-        ("<a@[]>", "a@[]"),
-    ] {
-        assert_eq!(
-            mail_key(Some(raw), "same", "same", "same").0,
-            expected,
-            "{raw}"
-        );
-    }
-    assert_ne!(
-        mail_key(Some(r#"<"a"@example.org>"#), "same", "same", "same"),
-        mail_key(Some(r#"<"b"@example.org>"#), "same", "same", "same")
-    );
-}
-
-#[test]
-fn malformed_comments_quotes_and_header_injection_fall_back() {
-    for id in [
-        r#"<"unterminated@example.org>"#,
-        "<a(unclosed@example.org>",
-        "<a)@example.org>",
-        "<a(comment)b@example.org>",
-        "<a@b> trailing",
-        "<a\r\n@b>",
-        "<a@b>\r\nSubject: injected",
-        "<a@[nested[domain]]>",
-        "<a@b> <c@d>",
-    ] {
-        assert_eq!(
-            mail_key(Some(id), "d", "f", "s"),
-            mail_key(None, "d", "f", "s"),
-            "{id}"
-        );
-    }
-}
-
-#[test]
-fn nested_service_errors_never_imply_missing_mail_or_disclose_diagnostics() {
-    for diagnostic in [
-        "TLS certificate file not found",
-        "cannot list mailbox: caused by: no such file or directory",
-        "cannot read message: configuration file not found",
-        "mailbox not found: caused by: credential helper executable missing",
-        "message not found: TLS handshake: certificate verification failed",
-        "backend failed: object not found",
-    ] {
-        let secret = format!("{diagnostic}: PRIVATE_DIAGNOSTIC_SENTINEL");
-        let h = backend(vec![(
-            args(&["mailbox", "list"]),
-            CommandOutput {
-                exit_code: Some(1),
-                stdout: json!({"error":{"cause": secret}}).to_string().into_bytes(),
-                stderr: b"PRIVATE_STDERR_SENTINEL".to_vec(),
-            },
-        )]);
-        let error = h.folders().unwrap_err();
-        assert!(matches!(error, BackendError::Service(_)), "{diagnostic}");
-        assert!(!error.to_string().contains("SENTINEL"));
-        assert!(!error.to_string().contains(diagnostic));
-    }
-    for diagnostic in [
-        "IMAP SELECT failed: NO [NONEXISTENT] Mailbox does not exist",
-        "cannot fetch UID: no such message",
-        "backend: folder not found",
-    ] {
-        let h = backend(vec![(
-            args(&["mailbox", "list"]),
-            CommandOutput {
-                exit_code: Some(1),
-                stdout: vec![],
-                stderr: diagnostic.as_bytes().to_vec(),
-            },
-        )]);
-        assert!(
-            matches!(h.folders(), Err(BackendError::Service(_))),
-            "{diagnostic}"
-        );
-    }
-}
-
-#[test]
-fn zero_timeout_is_rejected_before_spawning() {
-    let h = Himalaya::with_runner(
-        Config {
-            timeout: Duration::ZERO,
-            ..Config::default()
-        },
-        Fake {
-            responses: RefCell::new(VecDeque::new()),
-        },
-    );
-    assert!(matches!(h.folders(), Err(BackendError::Other(_))));
 }
 
 #[test]
@@ -691,63 +809,6 @@ fn search_uses_dsl_as_one_argument_and_scrubbed_response() {
 }
 
 #[test]
-fn census_supplies_read_metadata_without_another_envelope_command() {
-    let b = backend(vec![
-        (page(5000, 1), output(ENVELOPES)),
-        (read_args(), output(MESSAGE)),
-    ]);
-    let listed = b.list("Inbox", usize::MAX).unwrap();
-    let message = b.read(&listed[0].at).unwrap();
-    assert_eq!(message.envelope.key, listed[0].key);
-}
-
-#[test]
-fn fresh_find_replaces_cached_flags_before_mover_read() {
-    let mut updated: Value = serde_json::from_str(ENVELOPES).unwrap();
-    updated["envelopes"][0]["flags"] = json!([{"raw": "\\Flagged", "iana": "flagged"}]);
-    let b = backend(vec![
-        (page(5000, 1), output(ENVELOPES)),
-        (page(5000, 1), output(&updated.to_string())),
-        (read_args(), output(MESSAGE)),
-    ]);
-    let listed = b.list("Inbox", usize::MAX).unwrap();
-    let at = b.find("Inbox", &listed[0].key).unwrap().unwrap();
-    assert!(b.read(&at).unwrap().envelope.flagged);
-}
-
-fn last_page() -> CommandOutput {
-    let mut v: Value = serde_json::from_str(&full_page()).unwrap();
-    let extra: Value = serde_json::from_str(ENVELOPES).unwrap();
-    v["envelopes"]
-        .as_array_mut()
-        .unwrap()
-        .extend(extra["envelopes"].as_array().unwrap().clone());
-    v["nextPage"] = Value::Null;
-    output(&v.to_string())
-}
-
-#[test]
-fn incomplete_second_response_fails_without_growing_again() {
-    for repeated in [true, false] {
-        let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
-        v["total"] = json!(502);
-        if repeated {
-            v["nextPage"] = json!("2");
-        } else {
-            v["envelopes"] = json!([]);
-        }
-        let h = backend(vec![
-            (page(5000, 1), output(&full_page())),
-            (page(503, 1), output(&v.to_string())),
-        ]);
-        assert!(matches!(
-            h.list("Inbox", usize::MAX),
-            Err(BackendError::Other(_))
-        ));
-    }
-}
-
-#[test]
 fn partial_results_are_never_accepted() {
     for success in [true, false] {
         let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
@@ -759,110 +820,6 @@ fn partial_results_are_never_accepted() {
         assert!(matches!(e, BackendError::Service(_)));
         assert!(!e.to_string().contains("PRIVATE"));
     }
-}
-
-#[test]
-fn unknown_total_never_establishes_a_census() {
-    for cursor in [Value::Null, json!("opaque cursor")] {
-        for find in [false, true] {
-            let mut first: Value = serde_json::from_str(ENVELOPES).unwrap();
-            first["total"] = Value::Null;
-            first["nextPage"] = cursor.clone();
-            let h = backend(vec![(page(5000, 1), output(&first.to_string()))]);
-            let result = if find {
-                h.find("Inbox", &MailKey("absent@example.org".into()))
-                    .map(|_| ())
-            } else {
-                h.list("Inbox", usize::MAX).map(|_| ())
-            };
-            assert!(matches!(result, Err(BackendError::Other(_))));
-        }
-    }
-}
-
-#[test]
-fn exit_two_is_a_refused_command_line() {
-    assert!(matches!(
-        ProcessRunner.run(
-            Path::new("/bin/sh"),
-            &args(&["-c", "exit 2"]),
-            Duration::from_secs(2)
-        ),
-        Err(BackendError::Other(_))
-    ));
-}
-
-#[test]
-fn stable_usage_and_message_limit_codes_are_not_service_outages() {
-    for code in [
-        "usage-invalid",
-        "search-invalid",
-        "search-unsupported",
-        "message-too-complex",
-    ] {
-        let h = backend(vec![(
-            args(&["mailbox", "list"]),
-            output(
-                &json!({"error":"PRIVATE","code":code,"sources":[],"backtrace":null}).to_string(),
-            ),
-        )]);
-        assert!(matches!(h.folders(), Err(BackendError::Other(_))));
-    }
-}
-
-#[test]
-fn move_requires_one_immediate_success() {
-    for response in [
-        r#"{"count":0,"queued":false,"errors":[]}"#,
-        r#"{"count":1,"queued":true,"errors":[]}"#,
-        r#"{"count":1,"queued":false,"errors":[{"code":"permission-denied"}]}"#,
-    ] {
-        let h = backend(vec![(
-            args(&[
-                "message",
-                "move",
-                "--from=Inbox",
-                "--to=Archive",
-                "--",
-                "101",
-            ]),
-            output(response),
-        )]);
-        assert!(h.move_mail(&at(), "Archive").is_err());
-    }
-}
-
-#[test]
-fn missing_pagination_contract_is_rejected() {
-    for field in ["nextPage", "total", "errors"] {
-        let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
-        v.as_object_mut().unwrap().remove(field);
-        let out = CommandOutput {
-            exit_code: Some(0),
-            stdout: serde_json::to_vec(&v).unwrap(),
-            stderr: vec![],
-        };
-        let h = backend(vec![(page(5000, 1), out)]);
-        assert!(matches!(
-            h.list("Inbox", usize::MAX),
-            Err(BackendError::Other(_))
-        ));
-    }
-}
-
-#[test]
-fn duplicate_uid_in_replacement_census_is_rejected() {
-    let mut last: Value = serde_json::from_slice(&last_page().stdout).unwrap();
-    last["total"] = json!(502);
-    last["envelopes"][500]["id"] = json!("uid-0");
-    let h = backend(vec![
-        (page(5000, 1), output(&full_page())),
-        (page(503, 1), output(&last.to_string())),
-    ]);
-    assert!(matches!(
-        h.list("Inbox", usize::MAX),
-        Err(BackendError::Other(_))
-    ));
 }
 
 #[test]
@@ -922,97 +879,6 @@ fn equal_count_replacement_cannot_certify_false_uniqueness_or_absence() {
 }
 
 #[test]
-fn full_page_with_matching_total_needs_no_offset_request() {
-    let mut v: Value = serde_json::from_str(&full_page()).unwrap();
-    v["total"] = json!(500);
-    let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
-    assert_eq!(h.list("Inbox", usize::MAX).unwrap().len(), 500);
-}
-
-#[test]
-fn threading_headers_use_the_existing_read_and_mail_key_normalization() {
-    let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
-    wire["headers"]["inReplyTo"] = json!(["<Parent@Example.org>", "second@example.org"]);
-    wire["headers"]["references"] = json!([
-        "(first) <root@example.org>",
-        "malformed",
-        "<Parent@Example.org>"
-    ]);
-    let h = backend(vec![
-        (page(5000, 1), output(ENVELOPES)),
-        (read_args(), output(&wire.to_string())),
-    ]);
-    let message = h.read(&at()).unwrap();
-    assert_eq!(
-        message.in_reply_to,
-        [
-            MailKey("Parent@Example.org".into()),
-            MailKey("second@example.org".into())
-        ]
-    );
-    assert_eq!(
-        message.references,
-        [
-            MailKey("root@example.org".into()),
-            MailKey("Parent@Example.org".into())
-        ]
-    );
-}
-
-#[test]
-fn messages_without_threading_fields_read_as_empty_lists() {
-    let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
-    wire.as_object_mut().unwrap().remove("headers");
-    let h = backend(vec![
-        (page(5000, 1), output(ENVELOPES)),
-        (read_args(), output(&wire.to_string())),
-    ]);
-    let message = h.read(&at()).unwrap();
-    assert!(message.in_reply_to.is_empty() && message.references.is_empty());
-    let mut old = serde_json::to_value(message).unwrap();
-    old.as_object_mut().unwrap().remove("references");
-    old.as_object_mut().unwrap().remove("in_reply_to");
-    old.as_object_mut().unwrap().remove("list_id");
-    let message: stagecoach_types::Message = serde_json::from_value(old).unwrap();
-    assert_eq!(message.list_id, None);
-    assert!(message.in_reply_to.is_empty() && message.references.is_empty());
-}
-
-#[test]
-fn malformed_thread_header_shapes_report_a_read_error() {
-    for value in [json!("<parent@example.org>"), json!([42])] {
-        let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
-        wire["headers"]["references"] = value;
-        let h = backend(vec![
-            (page(5000, 1), output(ENVELOPES)),
-            (read_args(), output(&wire.to_string())),
-        ]);
-        assert!(matches!(h.read(&at()), Err(BackendError::Other(_))));
-    }
-}
-
-#[test]
-fn malformed_thread_header_container_reports_a_read_error() {
-    for value in [
-        json!([]),
-        json!("invalid"),
-        Value::Null,
-        json!(false),
-        json!(42),
-    ] {
-        let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
-        wire["headers"] = value;
-        let h = backend(vec![
-            (page(5000, 1), output(ENVELOPES)),
-            (read_args(), output(&wire.to_string())),
-        ]);
-        assert!(
-            matches!(h.read(&at()), Err(BackendError::Other(reason)) if reason.contains("invalid himalaya headers JSON"))
-        );
-    }
-}
-
-#[test]
 fn list_id_uses_the_recorded_read_shape_and_unfolds_continuations() {
     let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
     for (field, expected) in [
@@ -1035,19 +901,6 @@ fn list_id_uses_the_recorded_read_shape_and_unfolds_continuations() {
             (read_args(), output(&wire.to_string())),
         ]);
         assert_eq!(h.read(&at()).unwrap().list_id.as_deref(), expected);
-    }
-}
-
-#[test]
-fn malformed_list_id_returns_a_read_error() {
-    for field in [json!(42), json!("First line\r\nAnother: header")] {
-        let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
-        wire["headers"]["listId"] = field;
-        let h = backend(vec![
-            (page(5000, 1), output(ENVELOPES)),
-            (read_args(), output(&wire.to_string())),
-        ]);
-        assert!(h.read(&at()).is_err());
     }
 }
 

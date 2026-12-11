@@ -704,48 +704,71 @@ mod tests {
         }
     }
     #[test]
-    fn proposed_and_current_attendees_and_recurrence_refuse_before_intent() {
-        for field in 0..3 {
+    fn attendees_recurrence_and_stale_revision_refuse_before_any_intent_in_precedence_order() {
+        // A proposal that carries attendees or recurrence, and a current object that
+        // does, are refused for events and to-dos alike before an intent is recorded.
+        for is_todo in [false, true] {
             let store = stagecoach_store::SqliteStore::in_memory().unwrap();
             let backend = backend();
-            let c = execute(&backend, &store, Write::Create(event())).unwrap();
+            let fresh = if is_todo {
+                super::todo_tests::todo(None)
+            } else {
+                event()
+            };
+            let c = execute(&backend, &store, Write::Create(fresh)).unwrap();
             let e = applied(&c);
-            let mut forbidden = e.clone();
-            match field {
-                0 => forbidden.attendees.push(Attendee {
-                    address: "mailto:guest@example.test".into(),
-                    status: None,
-                }),
-                1 => forbidden.recurring = true,
-                _ => forbidden.recurrence_id = Some("override".into()),
+            for field in ["attendees", "recurring", "override"] {
+                if is_todo && field == "attendees" {
+                    continue;
+                }
+                let mut forbidden = e.clone();
+                match field {
+                    "attendees" => forbidden.attendees.push(Attendee {
+                        address: "mailto:guest@example.test".into(),
+                        status: None,
+                    }),
+                    "recurring" => forbidden.recurring = true,
+                    _ => forbidden.recurrence_id = Some("override".into()),
+                }
+                assert!(
+                    execute(&backend, &store, Write::Create(forbidden.clone())).is_err(),
+                    "{field}"
+                );
+                assert!(
+                    execute(
+                        &backend,
+                        &store,
+                        Write::Update {
+                            event: forbidden.clone(),
+                            revision: e.revision.clone().unwrap()
+                        }
+                    )
+                    .is_err(),
+                    "{field}"
+                );
+                *backend.events.borrow_mut() = vec![forbidden];
+                assert!(
+                    execute(
+                        &backend,
+                        &store,
+                        Write::Delete {
+                            calendar: e.calendar.clone(),
+                            id: e.id.clone(),
+                            revision: e.revision.clone().unwrap()
+                        }
+                    )
+                    .is_err(),
+                    "{field}"
+                );
+                assert!(
+                    execute(&backend, &store, Write::Undo(c.id)).is_err(),
+                    "{field}"
+                );
+                assert_eq!(store.calendar_changes().unwrap().len(), 1, "{field}");
             }
-            assert!(execute(&backend, &store, Write::Create(forbidden.clone())).is_err());
-            assert!(execute(
-                &backend,
-                &store,
-                Write::Update {
-                    event: forbidden.clone(),
-                    revision: e.revision.clone().unwrap()
-                }
-            )
-            .is_err());
-            *backend.events.borrow_mut() = vec![forbidden];
-            assert!(execute(
-                &backend,
-                &store,
-                Write::Delete {
-                    calendar: e.calendar.clone(),
-                    id: e.id.clone(),
-                    revision: e.revision.clone().unwrap()
-                }
-            )
-            .is_err());
-            assert!(execute(&backend, &store, Write::Undo(c.id)).is_err());
-            assert_eq!(store.calendar_changes().unwrap().len(), 1);
         }
-    }
-    #[test]
-    fn first_preflight_checks_revision_before_attendee_and_recurrence_safety() {
+        // A stale revision is reported first: the conflict wins over the attendee and
+        // recurrence safety refusals, and nothing is recorded either way.
         for operation in ["update", "delete", "undo_create", "undo_update"] {
             for field in ["attendees", "recurring", "override"] {
                 for stale in [true, false] {
@@ -822,7 +845,7 @@ mod todo_tests {
     use stagecoach_store::SqliteStore;
     use stagecoach_types::calendar::Component;
 
-    fn todo(due: Option<&str>) -> Event {
+    pub(super) fn todo(due: Option<&str>) -> Event {
         Event {
             id: String::new(),
             uid: "todo-durable".into(),
@@ -852,7 +875,7 @@ mod todo_tests {
     }
 
     #[test]
-    fn durable_todo_create_complete_and_undo_share_the_event_path() {
+    fn durable_todo_writes_share_the_event_path_and_its_protective_trails() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let store = SqliteStore::open(&path).unwrap();
@@ -898,33 +921,8 @@ mod todo_tests {
         assert_eq!(restored.completed, None);
         assert_eq!(restored.uid, "todo-durable");
         assert_eq!(restored.due, Some(EventTime::Date("2026-11-20".into())));
-    }
-
-    #[test]
-    fn recurring_todo_writes_are_refused_before_any_intent() {
-        for field in 0..2 {
-            let store = stagecoach_store::SqliteStore::in_memory().unwrap();
-            let backend = backend();
-            let mut forbidden = todo(None);
-            match field {
-                0 => forbidden.recurring = true,
-                _ => forbidden.recurrence_id = Some("override".into()),
-            }
-            assert!(execute(&backend, &store, Write::Create(forbidden)).is_err());
-            assert!(store.calendar_changes().unwrap().is_empty());
-        }
-    }
-
-    #[test]
-    fn todo_conflicts_and_crashes_leave_the_same_protective_trails_as_events() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
-        let store = SqliteStore::open(&path).unwrap();
-        let backend = backend();
-        let created = execute(&backend, &store, Write::Create(todo(None))).unwrap();
-        let made = applied(&created);
         // A stale revision conflicts in preflight, before any intent: nothing is recorded.
-        let mut edited = made.clone();
+        let mut edited = restored.clone();
         edited.title = "Edited".into();
         let before = store.calendar_changes().unwrap().len();
         assert!(matches!(

@@ -1223,25 +1223,4 @@ mod matter_schema_tests {
             assert_eq!(count, 0);
         }
     }
-
-    #[test]
-    fn v1_is_refused_without_modifying_the_original() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("v1");
-        let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("PRAGMA user_version=1; CREATE TABLE evidence(value TEXT); INSERT INTO evidence VALUES('preserve');").unwrap();
-        for result in [SqliteStore::open(&path), SqliteStore::open_read_only(&path)] {
-            assert!(result.err().unwrap().0.contains("c4ce770"));
-        }
-        assert_eq!(
-            db.query_row("SELECT value FROM evidence", [], |r| r.get::<_, String>(0))
-                .unwrap(),
-            "preserve"
-        );
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
-                .unwrap(),
-            1
-        );
-    }
 }

@@ -86,24 +86,37 @@ fn concurrent_callers_receive_their_own_serialized_response() {
     assert_eq!(numbers, [1, 2, 3, 4]);
 }
 #[test]
-fn death_hang_and_interleaved_noise_fail_without_replay_then_fall_back() {
-    for script in [
-        "sys.exit(7)",
-        "time.sleep(30)",
-        "for line in sys.stdin:\n print('interleaved log',flush=True)\n print('{}',flush=True)",
+fn death_hang_noise_and_unterminated_frames_fail_without_replay_then_fall_back() {
+    // (child script, timeout for the failing call). Whatever breaks the frame — the
+    // child dying, hanging, logging between frames, or leaving a frame unterminated —
+    // fails that call within its deadline without replaying it; the next call falls
+    // back to a one-shot run.
+    for (script, timeout) in [
+        ("sys.exit(7)", Duration::from_millis(100)),
+        ("time.sleep(30)", Duration::from_millis(100)),
+        (
+            "for line in sys.stdin:\n print('interleaved log',flush=True)\n print('{}',flush=True)",
+            Duration::from_millis(100),
+        ),
+        (
+            "sys.stdin.readline()\nsys.stdout.write('{}');sys.stdout.flush()\nsys.exit(0)",
+            Duration::from_millis(200),
+        ),
+        (
+            "sys.stdin.readline()\nsys.stdout.write('{}');sys.stdout.flush()\ntime.sleep(30)",
+            Duration::from_millis(200),
+        ),
     ] {
         let fake = FakeChild::new(script);
         let runner = SessionRunner::default();
         let start = Instant::now();
-        assert!(runner
-            .run(&fake.0, &args("list"), Duration::from_millis(100))
-            .is_err());
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(runner.run(&fake.0, &args("list"), timeout).is_err());
+        assert!(start.elapsed() < Duration::from_secs(2), "{script}");
         let out = runner
             .run(&fake.0, &args("list"), Duration::from_secs(2))
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(v["fallback"], true);
+        assert_eq!(v["fallback"], true, "{script}");
     }
 }
 #[test]
@@ -165,24 +178,6 @@ fn drop_kills_session_and_inherited_helpers() {
             assert!(Instant::now() < deadline, "session process survived drop");
             std::thread::sleep(Duration::from_millis(10));
         }
-    }
-}
-
-#[test]
-fn unterminated_frames_fail_without_replay_then_fall_back() {
-    for ending in ["sys.exit(0)", "time.sleep(30)"] {
-        let fake = FakeChild::new(&format!(
-            "sys.stdin.readline()\nsys.stdout.write('{{}}');sys.stdout.flush()\n{ending}"
-        ));
-        let runner = SessionRunner::default();
-        assert!(runner
-            .run(&fake.0, &args("list"), Duration::from_millis(200))
-            .is_err());
-        let out = runner
-            .run(&fake.0, &args("list"), Duration::from_secs(2))
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(v["fallback"], true);
     }
 }
 

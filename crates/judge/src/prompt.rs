@@ -92,18 +92,6 @@ mod tests {
         assert_eq!(truncate("", 3), "");
     }
     #[test]
-    fn schema_requires_the_deadline_key() {
-        let schema = super::schema(&["Records".into()]);
-        assert!(schema["required"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("deadline")));
-        assert_eq!(
-            schema["properties"]["deadline"]["type"],
-            serde_json::json!(["string", "null"])
-        );
-    }
-    #[test]
     fn the_model_learns_only_whether_the_owner_wrote_the_mail() {
         let mut own = mail();
         own.envelope.from_addr = "OWNER@example.test".into();

@@ -65,6 +65,620 @@ fn read(row: serde_json::Value) -> serde_json::Value {
 const FROM: &str = "2026-11-15T00:00:00Z";
 const TO: &str = "2026-11-16T00:00:00Z";
 
+fn own_row() -> serde_json::Value {
+    let mut value = row();
+    value["attendees"] = json!([]);
+    value
+}
+fn own(backend: &Calendula<Runner>, runner: &Runner) -> Event {
+    runner.reply(read(own_row()));
+    backend.get("cal", "object-1.ics").unwrap()
+}
+fn failed(runner: &Runner, message: &str) {
+    runner.replies.borrow_mut().push_back(CommandOutput {
+        success: false,
+        stdout: serde_json::to_vec(
+            &json!({"code":null,"error":"operation failed","sources":[message]}),
+        )
+        .unwrap(),
+        stderr: vec![],
+    });
+}
+fn write_read(row: serde_json::Value, confirmed: bool) -> serde_json::Value {
+    let mut result = read(row);
+    if confirmed {
+        result["contents"] = json!(result["contents"].as_str().unwrap().replace(
+            "END:VEVENT",
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:guest@example.test\r\nEND:VEVENT",
+        ));
+    }
+    result
+}
+
+// Test-only authorization fixture; production confirmation has one MCP call site.
+fn execute_confirmed(
+    backend: &dyn stagecoach_types::calendar::CalendarBackend,
+    store: &dyn stagecoach_types::Store,
+    write: stagecoach_journal::calendar::Write,
+) -> Result<stagecoach_types::calendar::CalendarChange, stagecoach_types::calendar::CalendarError> {
+    stagecoach_journal::calendar::execute_locked(
+        backend,
+        &stagecoach_types::OpLockGuard::acquire(store)?,
+        write,
+        stagecoach_journal::calendar::WriteIntent::Confirmed { set_id: "fixture" },
+    )
+}
+
+fn new_todo() -> Event {
+    Event {
+        id: String::new(),
+        uid: "todo-write".into(),
+        recurrence_id: None,
+        recurring: false,
+        component: stagecoach_types::calendar::Component::Todo,
+        timezone: None,
+        organizer: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        calendar: "cal".into(),
+        title: "Write path".into(),
+        start: None,
+        end: None,
+        due: Some(EventTime::Date("2026-11-20".into())),
+        completed: None,
+        priority: None,
+        location: None,
+        description: None,
+        attendees: vec![],
+        recurrence: None,
+        revision: None,
+        source: None,
+        busy: false,
+    }
+}
+
+#[test]
+fn structured_read_preserves_source_revision_attendees_and_uid_and_rejects_legacy_shapes() {
+    let (backend, runner) = adapter();
+    let output = read(row());
+    runner.reply(output.clone());
+    let event = backend.get("cal;literal", "object-1.ics").unwrap();
+    assert_eq!(event.id, "object-1.ics");
+    assert_eq!(event.uid, "event-1");
+    assert_eq!(event.title, "Meeting, hello");
+    assert_eq!(event.description.as_deref(), Some("First\nSecond"));
+    assert_eq!(event.attendees[0].address, "mailto:guest@example.test");
+    assert_eq!(event.attendees[0].status.as_deref(), Some("ACCEPTED"));
+    assert_eq!(event.source.as_deref(), output["contents"].as_str());
+    assert_eq!(event.revision.as_deref(), Some("\"revision-1\""));
+    assert!(serde_json::to_value(&event)
+        .unwrap()
+        .get("source")
+        .is_none());
+    assert!(runner.calls.borrow()[0].contains(&"--calendar=cal;literal".into()));
+    // The pre-item read shape, and an object holding several components, are errors
+    // for the single-item API: the latter is only readable through get_object.
+    runner.reply(json!({"message":"old raw calendar"}));
+    assert!(backend.get("cal", "object-1.ics").is_err());
+    runner.reply(json!({"contents":"private", "events":[row(),row()]}));
+    assert!(backend.get("cal", "object-1.ics").is_err());
+}
+#[test]
+fn ranges_use_structured_rows_without_per_event_processes_and_skip_todo_only_lists() {
+    let (backend, runner) = adapter();
+    runner.reply(json!({"calendars":[{"id":"cal","name":"Calendar"}]}));
+    let mut transparent = row();
+    transparent["id"] = json!("object-2.ics");
+    transparent["uid"] = json!("event-2");
+    transparent["transparency"] = json!("TRANSPARENT");
+    runner.reply(json!({"events":[row(),transparent],"nextPage":null}));
+    let busy = backend
+        .free_busy("2026-11-15T01:30:00Z", "2026-11-15T03:00:00Z")
+        .unwrap();
+    assert_eq!(
+        busy,
+        vec![BusyInterval {
+            start: "2026-11-15T01:30:00+00:00".into(),
+            end: "2026-11-15T02:00:00+00:00".into()
+        }]
+    );
+    assert_eq!(runner.calls.borrow().len(), 2);
+    // The protocol-specific listing says which lists accept events: a to-do-only
+    // list is never asked for events, an unrestricted one is read.
+    let (backend, runner) = adapter();
+    runner.reply(serde_json::from_str(include_str!("fixtures/caldav-calendars.json")).unwrap());
+    runner.reply(json!({"events":[],"nextPage":null}));
+    runner.reply(json!({"events":[],"nextPage":null}));
+    assert!(backend.free_busy(FROM, TO).unwrap().is_empty());
+    assert_eq!(runner.calls.borrow().len(), 3);
+    assert!(runner.replies.borrow().is_empty());
+}
+#[test]
+fn unsafe_writes_refuse_before_any_command() {
+    // Proposed attendees or recurrence, a raw source hiding them, and an absent,
+    // weak or wildcard revision: every guard refuses before a command is sent.
+    for (attendees, recurring) in [(true, false), (false, true)] {
+        let (backend, runner) = adapter();
+        let mut r = row();
+        if !attendees {
+            r["attendees"] = json!([]);
+        }
+        r["recurring"] = json!(recurring);
+        runner.reply(read(r));
+        let event = backend.get("cal", "object-1.ics").unwrap();
+        let calls = runner.calls.borrow().len();
+        assert!(backend.create(&event, false).is_err());
+        assert!(backend.update(&event, "\"revision-1\"", false).is_err());
+        assert_eq!(runner.calls.borrow().len(), calls);
+    }
+    let (backend, runner) = adapter();
+    let mut event = own(&backend, &runner);
+    for line in [
+        "ATTENDEE:mailto:hidden@example.test",
+        "RRULE:FREQ=DAILY",
+        "RECURRENCE-ID:20261115T010000Z",
+    ] {
+        event.source = Some(
+            read(own_row())["contents"]
+                .as_str()
+                .unwrap()
+                .replace("END:VEVENT", &format!("{line}\r\nEND:VEVENT")),
+        );
+        assert!(backend.create(&event, false).is_err(), "{line}");
+    }
+    for revision in [
+        "",
+        "*",
+        "W/\"etag\"",
+        "\"one\", \"two\"",
+        "\"injected\r\n\"",
+    ] {
+        assert!(
+            backend.update(&event, revision, false).is_err(),
+            "{revision:?}"
+        );
+        assert!(
+            backend
+                .delete("cal", "object-1.ics", revision, false)
+                .is_err(),
+            "{revision:?}"
+        );
+    }
+    assert_eq!(runner.calls.borrow().len(), 1);
+}
+#[test]
+fn object_read_keeps_series_and_overrides_and_private_source() {
+    let (backend, runner) = adapter();
+    let mut master = own_row();
+    master["recurring"] = json!(true);
+    let mut occurrence = master.clone();
+    occurrence["recurrenceId"] = json!("20261115T010000Z");
+    runner.reply(json!({"contents":"private","events":[master,occurrence]}));
+    let object = backend.get_object("cal", "object-1.ics").unwrap();
+    assert_eq!(object.events.len(), 2);
+    assert!(object.events[0].recurring);
+    assert_eq!(
+        object.events[1].recurrence_id.as_deref(),
+        Some("20261115T010000Z")
+    );
+    assert!(!serde_json::to_string(&object).unwrap().contains("private"));
+}
+
+/// One adapter mutation, as the three call sites name them.
+fn mutate(
+    operation: &str,
+    backend: &Calendula<Runner>,
+    event: &Event,
+) -> Result<CalendarMutation, CalendarError> {
+    match operation {
+        "create" => backend.create(event, false),
+        "update" => backend.update(event, "\"revision-1\"", false),
+        _ => backend.delete("cal", "object-1.ics", "\"revision-1\"", false),
+    }
+}
+#[test]
+fn adapter_mutations_map_server_outcomes_and_never_retry() {
+    // Every operation against every server outcome. The preflight read precedes an
+    // update or delete; a receipt with queued false is followed by a read-back whose
+    // failure is uncertainty, never an application and never a retry.
+    for operation in ["create", "update", "delete"] {
+        // Applied: create adopts the receipt identity and reads the new revision;
+        // update reads the written object back; delete verifies the object is gone.
+        let (backend, runner) = adapter();
+        let event = own(&backend, &runner);
+        if operation != "create" {
+            runner.reply(read(own_row()));
+        }
+        let mut relocated = own_row();
+        relocated["id"] = json!("relocated.ics");
+        relocated["etag"] = json!("\"new\"");
+        if operation == "create" {
+            runner.reply(json!({"id":"relocated.ics"}));
+            runner.reply(read(relocated));
+        } else {
+            runner.reply(json!({"id":"object-1.ics","queued":false}));
+            if operation == "delete" {
+                failed(&runner, "WebDAV server returned HTTP 404");
+            } else {
+                runner.reply(read(own_row()));
+            }
+        }
+        match (operation, mutate(operation, &backend, &event).unwrap()) {
+            (
+                "create",
+                CalendarMutation::Applied {
+                    object_id,
+                    event: Some(event),
+                },
+            ) => {
+                assert_eq!(object_id, "relocated.ics");
+                assert_eq!(event.revision.as_deref(), Some("\"new\""));
+                assert!(runner
+                    .calls
+                    .borrow()
+                    .last()
+                    .unwrap()
+                    .contains(&"relocated.ics".into()));
+            }
+            ("update", CalendarMutation::Applied { event: Some(_), .. }) => {}
+            ("delete", CalendarMutation::Applied { event: None, .. }) => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(runner.replies.borrow().is_empty());
+        // A server precondition failure is a conflict: one command, no retry.
+        let (backend, runner) = adapter();
+        let event = own(&backend, &runner);
+        if operation != "create" {
+            runner.reply(read(own_row()));
+        }
+        failed(&runner, "WebDAV server returned HTTP 412: precondition");
+        assert!(
+            matches!(
+                mutate(operation, &backend, &event),
+                Err(CalendarError::Conflict(_))
+            ),
+            "{operation}"
+        );
+        assert!(runner.replies.borrow().is_empty());
+        let calls = runner.calls.borrow();
+        let last = calls.last().unwrap();
+        assert!(last.contains(&"--calendar=cal".into()));
+        if operation != "create" {
+            assert!(last.contains(&"--if-match=\"revision-1\"".into()));
+            assert!(last.contains(&"object-1.ics".into()));
+        }
+        drop(calls);
+        // A queued receipt, or a failed read-back after a receipt, is uncertainty.
+        for queued in [false, true] {
+            let (backend, runner) = adapter();
+            let event = own(&backend, &runner);
+            if operation != "create" {
+                runner.reply(read(own_row()));
+            }
+            runner.reply(json!({"id":"object-1.ics","queued":queued}));
+            if !queued {
+                failed(&runner, "private transport failure");
+            }
+            let result = mutate(operation, &backend, &event).unwrap();
+            assert!(
+                if queued {
+                    matches!(result, CalendarMutation::Queued { .. })
+                } else {
+                    matches!(result, CalendarMutation::Unconfirmed { .. })
+                },
+                "{operation}"
+            );
+            assert!(runner.replies.borrow().is_empty());
+        }
+        // The preflight read finding attendees, recurrence or a new revision refuses
+        // the update or delete after exactly that one read.
+        if operation != "create" {
+            for property in ["attendees", "recurring", "recurrenceId", "etag"] {
+                let (backend, runner) = adapter();
+                let event = own(&backend, &runner);
+                let mut current = own_row();
+                current[property] = match property {
+                    "attendees" => row()["attendees"].clone(),
+                    "recurring" => json!(true),
+                    "recurrenceId" => json!("20261115T010000Z"),
+                    _ => json!("\"changed\""),
+                };
+                runner.reply(read(current));
+                assert!(
+                    mutate(operation, &backend, &event).is_err(),
+                    "{operation}/{property}"
+                );
+                assert_eq!(runner.calls.borrow().len(), 2);
+            }
+        }
+    }
+}
+
+#[test]
+fn todo_census_reads_the_raw_item_list_skips_other_components_and_unfolds_declarations() {
+    let (backend, runner) = adapter();
+    let vtodo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Call the bank\r\nDUE;VALUE=DATE:20261120\r\nSTATUS:NEEDS-ACTION\r\nPRIORITY:5\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let vevent = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:event-9\r\nDTSTART:20261115T010000Z\r\nDTEND:20261115T020000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    // The component kind comes from unfolded content: a folded `BEGIN:VTO\r\n DO` is
+    // a to-do, a folded `BEGIN:VE\r\n VENT` is not.
+    let folded_todo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTO\r\n DO\r\nUID:folded-1\r\nSUMMARY:Call the dentist\r\nDUE;VALUE=DATE:20261120\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let folded_event = "BEGIN:VCALENDAR\r\nBEGIN:VE\r\n VENT\r\nUID:e1\r\nDTSTART:20261115T010000Z\r\nDTEND:20261115T020000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    runner.reply(json!({
+        "items": [
+            {"id": "todo-1.ics", "calendarId": "cal", "etag": "\"t1\"", "contents": vtodo.as_bytes()},
+            {"id": "event-9.ics", "calendarId": "cal", "etag": "\"e9\"", "contents": vevent.as_bytes()},
+            {"id": "folded-1.ics", "calendarId": "cal", "etag": "\"f1\"", "contents": folded_todo.as_bytes()},
+            {"id": "e1.ics", "calendarId": "cal", "etag": "\"e1\"", "contents": folded_event.as_bytes()},
+        ],
+        "nextPage": null
+    }));
+    let todos = backend.todos("cal").unwrap();
+    let todos = &todos.todos;
+    assert_eq!(todos.len(), 2, "only the VTODOs, folded or not, are to-dos");
+    let plain = todos.iter().find(|t| t.uid == "todo-1").unwrap();
+    assert_eq!(plain.title, "Call the bank");
+    assert_eq!(plain.due, Some(EventTime::Date("2026-11-20".into())));
+    assert_eq!(plain.status.as_deref(), Some("NEEDS-ACTION"));
+    assert_eq!(plain.priority, Some(5));
+    assert_eq!(plain.revision.as_deref(), Some("\"t1\""));
+    let folded = todos.iter().find(|t| t.uid == "folded-1").unwrap();
+    assert_eq!(folded.title, "Call the dentist");
+    assert_eq!(folded.due, Some(EventTime::Date("2026-11-20".into())));
+    assert!(todos
+        .iter()
+        .all(|t| t.component == stagecoach_types::calendar::Component::Todo));
+    assert_eq!(runner.calls.borrow()[0][4], "item");
+    assert_eq!(runner.calls.borrow()[0][5], "list");
+    assert!(runner.calls.borrow()[0].contains(&"--page-size=0".into()));
+    // A paged census is an error, never a silent truncation.
+    runner.reply(json!({"items": [], "nextPage": "2"}));
+    assert!(backend.todos("cal").is_err());
+
+    // A large but complete census succeeds: ordinary historical calendar size must not
+    // fail agenda (finding 6). 1,001 events and 1,200 to-dos all come back.
+    let mut items: Vec<serde_json::Value> = (0..1001)
+        .map(|n| {
+            json!({"id": format!("event-{n}.ics"), "contents":
+                format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:event-{n}\r\nDTSTART:20261115T010000Z\r\nDTEND:20261115T020000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").as_bytes()})
+        })
+        .collect();
+    items.extend((0..1200).map(|n| {
+        json!({"id": format!("todo-{n}.ics"), "contents":
+            format!("BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:todo-{n}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n").as_bytes()})
+    }));
+    runner.reply(json!({"items": items, "nextPage": null}));
+    let all = backend.todos("cal").unwrap();
+    let all = &all.todos;
+    assert_eq!(all.len(), 1200, "events are filtered out, every to-do kept");
+    assert!(all
+        .iter()
+        .all(|t| t.component == stagecoach_types::calendar::Component::Todo));
+}
+
+#[test]
+fn todo_create_readbacks_record_the_verified_object_or_keep_the_receipt() {
+    use stagecoach_journal::calendar::{execute, Write};
+    use stagecoach_types::Store;
+    // What the read-backs answer after the receipt, and the mutation the durable
+    // record keeps: verified on the third read, or uncertainty with the receipt.
+    #[derive(Clone)]
+    enum Step {
+        Missing,
+        Reply(serde_json::Value),
+    }
+    use Step::*;
+    let mut no_revision = json!({"contents": "__last_written_source__"});
+    no_revision["events"] = json!([]);
+    for (readbacks, verified) in [
+        (
+            vec![
+                Missing,
+                Missing,
+                Reply(json!({"contents": "__last_written_source__", "events": []})),
+                Reply(json!({"contents": "__last_written_source__", "etag": "after"})),
+            ],
+            true,
+        ),
+        (
+            vec![
+                Missing,
+                Reply(json!({"contents": "__last_written_source__", "events": []})),
+                Reply(no_revision),
+            ],
+            false,
+        ),
+        (vec![Missing, Missing, Missing, Missing], false),
+    ] {
+        let (backend, runner) = adapter();
+        let store = stagecoach_store::SqliteStore::in_memory().unwrap();
+        runner.reply(json!({"id": "assigned.ics"}));
+        for step in &readbacks {
+            match step {
+                Missing => failed(&runner, "WebDAV server returned HTTP 404"),
+                Reply(reply) => runner.reply(reply.clone()),
+            }
+        }
+        let change = execute(&backend, &store, Write::Create(new_todo())).unwrap();
+        let saved = store.calendar_change(change.id).unwrap().unwrap();
+        let reads = runner.calls.borrow();
+        for call in &reads[1..] {
+            assert_eq!(call[5..], ["read", "--calendar=cal", "--", "assigned.ics"]);
+        }
+        drop(reads);
+        assert!(runner.replies.borrow().is_empty(), "verified={verified}");
+        if verified {
+            assert!(matches!(saved.mutation, Some(CalendarMutation::Applied {
+                object_id, event: Some(read),
+            }) if object_id == "assigned.ics" && read.revision.as_deref() == Some("after")));
+            assert!(saved.undo.is_some());
+        } else {
+            assert_eq!(
+                saved.mutation,
+                Some(CalendarMutation::Unconfirmed {
+                    object_id: Some("assigned.ics".into()),
+                })
+            );
+            assert!(saved.undo.is_none());
+        }
+    }
+}
+#[test]
+fn todo_writes_use_the_item_command_family_and_apply_a_z_spelled_completion() {
+    let (backend, runner) = adapter();
+    let mut todo = new_todo();
+    // Create: receipt, then the read-back through `event read` (empty for a VTODO) and
+    // `item read`, both echoing the exact source this process wrote.
+    runner.reply(json!({"id": "todo-write.ics"}));
+    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
+    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"after\""}));
+    match backend.create(&todo, false).unwrap() {
+        CalendarMutation::Applied { object_id, event } => {
+            assert_eq!(object_id, "todo-write.ics");
+            assert_eq!(event.unwrap().revision.as_deref(), Some("\"after\""));
+        }
+        other => panic!("{other:?}"),
+    }
+    let create_call = runner.calls.borrow()[0].clone();
+    assert!(create_call.contains(&"item".into()));
+    assert!(create_call.contains(&"create".into()));
+    assert!(create_call.last().unwrap().contains("BEGIN:VTODO"));
+    // Complete: an update of status through `item update --if-match`. The preflight
+    // reads the current object (event read then item read), the command replaces the
+    // source, and the read-back confirms the whole written bytes.
+    todo.id = "todo-write.ics".into();
+    todo.status = Some("COMPLETED".into());
+    todo.completed = Some("2026-11-19T22:00:00+00:00".into());
+    // Preflight reads the current object at the revision being replaced...
+    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
+    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"after\""}));
+    runner.reply(json!({"id": "todo-write.ics", "queued": false}));
+    // ...then the read-back sees the new revision.
+    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
+    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"after2\""}));
+    assert!(matches!(
+        backend.update(&todo, "\"after\"", false).unwrap(),
+        CalendarMutation::Applied { .. }
+    ));
+    let update_call = runner.calls.borrow()[5].clone();
+    assert!(update_call.contains(&"item".into()));
+    assert!(update_call.contains(&"update".into()));
+    assert!(update_call.contains(&"--if-match=\"after\"".into()));
+    // A delete request reads the live component and refuses before sending DELETE.
+    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
+    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"after2\""}));
+    assert!(backend
+        .delete("cal", "todo-write.ics", "\"after2\"", false)
+        .is_err());
+    assert!(!runner
+        .calls
+        .borrow()
+        .iter()
+        .any(|call| call.contains(&"delete".into())));
+    assert!(runner.replies.borrow().is_empty());
+    // Finding 1 (review probe): through the durable path, completing with the default
+    // `Z` timestamp reads back as applied through the real serialization round trip,
+    // not Unconfirmed, and the change offers undo.
+    use stagecoach_journal::calendar::{execute, Write};
+    use stagecoach_types::{calendar::Component, Store};
+    let store = stagecoach_store::SqliteStore::in_memory().unwrap();
+    let mut todo = new_todo();
+    todo.uid = "todo-z".into();
+    todo.title = "Z completion".into();
+    todo.due = Some(EventTime::DateTime("2026-11-20T09:00:00+11:00".into()));
+    runner.reply(json!({"id": "todo-z.ics"}));
+    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
+    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"r1\""}));
+    let created = execute(&backend, &store, Write::Create(todo)).unwrap();
+    let made = match created.mutation.as_ref().unwrap() {
+        CalendarMutation::Applied { event: Some(e), .. } => e.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(made.component, Component::Todo);
+    // Complete it with a `Z`-spelled timestamp, exactly as calendar.complete defaults.
+    // The durable path reads the current object twice (intent preflight, then the
+    // adapter's own conditional preflight), then the command and the read-back.
+    let mut done = made.clone();
+    done.status = Some("COMPLETED".into());
+    done.completed = Some("2026-11-19T22:00:00Z".into());
+    for _ in 0..2 {
+        runner.reply(json!({"contents": "__last_written_source__", "events": []}));
+        runner.reply(json!({"contents": "__last_written_source__", "etag": "\"r1\""}));
+    }
+    runner.reply(json!({"id": "todo-z.ics", "queued": false}));
+    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
+    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"r2\""}));
+    let completed = execute(
+        &backend,
+        &store,
+        Write::Update {
+            event: done,
+            revision: "\"r1\"".into(),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(completed.mutation, Some(CalendarMutation::Applied { .. })),
+        "a normal completion must apply: {:?}",
+        completed.mutation
+    );
+    let saved = store.calendar_change(completed.id).unwrap().unwrap();
+    assert!(saved.undo.is_some(), "undo survives a normal completion");
+    assert!(runner.replies.borrow().is_empty());
+}
+#[test]
+fn a_recurring_todo_series_is_readable_in_any_component_order_but_not_writable() {
+    // A master plus its RECURRENCE-ID overrides reads fine (agenda keeps working);
+    // the master is the component without RECURRENCE-ID, not the first one; and the
+    // write gate still refuses every mutation of the series.
+    let master_first = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:series-1\r\nSUMMARY:Water the plants\r\nDUE;VALUE=DATE:20261121\r\nRRULE:FREQ=DAILY\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:series-1\r\nSUMMARY:Water the plants (late)\r\nRECURRENCE-ID:20261121T090000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let override_first = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:series-2\r\nSUMMARY:Late watering\r\nRECURRENCE-ID:20261121T080000Z\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:series-2\r\nSUMMARY:Water the plants\r\nDTSTART:20261120T080000Z\r\nRRULE:FREQ=DAILY\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    for (series, id, etag, late) in [
+        (master_first, "series-1", "s1", "Water the plants (late)"),
+        (override_first, "series-2", "s2", "Late watering"),
+    ] {
+        let (backend, runner) = adapter();
+        runner.reply(json!({
+            "items": [{"id": format!("{id}.ics"), "calendarId": "cal", "etag": format!("\"{etag}\""), "contents": series.as_bytes()}],
+            "nextPage": null
+        }));
+        let todos = backend.todos("cal").unwrap();
+        let todos = &todos.todos;
+        assert_eq!(todos.len(), 1, "{id}");
+        assert_eq!(todos[0].uid, id);
+        assert_eq!(todos[0].title, "Water the plants");
+        assert!(todos[0].recurring, "the series is marked read-only");
+        // Reading the object directly gives the master first, then its overrides.
+        runner.reply(json!({"contents": series, "events": []}));
+        runner.reply(json!({"contents": series, "etag": format!("\"{etag}\"")}));
+        let object = backend.get_object("cal", &format!("{id}.ics")).unwrap();
+        assert_eq!(
+            object.events.len(),
+            2,
+            "the shared contract carries every component"
+        );
+        assert!(object.events[0].recurring);
+        assert_eq!(
+            object.events[0].title, "Water the plants",
+            "the master comes first"
+        );
+        assert_eq!(object.events[1].title, late);
+        // Writes still refuse the multi-component object: each reads the current object
+        // first (event read finds no VEVENT, item read returns the series), then refuses.
+        runner.reply(json!({"contents": series, "events": []}));
+        runner.reply(json!({"contents": series, "etag": format!("\"{etag}\"")}));
+        runner.reply(json!({"contents": series, "events": []}));
+        runner.reply(json!({"contents": series, "etag": format!("\"{etag}\"")}));
+        assert!(backend
+            .update(&todos[0], &format!("\"{etag}\""), false)
+            .is_err());
+        assert!(backend
+            .delete("cal", &format!("{id}.ics"), &format!("\"{etag}\""), false)
+            .is_err());
+        assert!(backend.create(&todos[0], false).is_err());
+    }
+}
+
 #[test]
 fn recorded_calendar_and_empty_range_shapes() {
     let (backend, runner) = adapter();
@@ -121,26 +735,7 @@ fn the_unified_listing_still_answers_when_the_caldav_verb_does_not() {
     assert!(calendars[0].accepts(stagecoach_types::calendar::Component::Todo));
     assert_eq!(runner.calls.borrow()[1][4..6], ["calendar", "list"]);
 }
-#[test]
-fn structured_read_preserves_source_revision_attendees_and_uid() {
-    let (backend, runner) = adapter();
-    let output = read(row());
-    runner.reply(output.clone());
-    let event = backend.get("cal;literal", "object-1.ics").unwrap();
-    assert_eq!(event.id, "object-1.ics");
-    assert_eq!(event.uid, "event-1");
-    assert_eq!(event.title, "Meeting, hello");
-    assert_eq!(event.description.as_deref(), Some("First\nSecond"));
-    assert_eq!(event.attendees[0].address, "mailto:guest@example.test");
-    assert_eq!(event.attendees[0].status.as_deref(), Some("ACCEPTED"));
-    assert_eq!(event.source.as_deref(), output["contents"].as_str());
-    assert_eq!(event.revision.as_deref(), Some("\"revision-1\""));
-    assert!(serde_json::to_value(&event)
-        .unwrap()
-        .get("source")
-        .is_none());
-    assert!(runner.calls.borrow()[0].contains(&"--calendar=cal;literal".into()));
-}
+
 #[test]
 fn date_boundaries_preserve_dst() {
     let (backend, runner) = adapter();
@@ -154,6 +749,7 @@ fn date_boundaries_preserve_dst() {
     let (start, end) = time::event_bounds(&event, Some("Australia/Sydney")).unwrap();
     assert_eq!((end - start).num_hours(), 23);
 }
+
 #[test]
 fn incomplete_or_ambiguous_time_semantics_are_errors() {
     let (backend, runner) = adapter();
@@ -174,6 +770,7 @@ fn incomplete_or_ambiguous_time_semantics_are_errors() {
     runner.reply(read(row()));
     assert!(backend.get("cal", "other").is_err());
 }
+
 #[test]
 fn recurrence_and_override_relations_are_visible() {
     let (backend, runner) = adapter();
@@ -191,33 +788,7 @@ fn recurrence_and_override_relations_are_visible() {
         assert!(backend.events("cal", FROM, TO).unwrap()[0].recurring);
     }
 }
-#[test]
-fn multiple_components_are_not_silently_discarded() {
-    let (backend, runner) = adapter();
-    runner.reply(json!({"contents":"private", "events":[row(),row()]}));
-    assert!(backend.get("cal", "object-1.ics").is_err());
-}
-#[test]
-fn ranges_use_structured_rows_without_per_event_processes() {
-    let (backend, runner) = adapter();
-    runner.reply(json!({"calendars":[{"id":"cal","name":"Calendar"}]}));
-    let mut transparent = row();
-    transparent["id"] = json!("object-2.ics");
-    transparent["uid"] = json!("event-2");
-    transparent["transparency"] = json!("TRANSPARENT");
-    runner.reply(json!({"events":[row(),transparent],"nextPage":null}));
-    let busy = backend
-        .free_busy("2026-11-15T01:30:00Z", "2026-11-15T03:00:00Z")
-        .unwrap();
-    assert_eq!(
-        busy,
-        vec![BusyInterval {
-            start: "2026-11-15T01:30:00+00:00".into(),
-            end: "2026-11-15T02:00:00+00:00".into()
-        }]
-    );
-    assert_eq!(runner.calls.borrow().len(), 2);
-}
+
 #[test]
 fn cancelled_events_do_not_reserve_time() {
     let (backend, runner) = adapter();
@@ -226,23 +797,7 @@ fn cancelled_events_do_not_reserve_time() {
     runner.reply(read(r));
     assert!(!backend.get("cal", "object-1.ics").unwrap().busy);
 }
-#[test]
-fn proposed_attendee_and_recurring_writes_refuse_before_command() {
-    for (attendees, recurring) in [(true, false), (false, true)] {
-        let (backend, runner) = adapter();
-        let mut r = row();
-        if !attendees {
-            r["attendees"] = json!([]);
-        }
-        r["recurring"] = json!(recurring);
-        runner.reply(read(r));
-        let event = backend.get("cal", "object-1.ics").unwrap();
-        let calls = runner.calls.borrow().len();
-        assert!(backend.create(&event, false).is_err());
-        assert!(backend.update(&event, "\"revision-1\"", false).is_err());
-        assert_eq!(runner.calls.borrow().len(), calls);
-    }
-}
+
 #[test]
 fn invalid_input_oversize_incomplete_and_duplicate_census_fail() {
     let (backend, runner) = adapter();
@@ -260,12 +815,7 @@ fn invalid_input_oversize_incomplete_and_duplicate_census_fail() {
     }
     assert_eq!(runner.calls.borrow().len(), 3);
 }
-#[test]
-fn legacy_read_shape_is_rejected() {
-    let (backend, runner) = adapter();
-    runner.reply(json!({"message":"old raw calendar"}));
-    assert!(backend.get("cal", "object-1.ics").is_err());
-}
+
 #[test]
 fn service_and_schema_errors_do_not_echo_process_output() {
     let (backend, runner) = adapter();
@@ -289,6 +839,7 @@ fn service_and_schema_errors_do_not_echo_process_output() {
         .to_string()
         .contains("private"));
 }
+
 #[test]
 fn free_gaps_use_absolute_time_across_midnight_offsets_and_overlaps() {
     let busy = vec![
@@ -312,189 +863,6 @@ fn free_gaps_use_absolute_time_across_midnight_offsets_and_overlaps() {
     assert_eq!(gaps[1].start, "2026-11-16T02:30:00+00:00");
 }
 
-fn own_row() -> serde_json::Value {
-    let mut value = row();
-    value["attendees"] = json!([]);
-    value
-}
-fn own(backend: &Calendula<Runner>, runner: &Runner) -> Event {
-    runner.reply(read(own_row()));
-    backend.get("cal", "object-1.ics").unwrap()
-}
-fn failed(runner: &Runner, message: &str) {
-    runner.replies.borrow_mut().push_back(CommandOutput {
-        success: false,
-        stdout: serde_json::to_vec(
-            &json!({"code":null,"error":"operation failed","sources":[message]}),
-        )
-        .unwrap(),
-        stderr: vec![],
-    });
-}
-#[test]
-fn all_three_mutations_map_server_precondition_failure_without_retry() {
-    for operation in 0..3 {
-        let (backend, runner) = adapter();
-        let event = own(&backend, &runner);
-        if operation > 0 {
-            runner.reply(read(own_row()));
-        }
-        failed(&runner, "WebDAV server returned HTTP 412: precondition");
-        let result = match operation {
-            0 => backend.create(&event, false),
-            1 => backend.update(&event, "\"revision-1\"", false),
-            _ => backend.delete("cal", "object-1.ics", "\"revision-1\"", false),
-        };
-        assert!(
-            matches!(result, Err(CalendarError::Conflict(_))),
-            "{result:?}"
-        );
-        assert!(runner.replies.borrow().is_empty());
-        let calls = runner.calls.borrow();
-        let last = calls.last().unwrap();
-        assert!(last.contains(&"--calendar=cal".into()));
-        if operation > 0 {
-            assert!(last.contains(&"--if-match=\"revision-1\"".into()));
-            assert!(last.contains(&"object-1.ics".into()));
-        }
-    }
-}
-#[test]
-fn create_adopts_receipt_identity_and_reads_revision() {
-    let (backend, runner) = adapter();
-    let event = own(&backend, &runner);
-    runner.reply(json!({"id":"relocated.ics"}));
-    let mut row = own_row();
-    row["id"] = json!("relocated.ics");
-    row["etag"] = json!("\"new\"");
-    runner.reply(read(row));
-    match backend.create(&event, false).unwrap() {
-        CalendarMutation::Applied {
-            object_id,
-            event: Some(event),
-        } => {
-            assert_eq!(object_id, "relocated.ics");
-            assert_eq!(event.revision.as_deref(), Some("\"new\""));
-        }
-        other => panic!("{other:?}"),
-    }
-    assert!(runner
-        .calls
-        .borrow()
-        .last()
-        .unwrap()
-        .contains(&"relocated.ics".into()));
-}
-#[test]
-fn update_reads_back_and_delete_verifies_absence() {
-    let (backend, runner) = adapter();
-    let event = own(&backend, &runner);
-    runner.reply(read(own_row()));
-    runner.reply(json!({"id":"object-1.ics","queued":false}));
-    runner.reply(read(own_row()));
-    assert!(matches!(
-        backend.update(&event, "\"revision-1\"", false).unwrap(),
-        CalendarMutation::Applied { event: Some(_), .. }
-    ));
-    runner.reply(read(own_row()));
-    runner.reply(json!({"id":"object-1.ics","queued":false}));
-    failed(&runner, "WebDAV server returned HTTP 404");
-    assert!(matches!(
-        backend
-            .delete("cal", "object-1.ics", "\"revision-1\"", false)
-            .unwrap(),
-        CalendarMutation::Applied { event: None, .. }
-    ));
-}
-#[test]
-fn queued_and_failed_readbacks_never_claim_application_for_any_write() {
-    for operation in 0..3 {
-        for queued in [false, true] {
-            let (backend, runner) = adapter();
-            let event = own(&backend, &runner);
-            if operation > 0 {
-                runner.reply(read(own_row()));
-            }
-            runner.reply(json!({"id":"object-1.ics","queued":queued}));
-            if !queued {
-                failed(&runner, "private transport failure");
-            }
-            let result = match operation {
-                0 => backend.create(&event, false),
-                1 => backend.update(&event, "\"revision-1\"", false),
-                _ => backend.delete("cal", "object-1.ics", "\"revision-1\"", false),
-            }
-            .unwrap();
-            assert!(if queued {
-                matches!(result, CalendarMutation::Queued { .. })
-            } else {
-                matches!(result, CalendarMutation::Unconfirmed { .. })
-            });
-            assert!(runner.replies.borrow().is_empty());
-        }
-    }
-}
-#[test]
-fn current_attendees_recurrence_and_stale_revision_prevent_update_and_delete() {
-    for property in ["attendees", "recurring", "recurrenceId", "etag"] {
-        for delete in [false, true] {
-            let (backend, runner) = adapter();
-            let event = own(&backend, &runner);
-            let mut current = own_row();
-            current[property] = match property {
-                "attendees" => row()["attendees"].clone(),
-                "recurring" => json!(true),
-                "recurrenceId" => json!("20261115T010000Z"),
-                _ => json!("\"changed\""),
-            };
-            runner.reply(read(current));
-            let result = if delete {
-                backend.delete("cal", "object-1.ics", "\"revision-1\"", false)
-            } else {
-                backend.update(&event, "\"revision-1\"", false)
-            };
-            assert!(result.is_err());
-            assert_eq!(runner.calls.borrow().len(), 2);
-        }
-    }
-}
-#[test]
-fn object_read_keeps_series_and_overrides_and_private_source() {
-    let (backend, runner) = adapter();
-    let mut master = own_row();
-    master["recurring"] = json!(true);
-    let mut occurrence = master.clone();
-    occurrence["recurrenceId"] = json!("20261115T010000Z");
-    runner.reply(json!({"contents":"private","events":[master,occurrence]}));
-    let object = backend.get_object("cal", "object-1.ics").unwrap();
-    assert_eq!(object.events.len(), 2);
-    assert!(object.events[0].recurring);
-    assert_eq!(
-        object.events[1].recurrence_id.as_deref(),
-        Some("20261115T010000Z")
-    );
-    assert!(!serde_json::to_string(&object).unwrap().contains("private"));
-}
-#[test]
-fn raw_source_cannot_hide_attendees_or_recurrence_from_guards() {
-    let (backend, runner) = adapter();
-    let mut event = own(&backend, &runner);
-    for line in [
-        "ATTENDEE:mailto:hidden@example.test",
-        "RRULE:FREQ=DAILY",
-        "RECURRENCE-ID:20261115T010000Z",
-    ] {
-        event.source = Some(
-            read(own_row())["contents"]
-                .as_str()
-                .unwrap()
-                .replace("END:VEVENT", &format!("{line}\r\nEND:VEVENT")),
-        );
-        assert!(backend.create(&event, false).is_err());
-    }
-    assert_eq!(runner.calls.borrow().len(), 1);
-}
-
 #[test]
 fn changed_private_property_after_write_is_unconfirmed() {
     let (backend, runner) = adapter();
@@ -512,6 +880,7 @@ fn changed_private_property_after_write_is_unconfirmed() {
         CalendarMutation::Unconfirmed { .. }
     ));
 }
+
 #[test]
 fn source_edits_preserve_unknown_fields_and_alarms_and_escape_injected_lines() {
     let (backend, runner) = adapter();
@@ -524,35 +893,6 @@ fn source_edits_preserve_unknown_fields_and_alarms_and_escape_injected_lines() {
     assert!(!edited.contains("\r\nATTENDEE:"));
     assert!(edited.lines().all(|l| l.len() <= 75));
     stagecoach_calendula::source::validate(&edited, &event).unwrap();
-}
-#[test]
-fn absent_weak_or_wildcard_revision_cannot_be_used_as_atomic_gate() {
-    let (backend, runner) = adapter();
-    let event = own(&backend, &runner);
-    for revision in [
-        "",
-        "*",
-        "W/\"etag\"",
-        "\"one\", \"two\"",
-        "\"injected\r\n\"",
-    ] {
-        assert!(backend.update(&event, revision, false).is_err());
-        assert!(backend
-            .delete("cal", "object-1.ics", revision, false)
-            .is_err());
-    }
-    assert_eq!(runner.calls.borrow().len(), 1);
-}
-
-fn write_read(row: serde_json::Value, confirmed: bool) -> serde_json::Value {
-    let mut result = read(row);
-    if confirmed {
-        result["contents"] = json!(result["contents"].as_str().unwrap().replace(
-            "END:VEVENT",
-            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:guest@example.test\r\nEND:VEVENT",
-        ));
-    }
-    result
 }
 
 #[test]
@@ -1020,6 +1360,7 @@ fn confirmed_attendee_writes_use_conditional_adapter_and_never_offer_undo() {
         assert!(runner.replies.borrow().is_empty());
     }
 }
+
 #[test]
 fn confirmed_source_preserves_attendee_parameters_and_rejects_hidden_guests_or_injection() {
     use stagecoach_calendula::source;
@@ -1050,73 +1391,6 @@ fn confirmed_source_preserves_attendee_parameters_and_rejects_hidden_guests_or_i
     event.attendees[0].address =
         "mailto:guest@example.test\r\nATTENDEE:mailto:injected@example.test".into();
     assert!(source::render_with(&event, None, true).is_err());
-}
-
-// Test-only authorization fixture; production confirmation has one MCP call site.
-fn execute_confirmed(
-    backend: &dyn stagecoach_types::calendar::CalendarBackend,
-    store: &dyn stagecoach_types::Store,
-    write: stagecoach_journal::calendar::Write,
-) -> Result<stagecoach_types::calendar::CalendarChange, stagecoach_types::calendar::CalendarError> {
-    stagecoach_journal::calendar::execute_locked(
-        backend,
-        &stagecoach_types::OpLockGuard::acquire(store)?,
-        write,
-        stagecoach_journal::calendar::WriteIntent::Confirmed { set_id: "fixture" },
-    )
-}
-
-#[test]
-fn todo_census_reads_the_raw_item_list_and_skips_other_components() {
-    let (backend, runner) = adapter();
-    let vtodo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Call the bank\r\nDUE;VALUE=DATE:20261120\r\nSTATUS:NEEDS-ACTION\r\nPRIORITY:5\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
-    let vevent = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:event-9\r\nDTSTART:20261115T010000Z\r\nDTEND:20261115T020000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-    runner.reply(json!({
-        "items": [
-            {"id": "todo-1.ics", "calendarId": "cal", "etag": "\"t1\"", "contents": vtodo.as_bytes()},
-            {"id": "event-9.ics", "calendarId": "cal", "etag": "\"e9\"", "contents": vevent.as_bytes()},
-        ],
-        "nextPage": null
-    }));
-    let todos = backend.todos("cal").unwrap();
-    let todos = &todos.todos;
-    assert_eq!(todos.len(), 1, "only the VTODO is a to-do");
-    assert_eq!(todos[0].uid, "todo-1");
-    assert_eq!(todos[0].title, "Call the bank");
-    assert_eq!(todos[0].due, Some(EventTime::Date("2026-11-20".into())));
-    assert_eq!(todos[0].status.as_deref(), Some("NEEDS-ACTION"));
-    assert_eq!(todos[0].priority, Some(5));
-    assert_eq!(todos[0].revision.as_deref(), Some("\"t1\""));
-    assert_eq!(
-        todos[0].component,
-        stagecoach_types::calendar::Component::Todo
-    );
-    assert_eq!(runner.calls.borrow()[0][4], "item");
-    assert_eq!(runner.calls.borrow()[0][5], "list");
-    assert!(runner.calls.borrow()[0].contains(&"--page-size=0".into()));
-    // A paged census is an error, never a silent truncation.
-    runner.reply(json!({"items": [], "nextPage": "2"}));
-    assert!(backend.todos("cal").is_err());
-
-    // A large but complete census succeeds: ordinary historical calendar size must not
-    // fail agenda (finding 6). 1,001 events and 1,200 to-dos all come back.
-    let mut items: Vec<serde_json::Value> = (0..1001)
-        .map(|n| {
-            json!({"id": format!("event-{n}.ics"), "contents":
-                format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:event-{n}\r\nDTSTART:20261115T010000Z\r\nDTEND:20261115T020000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").as_bytes()})
-        })
-        .collect();
-    items.extend((0..1200).map(|n| {
-        json!({"id": format!("todo-{n}.ics"), "contents":
-            format!("BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:todo-{n}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n").as_bytes()})
-    }));
-    runner.reply(json!({"items": items, "nextPage": null}));
-    let all = backend.todos("cal").unwrap();
-    let all = &all.todos;
-    assert_eq!(all.len(), 1200, "events are filtered out, every to-do kept");
-    assert!(all
-        .iter()
-        .all(|t| t.component == stagecoach_types::calendar::Component::Todo));
 }
 
 #[test]
@@ -1156,328 +1430,6 @@ fn get_object_reads_a_vtodo_through_the_item_api() {
     runner.reply(json!({"contents": raw, "etag": "\"r9\""}));
     let one = backend.get("cal", "todo-2.ics").unwrap();
     assert_eq!(one.title, "Renew passport");
-}
-
-fn new_todo() -> Event {
-    Event {
-        id: String::new(),
-        uid: "todo-write".into(),
-        recurrence_id: None,
-        recurring: false,
-        component: stagecoach_types::calendar::Component::Todo,
-        timezone: None,
-        organizer: None,
-        sequence: 0,
-        status: None,
-        transparency: None,
-        calendar: "cal".into(),
-        title: "Write path".into(),
-        start: None,
-        end: None,
-        due: Some(EventTime::Date("2026-11-20".into())),
-        completed: None,
-        priority: None,
-        location: None,
-        description: None,
-        attendees: vec![],
-        recurrence: None,
-        revision: None,
-        source: None,
-        busy: false,
-    }
-}
-
-#[test]
-fn accepted_todo_create_records_the_verified_object_on_the_third_read() {
-    use stagecoach_journal::calendar::{execute, Write};
-    use stagecoach_types::Store;
-    let (backend, runner) = adapter();
-    let store = stagecoach_store::SqliteStore::in_memory().unwrap();
-    runner.reply(json!({"id": "assigned.ics"}));
-    failed(&runner, "WebDAV server returned HTTP 404");
-    failed(&runner, "WebDAV server returned HTTP 404");
-    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-    runner.reply(json!({"contents": "__last_written_source__", "etag": "after"}));
-
-    let change = execute(&backend, &store, Write::Create(new_todo())).unwrap();
-    let saved = store.calendar_change(change.id).unwrap().unwrap();
-    assert!(matches!(saved.mutation, Some(CalendarMutation::Applied {
-        object_id, event: Some(read),
-    }) if object_id == "assigned.ics" && read.revision.as_deref() == Some("after")));
-    assert!(saved.undo.is_some());
-    assert!(runner.replies.borrow().is_empty());
-    for call in &runner.calls.borrow()[1..] {
-        assert_eq!(call[5..], ["read", "--calendar=cal", "--", "assigned.ics"]);
-    }
-}
-
-#[test]
-fn accepted_todo_create_missing_then_read_without_revision_keeps_receipt() {
-    let (backend, runner) = adapter();
-    runner.reply(json!({"id": "assigned.ics"}));
-    failed(&runner, "WebDAV server returned HTTP 404");
-    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-    runner.reply(json!({"contents": "__last_written_source__"}));
-
-    assert_eq!(
-        backend.create(&new_todo(), false).unwrap(),
-        CalendarMutation::Unconfirmed {
-            object_id: Some("assigned.ics".into()),
-        }
-    );
-    assert!(runner.replies.borrow().is_empty());
-}
-
-#[test]
-fn accepted_todo_create_still_absent_after_four_reads_keeps_receipt() {
-    use stagecoach_journal::calendar::{execute, Write};
-    use stagecoach_types::Store;
-    let (backend, runner) = adapter();
-    let store = stagecoach_store::SqliteStore::in_memory().unwrap();
-    runner.reply(json!({"id": "assigned.ics"}));
-    for _ in 0..4 {
-        failed(&runner, "WebDAV server returned HTTP 404");
-    }
-
-    let change = execute(&backend, &store, Write::Create(new_todo())).unwrap();
-    let saved = store.calendar_change(change.id).unwrap().unwrap();
-    assert_eq!(
-        saved.mutation,
-        Some(CalendarMutation::Unconfirmed {
-            object_id: Some("assigned.ics".into()),
-        })
-    );
-    assert!(saved.undo.is_none());
-    assert!(runner.replies.borrow().is_empty());
-    for call in &runner.calls.borrow()[1..] {
-        assert_eq!(call[5..], ["read", "--calendar=cal", "--", "assigned.ics"]);
-    }
-}
-
-#[test]
-fn todo_writes_use_the_item_command_family() {
-    let (backend, runner) = adapter();
-    let mut todo = new_todo();
-    // Create: receipt, then the read-back through `event read` (empty for a VTODO) and
-    // `item read`, both echoing the exact source this process wrote.
-    runner.reply(json!({"id": "todo-write.ics"}));
-    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"after\""}));
-    match backend.create(&todo, false).unwrap() {
-        CalendarMutation::Applied { object_id, event } => {
-            assert_eq!(object_id, "todo-write.ics");
-            assert_eq!(event.unwrap().revision.as_deref(), Some("\"after\""));
-        }
-        other => panic!("{other:?}"),
-    }
-    let create_call = runner.calls.borrow()[0].clone();
-    assert!(create_call.contains(&"item".into()));
-    assert!(create_call.contains(&"create".into()));
-    assert!(create_call.last().unwrap().contains("BEGIN:VTODO"));
-    // Complete: an update of status through `item update --if-match`. The preflight
-    // reads the current object (event read then item read), the command replaces the
-    // source, and the read-back confirms the whole written bytes.
-    todo.id = "todo-write.ics".into();
-    todo.status = Some("COMPLETED".into());
-    todo.completed = Some("2026-11-19T22:00:00+00:00".into());
-    // Preflight reads the current object at the revision being replaced...
-    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"after\""}));
-    runner.reply(json!({"id": "todo-write.ics", "queued": false}));
-    // ...then the read-back sees the new revision.
-    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"after2\""}));
-    assert!(matches!(
-        backend.update(&todo, "\"after\"", false).unwrap(),
-        CalendarMutation::Applied { .. }
-    ));
-    let update_call = runner.calls.borrow()[5].clone();
-    assert!(update_call.contains(&"item".into()));
-    assert!(update_call.contains(&"update".into()));
-    assert!(update_call.contains(&"--if-match=\"after\"".into()));
-    // A delete request reads the live component and refuses before sending DELETE.
-    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"after2\""}));
-    assert!(backend
-        .delete("cal", "todo-write.ics", "\"after2\"", false)
-        .is_err());
-    assert!(!runner
-        .calls
-        .borrow()
-        .iter()
-        .any(|call| call.contains(&"delete".into())));
-    assert!(runner.replies.borrow().is_empty());
-}
-
-#[test]
-fn a_default_z_spelled_completion_applies_and_offers_undo() {
-    // Finding 1 (review probe): completing with the default `Z` timestamp must read back
-    // as applied through the real serialization round trip, not become Unconfirmed.
-    use stagecoach_journal::calendar::{execute, Write};
-    use stagecoach_types::{calendar::Component, Store};
-    let (backend, runner) = adapter();
-    let store = stagecoach_store::SqliteStore::in_memory().unwrap();
-    // Create a to-do.
-    let todo = Event {
-        id: String::new(),
-        uid: "todo-z".into(),
-        recurrence_id: None,
-        recurring: false,
-        component: Component::Todo,
-        timezone: None,
-        organizer: None,
-        sequence: 0,
-        status: None,
-        transparency: None,
-        calendar: "cal".into(),
-        title: "Z completion".into(),
-        start: None,
-        end: None,
-        due: Some(EventTime::DateTime("2026-11-20T09:00:00+11:00".into())),
-        completed: None,
-        priority: None,
-        location: None,
-        description: None,
-        attendees: vec![],
-        recurrence: None,
-        revision: None,
-        source: None,
-        busy: false,
-    };
-    runner.reply(json!({"id": "todo-z.ics"}));
-    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"r1\""}));
-    let created = execute(&backend, &store, Write::Create(todo)).unwrap();
-    assert!(
-        matches!(created.mutation, Some(CalendarMutation::Applied { .. })),
-        "{:?}",
-        created.mutation
-    );
-    let made = match created.mutation.unwrap() {
-        CalendarMutation::Applied { event: Some(e), .. } => e,
-        other => panic!("{other:?}"),
-    };
-    // Complete it with a `Z`-spelled timestamp, exactly as calendar.complete defaults.
-    // The durable path reads the current object twice (intent preflight, then the
-    // adapter's own conditional preflight), then the command and the read-back.
-    let mut done = made.clone();
-    done.status = Some("COMPLETED".into());
-    done.completed = Some("2026-11-19T22:00:00Z".into());
-    for _ in 0..2 {
-        runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-        runner.reply(json!({"contents": "__last_written_source__", "etag": "\"r1\""}));
-    }
-    runner.reply(json!({"id": "todo-z.ics", "queued": false}));
-    runner.reply(json!({"contents": "__last_written_source__", "events": []}));
-    runner.reply(json!({"contents": "__last_written_source__", "etag": "\"r2\""}));
-    let completed = execute(
-        &backend,
-        &store,
-        Write::Update {
-            event: done,
-            revision: "\"r1\"".into(),
-        },
-    )
-    .unwrap();
-    assert!(
-        matches!(completed.mutation, Some(CalendarMutation::Applied { .. })),
-        "a normal completion must apply: {:?}",
-        completed.mutation
-    );
-    let saved = store.calendar_change(completed.id).unwrap().unwrap();
-    assert!(saved.undo.is_some(), "undo survives a normal completion");
-    assert!(runner.replies.borrow().is_empty());
-}
-
-#[test]
-fn a_folded_vtodo_declaration_is_counted_and_parsed_by_the_census() {
-    // Finding 3 (review round 2): the component kind comes from unfolded content, so a
-    // folded `BEGIN:VTO\r\n DO` is found where the old substring test dropped it.
-    let (backend, runner) = adapter();
-    let folded = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTO\r\n DO\r\nUID:folded-1\r\nSUMMARY:Call the dentist\r\nDUE;VALUE=DATE:20261120\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
-    runner.reply(json!({
-        "items": [
-            {"id": "folded-1.ics", "calendarId": "cal", "etag": "\"f1\"", "contents": folded.as_bytes()},
-        ],
-        "nextPage": null
-    }));
-    let todos = backend.todos("cal").unwrap();
-    let todos = &todos.todos;
-    assert_eq!(todos.len(), 1, "the folded VTODO is in the census");
-    assert_eq!(todos[0].uid, "folded-1");
-    assert_eq!(todos[0].title, "Call the dentist");
-    assert_eq!(todos[0].due, Some(EventTime::Date("2026-11-20".into())));
-    // A folded VEVENT name is not a to-do.
-    let folded_event = "BEGIN:VCALENDAR\r\nBEGIN:VE\r\n VENT\r\nUID:e1\r\nDTSTART:20261115T010000Z\r\nDTEND:20261115T020000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-    runner.reply(json!({
-        "items": [{"id": "e1.ics", "calendarId": "cal", "etag": "\"e1\"", "contents": folded_event.as_bytes()}],
-        "nextPage": null
-    }));
-    assert!(backend.todos("cal").unwrap().todos.is_empty());
-}
-
-#[test]
-fn a_recurring_todo_series_with_overrides_is_readable_but_not_writable() {
-    // Finding 5 (review round 2): a master plus its RECURRENCE-ID overrides reads fine
-    // (agenda keeps working); the write gate still refuses every mutation of it.
-    let (backend, runner) = adapter();
-    let series = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:series-1\r\nSUMMARY:Water the plants\r\nDUE;VALUE=DATE:20261121\r\nRRULE:FREQ=DAILY\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:series-1\r\nSUMMARY:Water the plants (late)\r\nRECURRENCE-ID:20261121T090000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
-    runner.reply(json!({
-        "items": [{"id": "series-1.ics", "calendarId": "cal", "etag": "\"s1\"", "contents": series.as_bytes()}],
-        "nextPage": null
-    }));
-    let todos = backend.todos("cal").unwrap();
-    let todos = &todos.todos;
-    assert_eq!(todos.len(), 1);
-    assert_eq!(todos[0].uid, "series-1");
-    assert_eq!(todos[0].title, "Water the plants");
-    assert!(todos[0].recurring, "the series is marked read-only");
-    // Reading the object directly gives the master too.
-    runner.reply(json!({"contents": series, "events": []}));
-    runner.reply(json!({"contents": series, "etag": "\"s1\""}));
-    let object = backend.get_object("cal", "series-1.ics").unwrap();
-    assert_eq!(
-        object.events.len(),
-        2,
-        "the shared contract carries every component"
-    );
-    assert!(object.events[0].recurring);
-    // Writes still refuse the multi-component object: each reads the current object
-    // first (event read finds no VEVENT, item read returns the series), then refuses.
-    runner.reply(json!({"contents": series, "events": []}));
-    runner.reply(json!({"contents": series, "etag": "\"s1\""}));
-    runner.reply(json!({"contents": series, "events": []}));
-    runner.reply(json!({"contents": series, "etag": "\"s1\""}));
-    assert!(backend.update(&todos[0], "\"s1\"", false).is_err());
-    assert!(backend
-        .delete("cal", "series-1.ics", "\"s1\"", false)
-        .is_err());
-    assert!(backend.create(&todos[0], false).is_err());
-}
-
-#[test]
-fn a_recurring_todo_series_reads_whatever_order_its_components_come_in() {
-    // Review round 3: the master is the component without RECURRENCE-ID, not the first one.
-    let (backend, runner) = adapter();
-    let series = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:series-2\r\nSUMMARY:Late watering\r\nRECURRENCE-ID:20261121T080000Z\r\nEND:VTODO\r\nBEGIN:VTODO\r\nUID:series-2\r\nSUMMARY:Water the plants\r\nDTSTART:20261120T080000Z\r\nRRULE:FREQ=DAILY\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
-    runner.reply(json!({
-        "items": [{"id": "series-2.ics", "calendarId": "cal", "etag": "\"s2\"", "contents": series.as_bytes()}],
-        "nextPage": null
-    }));
-    let todos = backend.todos("cal").unwrap();
-    let todos = &todos.todos;
-    assert_eq!(todos.len(), 1);
-    assert_eq!(todos[0].title, "Water the plants");
-    assert!(todos[0].recurring);
-    runner.reply(json!({"contents": series, "events": []}));
-    runner.reply(json!({"contents": series, "etag": "\"s2\""}));
-    let object = backend.get_object("cal", "series-2.ics").unwrap();
-    assert_eq!(object.events.len(), 2);
-    assert_eq!(
-        object.events[0].title, "Water the plants",
-        "the master comes first"
-    );
-    assert_eq!(object.events[1].title, "Late watering");
 }
 
 #[test]
@@ -1590,18 +1542,6 @@ fn wire_census_defers_intake_for_unknown_objects_but_allows_identified_events() 
             allow
         );
     }
-}
-
-#[test]
-fn free_busy_skips_todo_only_lists_but_reads_unrestricted_lists() {
-    let (backend, runner) = adapter();
-    runner.reply(serde_json::from_str(include_str!("fixtures/caldav-calendars.json")).unwrap());
-    // Fixture has an event list, a todo-only list and an unrestricted list.
-    runner.reply(json!({"events":[],"nextPage":null}));
-    runner.reply(json!({"events":[],"nextPage":null}));
-    assert!(backend.free_busy(FROM, TO).unwrap().is_empty());
-    assert_eq!(runner.calls.borrow().len(), 3);
-    assert!(runner.replies.borrow().is_empty());
 }
 
 #[test]

@@ -296,30 +296,40 @@ mod tests {
         assert_eq!(&calls[2][calls[2].len() - 2..], ["--", "101"]);
     }
     #[test]
-    fn auto_backend_mismatch_never_submits() {
-        for capabilities in [
-            CAP.replace("imap", "jmap"),
-            CAP.replace("smtp", "imap"),
-            "{\"capabilities\":[]}".into(),
+    fn backend_mismatch_or_a_missing_reply_never_submits() {
+        // A `--backend=auto` capability probe that does not cover the write, and a
+        // reply whose key is gone: one preflight command, the original error, no send.
+        let empty = r#"{"envelopes":[],"errors":[],"nextPage":null,"total":0}"#;
+        for (preflight, mail, mismatch) in [
+            (CAP.replace("imap", "jmap"), mail(), true),
+            (CAP.replace("smtp", "imap"), mail(), true),
+            ("{\"capabilities\":[]}".to_owned(), mail(), true),
+            (
+                empty.to_owned(),
+                MailComposition {
+                    reply_key: Some("gone".into()),
+                    reply_folder: Some("Inbox".into()),
+                    ..mail()
+                },
+                false,
+            ),
         ] {
-            let b = backend(&[&capabilities]);
-            assert!(matches!(b.send(&mail()), Err(BackendError::Other(_))));
+            let b = backend(&[&preflight]);
+            let error = b.send(&mail).unwrap_err();
+            if mismatch {
+                assert!(matches!(error, BackendError::Other(_)), "{preflight}");
+            } else {
+                assert!(matches!(error, BackendError::NotFound(_)), "{preflight}");
+            }
             let calls = b.runner.calls.borrow();
-            assert_eq!(calls.len(), 1);
-            assert!(calls[0].contains(&"--backend=auto".into()));
-            assert!(!calls[0].contains(&"--send".into()));
+            assert_eq!(calls.len(), 1, "{preflight}");
+            if mismatch {
+                assert!(calls[0].contains(&"--backend=auto".into()));
+                assert!(!calls[0].contains(&"--send".into()));
+            }
         }
     }
 
-    #[test]
-    fn missing_reply_never_submits() {
-        let b = backend(&[r#"{"envelopes":[],"errors":[],"nextPage":null,"total":0}"#]);
-        let mut m = mail();
-        m.reply_key = Some("gone".into());
-        m.reply_folder = Some("Inbox".into());
-        assert!(matches!(b.send(&m), Err(BackendError::NotFound(_))));
-        assert_eq!(b.runner.calls.borrow().len(), 1);
-    }
     #[test]
     fn invalid_compositions_do_not_invoke_cli() {
         let b = backend(&[]);

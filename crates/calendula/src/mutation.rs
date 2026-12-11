@@ -309,13 +309,11 @@ mod revision_tests {
     use super::revision;
 
     #[test]
-    fn accepts_bare_and_quoted_strong_tags() {
-        assert!(revision("2b1385244f719df9815065d0e9a352ab0c778524").is_ok());
-        assert!(revision("\"abc\"").is_ok());
-    }
-
-    #[test]
-    fn refuses_weak_wildcard_empty_and_malformed_tags() {
+    fn the_atomic_gate_accepts_only_strong_tags() {
+        // Bare or quoted strong ETags; never a weak, wildcard, empty or malformed one.
+        for good in ["2b1385244f719df9815065d0e9a352ab0c778524", "\"abc\""] {
+            assert!(revision(good).is_ok(), "{good:?}");
+        }
         for bad in ["", "\"\"", "*", "W/\"abc\"", "a\"b", "a\nb", "\"a\"b\""] {
             assert!(revision(bad).is_err(), "{bad:?}");
         }

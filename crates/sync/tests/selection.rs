@@ -1,37 +1,29 @@
-mod common;
-use common::*;
+use crate::common::*;
 use stagecoach_sync::select::{pick, Candidate};
 use stagecoach_types::*;
 
-#[test]
-fn reserves_oldest_quarter_and_keeps_newest_majority() {
-    let mails: Vec<_> = (0..20).map(envelope).collect();
-    let candidates: Vec<_> = mails
+fn candidates(mails: &[Envelope]) -> Vec<Candidate<'_>> {
+    mails
         .iter()
         .map(|mail| Candidate {
             mail,
             verdict: None,
         })
-        .collect();
-    let keys: Vec<_> = pick(&candidates, 8, 0)
+        .collect()
+}
+#[test]
+fn picks_cap_unique_newest_and_reserves_the_oldest_quarter() {
+    // 20 mails, batch 8: the newest six and the two oldest, in order.
+    let mails: Vec<_> = (0..20).map(envelope).collect();
+    let keys: Vec<_> = pick(&candidates(&mails), 8, 0)
         .iter()
         .map(|c| c.mail.key.0.clone())
         .collect();
     assert_eq!(keys, ["0", "1", "2", "3", "4", "5", "19", "18"]);
-}
-#[test]
-fn caps_and_uniqueness() {
     for size in 0..30 {
         let mails: Vec<_> = (0..size).map(envelope).collect();
-        let candidates: Vec<_> = mails
-            .iter()
-            .map(|mail| Candidate {
-                mail,
-                verdict: None,
-            })
-            .collect();
         for cap in 0..40 {
-            let chosen = pick(&candidates, cap, 0);
+            let chosen = pick(&candidates(&mails), cap, 0);
             assert_eq!(chosen.len(), cap.min(size));
             let unique: std::collections::HashSet<_> = chosen.iter().map(|c| &c.mail.key).collect();
             assert_eq!(unique.len(), chosen.len());

@@ -633,11 +633,11 @@ fn attendees(raw: &str) -> Result<Vec<Attendee>, CalendarError> {
 }
 
 #[cfg(test)]
-mod todo_tests {
+mod tests {
     use super::*;
     use stagecoach_types::calendar::{Component, Event};
 
-    fn todo() -> Event {
+    pub(super) fn todo() -> Event {
         Event {
             id: String::new(),
             uid: "todo-1".into(),
@@ -665,7 +665,26 @@ mod todo_tests {
             busy: false,
         }
     }
-
+    fn event() -> Event {
+        Event {
+            component: Component::Event,
+            due: None,
+            priority: None,
+            start: Some(EventTime::DateTime("2026-11-20T09:00:00Z".into())),
+            end: Some(EventTime::DateTime("2026-11-20T10:00:00Z".into())),
+            ..todo()
+        }
+    }
+    fn read(raw: &str) -> Event {
+        crate::todo::todo(raw, "cal", "object.ics", None).unwrap()
+    }
+    /// Count logical properties by name: a folded continuation never counts twice.
+    pub(super) fn properties(raw: &str, name: &str) -> usize {
+        crate::unfold(raw)
+            .lines()
+            .filter(|line| line.split([':', ';']).next() == Some(name))
+            .count()
+    }
     #[test]
     fn renders_a_todo_with_due_status_and_priority() {
         let raw = render_with(&todo(), None, false).unwrap();
@@ -680,269 +699,162 @@ mod todo_tests {
     }
 
     #[test]
-    fn completing_sets_status_and_completed_and_round_trips() {
-        let mut done = todo();
-        done.status = Some("COMPLETED".into());
-        done.completed = Some("2026-11-19T22:00:00+00:00".into());
-        let raw = render_with(&done, None, false).unwrap();
-        assert!(raw.contains("STATUS:COMPLETED"));
-        assert!(raw.contains("COMPLETED:20261119T220000Z"));
-        validate_with(&raw, &done, false).unwrap();
-    }
-
-    #[test]
-    fn completed_without_timestamp_or_wrong_status_is_refused() {
-        let mut done = todo();
-        done.status = Some("COMPLETED".into());
-        assert!(render_with(&done, None, false).is_err());
-        let mut stray = todo();
-        stray.completed = Some("2026-11-19T22:00:00+00:00".into());
-        assert!(render_with(&stray, None, false).is_err());
-    }
-
-    #[test]
-    fn todo_fields_on_an_event_and_event_fields_on_a_todo_are_refused() {
-        let mut wrong = todo();
-        wrong.component = Component::Event;
-        // An event with todo-only fields and no start/end must fail both bounds and kind checks.
-        assert!(render_with(&wrong, None, false).is_err());
-        let mut busy_todo = todo();
-        busy_todo.busy = true;
-        assert!(render_with(&busy_todo, None, false).is_err());
-        let mut dated_todo = todo();
-        dated_todo.start = Some(EventTime::Date("2026-11-20".into()));
-        assert!(render_with(&dated_todo, None, false).is_err());
-    }
-
-    #[test]
-    fn an_unchanged_source_patch_preserves_unknown_todo_properties() {
-        let original = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-CALPROP:keep\r\nBEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Old title\r\nX-PRIVATE:keep\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nDUE:20261120T000000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
-        let mut edited = todo();
-        edited.due = Some(EventTime::DateTime("2026-11-20T00:00:00+00:00".into()));
-        edited.title = "New title".into();
-        let raw = render_with(&edited, Some(original), false).unwrap();
-        assert!(raw.contains("X-CALPROP:keep"));
-        assert!(raw.contains("X-PRIVATE:keep"));
-        assert!(raw.contains("TRIGGER:-PT10M"));
-        assert!(raw.contains("SUMMARY:New title"));
-        assert!(!raw.contains("Old title"));
-        assert!(!raw.contains("DTSTART"));
-    }
-}
-
-#[cfg(test)]
-mod review_tests {
-    use super::*;
-    use stagecoach_types::calendar::{Component, Event};
-
-    fn todo() -> Event {
-        Event {
-            id: String::new(),
-            uid: "todo-r".into(),
-            recurrence_id: None,
-            recurring: false,
-            component: Component::Todo,
-            timezone: None,
-            organizer: None,
-            sequence: 0,
-            status: None,
-            transparency: None,
-            calendar: "cal".into(),
-            title: "Review".into(),
-            start: None,
-            end: None,
-            due: Some(EventTime::DateTime("2026-11-20T09:00:00Z".into())),
-            completed: None,
-            priority: None,
-            location: None,
-            description: None,
-            attendees: vec![],
-            recurrence: None,
-            revision: None,
-            source: None,
-            busy: false,
+    fn completions_and_zoned_dues_round_trip_through_the_written_source() {
+        // The default completion timestamp is spelled `Z` and the parser reads UTC back
+        // as `+00:00`; a due given with an offset is written as UTC. Rendering and the
+        // item reader must agree on the instant, or a normal completion fails its own
+        // read-back and is recorded Unconfirmed.
+        for (status, completed, due) in [
+            (
+                None,
+                None,
+                EventTime::DateTime("2026-11-20T09:00:00Z".into()),
+            ),
+            (
+                Some("COMPLETED"),
+                Some("2026-11-19T22:00:00+00:00"),
+                EventTime::Date("2026-11-20".into()),
+            ),
+            (
+                Some("COMPLETED"),
+                Some("2026-11-19T22:00:00Z"),
+                EventTime::DateTime("2026-11-20T09:00:00Z".into()),
+            ),
+            (
+                None,
+                None,
+                EventTime::DateTime("2026-11-20T09:00:00+11:00".into()),
+            ),
+        ] {
+            let mut done = todo();
+            done.status = status.map(str::to_owned);
+            done.completed = completed.map(str::to_owned);
+            done.due = Some(due.clone());
+            let raw = render_with(&done, None, false).unwrap();
+            if status.is_some() {
+                assert!(raw.contains("STATUS:COMPLETED"), "{raw}");
+            }
+            if completed.is_some() {
+                assert!(raw.contains("COMPLETED:20261119T220000Z"), "{raw}");
+            }
+            validate_with(&raw, &done, false).unwrap();
+            let item = read(&raw);
+            assert_eq!(
+                item.completed.as_deref(),
+                completed.map(|_| "2026-11-19T22:00:00Z"),
+                "{raw}"
+            );
+            let mut a = done.clone();
+            let mut b = item;
+            normalize(&mut a);
+            normalize(&mut b);
+            assert_eq!(a.completed, b.completed);
+            assert_eq!(a.due, b.due, "{:?} vs {:?}", a.due, b.due);
         }
-    }
-
-    #[test]
-    fn a_z_spelled_completion_round_trips_through_the_written_source() {
-        // Finding 1: the default completion timestamp is spelled `Z`; the parser reads
-        // UTC back as `+00:00`. Rendering and comparison must agree, or a normal
-        // completion fails its own read-back.
-        let mut done = todo();
-        done.status = Some("COMPLETED".into());
-        done.completed = Some("2026-11-19T22:00:00Z".into());
-        let raw = render_with(&done, None, false).unwrap();
-        assert!(raw.contains("COMPLETED:20261119T220000Z"));
-        let read = crate::todo::todo(&raw, "cal", "object.ics", None).unwrap();
-        assert_eq!(
-            read.completed.as_deref(),
-            Some("2026-11-19T22:00:00Z"),
-            "both spellings canonicalize to UTC RFC 3339"
-        );
-        // `normalize` canonicalizes both spellings, and `same_fields` compares instants.
-        let mut a = done.clone();
-        let mut b = read.clone();
-        normalize(&mut a);
-        normalize(&mut b);
-        assert_eq!(a.completed, b.completed);
-        assert_eq!(a.due, b.due);
-    }
-
-    #[test]
-    fn a_zoned_datetime_due_round_trips_as_the_same_instant() {
-        let mut t = todo();
-        t.due = Some(EventTime::DateTime("2026-11-20T09:00:00+11:00".into()));
-        let raw = render_with(&t, None, false).unwrap();
-        let read = crate::todo::todo(&raw, "cal", "o.ics", None).unwrap();
-        let mut a = t;
-        let mut b = read;
-        normalize(&mut a);
-        normalize(&mut b);
-        assert_eq!(a.due, b.due, "{:?} vs {:?}", a.due, b.due);
     }
 
     #[test]
     fn status_and_completed_must_agree_in_both_directions() {
-        // Finding 7: a non-COMPLETED status with a timestamp is inconsistent.
-        for status in ["NEEDS-ACTION", "IN-PROCESS", "CANCELLED"] {
+        // A COMPLETED to-do carries its timestamp, and only a COMPLETED one does; a
+        // status without one and a timestamp without the status are both refused.
+        for (status, completed, agreed) in [
+            (Some("COMPLETED"), Some("2026-11-19T22:00:00Z"), true),
+            (Some("COMPLETED"), None, false),
+            (None, Some("2026-11-19T22:00:00Z"), false),
+            (Some("NEEDS-ACTION"), None, true),
+            (Some("IN-PROCESS"), None, true),
+            (Some("CANCELLED"), None, true),
+            (None, None, true),
+            (Some("NEEDS-ACTION"), Some("2026-11-19T22:00:00Z"), false),
+            (Some("IN-PROCESS"), Some("2026-11-19T22:00:00Z"), false),
+            (Some("CANCELLED"), Some("2026-11-19T22:00:00Z"), false),
+        ] {
             let mut t = todo();
-            t.status = Some(status.into());
-            t.completed = Some("2026-11-19T22:00:00Z".into());
-            assert!(
-                render_with(&t, None, false).is_err(),
-                "{status} with a completion timestamp must be refused"
+            t.status = status.map(str::to_owned);
+            t.completed = completed.map(str::to_owned);
+            assert_eq!(
+                render_with(&t, None, false).is_ok(),
+                agreed,
+                "{status:?} + {completed:?}"
             );
         }
-        let mut t = todo();
-        t.status = Some("COMPLETED".into());
-        assert!(render_with(&t, None, false).is_err(), "no timestamp");
     }
 
     #[test]
-    fn an_update_preserves_untouched_property_bytes_exactly() {
-        // Finding 5: only replaced properties are regenerated; everything else keeps its
-        // original folding, tabs and line endings byte-for-byte.
-        let original = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-CALPROP:keep\r\nBEGIN:VTODO\r\nUID:todo-r\r\nSUMMARY:Old title\r\nX-PRIVATE:one\r\n\ttwo\r\nDUE:20261120T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;X=1;Y=2:-PT10M\r\n very long continuation with\ttabs\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
-        let mut edited = todo();
-        edited.title = "New title".into();
-        let raw = render_with(&edited, Some(original), false).unwrap();
-        assert!(raw.contains("X-CALPROP:keep\r\n"));
-        assert!(
-            raw.contains("X-PRIVATE:one\r\n\ttwo\r\n"),
-            "unknown property folding is untouched: {raw:?}"
-        );
-        assert!(
-            raw.contains("TRIGGER;X=1;Y=2:-PT10M\r\n very long continuation with\ttabs\r\n"),
-            "alarm folding is untouched: {raw:?}"
-        );
-        assert!(raw.contains("SUMMARY:New title"));
-        assert!(!raw.contains("Old title"));
-    }
-}
-
-#[cfg(test)]
-mod review2_tests {
-    use super::*;
-    use stagecoach_types::calendar::{Component, Event};
-
-    fn todo() -> Event {
-        Event {
-            id: String::new(),
-            uid: "todo-r2".into(),
-            recurrence_id: None,
-            recurring: false,
-            component: Component::Todo,
-            timezone: None,
-            organizer: None,
-            sequence: 0,
-            status: None,
-            transparency: None,
-            calendar: "cal".into(),
-            title: "Series".into(),
-            start: None,
-            end: None,
-            due: None,
-            completed: None,
-            priority: None,
-            location: None,
-            description: None,
-            attendees: vec![],
-            recurrence: None,
-            revision: None,
-            source: None,
-            busy: false,
+    fn todo_and_event_fields_are_refused_on_the_wrong_component() {
+        // Start from an event that renders, then introduce one to-do field at a time:
+        // the refusal is the kind check, not some other guard.
+        let valid = event();
+        let raw = render_with(&valid, None, false).unwrap();
+        assert!(raw.contains("BEGIN:VEVENT"), "{raw}");
+        for field in ["due", "completed", "priority"] {
+            let mut wrong = valid.clone();
+            match field {
+                "due" => wrong.due = Some(EventTime::Date("2026-11-20".into())),
+                "completed" => wrong.completed = Some("2026-11-19T22:00:00Z".into()),
+                _ => wrong.priority = Some(5),
+            }
+            assert!(
+                render_with(&wrong, None, false).is_err(),
+                "{field} on an event"
+            );
+        }
+        // And the other way round: an event-only field on a to-do.
+        for field in ["busy", "start", "transparency"] {
+            let mut wrong = todo();
+            match field {
+                "busy" => wrong.busy = true,
+                "start" => wrong.start = Some(EventTime::Date("2026-11-20".into())),
+                _ => wrong.transparency = Some("OPAQUE".into()),
+            }
+            assert!(
+                render_with(&wrong, None, false).is_err(),
+                "{field} on a to-do"
+            );
         }
     }
 
     #[test]
-    fn a_folded_component_name_opens_the_block_and_edits_apply() {
-        // Finding 2: `BEGIN:VTO\r\n DO` is a valid component declaration. The render must
-        // recognize it (logical matching), replace SUMMARY, and return a source whose
-        // new title is present — never the old one only.
-        let original = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTO\r\n DO\r\nUID:todo-r2\r\nSUMMARY:Old title\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    fn generated_lines_fold_with_a_leading_space_on_continuations() {
+        // A generated property over 75 octets folds per RFC 5545: every physical line
+        // is at most 75 octets, continuations begin with exactly one space, and
+        // unfolding them rebuilds the one complete logical property.
         let mut edited = todo();
-        edited.title = "New title".into();
-        let raw = render_with(&edited, Some(original), false).unwrap();
-        assert!(raw.contains("SUMMARY:New title"), "{raw}");
-        assert!(!raw.contains("Old title"), "{raw}");
-        validate_with(&raw, &edited, false).unwrap();
-    }
-
-    #[test]
-    fn a_folded_property_name_is_replaced_as_one_logical_line() {
-        // Finding 2: `SUM\r\n MARY:Old` folds to SUMMARY; replacing it must consume the
-        // whole logical property, not leave a duplicate singleton behind.
-        let original = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:todo-r2\r\nSUM\r\n MARY:Old title\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
-        let mut edited = todo();
-        edited.title = "New title".into();
-        let raw = render_with(&edited, Some(original), false).unwrap();
-        assert!(raw.contains("SUMMARY:New title"), "{raw}");
-        assert_eq!(raw.matches("SUMMARY:").count(), 1, "{raw}");
-        assert!(
-            !raw.contains("\r\n MARY:Old title"),
-            "the folded original is consumed: {raw}"
-        );
-        validate_with(&raw, &edited, false).unwrap();
-    }
-
-    #[test]
-    fn untouched_long_lines_and_lf_endings_are_preserved_byte_for_byte() {
-        // Findings 2–4: an untouched property over 75 octets keeps its own bytes with no
-        // new fold, and LF-only line endings survive an update unchanged.
-        let long = format!("X-PRIVATE:{}\r\n", "x".repeat(100));
-        let original = format!(
-            "BEGIN:VCALENDAR\nVERSION:2.0\n{long}BEGIN:VTODO\nUID:todo-r2\nSUMMARY:Old\nDUE;VALUE=DATE:20261120\nX-NOTE:one\n\ttwo\nEND:VTODO\nEND:VCALENDAR\n"
-        );
-        let mut edited = todo();
-        edited.title = "New".into();
-        edited.due = Some(stagecoach_types::calendar::EventTime::Date(
-            "2026-11-20".into(),
-        ));
-        let raw = render_with(&edited, Some(&original), false).unwrap();
-        // The long untouched property is byte-identical, unfolded by us.
-        assert!(raw.contains(&long), "no fold may be added: {raw}");
-        // LF endings survive untouched: the X-NOTE span keeps its LF (and its folded
-        // tab), while generated lines (SUMMARY, DUE) end with CRLF.
-        assert!(raw.contains("X-NOTE:one\n\ttwo\n"), "{raw}");
-        assert!(raw.contains("VERSION:2.0\n"), "{raw}");
-        assert!(raw.contains("SUMMARY:New\r\n"), "{raw}");
-        // The due did not change, so the original DUE line is kept byte-for-byte —
-        // including the LF that followed it in this fixture.
-        assert!(raw.contains("DUE;VALUE=DATE:20261120\n"), "{raw}");
-        assert!(!raw.contains("DUE;VALUE=DATE:20261120\r\n"), "{raw}");
+        let snow = "雪".repeat(60);
+        edited.title = snow.clone();
+        let raw = render_with(&edited, None, false).unwrap();
+        let physical: Vec<&str> = raw.lines().collect();
+        let first = physical
+            .iter()
+            .position(|l| l.starts_with("SUMMARY:"))
+            .expect("the generated summary");
+        let mut unfolded = String::new();
+        let mut lines = 0;
+        for line in &physical[first..] {
+            if lines > 0 && !line.starts_with(' ') {
+                break;
+            }
+            assert!(line.len() <= 75, "{line:?} in {raw}");
+            if lines == 0 {
+                assert!(line.starts_with("SUMMARY:"), "{raw}");
+                unfolded.push_str(line);
+            } else {
+                unfolded.push_str(&line[1..]);
+            }
+            lines += 1;
+        }
+        assert!(lines >= 2, "{raw}");
+        assert_eq!(unfolded, format!("SUMMARY:{snow}"));
         validate_with(&raw, &edited, false).unwrap();
     }
 
     #[test]
     fn a_written_due_supersedes_an_existing_duration() {
-        // Review round 3: DUE and DURATION are exclusive in a VTODO. Setting a due on a
+        // DUE and DURATION are exclusive in a VTODO. Setting a due on a
         // DTSTART/DURATION task drops the duration; a write without a due keeps it.
-        let original = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:todo-r2\r\nSUMMARY:Old\r\nDTSTART:20261120T090000Z\r\nDURATION:PT1H\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+        let original = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Old\r\nDTSTART:20261120T090000Z\r\nDURATION:PT1H\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
         let mut edited = todo();
-        edited.due = Some(stagecoach_types::calendar::EventTime::DateTime(
-            "2026-11-20T11:00:00Z".into(),
-        ));
+        edited.due = Some(EventTime::DateTime("2026-11-20T11:00:00Z".into()));
         let raw = render_with(&edited, Some(original), false).unwrap();
         assert!(raw.contains("DUE:20261120T110000Z\r\n"), "{raw}");
         assert!(!raw.contains("DURATION"), "{raw}");
@@ -954,147 +866,199 @@ mod review2_tests {
             "{raw}"
         );
     }
-
-    #[test]
-    fn generated_lines_fold_with_a_leading_space_on_continuations() {
-        // A generated property over 75 octets folds per RFC 5545: continuation lines
-        // begin with exactly one space.
-        let mut edited = todo();
-        edited.title = "雪".repeat(60);
-        let raw = render_with(&edited, None, false).unwrap();
-        let physical: Vec<&str> = raw.lines().collect();
-        let summary = physical
-            .iter()
-            .position(|l| l.starts_with("SUMMARY:"))
-            .expect("the generated summary");
-        assert!(physical[summary].len() <= 75);
-        let continuation = physical[summary + 1];
-        assert!(continuation.starts_with(' '), "{raw}");
-        assert!(continuation.len() <= 75, "{raw}");
-        // Unfolding the physical lines rebuilds the one logical property.
-        let unfolded: String = physical[summary..summary + 2].concat().replacen(" ", "", 1);
-        assert!(unfolded.contains(&"雪".repeat(30)), "{raw}");
-    }
 }
 
 #[cfg(test)]
-mod production_tests {
+mod patch_tests {
+    use super::tests::todo;
     use super::*;
-    use stagecoach_types::calendar::EventTime;
+
+    /// Edit a seeded source: every `kept` byte span survives untouched, every `gone`
+    /// span was replaced, and the result validates against the proposal.
+    fn patch(original: &str, edit: impl FnOnce(&mut Event), kept: &[&str], gone: &[&str]) {
+        let mut edited = todo();
+        edit(&mut edited);
+        let raw = render_with(&edited, Some(original), false).unwrap();
+        for span in kept {
+            assert!(raw.contains(span), "{span:?} must survive: {raw:?}");
+        }
+        for span in gone {
+            assert!(!raw.contains(span), "{span:?} must be gone: {raw:?}");
+        }
+        validate_with(&raw, &edited, false).unwrap();
+    }
 
     #[test]
-    fn an_unchanged_due_keeps_its_original_line_in_every_shape() {
-        for original_line in [
-            "DUE:20261120T090000",
-            "DUE;TZID=Australia/Sydney:20261120T090000",
-            "DUE;VALUE=DATE:20261120",
-            "DUE;VALUE=DATE-TIME:20261120T090000",
-            "DUE;X-KEEP=one;TZID=America/New_York:20261120T090000",
-            "DUE:20261120T090000Z",
-            "DUE:20261119T220000+0000",
+    fn untouched_properties_keep_their_exact_bytes_through_an_edit() {
+        // Only replaced properties are regenerated; everything else keeps its original
+        // folding, parameters, tabs and line endings byte-for-byte, and an unchanged
+        // due is not rewritten either.
+        let long = format!("X-PRIVATE:{}\r\n", "x".repeat(100));
+        let lf = format!(
+            "BEGIN:VCALENDAR\nVERSION:2.0\n{long}BEGIN:VTODO\nUID:todo-1\nSUMMARY:Old\nDUE;VALUE=DATE:20261120\nX-NOTE:one\n\ttwo\nEND:VTODO\nEND:VCALENDAR\n"
+        );
+        for (original, kept, gone) in [
+            (
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-CALPROP:keep\r\nBEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Old title\r\nX-PRIVATE:one\r\n\ttwo\r\nDUE:20261120T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;X=1;Y=2:-PT10M\r\n very long continuation with\ttabs\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+                vec![
+                    "X-CALPROP:keep\r\n",
+                    "X-PRIVATE:one\r\n\ttwo\r\n",
+                    "TRIGGER;X=1;Y=2:-PT10M\r\n very long continuation with\ttabs\r\n",
+                    "SUMMARY:New title",
+                ],
+                vec!["Old title"],
+            ),
+            (
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-CALPROP:keep\r\nBEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Old title\r\nX-PRIVATE:keep\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nDUE:20261120T000000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+                vec![
+                    "X-CALPROP:keep",
+                    "X-PRIVATE:keep",
+                    "TRIGGER:-PT10M",
+                    "SUMMARY:New title",
+                ],
+                vec!["Old title", "DTSTART"],
+            ),
+            (
+                lf.as_str(),
+                vec![
+                    long.as_str(),
+                    "X-NOTE:one\n\ttwo\n",
+                    "VERSION:2.0\n",
+                    "SUMMARY:New title\r\n",
+                    // The due did not change: its line keeps the LF that followed it.
+                    "DUE;VALUE=DATE:20261120\n",
+                ],
+                vec!["DUE;VALUE=DATE:20261120\r\n", "SUMMARY:Old\n"],
+            ),
+        ] {
+            patch(original, |edited| edited.title = "New title".into(), &kept, &gone);
+        }
+        // The first fixture with a due edit: the same instant as the seed's due, so the
+        // DUE line is kept; a different one regenerates it.
+        patch(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-CALPROP:keep\r\nBEGIN:VTODO\r\nUID:todo-1\r\nSUMMARY:Old title\r\nX-PRIVATE:keep\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\nDUE:20261120T000000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+            |edited| {
+                edited.title = "New title".into();
+                edited.due = Some(EventTime::DateTime("2026-11-20T00:00:00+00:00".into()));
+            },
+            &["DUE:20261120T000000Z", "X-PRIVATE:keep", "TRIGGER:-PT10M"],
+            &["Old title", "DTSTART"],
+        );
+    }
+
+    #[test]
+    fn folded_component_and_property_names_are_matched_as_one_logical_line() {
+        // `BEGIN:VTO\r\n DO` is a valid component declaration and `SUM\r\n MARY:Old`
+        // folds to SUMMARY: the render recognizes both and replaces the property
+        // exactly, never leaving the folded original or a duplicate behind.
+        for (declaration, property) in [
+            ("BEGIN:VTODO", "SUMMARY:Old title"),
+            ("BEGIN:VTO\r\n DO", "SUMMARY:Old title"),
+            ("BEGIN:VTODO", "SUM\r\n MARY:Old title"),
         ] {
             let original = format!(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:prod\r\nSUMMARY:Old title\r\n{original_line}\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{declaration}\r\nUID:todo-1\r\n{property}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
             );
-            // The proposal carries the same due the reader produced for that line, and
-            // changes only the title.
-            let read =
-                crate::todo::todo(&original, "personal", "prod.ics", Some("Australia/Sydney"))
-                    .unwrap();
-            let mut edited = read.clone();
+            patch(
+                &original,
+                |edited| edited.title = "New title".into(),
+                &["SUMMARY:New title"],
+                &["Old title", "\r\n MARY"],
+            );
+            let mut edited = todo();
             edited.title = "New title".into();
             let raw = render_with(&edited, Some(&original), false).unwrap();
-            assert!(
-                raw.contains(original_line),
-                "{original_line:?} kept byte-for-byte: {raw}"
-            );
-            assert_eq!(
-                raw.matches("DUE")
-                    .filter(|s| !s.contains("DURATION"))
-                    .count(),
-                1,
-                "{original_line:?}: exactly one DUE line: {raw}"
-            );
-            assert!(raw.contains("SUMMARY:New title"), "{raw}");
-            validate_with(&raw, &edited, false).unwrap();
+            assert_eq!(super::tests::properties(&raw, "SUMMARY"), 1, "{raw}");
         }
     }
 
-    #[test]
-    fn a_changed_due_regenerates_the_line() {
-        let original = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:prod\r\nSUMMARY:Old title\r\nDUE:20261120T090000\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
-        let read =
-            crate::todo::todo(original, "personal", "prod.ics", Some("Australia/Sydney")).unwrap();
-        let mut edited = read.clone();
-        edited.due = Some(EventTime::Date("2026-11-25".into()));
-        let raw = render_with(&edited, Some(original), false).unwrap();
-        assert!(raw.contains("DUE;VALUE=DATE:20261125"), "{raw}");
-        assert!(!raw.contains("DUE:20261120T090000"), "{raw}");
-        // Clearing the due drops the line entirely.
-        let mut cleared = read;
-        cleared.due = None;
-        let raw = render_with(&cleared, Some(original), false).unwrap();
-        assert!(!raw.contains("DUE"), "{raw}");
+    /// Every parameter shape a server writes a DUE in, with the instant it means.
+    fn due_shapes() -> Vec<(&'static str, EventTime)> {
+        let utc = |t: &str| EventTime::DateTime(t.into());
+        vec![
+            ("DUE:20261120T090000", utc("2026-11-19T22:00:00Z")),
+            (
+                "DUE;TZID=Australia/Sydney:20261120T090000",
+                utc("2026-11-19T22:00:00Z"),
+            ),
+            (
+                "DUE;VALUE=DATE:20261120",
+                EventTime::Date("2026-11-20".into()),
+            ),
+            (
+                "DUE;VALUE=DATE-TIME:20261120T090000",
+                utc("2026-11-19T22:00:00Z"),
+            ),
+            (
+                "DUE;X-KEEP=one;TZID=America/New_York:20261120T090000",
+                utc("2026-11-20T14:00:00Z"),
+            ),
+            ("DUE:20261120T090000Z", utc("2026-11-20T09:00:00Z")),
+            ("DUE:20261119T220000+0000", utc("2026-11-19T22:00:00Z")),
+        ]
     }
-}
-
-/// Review findings 2 (round 4): an unrelated edit must never rewrite a DUE it did not
-/// touch. The two broken parameter shapes — explicit VALUE=DATE-TIME, and a TZID that
-/// follows another parameter — reproduced a rewrite into bare UTC; here both keep the
-/// original physical line byte-for-byte.
-#[cfg(test)]
-mod review4_tests {
-    use super::*;
-    use stagecoach_types::calendar::Event;
-
+    fn seeded(line: &str, title: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:prod\r\nSUMMARY:{title}\r\n{line}\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        )
+    }
     fn read(original: &str) -> Event {
         crate::todo::todo(original, "personal", "prod.ics", Some("Australia/Sydney")).unwrap()
     }
 
     #[test]
-    fn an_unrelated_edit_never_rewrites_a_parameterized_due() {
-        for (line, expected_due) in [
-            (
-                "DUE;VALUE=DATE-TIME:20261120T090000",
-                EventTime::DateTime("2026-11-19T22:00:00Z".into()),
-            ),
-            (
-                "DUE;X-KEEP=one;TZID=America/New_York:20261120T090000",
-                EventTime::DateTime("2026-11-20T14:00:00Z".into()),
-            ),
-        ] {
-            let original = format!(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:prod\r\nSUMMARY:Old title\r\n{line}\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
-            );
-            // The proposal carries exactly the due the reader produced for that line —
-            // the same instant, in the canonical spelling — and changes only the title.
-            let read = read(&original);
-            assert_eq!(read.due, Some(expected_due), "{line}");
-            let mut edited = read.clone();
-            edited.title = "New title".into();
-            let raw = render_with(&edited, Some(&original), false).unwrap();
-            assert!(raw.contains(line), "{line:?} kept byte-for-byte: {raw}");
-            assert!(raw.contains("SUMMARY:New title"), "{raw}");
-            // Nothing else was generated: no second, canonicalized DUE beside the kept one.
-            assert!(
-                !raw.contains("DUE:2026"),
-                "{line:?}: no bare generated DUE beside the kept line: {raw}"
-            );
-            validate_with(&raw, &edited, false).unwrap();
+    fn an_unchanged_due_keeps_its_original_line_in_every_shape() {
+        // The proposal carries the due the reader produced for that line and changes
+        // only the title or the completion: the DUE line survives byte-for-byte, as
+        // the one DUE property of the object, with nothing canonicalized beside it.
+        for (line, due) in due_shapes() {
+            for complete in [false, true] {
+                let original = seeded(
+                    line,
+                    if complete {
+                        "Pay the invoice"
+                    } else {
+                        "Old title"
+                    },
+                );
+                let mut edited = read(&original);
+                assert_eq!(edited.due, Some(due.clone()), "{line}");
+                if complete {
+                    edited.status = Some("COMPLETED".into());
+                    edited.completed = Some("2026-11-19T22:00:00Z".into());
+                } else {
+                    edited.title = "New title".into();
+                }
+                let raw = render_with(&edited, Some(&original), false).unwrap();
+                assert!(raw.contains(line), "{line:?} kept byte-for-byte: {raw}");
+                assert_eq!(
+                    super::tests::properties(&raw, "DUE"),
+                    1,
+                    "{line:?}: exactly one DUE property: {raw}"
+                );
+                if complete {
+                    assert!(raw.contains("STATUS:COMPLETED"), "{raw}");
+                    assert!(raw.contains("COMPLETED:20261119T220000Z"), "{raw}");
+                } else {
+                    assert!(raw.contains("SUMMARY:New title"), "{raw}");
+                }
+                if !line.contains("DUE:2026") {
+                    assert!(
+                        !raw.contains("DUE:2026"),
+                        "{line:?}: no bare generated DUE beside the kept line: {raw}"
+                    );
+                }
+                validate_with(&raw, &edited, false).unwrap();
+            }
         }
     }
 
     #[test]
-    fn a_due_that_actually_changed_still_regenerates_in_the_same_shapes() {
-        // The mirror case: the value moved, so the line is regenerated (bare UTC) even in
-        // the parameter shapes the preservation test keeps.
-        for line in [
-            "DUE;VALUE=DATE-TIME:20261120T090000",
-            "DUE;X-KEEP=one;TZID=America/New_York:20261120T090000",
-        ] {
-            let original = format!(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:prod\r\nSUMMARY:Old title\r\n{line}\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
-            );
+    fn a_changed_or_cleared_due_regenerates_the_line_in_every_shape() {
+        // The value moved: the line is regenerated in the bare canonical shape even in
+        // the parameter shapes the preservation test keeps; clearing it drops DUE.
+        for (line, _) in due_shapes() {
+            let original = seeded(line, "Old title");
             let mut edited = read(&original);
             edited.due = Some(EventTime::Date("2026-11-25".into()));
             let raw = render_with(&edited, Some(&original), false).unwrap();
@@ -1102,66 +1066,12 @@ mod review4_tests {
                 raw.contains("DUE;VALUE=DATE:20261125") && !raw.contains(line),
                 "{line:?} regenerated: {raw}"
             );
+            assert_eq!(super::tests::properties(&raw, "DUE"), 1, "{raw}");
+            let mut cleared = read(&original);
+            cleared.due = None;
+            let raw = render_with(&cleared, Some(&original), false).unwrap();
+            assert_eq!(super::tests::properties(&raw, "DUE"), 0, "{line:?}: {raw}");
         }
-    }
-
-    #[test]
-    fn the_shared_reader_reads_a_due_line_exactly_as_the_item_reader_does() {
-        // The contract behind the fix: one DUE interpretation for the reader and the
-        // unchanged check — every parameter order, explicit kinds and extension
-        // parameters included.
-        let zone = Some("Australia/Sydney");
-        for (line, expected) in [
-            (
-                "DUE;VALUE=DATE-TIME:20261120T090000",
-                Some(EventTime::DateTime("2026-11-19T22:00:00Z".into())),
-            ),
-            (
-                "DUE;TZID=America/New_York;X-KEEP=one:20261120T090000",
-                Some(EventTime::DateTime("2026-11-20T14:00:00Z".into())),
-            ),
-            (
-                "DUE;X-KEEP=one;TZID=America/New_York:20261120T090000",
-                Some(EventTime::DateTime("2026-11-20T14:00:00Z".into())),
-            ),
-            (
-                "DUE;VALUE=DATE:20261120",
-                Some(EventTime::Date("2026-11-20".into())),
-            ),
-            (
-                "DUE:20261120T090000",
-                Some(EventTime::DateTime("2026-11-19T22:00:00Z".into())),
-            ),
-            ("SUMMARY:none", None),
-        ] {
-            let raw = format!(
-                "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:prod\r\nSUMMARY:Old title\r\n{line}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
-            );
-            let item = crate::todo::todo(&raw, "personal", "prod.ics", zone).unwrap();
-            assert_eq!(item.due, expected, "{line}");
-            assert_eq!(
-                crate::todo::due_in(&raw, zone).unwrap(),
-                expected,
-                "the unchanged-DUE reader agrees with the item reader: {line}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_unchanged_due_after_an_unrelated_completion_keeps_its_line() {
-        // The production path that made the bug visible: completing a to-do (status and
-        // completed only) must leave a parameterized DUE alone.
-        let line = "DUE;X-KEEP=one;TZID=America/New_York:20261120T090000";
-        let original = format!(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:prod\r\nSUMMARY:Pay the invoice\r\n{line}\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
-        );
-        let mut done = read(&original);
-        done.status = Some("COMPLETED".into());
-        done.completed = Some("2026-11-19T22:00:00Z".into());
-        let raw = render_with(&done, Some(&original), false).unwrap();
-        assert!(raw.contains(line), "{raw}");
-        assert!(raw.contains("STATUS:COMPLETED"), "{raw}");
-        assert!(raw.contains("COMPLETED:20261119T220000Z"), "{raw}");
     }
 }
 

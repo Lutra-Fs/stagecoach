@@ -41,50 +41,46 @@ fn mover<'a>(mail: &'a FakeMail, store: &'a dyn Store) -> Mover<'a> {
 }
 
 #[test]
-fn move_and_undo_resolve_new_uid() {
-    let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::new([message(INBOX, false)]);
-    let mover = mover(&mail, &store);
-    let moved = mover.move_mail(&key(), INBOX, ARCHIVE, "sync").unwrap();
-    assert_eq!(moved.state, MoveState::Executed);
-    assert!(mail.find(INBOX, &key()).unwrap().is_none());
-    assert_ne!(mail.find(ARCHIVE, &key()).unwrap().unwrap().id, "17");
-    let undone = mover.undo(moved.move_id.unwrap(), "cli").unwrap();
-    assert_eq!(undone.state, MoveState::Executed);
-    assert_eq!(
-        store
-            .get_move(moved.move_id.unwrap())
-            .unwrap()
-            .unwrap()
-            .undone_by,
-        undone.move_id
-    );
-    assert!(mail.find(INBOX, &key()).unwrap().is_some());
-    assert!(store.is_hands_off(&key()).unwrap());
-    assert_eq!(
-        mover.undo(moved.move_id.unwrap(), "cli").unwrap().state,
-        MoveState::Rejected
-    );
+fn move_and_undo_resolve_a_new_uid_and_only_an_inbox_return_marks_hands_off() {
+    // Undoing a move out of Inbox restores the mail and protects it from automation
+    // for good; a move between other folders undone is just a move.
+    for (from, to, hands_off) in [(INBOX, ARCHIVE, true), (ARCHIVE, "Work", false)] {
+        let store = SqliteStore::in_memory().unwrap();
+        let mail = FakeMail::new([message(from, false)]);
+        let mover = mover(&mail, &store);
+        let moved = mover.move_mail(&key(), from, to, "sync").unwrap();
+        assert_eq!(moved.state, MoveState::Executed);
+        assert!(mail.find(from, &key()).unwrap().is_none());
+        assert_ne!(mail.find(to, &key()).unwrap().unwrap().id, "17");
+        let undone = mover.undo(moved.move_id.unwrap(), "cli").unwrap();
+        assert_eq!(undone.state, MoveState::Executed);
+        assert_eq!(
+            store
+                .get_move(moved.move_id.unwrap())
+                .unwrap()
+                .unwrap()
+                .undone_by,
+            undone.move_id
+        );
+        assert!(mail.find(from, &key()).unwrap().is_some());
+        assert_eq!(
+            store.is_hands_off(&key()).unwrap(),
+            hands_off,
+            "{from}->{to}"
+        );
+        // Every undo is single use.
+        assert_eq!(
+            mover.undo(moved.move_id.unwrap(), "cli").unwrap().state,
+            MoveState::Rejected
+        );
+    }
 }
 #[test]
-fn undo_non_inbox_does_not_set_hands_off() {
+fn undo_refuses_spent_failing_or_invalid_records_and_leaves_the_original_unmarked() {
     let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::new([message(ARCHIVE, false)]);
-    let mover = mover(&mail, &store);
-    let id = mover
-        .move_mail(&key(), ARCHIVE, "Work", "cli")
-        .unwrap()
-        .move_id
-        .unwrap();
-    assert_eq!(mover.undo(id, "cli").unwrap().state, MoveState::Executed);
-    assert!(!store.is_hands_off(&key()).unwrap());
-}
-#[test]
-fn undo_invalid_records_is_rejected() {
-    let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::default();
-    let mover = mover(&mail, &store);
-    assert_eq!(mover.undo(999, "cli").unwrap().state, MoveState::Rejected);
+    let empty = FakeMail::default();
+    let idle = mover(&empty, &store);
+    assert_eq!(idle.undo(999, "cli").unwrap().state, MoveState::Rejected);
     for state in [
         MoveState::Intent,
         MoveState::Rejected,
@@ -107,91 +103,65 @@ fn undo_invalid_records_is_rejected() {
         if state != MoveState::Intent {
             store.finish_move(id, state).unwrap();
         }
-        assert_eq!(mover.undo(id, "cli").unwrap().state, MoveState::Rejected);
+        assert_eq!(idle.undo(id, "cli").unwrap().state, MoveState::Rejected);
     }
     assert!(!store.is_hands_off(&key()).unwrap());
-}
-#[test]
-fn undo_failure_keeps_original_unmarked_and_protects_mail() {
+    // An undo the backend refuses keeps the original move unmarked and the mail
+    // protected, and a later attempt can still succeed.
     let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, false)]);
-    let mover = mover(&mail, &store);
-    let id = mover
+    let id = mover(&mail, &store)
         .move_mail(&key(), INBOX, ARCHIVE, "sync")
         .unwrap()
         .move_id
         .unwrap();
     mail.script(MoveFault::Refuse);
-    assert_eq!(mover.undo(id, "cli").unwrap().state, MoveState::Rejected);
+    assert_eq!(
+        mover(&mail, &store).undo(id, "cli").unwrap().state,
+        MoveState::Rejected
+    );
     assert_eq!(store.get_move(id).unwrap().unwrap().undone_by, None);
     assert!(store.is_hands_off(&key()).unwrap());
-    assert_eq!(mover.undo(id, "cli").unwrap().state, MoveState::Executed);
-}
-#[test]
-fn flagged_inbox_mail_stays() {
-    let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::new([message(INBOX, true)]);
     assert_eq!(
-        mover(&mail, &store)
-            .move_mail(&key(), INBOX, ARCHIVE, "sync")
-            .unwrap()
-            .state,
-        MoveState::Rejected
-    );
-    assert!(mail.find(INBOX, &key()).unwrap().is_some());
-    assert_eq!(store.recent_moves(10).unwrap().len(), 1);
-    assert!(store.open_intents().unwrap().is_empty());
-}
-#[test]
-fn flagged_mail_outside_inbox_can_move() {
-    let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::new([message(ARCHIVE, true)]);
-    assert_eq!(
-        mover(&mail, &store)
-            .move_mail(&key(), ARCHIVE, INBOX, "cli")
-            .unwrap()
-            .state,
+        mover(&mail, &store).undo(id, "cli").unwrap().state,
         MoveState::Executed
     );
 }
 #[test]
-fn missing_source_records_only_rejection() {
-    let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::new([message(ARCHIVE, false)]);
-    assert_eq!(
-        mover(&mail, &store)
-            .move_mail(&key(), INBOX, ARCHIVE, "sync")
-            .unwrap()
-            .state,
-        MoveState::Rejected
-    );
-    assert_eq!(store.recent_moves(10).unwrap().len(), 1);
-    assert!(store.open_intents().unwrap().is_empty());
-}
-#[test]
-fn invalid_and_identical_folders_are_rejected() {
-    let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::new([message(INBOX, false)]);
-    for (from, to) in [(INBOX, "Typo"), ("Typo", ARCHIVE), (INBOX, INBOX)] {
-        assert_eq!(
-            mover(&mail, &store)
-                .move_mail(&key(), from, to, "cli")
-                .unwrap()
-                .state,
-            MoveState::Rejected
+fn preflight_rejections_record_only_a_rejection_and_move_nothing() {
+    // (where the mail is, flagged, from, to, outcome). A flagged Inbox mail stays while
+    // flagged mail elsewhere moves; a missing source, an unknown or identical folder and
+    // a duplicate destination are refused before the backend is asked.
+    for (folder, flagged, from, to, expected) in [
+        (INBOX, true, INBOX, ARCHIVE, MoveState::Rejected),
+        (ARCHIVE, true, ARCHIVE, INBOX, MoveState::Executed),
+        (ARCHIVE, false, INBOX, ARCHIVE, MoveState::Rejected),
+        (INBOX, false, INBOX, "Typo", MoveState::Rejected),
+        (INBOX, false, "Typo", ARCHIVE, MoveState::Rejected),
+        (INBOX, false, INBOX, INBOX, MoveState::Rejected),
+        (INBOX, false, INBOX, "Work", MoveState::Executed),
+    ] {
+        let store = SqliteStore::in_memory().unwrap();
+        let mail = FakeMail::new([message(folder, flagged)]);
+        let moved = mover(&mail, &store)
+            .move_mail(&key(), from, to, "cli")
+            .unwrap();
+        assert_eq!(moved.state, expected, "{folder} {from}->{to}");
+        assert_eq!(store.recent_moves(10).unwrap().len(), 1);
+        assert_eq!(store.recent_moves(10).unwrap()[0].state, expected);
+        assert!(store.open_intents().unwrap().is_empty());
+        // A refused mail never leaves its folder; an executed one is at `to`.
+        let now_in = if expected == MoveState::Executed {
+            to
+        } else {
+            folder
+        };
+        assert!(
+            mail.find(now_in, &key()).unwrap().is_some(),
+            "{folder} {from}->{to}"
         );
     }
-    assert!(mail.find(INBOX, &key()).unwrap().is_some());
-    assert_eq!(
-        mover(&mail, &store)
-            .move_mail(&key(), INBOX, "Work", "cli")
-            .unwrap()
-            .state,
-        MoveState::Executed
-    );
-}
-#[test]
-fn duplicate_destination_is_rejected_before_backend_move() {
+    // The same key already in the destination is a duplicate, refused before any move.
     let store = SqliteStore::in_memory().unwrap();
     let mail = FakeMail::new([message(INBOX, false), message(ARCHIVE, false)]);
     assert_eq!(
@@ -204,47 +174,47 @@ fn duplicate_destination_is_rejected_before_backend_move() {
     assert!(mail.find(INBOX, &key()).unwrap().is_some());
 }
 #[test]
-fn backend_faults_are_verified() {
-    for (fault, expected) in [
-        (MoveFault::Refuse, MoveState::Rejected),
-        (MoveFault::Lose, MoveState::Unverified),
-        (MoveFault::Noop, MoveState::Rejected),
-        (MoveFault::Copy, MoveState::Unverified),
-    ] {
-        let store = SqliteStore::in_memory().unwrap();
-        let mail = FakeMail::new([message(INBOX, false)]);
-        mail.script(fault);
-        assert_eq!(
-            mover(&mail, &store)
-                .move_mail(&key(), INBOX, ARCHIVE, "sync")
-                .unwrap()
-                .state,
-            expected
-        );
-        assert_eq!(store.recent_moves(1).unwrap()[0].state, expected);
-        assert!(store.open_intents().unwrap().is_empty());
-    }
-}
-#[test]
-fn service_errors_are_loud_and_reconcilable() {
-    for (fault, expected) in [
-        (MoveFault::ServiceBefore, MoveState::Rejected),
-        (MoveFault::ServiceAfter, MoveState::Executed),
+fn backend_faults_end_in_a_verified_state_or_a_loud_reconcilable_error() {
+    // (fault, Ok state or an open intent that reconciles to this state).
+    for (fault, verified, open) in [
+        (MoveFault::Refuse, Some(MoveState::Rejected), None),
+        (MoveFault::Lose, Some(MoveState::Unverified), None),
+        (MoveFault::Noop, Some(MoveState::Rejected), None),
+        (MoveFault::Copy, Some(MoveState::Unverified), None),
+        (MoveFault::ServiceBefore, None, Some(MoveState::Rejected)),
+        (MoveFault::ServiceAfter, None, Some(MoveState::Executed)),
     ] {
         let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::new([message(INBOX, false)]);
         mail.script(fault);
         let mover = mover(&mail, &store);
-        assert!(matches!(
-            mover.move_mail(&key(), INBOX, ARCHIVE, "sync"),
-            Err(MoveError::Backend(BackendError::Service(_)))
-        ));
-        assert_eq!(store.open_intents().unwrap().len(), 1);
-        assert_eq!(mover.reconcile().unwrap()[0].state, expected);
+        let result = mover.move_mail(&key(), INBOX, ARCHIVE, "sync");
+        let state = match (verified, open) {
+            (Some(state), _) => {
+                assert_eq!(result.unwrap().state, state, "{fault:?}");
+                assert!(store.open_intents().unwrap().is_empty(), "{fault:?}");
+                state
+            }
+            (None, Some(state)) => {
+                assert!(
+                    matches!(result, Err(MoveError::Backend(BackendError::Service(_)))),
+                    "{fault:?}"
+                );
+                assert_eq!(store.open_intents().unwrap().len(), 1, "{fault:?}");
+                assert_eq!(mover.reconcile().unwrap()[0].state, state, "{fault:?}");
+                state
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(store.recent_moves(1).unwrap()[0].state, state, "{fault:?}");
+        assert!(store.open_intents().unwrap().is_empty(), "{fault:?}");
     }
 }
 #[test]
-fn read_errors_do_not_guess_move_outcomes() {
+fn read_failures_never_guess_outcomes_and_keep_the_intent_for_a_later_reconciliation() {
+    // Reads fail after 0..3 successful finds: before the intent, around it, or after
+    // the backend move. Nothing is guessed; once an intent exists it survives until a
+    // reconcile can read both locations.
     for fail_after in [0, 1, 2, 3] {
         let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::new([message(INBOX, false)]);
@@ -261,6 +231,26 @@ fn read_errors_do_not_guess_move_outcomes() {
             assert!(store.recent_moves(10).unwrap().is_empty());
         }
     }
+    // A reconcile that cannot read both sides is an error that leaves the intent open.
+    let store = SqliteStore::in_memory().unwrap();
+    let mail = FakeMail::default();
+    store
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &key(),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 1,
+                set_id: None,
+                label: None,
+            },
+            None,
+        )
+        .unwrap();
+    mail.fail_find_after(1);
+    assert!(mover(&mail, &store).reconcile().is_err());
+    assert_eq!(store.open_intents().unwrap().len(), 1);
 }
 #[test]
 fn reconciliation_covers_all_locations_and_is_idempotent() {
@@ -298,28 +288,6 @@ fn reconciliation_covers_all_locations_and_is_idempotent() {
         assert_eq!(mail.find(INBOX, &key()).unwrap().is_some(), source);
         assert_eq!(mail.find(ARCHIVE, &key()).unwrap().is_some(), destination);
     }
-}
-#[test]
-fn reconciliation_failure_preserves_intent() {
-    let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::default();
-    store
-        .begin_move(
-            stagecoach_types::MoveIntent {
-                key: &key(),
-                from: INBOX,
-                to: ARCHIVE,
-                via: "sync",
-                at: 1,
-                set_id: None,
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    mail.fail_find_after(1);
-    assert!(mover(&mail, &store).reconcile().is_err());
-    assert_eq!(store.open_intents().unwrap().len(), 1);
 }
 
 fn crash_and_reopen(fault: Option<MoveFault>, expected: MoveState) {
@@ -365,15 +333,11 @@ fn crash_and_reopen(fault: Option<MoveFault>, expected: MoveState) {
         .is_empty());
 }
 #[test]
-fn crash_after_intent_recovers() {
+fn every_crash_window_reopens_to_the_truthful_state() {
+    // After the intent (backend never ran), after the backend, and before the finish
+    // is committed: the reopened store reconciles each to what actually happened.
     crash_and_reopen(Some(MoveFault::CrashBefore), MoveState::Rejected);
-}
-#[test]
-fn crash_after_backend_recovers() {
     crash_and_reopen(Some(MoveFault::CrashAfter), MoveState::Executed);
-}
-#[test]
-fn crash_before_finish_recovers() {
     crash_and_reopen(None, MoveState::Executed);
 }
 #[test]
@@ -393,6 +357,8 @@ fn crash_during_undo_keeps_hands_off() {
     assert!(store.get_move(id).unwrap().unwrap().undone_by.is_some());
 }
 
+/// Child half of the two process tests below. `ready` is written once the store is
+/// open, `trying` right before the blocking lock call, `acquired` once it returns.
 #[test]
 fn lock_child_process() {
     let Some(path) = std::env::var_os("STAGECOACH_TEST_LOCK_DB") else {
@@ -401,6 +367,7 @@ fn lock_child_process() {
     let path = std::path::PathBuf::from(path);
     let store = SqliteStore::open(&path).unwrap();
     std::fs::write(path.with_extension("ready"), b"ready").unwrap();
+    std::fs::write(path.with_extension("trying"), b"trying").unwrap();
     let _guard = store.lock().unwrap();
     std::fs::write(path.with_extension("acquired"), b"acquired").unwrap();
     if std::env::var_os("STAGECOACH_TEST_KILL_LOCK_HOLDER").is_some() {
@@ -409,28 +376,44 @@ fn lock_child_process() {
         }
     }
 }
+/// Spawn the lock child on `path` and wait until it has written `marker`.
+fn lock_child(path: &std::path::Path, marker: &str, kill_holder: bool) -> std::process::Child {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "tests::lock_child_process", "--nocapture"])
+        .env("STAGECOACH_TEST_LOCK_DB", path);
+    if kill_holder {
+        command.env("STAGECOACH_TEST_KILL_LOCK_HOLDER", "1");
+    }
+    let mut child = command.spawn().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !path.with_extension(marker).exists() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child did not write {marker}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child
+}
 #[test]
 fn sqlite_lock_contends_across_processes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("process.db");
     let store = SqliteStore::open(&path).unwrap();
     let guard = store.lock().unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::lock_child_process", "--nocapture"])
-        .env("STAGECOACH_TEST_LOCK_DB", &path)
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !path.with_extension("ready").exists() {
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("child did not start");
-        }
+    let mut child = lock_child(&path, "trying", false);
+    // The child is scheduled and at its lock call: while this process holds the lock,
+    // nothing it does acquires it.
+    let contention = std::time::Instant::now() + Duration::from_millis(300);
+    while std::time::Instant::now() < contention {
+        assert!(
+            !path.with_extension("acquired").exists(),
+            "child acquired a lock this process still holds"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!path.with_extension("acquired").exists());
     drop(guard);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -482,8 +465,14 @@ fn concurrent_moves_recheck_source_under_lock() {
     );
 }
 
+fn dated(id: &str, date: &str) -> Message {
+    let mut value = message(INBOX, false);
+    value.envelope.at.id = id.into();
+    value.envelope.date = date.into();
+    value
+}
 #[test]
-fn fake_mail_lists_newest_first_with_limit_and_folder_filter() {
+fn fake_mail_lists_newest_first_by_instant_with_limit_and_folder_filter() {
     let mut older = message(INBOX, false);
     older.envelope.at.id = "old".into();
     older.envelope.date = "2026-11-14T00:00:00Z".into();
@@ -496,6 +485,37 @@ fn fake_mail_lists_newest_first_with_limit_and_folder_filter() {
     assert_eq!(mail.list(INBOX, 1).unwrap(), vec![newer.envelope]);
     assert!(mail.list(INBOX, 0).unwrap().is_empty());
     assert!(mail.list("missing", 10).unwrap().is_empty());
+    // Instants order the list across offsets, fractional seconds break ties down to
+    // the millisecond, and the id breaks whatever tie remains.
+    let offsets = [
+        ("older", "2026-11-15T10:00:00+11:00"),
+        ("newer", "2026-11-15T00:00:00Z"),
+        ("newest", "2026-11-14T20:30:00-04:00"),
+    ];
+    let mail = FakeMail::new(offsets.iter().map(|(id, date)| dated(id, date)));
+    for limit in 0..=3 {
+        let ids: Vec<_> = mail
+            .list(INBOX, limit)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.at.id)
+            .collect();
+        assert_eq!(ids, ["newest", "newer", "older"][..limit]);
+    }
+    let mail = FakeMail::new(offsets[..2].iter().map(|(id, date)| dated(id, date)));
+    assert_eq!(mail.list(INBOX, 1).unwrap()[0].at.id, "newer");
+    let fractions = [
+        ("a", "2026-11-15T11:00:00.1+11:00"),
+        ("z", "2026-11-15T00:00:00.100Z"),
+        ("b", "2026-11-15T00:00:00.101Z"),
+    ];
+    let mail = FakeMail::new(fractions.iter().map(|(id, date)| dated(id, date)));
+    let listed = mail.list(INBOX, 3).unwrap();
+    assert_eq!(
+        listed.iter().map(|e| e.at.id.as_str()).collect::<Vec<_>>(),
+        vec!["b", "z", "a"]
+    );
+    assert_eq!(listed[2].date, fractions[0].1);
 }
 
 #[test]
@@ -529,21 +549,7 @@ fn process_death_releases_operation_lock_and_preserves_committed_intent() {
             None,
         )
         .unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "tests::lock_child_process", "--nocapture"])
-        .env("STAGECOACH_TEST_LOCK_DB", &path)
-        .env("STAGECOACH_TEST_KILL_LOCK_HOLDER", "1")
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !path.with_extension("acquired").exists() {
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("child did not acquire lock");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let mut child = lock_child(&path, "acquired", true);
     child.kill().unwrap();
     assert!(!child.wait().unwrap().success());
     let (tx, rx) = mpsc::channel();
@@ -584,71 +590,13 @@ fn failed_forward_completion_preserves_intent_for_reopen() {
 }
 
 #[test]
-fn fake_mail_orders_by_instant_across_offsets_before_applying_limit() {
-    let dates = [
-        ("older", "2026-11-15T10:00:00+11:00"),
-        ("newer", "2026-11-15T00:00:00Z"),
-        ("newest", "2026-11-14T20:30:00-04:00"),
-    ];
-    let mail = FakeMail::new(dates.into_iter().map(|(id, date)| {
-        let mut value = message(INBOX, false);
-        value.envelope.at.id = id.into();
-        value.envelope.date = date.into();
-        value
-    }));
-    for limit in 0..=3 {
-        let ids: Vec<_> = mail
-            .list(INBOX, limit)
-            .unwrap()
-            .into_iter()
-            .map(|e| e.at.id)
-            .collect();
-        assert_eq!(ids, ["newest", "newer", "older"][..limit]);
-    }
-    // The exact two-message scenario from the review.
-    let mail = FakeMail::new(dates[..2].iter().map(|(id, date)| {
-        let mut value = message(INBOX, false);
-        value.envelope.at.id = (*id).into();
-        value.envelope.date = (*date).into();
-        value
-    }));
-    assert_eq!(mail.list(INBOX, 1).unwrap()[0].at.id, "newer");
-}
-
-#[test]
-fn fake_mail_preserves_fractional_seconds_and_ties_by_id() {
-    let dates = [
-        ("a", "2026-11-15T11:00:00.1+11:00"),
-        ("z", "2026-11-15T00:00:00.100Z"),
-        ("b", "2026-11-15T00:00:00.101Z"),
-    ];
-    let mail = FakeMail::new(dates.into_iter().map(|(id, date)| {
-        let mut value = message(INBOX, false);
-        value.envelope.at.id = id.into();
-        value.envelope.date = date.into();
-        value
-    }));
-    let listed = mail.list(INBOX, 3).unwrap();
-    assert_eq!(
-        listed.iter().map(|e| e.at.id.as_str()).collect::<Vec<_>>(),
-        vec!["b", "z", "a"]
-    );
-    assert_eq!(listed[2].date, dates[0].1);
-}
-
-#[test]
-fn fake_mail_invalid_fixture_date_returns_actionable_error() {
-    let mut value = message(INBOX, false);
-    value.envelope.date = "not a date".into();
-    let mail = FakeMail::new([value]);
-    let error = mail.list(INBOX, 1).unwrap_err().to_string();
+fn fake_mail_rejects_bad_fixture_dates_and_ambiguous_keys() {
+    let broken = FakeMail::new([dated("17", "not a date")]);
+    let error = broken.list(INBOX, 1).unwrap_err().to_string();
     assert!(error.contains("Inbox:17"));
     assert!(error.contains("RFC 3339 fixture date"));
-    assert!(mail.list(ARCHIVE, 1).unwrap().is_empty());
-}
-
-#[test]
-fn fake_mail_accepts_unknown_dates_and_rejects_ambiguous_keys() {
+    assert!(broken.list(ARCHIVE, 1).unwrap().is_empty());
+    // An unknown date sorts last and lists; two copies of one key cannot be found.
     let known = message(INBOX, false);
     let mut unknown = known.clone();
     unknown.envelope.at.id = "unknown".into();
@@ -806,10 +754,19 @@ fn undo_crash_windows_reopen_and_remain_single_use() {
 }
 
 #[test]
-fn every_new_move_refuses_an_unrelated_open_intent() {
-    for authorized in [false, true] {
+fn every_new_move_or_undo_refuses_an_unrelated_open_intent_without_side_effects() {
+    for undo in [false, true] {
         let store = SqliteStore::in_memory().unwrap();
         let mail = FakeMail::new([message(INBOX, false)]);
+        let mover = mover(&mail, &store);
+        let original = undo.then(|| {
+            mover
+                .move_mail(&key(), INBOX, ARCHIVE, "sync")
+                .unwrap()
+                .move_id
+                .unwrap()
+        });
+        let records = usize::from(undo);
         store
             .begin_move(
                 stagecoach_types::MoveIntent {
@@ -824,56 +781,41 @@ fn every_new_move_refuses_an_unrelated_open_intent() {
                 None,
             )
             .unwrap();
-        let mover = mover(&mail, &store);
-        let result = if authorized {
-            mover.move_authorized::<MoveError>(&key(), INBOX, ARCHIVE, "sync", &mut || {
-                panic!("must refuse before authorizing")
-            })
+        // A plain move, an authorized move and an undo all refuse before touching mail
+        // and record nothing: only the unrelated intent is in the journal.
+        let attempts: &[bool] = if undo { &[false] } else { &[false, true] };
+        for authorized in attempts {
+            let result = match (undo, authorized) {
+                (false, false) => mover.move_mail(&key(), INBOX, ARCHIVE, "cli").map(|_| ()),
+                (false, true) => mover
+                    .move_authorized::<MoveError>(&key(), INBOX, ARCHIVE, "sync", &mut || {
+                        panic!("must refuse before authorizing")
+                    })
+                    .map(|_| ()),
+                _ => mover.undo(original.unwrap(), "cli").map(|_| ()),
+            };
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("pending moves need reconciliation"));
+            assert_eq!(store.recent_moves(10).unwrap().len(), 1 + records);
+        }
+        if undo {
+            // The undone move stays where it was, unmarked.
+            assert!(mail.find(ARCHIVE, &key()).unwrap().is_some());
+            assert!(mail.find(INBOX, &key()).unwrap().is_none());
+            assert_eq!(
+                store
+                    .get_move(original.unwrap())
+                    .unwrap()
+                    .unwrap()
+                    .undone_by,
+                None
+            );
         } else {
-            mover.move_mail(&key(), INBOX, ARCHIVE, "cli")
-        };
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("pending moves need reconciliation"));
-        assert!(mail.find(INBOX, &key()).unwrap().is_some());
-        assert_eq!(store.recent_moves(10).unwrap().len(), 1);
+            assert!(mail.find(INBOX, &key()).unwrap().is_some());
+        }
     }
-}
-
-#[test]
-fn undo_refuses_an_unrelated_open_intent_without_moving_mail() {
-    let store = SqliteStore::in_memory().unwrap();
-    let mail = FakeMail::new([message(INBOX, false)]);
-    let mover = mover(&mail, &store);
-    let original = mover
-        .move_mail(&key(), INBOX, ARCHIVE, "sync")
-        .unwrap()
-        .move_id
-        .unwrap();
-    store
-        .begin_move(
-            stagecoach_types::MoveIntent {
-                key: &MailKey("other".into()),
-                from: INBOX,
-                to: ARCHIVE,
-                via: "sync",
-                at: 0,
-                set_id: None,
-                label: None,
-            },
-            None,
-        )
-        .unwrap();
-    assert!(mover
-        .undo(original, "cli")
-        .unwrap_err()
-        .to_string()
-        .contains("pending moves need reconciliation"));
-    assert!(mail.find(ARCHIVE, &key()).unwrap().is_some());
-    assert!(mail.find(INBOX, &key()).unwrap().is_none());
-    assert_eq!(store.get_move(original).unwrap().unwrap().undone_by, None);
-    assert_eq!(store.recent_moves(10).unwrap().len(), 2);
 }
 
 #[test]

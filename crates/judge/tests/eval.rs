@@ -106,10 +106,16 @@ fn service_outage_stops_and_is_retried_on_resume() {
     assert_eq!(recovered.calls.get(), 2);
 }
 #[test]
-fn rejects_corrupt_resume_and_duplicate_input_before_calls() {
+fn rejects_bad_input_and_changed_resume_terms_before_any_call() {
+    // Duplicate ids, a truncated resume file, and a resume whose gold or policy no
+    // longer matches the saved predictions are refused before the judge is asked.
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("cases.jsonl");
     let out = dir.path().join("out.jsonl");
+    let judge = Fake {
+        calls: Cell::new(0),
+        service: false,
+    };
     input(
         &src,
         &[
@@ -117,16 +123,25 @@ fn rejects_corrupt_resume_and_duplicate_input_before_calls() {
             case("a", "text", "reference"),
         ],
     );
-    let judge = Fake {
-        calls: Cell::new(0),
-        service: false,
-    };
     assert!(eval::run(&judge, &src, &out).is_err());
     assert_eq!(judge.calls.get(), 0);
     input(&src, &[case("a", "text", "reference")]);
     std::fs::write(&out, "{truncated").unwrap();
     assert!(eval::run(&judge, &src, &out).is_err());
     assert_eq!(judge.calls.get(), 0);
+    std::fs::remove_file(&out).unwrap();
+    eval::run(&judge, &src, &out).unwrap();
+    assert_eq!(judge.calls.get(), 1);
+    input(&src, &[case("a", "text", "user_action")]);
+    assert!(eval::run(&judge, &src, &out).is_err());
+    assert_eq!(judge.calls.get(), 1);
+    input(&src, &[case("a", "text", "reference")]);
+    let saved = std::fs::read_to_string(&out)
+        .unwrap()
+        .replace("policy-v1", "policy-v2");
+    std::fs::write(&out, saved).unwrap();
+    assert!(eval::run(&judge, &src, &out).is_err());
+    assert_eq!(judge.calls.get(), 1);
 }
 #[test]
 fn accepts_final_line_without_newline_then_appends_safely() {
@@ -154,25 +169,4 @@ fn accepts_final_line_without_newline_then_appends_safely() {
     for line in std::fs::read_to_string(&out).unwrap().lines() {
         serde_json::from_str::<eval::Prediction>(line).unwrap();
     }
-}
-#[test]
-fn rejects_changed_policy_or_gold_for_resume() {
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("cases.jsonl");
-    let out = dir.path().join("out.jsonl");
-    input(&src, &[case("a", "text", "reference")]);
-    let judge = Fake {
-        calls: Cell::new(0),
-        service: false,
-    };
-    eval::run(&judge, &src, &out).unwrap();
-    input(&src, &[case("a", "text", "user_action")]);
-    assert!(eval::run(&judge, &src, &out).is_err());
-    input(&src, &[case("a", "text", "reference")]);
-    let saved = std::fs::read_to_string(&out)
-        .unwrap()
-        .replace("policy-v1", "policy-v2");
-    std::fs::write(&out, saved).unwrap();
-    assert!(eval::run(&judge, &src, &out).is_err());
-    assert_eq!(judge.calls.get(), 1);
 }

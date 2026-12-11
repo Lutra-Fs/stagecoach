@@ -9,7 +9,7 @@
 //! ```sh
 //! STAGECOACH_LIVE_CALENDAR=stagecoach-test \
 //! STAGECOACH_LIVE_TODO_LIST=stagecoach-test-todos \
-//!   cargo test -p stagecoach-calendula --test live_stagecoach -- --ignored --nocapture
+//!   cargo test -p stagecoach-calendula --test main live_stagecoach:: -- --ignored --nocapture
 //! ```
 //!
 //! Optional: `STAGECOACH_CALENDULA_BINARY` (default `/opt/stagecoach/tools/bin/calendula`),

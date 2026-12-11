@@ -1,6 +1,14 @@
-use serde_json::json;
+use serde_json::{json, Value};
 use stagecoach_sandbox::{declarations, Declaration};
 
+fn lookup(input: Value, output: Value) -> Declaration {
+    Declaration {
+        name: "lookup".into(),
+        input,
+        output,
+        description: String::new(),
+    }
+}
 #[test]
 fn declaration_snapshot() {
     let entries = vec![
@@ -30,25 +38,42 @@ fn declaration_snapshot() {
     assert_eq!(declarations(&reversed).unwrap(), actual);
 }
 #[test]
-fn unsupported_schemas_become_unknown() {
-    for schema in [
-        json!({"$ref":"x"}),
-        json!({"type":"array","items":[]}),
-        json!({"enum":[{}]}),
-        json!(true),
+fn schema_to_typescript_table() {
+    // Each schema shape renders to exactly one of the accepted spellings; unsupported
+    // shapes collapse to `unknown` rather than guessing a type.
+    let tagged_union = json!({
+        "$defs":{"Id":{"type":"integer"}},
+        "oneOf":[
+            {"type":"object","properties":{"action":{"const":"undo"},"id":{"$ref":"#/$defs/Id"}},"required":["action","id"],"additionalProperties":false},
+            {"type":["string","null"]}
+        ]
+    });
+    let unknown: &[&str] = &[
+        "declare function lookup(input: unknown): Promise<number>;\n",
+        "declare function lookup(input: Array<unknown>): Promise<number>;\n",
+    ];
+    let union: &[&str] = &[
+        "declare function lookup(input: { \"action\": \"undo\"; \"id\": number; } | string | null): Promise<unknown>;\n",
+    ];
+    for (input, output, accepted) in [
+        (json!({"$ref":"x"}), json!({"type":"number"}), unknown),
+        (
+            json!({"type":"array","items":[]}),
+            json!({"type":"number"}),
+            unknown,
+        ),
+        (json!({"enum":[{}]}), json!({"type":"number"}), unknown),
+        (json!(true), json!({"type":"number"}), unknown),
+        // A resolvable ref, a tagged union and a nullable type are readable; an
+        // unresolvable ref in the output is `unknown`.
+        (
+            tagged_union,
+            json!({"$ref":"#/$defs/Loop","$defs":{"Loop":{"$ref":"#/$defs/Loop"}}}),
+            union,
+        ),
     ] {
-        let entry = Declaration {
-            name: "lookup".into(),
-            input: schema,
-            output: json!({"type":"number"}),
-            description: "".into(),
-        };
-        let text = declarations(&[entry]).unwrap();
-        assert!(
-            text == "declare function lookup(input: unknown): Promise<number>;\n"
-                || text == "declare function lookup(input: Array<unknown>): Promise<number>;\n",
-            "{text}"
-        );
+        let text = declarations(&[lookup(input, output)]).unwrap();
+        assert!(accepted.contains(&text.as_str()), "{text}");
     }
 }
 #[test]
@@ -75,23 +100,4 @@ fn descriptions_and_property_names_cannot_inject_declarations() {
         output: json!({}),
     };
     assert_eq!(declarations(&[entry]).unwrap(), "// hello declare const bad: any;\n// */\ndeclare function safe(input: { \"quote\\\"\\n\"?: boolean; }): Promise<unknown>;\n");
-}
-
-#[test]
-fn schemars_refs_tagged_unions_and_nullable_fields_are_readable() {
-    let schema = json!({
-        "$defs":{"Id":{"type":"integer"}},
-        "oneOf":[
-            {"type":"object","properties":{"action":{"const":"undo"},"id":{"$ref":"#/$defs/Id"}},"required":["action","id"],"additionalProperties":false},
-            {"type":["string","null"]}
-        ]
-    });
-    let text = declarations(&[Declaration {
-        name: "act".into(),
-        input: schema,
-        output: json!({"$ref":"#/$defs/Loop","$defs":{"Loop":{"$ref":"#/$defs/Loop"}}}),
-        description: String::new(),
-    }])
-    .unwrap();
-    assert_eq!(text, "declare function act(input: { \"action\": \"undo\"; \"id\": number; } | string | null): Promise<unknown>;\n");
 }

@@ -31,7 +31,6 @@ fn stream_cap_accepts_boundary_and_rejects_one_byte_over() {
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 }
-
 #[test]
 fn timeout_includes_inherited_pipes_after_parent_exits() {
     let start = Instant::now();
@@ -39,23 +38,32 @@ fn timeout_includes_inherited_pipes_after_parent_exits() {
     assert!(
         matches!(result, Err(BackendError::Service(ref message)) if message.contains("timed out"))
     );
-    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
-
 #[test]
-fn zero_timeout_does_not_launch() {
+fn missing_binary_or_zero_timeout_is_refused_before_spawning() {
+    // Both are service failures with a fixed diagnostic; neither reaches exec.
+    assert!(matches!(
+        ProcessRunner.run(
+            Path::new("/nonexistent/stagecoach-test"),
+            &[],
+            Duration::from_secs(1)
+        ),
+        Err(BackendError::Service(_))
+    ));
     let result = ProcessRunner.run(Path::new("/nonexistent"), &[], Duration::ZERO);
     assert!(
         matches!(result, Err(BackendError::Service(ref message)) if message.contains("positive"))
     );
 }
-
 #[test]
 fn refused_command_terminates_detached_output_helper() {
     let path = std::env::temp_dir().join(format!(
         "stagecoach-himalaya-refused-{}.pid",
         std::process::id()
     ));
+    // Exit 2 is the CLI refusing its command line: an error for the caller, not a
+    // service outage, and the helper it already detached must not outlive it.
     let result = ProcessRunner.run(
         Path::new("/bin/sh"),
         &[

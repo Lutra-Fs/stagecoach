@@ -3,6 +3,12 @@ name = "stagecoach-himalaya"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# One integration binary: every suite shares the fixture helpers and the link step.
+autotests = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
 
 [dependencies]
 stagecoach-process = { path = "../process" }

@@ -3,6 +3,12 @@ name = "stagecoach-sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# One integration binary: every suite shares the host fixtures and the link step.
+autotests = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
 
 [dependencies]
 rquickjs = { version = "0.14", default-features = false }
