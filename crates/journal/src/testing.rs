@@ -98,6 +98,16 @@ impl FakeMail {
         self.state.lock().unwrap().crash_after_verification = true;
     }
 }
+fn verification_crash(state: &mut State) -> bool {
+    if let Some(left) = state.verification_reads.as_mut() {
+        *left -= 1;
+        if *left == 0 {
+            state.verification_reads = None;
+            return true;
+        }
+    }
+    false
+}
 impl MailBackend for FakeMail {
     fn search(
         &self,
@@ -160,7 +170,11 @@ impl MailBackend for FakeMail {
     }
 
     fn list(&self, folder: &str, limit: usize) -> Result<Vec<Envelope>, BackendError> {
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        if verification_crash(&mut state) {
+            drop(state);
+            panic!("scripted crash before finish");
+        }
         if state.fail_list.as_deref() == Some(folder) {
             return Err(BackendError::Service("fixture list outage".into()));
         }
@@ -207,7 +221,14 @@ impl MailBackend for FakeMail {
             .ok_or_else(|| BackendError::NotFound(format!("{}:{}", at.folder, at.id)))
     }
     fn find(&self, folder: &str, key: &MailKey) -> Result<Option<Location>, BackendError> {
+        self.find_envelope(folder, key).map(|e| e.map(|e| e.at))
+    }
+    fn find_envelope(&self, folder: &str, key: &MailKey) -> Result<Option<Envelope>, BackendError> {
         let mut state = self.state.lock().unwrap();
+        if verification_crash(&mut state) {
+            drop(state);
+            panic!("scripted crash before finish");
+        }
         if let Some(left) = state.find_failure.as_mut() {
             if *left == 0 {
                 state.find_failure = None;
@@ -215,19 +236,11 @@ impl MailBackend for FakeMail {
             }
             *left -= 1;
         }
-        if let Some(left) = state.verification_reads.as_mut() {
-            *left -= 1;
-            if *left == 0 {
-                state.verification_reads = None;
-                drop(state);
-                panic!("scripted crash before finish");
-            }
-        }
         let mut matches = state
             .messages
             .values()
             .filter(|m| m.envelope.key == *key && m.envelope.at.folder == folder);
-        let found = matches.next().map(|m| m.envelope.at.clone());
+        let found = matches.next().map(|m| m.envelope.clone());
         if matches.next().is_some() {
             return Err(BackendError::Other(
                 "multiple messages have this MailKey; inspect duplicates before moving".into(),

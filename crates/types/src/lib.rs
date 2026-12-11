@@ -124,6 +124,34 @@ pub trait MailBackend {
         self.list("Sent", limit).map(|rows| (rows, 0))
     }
     fn read(&self, at: &Location) -> Result<Message, BackendError>;
+    fn read_batch(&self, locations: &[Location]) -> Vec<Result<Message, BackendError>> {
+        locations.iter().map(|at| self.read(at)).collect()
+    }
+    fn find_envelope(&self, folder: &str, key: &MailKey) -> Result<Option<Envelope>, BackendError> {
+        let mut rows = self
+            .list(folder, usize::MAX)?
+            .into_iter()
+            .filter(|e| &e.key == key);
+        let first = rows.next();
+        if rows.next().is_some() {
+            return Err(BackendError::Other(
+                "multiple messages have this MailKey".into(),
+            ));
+        }
+        Ok(first)
+    }
+    fn move_mails(&self, from: &str, ids: &[String], to: &str) -> Result<(), BackendError> {
+        for id in ids {
+            self.move_mail(
+                &Location {
+                    folder: from.into(),
+                    id: id.clone(),
+                },
+                to,
+            )?;
+        }
+        Ok(())
+    }
     /// Where is this mail inside `folder`, if it is there?
     fn find(&self, folder: &str, key: &MailKey) -> Result<Option<Location>, BackendError>;
     /// Move one mail. Success means the backend accepted it; callers verify with `find`.
@@ -263,6 +291,25 @@ pub trait Judge {
     ) -> Result<(VerdictBody, Option<f32>), JudgeError> {
         self.judge(mail, examples).map(|body| (body, None))
     }
+    /// Results follow input order. A fatal error may terminate the result prefix.
+    fn judge_batch(
+        &self,
+        items: &[(&Message, &[Correction])],
+    ) -> Vec<Result<(VerdictBody, Option<f32>), JudgeError>> {
+        let mut results = Vec::new();
+        for (message, examples) in items {
+            let result = self.judge_with_score(message, examples);
+            let stop = matches!(
+                result,
+                Err(JudgeError::Service(_) | JudgeError::Configuration(_))
+            );
+            results.push(result);
+            if stop {
+                break;
+            }
+        }
+        results
+    }
     fn model(&self) -> String;
     fn policy_hash(&self) -> String;
 }
@@ -400,6 +447,9 @@ pub struct MoveIntent<'a> {
     pub label: Option<&'a str>,
 }
 
+pub type MatterInput = (Message, Verdict, Option<String>);
+pub type MatterInputs<'a> = Box<dyn Iterator<Item = anyhow_free::Result<MatterInput>> + 'a>;
+
 /// Local observations, queued matter inputs and protective history. See README for retention.
 pub trait Store {
     fn matter_deliveries(&self) -> anyhow_free::Result<Vec<matter::Delivery>>;
@@ -425,6 +475,11 @@ pub trait Store {
     ) -> anyhow_free::Result<()>;
     fn matter_mail_location(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>>;
     fn matter_inputs(&self) -> anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>>;
+    /// Iterate in journal order under the caller's operation lock. Release the
+    /// database connection between items so intake can commit each outcome.
+    fn pending_matter_inputs(&self) -> anyhow_free::Result<MatterInputs<'_>> {
+        Ok(Box::new(self.matter_inputs()?.into_iter().map(Ok)))
+    }
     fn sent_header(&self, key: &MailKey) -> anyhow_free::Result<Option<Message>>;
     fn cache_sent_header(&self, header: &Message) -> anyhow_free::Result<()>;
     fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> anyhow_free::Result<bool>;

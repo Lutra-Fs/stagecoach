@@ -11,23 +11,35 @@ struct MailLocations<'a> {
     backend: &'a dyn MailBackend,
     inbox: &'a HashSet<MailKey>,
     folders: Vec<&'a str>,
-    pages: HashMap<String, Result<HashMap<MailKey, Location>, String>>,
+    pages: HashMap<String, Result<HashMap<MailKey, Option<Location>>, String>>,
 }
 impl MailLocations<'_> {
     fn outside_inbox(&mut self, key: &MailKey) -> Result<Option<Location>, String> {
-        for folder in self.folders.iter().copied() {
+        // A restore can postdate the original census. Refresh Inbox once on misses.
+        for folder in self.folders.iter().copied().chain(std::iter::once(INBOX)) {
             let page = self.pages.entry(folder.into()).or_insert_with(|| {
                 self.backend
                     .list(folder, usize::MAX)
-                    .map(|rows| rows.into_iter().map(|e| (e.key, e.at)).collect())
+                    .map(|rows| {
+                        let mut by_key = HashMap::new();
+                        for e in rows {
+                            by_key
+                                .entry(e.key)
+                                .and_modify(|at| *at = None)
+                                .or_insert(Some(e.at));
+                        }
+                        by_key
+                    })
                     .map_err(|e| e.to_string())
             });
             if let Some(at) = page.as_ref().map_err(Clone::clone)?.get(key) {
-                return Ok(Some(at.clone()));
+                return at
+                    .clone()
+                    .map(Some)
+                    .ok_or_else(|| "multiple messages have this MailKey".into());
             }
         }
-        // A concurrent restore or move back to Inbox can postdate the original census.
-        self.backend.find(INBOX, key).map_err(|e| e.to_string())
+        Ok(None)
     }
 }
 // Verify the receipt and check the external object before counting a deferred create.
@@ -112,13 +124,23 @@ pub fn apply(
     } else {
         Some(stagecoach_types::OpLockGuard::acquire(store).map_err(|e| e.to_string())?)
     };
-    let mut pending = store.matter_inputs().map_err(|e| e.to_string())?;
-    for (message, verdict) in report.preview_mails.drain(..) {
-        pending.retain(|(_, old, _)| old.key != verdict.key);
-        if matches!(verdict.body, stagecoach_types::VerdictBody::Judged { .. }) {
-            pending.push((message, verdict, Some(set.to_owned())));
+    let mut replaced = HashSet::new();
+    let mut previews = Vec::new();
+    for (message, verdict) in report.preview_mails.drain(..).rev() {
+        if replaced.insert(verdict.key.clone())
+            && matches!(verdict.body, stagecoach_types::VerdictBody::Judged { .. })
+        {
+            previews.push(Ok((message, verdict, Some(set.to_owned()))));
         }
     }
+    let pending = store
+        .pending_matter_inputs()
+        .map_err(|e| e.to_string())?
+        .filter(|row| {
+            !row.as_ref()
+                .is_ok_and(|(_, v, _)| replaced.contains(&v.key))
+        })
+        .chain(previews.into_iter().rev());
     let mut locations = report.matter_inbox.as_ref().map(|inbox| MailLocations {
         backend: mail,
         inbox,
@@ -138,7 +160,8 @@ pub fn apply(
             .collect(),
     });
     let mut simulated = HashMap::new();
-    for (mut message, verdict, owner) in pending {
+    for row in pending {
+        let (mut message, verdict, owner) = row.map_err(|e| e.to_string())?;
         // Keep previously queued matter work intact while its lists are disabled.
         if lists.is_none()
             && owner
@@ -194,7 +217,13 @@ pub fn apply(
         let mut outcome = if let Some(session) = &mut session {
             session.select_set(owner, "cli", used)?;
             let today = stagecoach_matters::local_day(verdict.at, zone)?;
-            let result = match session.intake(&message, &verdict, today, owners) {
+            let intake = match report.preview_quotes_owner.remove(&verdict.key) {
+                Some(quoted) => {
+                    session.intake_with_quote(&message, &verdict, today, owners, quoted)
+                }
+                None => session.intake(&message, &verdict, today, owners),
+            };
+            let result = match intake {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     let deferred = match &error {

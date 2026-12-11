@@ -179,3 +179,6 @@ mod tests {
         assert!(output.stdout.is_empty() && output.stderr.is_empty());
     }
 }
+
+mod session;
+pub use session::JsonSession;

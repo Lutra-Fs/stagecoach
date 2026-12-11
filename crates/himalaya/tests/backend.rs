@@ -174,7 +174,7 @@ fn zero_limit_does_not_spawn() {
 #[test]
 fn recorded_read_is_unseen_and_plain_text() {
     let h = backend(vec![
-        (page(500, 1), output(ENVELOPES)),
+        (page(5000, 1), output(ENVELOPES)),
         (read_args(), output(MESSAGE)),
     ]);
     let m = h.read(&at()).unwrap();
@@ -187,7 +187,7 @@ fn html_only_is_rendered_as_plain_text() {
     let mut m: Value = serde_json::from_str(MESSAGE).unwrap();
     m["text"] = Value::Null;
     let h = backend(vec![
-        (page(500, 1), output(ENVELOPES)),
+        (page(5000, 1), output(ENVELOPES)),
         (read_args(), output(&m.to_string())),
     ]);
     let m = h.read(&at()).unwrap();
@@ -202,7 +202,7 @@ fn attachment_metadata_survives_unreadable_payload() {
         "filename":"garden.pdf", "size":2, "contentId":null, "charset":null, "method":null
     }));
     let h = backend(vec![
-        (page(500, 1), output(ENVELOPES)),
+        (page(5000, 1), output(ENVELOPES)),
         (read_args(), output(&m.to_string())),
     ]);
     let m = h.read(&at()).unwrap();
@@ -213,13 +213,13 @@ fn attachment_metadata_survives_unreadable_payload() {
 }
 #[test]
 fn missing_read_returns_not_found_without_reading_body() {
-    let h = backend(vec![(page(500, 1), output("{\"envelopes\":[]}"))]);
+    let h = backend(vec![(page(5000, 1), output("{\"envelopes\":[]}"))]);
     assert!(matches!(h.read(&at()), Err(BackendError::NotFound(_))));
 }
 #[test]
 fn find_matches_exact_key_and_handles_absence() {
     for (key, expected) in [("garden-0@example.org", Some(at())), ("garden", None)] {
-        let h = backend(vec![(page(500, 1), output(ENVELOPES))]);
+        let h = backend(vec![(page(5000, 1), output(ENVELOPES))]);
         assert_eq!(h.find("Inbox", &MailKey(key.into())).unwrap(), expected);
     }
 }
@@ -234,7 +234,7 @@ fn find_uses_fallback_key() {
         "alex@example.org",
         e["subject"].as_str().unwrap(),
     );
-    let h = backend(vec![(page(500, 1), output(&v.to_string()))]);
+    let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
     assert_eq!(h.find("Inbox", &key).unwrap(), Some(at()));
 }
 fn full_page() -> String {
@@ -244,7 +244,7 @@ fn full_page() -> String {
 #[test]
 fn find_uses_total_to_request_one_complete_response() {
     let h = backend(vec![
-        (page(500, 1), output(&full_page())),
+        (page(5000, 1), output(&full_page())),
         (page(503, 1), last_page()),
     ]);
     assert_eq!(
@@ -257,7 +257,7 @@ fn find_uses_total_to_request_one_complete_response() {
 fn find_rejects_duplicate_uids_in_complete_census() {
     let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
     v["envelopes"][1]["id"] = v["envelopes"][0]["id"].clone();
-    let h = backend(vec![(page(500, 1), output(&v.to_string()))]);
+    let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
     assert!(matches!(
         h.find("Inbox", &MailKey("absent@example.org".into())),
         Err(BackendError::Other(_))
@@ -267,7 +267,7 @@ fn find_rejects_duplicate_uids_in_complete_census() {
 fn find_rejects_duplicate_identity() {
     let mut v: Value = serde_json::from_str(ENVELOPES).unwrap();
     v["envelopes"][1]["messageId"] = v["envelopes"][0]["messageId"].clone();
-    let h = backend(vec![(page(500, 1), output(&v.to_string()))]);
+    let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
     assert!(matches!(
         h.find("Inbox", &MailKey("garden-0@example.org".into())),
         Err(BackendError::Other(_))
@@ -344,7 +344,7 @@ fn malformed_message_part_role_fails() {
     let mut m: Value = serde_json::from_str(MESSAGE).unwrap();
     m["parts"][0]["role"] = json!("invalid");
     let h = backend(vec![
-        (page(500, 1), output(ENVELOPES)),
+        (page(5000, 1), output(ENVELOPES)),
         (read_args(), output(&m.to_string())),
     ]);
     assert!(matches!(h.read(&at()), Err(BackendError::Other(_))));
@@ -414,7 +414,7 @@ fn nullable_metadata_and_raw_flags_are_supported_conservatively() {
 #[test]
 fn complete_list_uses_a_bounded_census_instead_of_maximum_page_size() {
     let h = backend(vec![(
-        page(500, 1),
+        page(5000, 1),
         output(include_str!("fixtures/envelopes.json")),
     )]);
     assert_eq!(h.list("Inbox", usize::MAX).unwrap().len(), 2);
@@ -432,7 +432,7 @@ fn error_objects_on_success_are_not_accepted() {
 #[test]
 fn later_page_failure_never_means_absence() {
     let h = backend(vec![
-        (page(500, 1), output(&full_page())),
+        (page(5000, 1), output(&full_page())),
         (
             page(503, 1),
             CommandOutput {
@@ -509,7 +509,7 @@ fn move_rejects_success_without_acknowledgement() {
 #[test]
 fn changed_total_between_probe_and_census_fails_closed() {
     let h = backend(vec![
-        (page(500, 1), output(&full_page())),
+        (page(5000, 1), output(&full_page())),
         (page(503, 1), output(ENVELOPES)),
     ]);
     assert!(matches!(
@@ -693,7 +693,7 @@ fn search_uses_dsl_as_one_argument_and_scrubbed_response() {
 #[test]
 fn census_supplies_read_metadata_without_another_envelope_command() {
     let b = backend(vec![
-        (page(500, 1), output(ENVELOPES)),
+        (page(5000, 1), output(ENVELOPES)),
         (read_args(), output(MESSAGE)),
     ]);
     let listed = b.list("Inbox", usize::MAX).unwrap();
@@ -706,8 +706,8 @@ fn fresh_find_replaces_cached_flags_before_mover_read() {
     let mut updated: Value = serde_json::from_str(ENVELOPES).unwrap();
     updated["envelopes"][0]["flags"] = json!([{"raw": "\\Flagged", "iana": "flagged"}]);
     let b = backend(vec![
-        (page(500, 1), output(ENVELOPES)),
-        (page(500, 1), output(&updated.to_string())),
+        (page(5000, 1), output(ENVELOPES)),
+        (page(5000, 1), output(&updated.to_string())),
         (read_args(), output(MESSAGE)),
     ]);
     let listed = b.list("Inbox", usize::MAX).unwrap();
@@ -737,7 +737,7 @@ fn incomplete_second_response_fails_without_growing_again() {
             v["envelopes"] = json!([]);
         }
         let h = backend(vec![
-            (page(500, 1), output(&full_page())),
+            (page(5000, 1), output(&full_page())),
             (page(503, 1), output(&v.to_string())),
         ]);
         assert!(matches!(
@@ -754,7 +754,7 @@ fn partial_results_are_never_accepted() {
         v["errors"] = json!([{"id":"missing","code":"message-unreadable","error":"PRIVATE"}]);
         let mut out = output(&v.to_string());
         out.exit_code = Some(i32::from(!success));
-        let h = backend(vec![(page(500, 1), out)]);
+        let h = backend(vec![(page(5000, 1), out)]);
         let e = h.list("Inbox", usize::MAX).unwrap_err();
         assert!(matches!(e, BackendError::Service(_)));
         assert!(!e.to_string().contains("PRIVATE"));
@@ -768,7 +768,7 @@ fn unknown_total_never_establishes_a_census() {
             let mut first: Value = serde_json::from_str(ENVELOPES).unwrap();
             first["total"] = Value::Null;
             first["nextPage"] = cursor.clone();
-            let h = backend(vec![(page(500, 1), output(&first.to_string()))]);
+            let h = backend(vec![(page(5000, 1), output(&first.to_string()))]);
             let result = if find {
                 h.find("Inbox", &MailKey("absent@example.org".into()))
                     .map(|_| ())
@@ -842,7 +842,7 @@ fn missing_pagination_contract_is_rejected() {
             stdout: serde_json::to_vec(&v).unwrap(),
             stderr: vec![],
         };
-        let h = backend(vec![(page(500, 1), out)]);
+        let h = backend(vec![(page(5000, 1), out)]);
         assert!(matches!(
             h.list("Inbox", usize::MAX),
             Err(BackendError::Other(_))
@@ -856,7 +856,7 @@ fn duplicate_uid_in_replacement_census_is_rejected() {
     last["total"] = json!(502);
     last["envelopes"][500]["id"] = json!("uid-0");
     let h = backend(vec![
-        (page(500, 1), output(&full_page())),
+        (page(5000, 1), output(&full_page())),
         (page(503, 1), output(&last.to_string())),
     ]);
     assert!(matches!(
@@ -895,7 +895,7 @@ fn equal_count_replacement_cannot_certify_false_uniqueness_or_absence() {
             .into(),
         );
         let h = backend(vec![
-            (page(500, 1), output(&probe.to_string())),
+            (page(5000, 1), output(&probe.to_string())),
             (page(502, 1), output(&census.to_string())),
         ]);
         let result = h.find("Inbox", &key);
@@ -908,7 +908,7 @@ fn equal_count_replacement_cannot_certify_false_uniqueness_or_absence() {
         let truncated =
             json!({"envelopes":[current_row(&template)],"total":501,"nextPage":null,"errors":[]});
         let h = backend(vec![
-            (page(500, 1), output(&probe.to_string())),
+            (page(5000, 1), output(&probe.to_string())),
             (page(502, 1), output(&truncated.to_string())),
         ]);
         assert!(h.find("Inbox", &key).is_err());
@@ -925,7 +925,7 @@ fn equal_count_replacement_cannot_certify_false_uniqueness_or_absence() {
 fn full_page_with_matching_total_needs_no_offset_request() {
     let mut v: Value = serde_json::from_str(&full_page()).unwrap();
     v["total"] = json!(500);
-    let h = backend(vec![(page(500, 1), output(&v.to_string()))]);
+    let h = backend(vec![(page(5000, 1), output(&v.to_string()))]);
     assert_eq!(h.list("Inbox", usize::MAX).unwrap().len(), 500);
 }
 
@@ -939,7 +939,7 @@ fn threading_headers_use_the_existing_read_and_mail_key_normalization() {
         "<Parent@Example.org>"
     ]);
     let h = backend(vec![
-        (page(500, 1), output(ENVELOPES)),
+        (page(5000, 1), output(ENVELOPES)),
         (read_args(), output(&wire.to_string())),
     ]);
     let message = h.read(&at()).unwrap();
@@ -964,7 +964,7 @@ fn messages_without_threading_fields_read_as_empty_lists() {
     let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
     wire.as_object_mut().unwrap().remove("headers");
     let h = backend(vec![
-        (page(500, 1), output(ENVELOPES)),
+        (page(5000, 1), output(ENVELOPES)),
         (read_args(), output(&wire.to_string())),
     ]);
     let message = h.read(&at()).unwrap();
@@ -984,7 +984,7 @@ fn malformed_thread_header_shapes_report_a_read_error() {
         let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
         wire["headers"]["references"] = value;
         let h = backend(vec![
-            (page(500, 1), output(ENVELOPES)),
+            (page(5000, 1), output(ENVELOPES)),
             (read_args(), output(&wire.to_string())),
         ]);
         assert!(matches!(h.read(&at()), Err(BackendError::Other(_))));
@@ -1003,7 +1003,7 @@ fn malformed_thread_header_container_reports_a_read_error() {
         let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
         wire["headers"] = value;
         let h = backend(vec![
-            (page(500, 1), output(ENVELOPES)),
+            (page(5000, 1), output(ENVELOPES)),
             (read_args(), output(&wire.to_string())),
         ]);
         assert!(
@@ -1031,7 +1031,7 @@ fn list_id_uses_the_recorded_read_shape_and_unfolds_continuations() {
             headers.remove("listId");
         }
         let h = backend(vec![
-            (page(500, 1), output(ENVELOPES)),
+            (page(5000, 1), output(ENVELOPES)),
             (read_args(), output(&wire.to_string())),
         ]);
         assert_eq!(h.read(&at()).unwrap().list_id.as_deref(), expected);
@@ -1044,7 +1044,7 @@ fn malformed_list_id_returns_a_read_error() {
         let mut wire: Value = serde_json::from_str(MESSAGE).unwrap();
         wire["headers"]["listId"] = field;
         let h = backend(vec![
-            (page(500, 1), output(ENVELOPES)),
+            (page(5000, 1), output(ENVELOPES)),
             (read_args(), output(&wire.to_string())),
         ]);
         assert!(h.read(&at()).is_err());
@@ -1068,7 +1068,7 @@ fn bounded_sent_counts_item_errors_and_census_rejects_the_same_page() {
             exit_code,
             ..output(&raw)
         };
-        let h = backend(vec![(sent_args(60), reply()), (sent_args(500), reply())]);
+        let h = backend(vec![(sent_args(60), reply()), (sent_args(5000), reply())]);
         let sent = h.recent_sent(60);
         if matches!(exit_code, Some(0 | 1)) {
             let (rows, unreadable) = sent.unwrap();
@@ -1103,5 +1103,30 @@ fn bounded_sent_counts_item_errors_and_census_rejects_the_same_page() {
             },
         )]);
         assert!(h.recent_sent(60).is_err());
+    }
+}
+
+#[test]
+fn batch_move_submits_all_ids_once_and_requires_complete_acknowledgement() {
+    let ids = vec!["101".into(), "102".into()];
+    for (count, queued, errors, ok) in [
+        (2, false, json!([]), true),
+        (1, false, json!([]), false),
+        (2, true, json!([]), false),
+        (2, false, json!([{}]), false),
+    ] {
+        let h = backend(vec![(
+            args(&[
+                "message",
+                "move",
+                "--from=Inbox",
+                "--to=Archive",
+                "--",
+                "101",
+                "102",
+            ]),
+            output(&json!({ "count":count,"queued":queued,"errors":errors }).to_string()),
+        )]);
+        assert_eq!(h.move_mails("Inbox", &ids, "Archive").is_ok(), ok);
     }
 }

@@ -394,7 +394,9 @@ impl MailBackend for Mail {
     }
 
     fn list(&self, folder: &str, limit: usize) -> std::result::Result<Vec<Envelope>, BackendError> {
-        assert_eq!(folder, INBOX);
+        if folder != INBOX {
+            return self.inner.list(folder, limit);
+        }
         if self.list_failure.get() {
             return Err(BackendError::Service("list down".into()));
         }
@@ -585,7 +587,7 @@ impl Fixture {
 
 pub struct ScriptMail<'a> {
     pub mail: &'a Mail,
-    pub before_find: &'a dyn Fn(&str, &MailKey),
+    pub before_list: &'a dyn Fn(),
     pub before_move: &'a dyn Fn(),
 }
 impl MailBackend for ScriptMail<'_> {
@@ -607,13 +609,13 @@ impl MailBackend for ScriptMail<'_> {
         self.mail.search(f, q, n)
     }
     fn list(&self, f: &str, n: usize) -> std::result::Result<Vec<Envelope>, BackendError> {
+        (self.before_list)();
         self.mail.list(f, n)
     }
     fn read(&self, at: &Location) -> std::result::Result<Message, BackendError> {
         self.mail.read(at)
     }
     fn find(&self, f: &str, k: &MailKey) -> std::result::Result<Option<Location>, BackendError> {
-        (self.before_find)(f, k);
         self.mail.find(f, k)
     }
     fn move_mail(&self, at: &Location, to: &str) -> std::result::Result<(), BackendError> {

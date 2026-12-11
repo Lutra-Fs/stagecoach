@@ -129,6 +129,8 @@ impl SqliteStore {
         }
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(err)?;
+        db.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0;")
+            .map_err(err)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
         schema::check_version(&db)?;
         Ok(Self {
@@ -174,6 +176,8 @@ impl SqliteStore {
         if populated {
             schema::check_version(&db)?;
         }
+        db.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0;")
+            .map_err(err)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
         db.pragma_update(None, "journal_mode", "WAL").map_err(err)?;
         db.pragma_update(None, "synchronous", "FULL").map_err(err)?;
@@ -440,6 +444,28 @@ impl Store for SqliteStore {
             Ok((decode(m)?, decode(v)?, set))
         })
         .collect()
+    }
+    fn pending_matter_inputs(&self) -> Result<MatterInputs<'_>> {
+        let db = self.db()?;
+        let mut statement = db
+            .prepare("SELECT id FROM deferred_matter_mails ORDER BY id")
+            .map_err(err)?;
+        let ids = statement
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(err)?;
+        Ok(Box::new(ids.into_iter().map(|id| {
+            let db = self.db()?;
+            let (message, verdict, set): (String, String, Option<String>) = db
+                .query_row(
+                    "SELECT message, verdict, set_id FROM deferred_matter_mails WHERE id=?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(err)?;
+            Ok((decode(message)?, decode(verdict)?, set))
+        })))
     }
     fn finish_matter_mail(&self, key: &MailKey) -> Result<()> {
         self.db()?

@@ -2276,6 +2276,7 @@ version = "0.0.1"
 dependencies = [
  "html2text",
  "libc",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "stagecoach-process",
@@ -2383,6 +2384,8 @@ name = "stagecoach-process"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

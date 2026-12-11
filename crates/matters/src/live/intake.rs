@@ -31,7 +31,34 @@ impl Session<'_> {
         today: NaiveDate,
         owners: &[String],
     ) -> std::result::Result<IntakeOutcome, IntakeError> {
-        self.intake_mail(message, verdict, today, owners, None, false)
+        self.intake_with_quote(
+            message,
+            verdict,
+            today,
+            owners,
+            replies::quotes_owner(&message.body_text, owners),
+        )
+    }
+
+    pub fn intake_with_quote(
+        &mut self,
+        message: &Message,
+        verdict: &Verdict,
+        today: NaiveDate,
+        owners: &[String],
+        quoted: bool,
+    ) -> std::result::Result<IntakeOutcome, IntakeError> {
+        self.intake_mail(
+            message,
+            verdict,
+            today,
+            quoted
+                && !owners
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(&message.envelope.from_addr)),
+            None,
+            false,
+        )
     }
 
     pub fn intake_with_due(
@@ -42,7 +69,11 @@ impl Session<'_> {
         owners: &[String],
         explicit_due: Option<EventTime>,
     ) -> std::result::Result<IntakeOutcome, IntakeError> {
-        self.intake_mail(message, verdict, today, owners, explicit_due, true)
+        let quoted = !owners
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&message.envelope.from_addr))
+            && replies::quotes_owner(&message.body_text, owners);
+        self.intake_mail(message, verdict, today, quoted, explicit_due, true)
     }
 
     fn intake_mail(
@@ -50,17 +81,14 @@ impl Session<'_> {
         message: &Message,
         verdict: &Verdict,
         today: NaiveDate,
-        owners: &[String],
+        quotes_owner: bool,
         explicit_due: Option<EventTime>,
         deliberate: bool,
     ) -> std::result::Result<IntakeOutcome, IntakeError> {
         let models = self.models();
         let context = Context {
             today,
-            quotes_owner: !owners
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(&message.envelope.from_addr))
-                && replies::quotes_owner(&message.body_text, owners),
+            quotes_owner,
             platform_mirror: message
                 .list_id
                 .as_deref()

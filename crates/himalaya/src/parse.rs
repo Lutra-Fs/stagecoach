@@ -24,65 +24,63 @@ pub(crate) fn rows<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>, Backen
         .ok_or_else(|| invalid(key))
 }
 
-pub(crate) fn envelope(v: &Value, folder: &str) -> Result<Envelope, BackendError> {
-    let id = v
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| invalid("envelope id"))?;
-    let date = optional_string(v, "date")?;
-    let subject = optional_string(v, "subject")?;
-    let senders = v
-        .get("from")
-        .map(|x| x.as_array().ok_or_else(|| invalid("sender")))
-        .transpose()?;
-    let first = senders.and_then(|a| a.first());
-    let from_addr = first
-        .map(|x| optional_string(x, "email"))
-        .transpose()?
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Row {
+    id: String,
+    message_id: Option<String>,
+    date: Option<String>,
+    subject: Option<String>,
+    #[serde(default)]
+    from: Vec<Sender>,
+    #[serde(default)]
+    flags: Vec<Flag>,
+    has_attachment: Option<bool>,
+}
+#[derive(serde::Deserialize)]
+struct Sender {
+    name: Option<String>,
+    email: Option<String>,
+}
+#[derive(serde::Deserialize)]
+struct Flag {
+    iana: Option<String>,
+    raw: Option<String>,
+}
+
+pub(crate) fn envelope(
+    raw: &serde_json::value::RawValue,
+    folder: &str,
+) -> Result<Envelope, BackendError> {
+    let row: Row = serde_json::from_str(raw.get()).map_err(|_| invalid("envelope"))?;
+    if row.id.is_empty() {
+        return Err(invalid("envelope id"));
+    }
+    let sender = row.from.into_iter().next();
+    let date = row.date.unwrap_or_default();
+    let subject = row.subject.unwrap_or_default();
+    let (name, addr) = sender
+        .map(|s| (s.name.unwrap_or_default(), s.email.unwrap_or_default()))
         .unwrap_or_default();
-    let from_name = first
-        .map(|x| optional_string(x, "name"))
-        .transpose()?
-        .unwrap_or_default();
-    let flags = v
-        .get("flags")
-        .map(|x| x.as_array().ok_or_else(|| invalid("flags")))
-        .transpose()?;
     let has_flag = |name: &str| {
-        flags.is_some_and(|fs| {
-            fs.iter().any(|f| {
-                f.get("iana")
-                    .and_then(Value::as_str)
-                    .or_else(|| f.get("raw").and_then(Value::as_str))
-                    .is_some_and(|s| s.trim_start_matches(['\\', '$']).eq_ignore_ascii_case(name))
-            })
-        })
-    };
-    let attachment = match v.get("hasAttachment") {
-        Some(Value::Bool(b)) => *b,
-        // Unknown must not authorize an automatic move.
-        None | Some(Value::Null) => true,
-        _ => return Err(invalid("attachment flag")),
+        row.flags
+            .iter()
+            .filter_map(|flag| flag.iana.as_ref().or(flag.raw.as_ref()))
+            .any(|s| s.trim_start_matches(['\\', '$']).eq_ignore_ascii_case(name))
     };
     Ok(Envelope {
-        key: mail_key(
-            Some(optional_string(v, "messageId")?),
-            date,
-            from_addr,
-            subject,
-        ),
+        key: mail_key(row.message_id.as_deref(), &date, &addr, &subject),
         at: Location {
             folder: folder.into(),
-            id: id.into(),
+            id: row.id,
         },
-        from_name: from_name.into(),
-        from_addr: from_addr.into(),
-        subject: subject.into(),
-        date: date.into(),
+        from_name: name,
+        from_addr: addr,
+        date,
+        subject,
         seen: has_flag("seen"),
         flagged: has_flag("flagged"),
-        has_attachment: attachment,
+        has_attachment: row.has_attachment.unwrap_or(true),
     })
 }
 

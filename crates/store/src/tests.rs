@@ -1090,3 +1090,19 @@ fn outbox_transitions_are_typed_and_checked_in_one_place() {
     assert_eq!(OutboxState::parse("saved"), Some(OutboxState::Saved));
     assert_eq!(OutboxState::parse("expired"), None);
 }
+
+#[test]
+fn disk_connections_bound_page_cache_and_disable_mmap_without_changing_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.sqlite");
+    for store in [
+        SqliteStore::open(&path).unwrap(),
+        SqliteStore::open_read_only(&path).unwrap(),
+    ] {
+        let db = store.db().unwrap();
+        for (name, expected) in [("cache_size", -1024), ("mmap_size", 0), ("user_version", 2)] {
+            let actual: i64 = db.pragma_query_value(None, name, |r| r.get(0)).unwrap();
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
+}

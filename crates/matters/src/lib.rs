@@ -254,6 +254,7 @@ fn link(
 pub mod live;
 pub mod mem;
 mod replies;
+pub use replies::quotes_owner;
 
 pub fn local_day(timestamp: i64, zone: &str) -> Result<NaiveDate, String> {
     let zone = stagecoach_calendula::time::timezone(zone).map_err(|e| e.to_string())?;

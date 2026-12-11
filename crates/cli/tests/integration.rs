@@ -166,6 +166,7 @@ fn verdicts_plan_moves_undo_and_next_run_hands_off() {
 }
 
 struct ReconciledMail<'a> {
+    first: Cell<bool>,
     mail: &'a FakeMail,
     store: &'a dyn Store,
 }
@@ -193,7 +194,7 @@ impl MailBackend for ReconciledMail<'_> {
 
     fn list(&self, folder: &str, limit: usize) -> Result<Vec<Envelope>, BackendError> {
         assert!(
-            self.store.open_intents().unwrap().is_empty(),
+            !self.first.replace(false) || self.store.open_intents().unwrap().is_empty(),
             "reconcile before even listing Inbox"
         );
         self.mail.list(folder, limit)
@@ -238,6 +239,7 @@ fn second_sync_recovers_each_crash_boundary_before_listing() {
         .is_err());
         let intent = store.open_intents().unwrap().pop().unwrap();
         let checked = ReconciledMail {
+            first: Cell::new(true),
             mail: &mail,
             store: &store,
         };
@@ -862,27 +864,22 @@ fn writable_real_adapter_reads_once_and_only_finds_source_after_mutation() {
         let names: Vec<_> = calls.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names.iter().filter(|s| s.starts_with("read:")).count(), k);
         assert_eq!(report.timings.read.count, k);
-        assert_eq!(report.timings.read.count, k);
-        // Census, K body reads, then destination check, fresh authorization,
-        // mutation, and two necessary verification lookups per move.
-        assert_eq!(names.len(), 1 + 6 * k);
         assert_eq!(names[0], "list:Inbox");
         assert!(names[1..1 + k].iter().all(|s| s.starts_with("read:")));
-        for chunk in names[1 + k..].chunks_exact(5) {
-            let key = chunk[0].strip_prefix("find:Archive:").unwrap();
-            assert_eq!(chunk[1], "list:Inbox");
-            assert!(chunk[2].starts_with("move:"));
-            assert_eq!(chunk[3], format!("find:Inbox:{key}"));
-            assert_eq!(chunk[4], format!("find:Archive:{key}"));
-            assert_eq!(
-                store
-                    .last_move(&MailKey(key.into()))
-                    .unwrap()
-                    .unwrap()
-                    .state,
-                MoveState::Executed
-            );
+        if k > 0 {
+            assert_eq!(&names[k + 1..k + 3], ["list:Inbox", "list:Archive"]);
+            assert!(names[k + 3..2 * k + 3]
+                .iter()
+                .all(|s| s.starts_with("move:")));
+            assert_eq!(&names[2 * k + 3..], ["list:Inbox", "list:Archive"]);
+        } else {
+            assert_eq!(names.len(), 1);
         }
+        assert!(store
+            .recent_moves(k)
+            .unwrap()
+            .iter()
+            .all(|m| m.state == MoveState::Executed));
         assert!(store.open_intents().unwrap().is_empty());
         eprintln!(
             "Writable N={n} K={k}: {} backend calls in {:?}",
@@ -1211,6 +1208,7 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
     let store = SqliteStore::in_memory().unwrap();
     let cfg = Config {
         matters_enabled: true,
+        preview_owner_addresses: Some(Vec::new()),
         ..cfg()
     };
     let run = |dry| {
@@ -1251,6 +1249,11 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
     };
     let mut dry = run(true);
     assert_eq!(dry.preview_mails.len(), 2);
+    assert_eq!(dry.preview_quotes_owner.len(), 2);
+    assert!(dry
+        .preview_mails
+        .iter()
+        .all(|(m, _)| m.body_text.is_empty() && m.attachments.is_empty()));
     apply(true, &mut dry);
     assert_eq!(dry.matter_plan.len(), 2);
     assert!(backend.events.borrow().is_empty());
@@ -1552,7 +1555,7 @@ fn repaired_himalaya_read_retries_the_same_sent_page() {
             let value = if argv.iter().any(|v| v == "list") {
                 assert!(argv
                     .windows(2)
-                    .any(|pair| pair == ["--page-size", "60"] || pair == ["--page-size", "500"]));
+                    .any(|pair| pair == ["--page-size", "60"] || pair == ["--page-size", "5000"]));
                 let mut page: serde_json::Value = serde_json::from_str(include_str!(
                     "../../himalaya/tests/fixtures/envelopes.json"
                 ))
@@ -2452,4 +2455,62 @@ fn queued_event_requires_exact_readback_before_finishing_or_enabling_undo() {
     store.publish_matter_mail(&m, &v, "events-retry").unwrap();
     assert!(apply(false).errors.is_empty());
     assert!(cal.events.borrow().is_empty());
+}
+
+#[test]
+fn matter_location_misses_and_outages_scan_each_folder_once_per_pass() {
+    for outage in [false, true] {
+        let store = SqliteStore::in_memory().unwrap();
+        for id in 0..23 {
+            publish_action(&store, id);
+        }
+        let mail = CountedMail {
+            inner: FakeMail::default(),
+            calls: RefCell::default(),
+            flag_on_refresh: false,
+        };
+        if outage {
+            mail.inner.fail_list("Work");
+        }
+        let mut report = stagecoach_sync::run::Report {
+            matter_set: Some("batch".into()),
+            matter_inbox: Some(Default::default()),
+            matter_folders: vec!["Work".into()],
+            ..Default::default()
+        };
+        stagecoach_sync::matters::apply(
+            &matter_calendar(),
+            &store,
+            &mail,
+            stagecoach_sync::matters::Config {
+                lists: Some(stagecoach_matters::live::ListScope {
+                    action: "Tasks",
+                    waiting: "Waiting",
+                    groups: &Default::default(),
+                }),
+                event_calendar: None,
+                zone: "UTC",
+                owners: &[],
+                mem: &Default::default(),
+            },
+            false,
+            &mut report,
+        )
+        .unwrap();
+        let calls = mail.calls.borrow();
+        for folder in [ARCHIVE, "Work", INBOX] {
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(s, _)| s == &format!("list:{folder}"))
+                    .count(),
+                usize::from(folder != INBOX || !outage)
+            );
+        }
+        assert!(!calls.iter().any(|(s, _)| s.starts_with("find:")));
+        assert_eq!(
+            store.matter_inputs().unwrap().len(),
+            if outage { 23 } else { 0 }
+        );
+    }
 }

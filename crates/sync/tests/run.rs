@@ -920,7 +920,8 @@ fn automatic_moves_revalidate_protections_under_mover_lock() {
         v.score = Some(0.1);
         f.store.put_verdict(&v).unwrap();
         let changed = Cell::new(false);
-        let hook = |_: &str, key: &MailKey| {
+        let hook = || {
+            let key = &envelope(0).key;
             assert!(f.store.write_lock.load(std::sync::atomic::Ordering::SeqCst));
             if changed.replace(true) {
                 return;
@@ -943,13 +944,13 @@ fn automatic_moves_revalidate_protections_under_mover_lock() {
         };
         let mail = ScriptMail {
             mail: &f.mail,
-            before_find: &hook,
+            before_list: &hook,
             before_move: &|| {},
         };
         let mover = stagecoach_journal::Mover::new(&mail, &f.store, ["Work"]);
         let r = sync(
             Deps {
-                mail: &mail,
+                mail: &f.mail,
                 store: &f.store,
                 judge: &f.judge,
                 scorer: &f.scorer,
@@ -985,7 +986,7 @@ fn move_service_failure_stops_remaining_moves_and_keeps_verdicts() {
     assert_eq!(r.judged, 3);
     assert_eq!(f.store.writes.get(), 3);
     assert_eq!(f.mail.moves.calls.borrow().len(), 2);
-    assert_eq!(f.store.open_intents().unwrap().len(), 1);
+    assert_eq!(f.store.open_intents().unwrap().len(), 3);
     assert_eq!(r.exit_code(), 1);
 }
 
@@ -1006,13 +1007,13 @@ fn competing_judgment_cannot_publish_during_authorized_move() {
     };
     let mail = ScriptMail {
         mail: &f.mail,
-        before_find: &|_, _| {},
+        before_list: &|| {},
         before_move: &hook,
     };
     let mover = stagecoach_journal::Mover::new(&mail, &f.store, ["Work"]);
     let r = sync(
         Deps {
-            mail: &mail,
+            mail: &f.mail,
             store: &f.store,
             judge: &f.judge,
             scorer: &f.scorer,
@@ -1053,4 +1054,31 @@ fn permanent_rejections_do_not_starve_later_moves_across_runs() {
         assert!(f.mail.inner.find(INBOX, &envelope.key).unwrap().is_none());
         assert!(f.mail.inner.find(ARCHIVE, &envelope.key).unwrap().is_some());
     }
+}
+
+#[test]
+fn later_wave_outage_keeps_only_the_ordered_published_prefix_and_matter_inputs() {
+    let mut f = Fixture::new(35);
+    f.cfg.batch_cap = 35;
+    f.cfg.matters_enabled = true;
+    f.judge.service_after.set(Some(19));
+    let report = f.run(false);
+    let calls = f.judge.calls.borrow();
+    assert_eq!((report.judged, report.attempts, calls.len()), (19, 20, 20));
+    assert!(report.service_failure.is_some());
+    assert_eq!(report.executed, 0);
+    assert_eq!(f.store.correction_calls.borrow().len(), 2);
+    let published: Vec<_> = f
+        .store
+        .matter_inputs()
+        .unwrap()
+        .into_iter()
+        .map(|(m, v, _)| {
+            assert_eq!(m.envelope.key, v.key);
+            assert_eq!(f.store.verdict(&v.key).unwrap().unwrap(), v);
+            v.key
+        })
+        .collect();
+    assert_eq!(published, calls[..19]);
+    assert_eq!(f.mail.reads.borrow().len(), 32);
 }

@@ -192,6 +192,13 @@ impl CascadeJudge {
     }
 }
 impl Judge for CascadeJudge {
+    fn judge_batch(
+        &self,
+        items: &[(&Message, &[Correction])],
+    ) -> Vec<Result<(VerdictBody, Option<f32>), JudgeError>> {
+        crate::parallel_judgments(self, items)
+    }
+
     fn judge(&self, mail: &Message, examples: &[Correction]) -> Result<VerdictBody, JudgeError> {
         self.judge_with_score(mail, examples).map(|(body, _)| body)
     }

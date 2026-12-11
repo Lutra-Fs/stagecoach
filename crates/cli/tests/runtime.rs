@@ -93,7 +93,7 @@ impl Notify for Silent {
 
 #[test]
 fn thousand_mail_run_has_only_census_and_k_reads_and_reviewable_output() {
-    for (n, k, census_count) in [(100, 0, 1), (100, 12, 1), (1015, 12, 2)] {
+    for (n, k, census_count) in [(100, 0, 1), (100, 12, 1), (1015, 12, 1)] {
         let runner = Runner {
             n,
             calls: RefCell::new(vec![]),

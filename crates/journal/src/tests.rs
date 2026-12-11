@@ -875,3 +875,54 @@ fn undo_refuses_an_unrelated_open_intent_without_moving_mail() {
     assert_eq!(store.get_move(original).unwrap().unwrap().undone_by, None);
     assert_eq!(store.recent_moves(10).unwrap().len(), 2);
 }
+
+#[test]
+fn batch_verifies_each_intent_and_undoes_executed_members_without_body_reads() {
+    let store = SqliteStore::in_memory().unwrap();
+    let rows: Vec<_> = (0..6)
+        .map(|i| {
+            let mut m = message(INBOX, i == 1);
+            m.envelope.key = MailKey(format!("batch-{i}"));
+            m.envelope.at.id = i.to_string();
+            m
+        })
+        .collect();
+    let keys: Vec<_> = rows.iter().map(|m| m.envelope.key.clone()).collect();
+    let mut duplicate = rows[2].clone();
+    duplicate.envelope.at.folder = ARCHIVE.into();
+    let mail = FakeMail::new(rows.into_iter().chain([duplicate]));
+    // Two successful moves, then a copy and a refusal. The remaining
+    // preflight rejections never leave Inbox.
+    let mover = mover(&mail, &store).with_set(Some("batch"), Some("sorting"));
+    let first = mover
+        .move_batch(&keys[..4], INBOX, ARCHIVE, "sync", |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        first.iter().map(|r| r.state).collect::<Vec<_>>(),
+        [
+            MoveState::Executed,
+            MoveState::Rejected,
+            MoveState::Rejected,
+            MoveState::Executed
+        ]
+    );
+    mail.script(MoveFault::Copy);
+    mail.script(MoveFault::Refuse);
+    let rest = mover
+        .move_batch(&keys[4..], INBOX, ARCHIVE, "sync", |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        [rest[0].state, rest[1].state],
+        [MoveState::Unverified, MoveState::Rejected]
+    );
+    assert!(store.open_intents().unwrap().is_empty());
+    for row in store.recent_moves(6).unwrap() {
+        assert_eq!(row.set_id.as_deref(), Some("batch"));
+        if row.state == MoveState::Executed {
+            let undone = mover.undo(row.id, "undo").unwrap();
+            assert_eq!(undone.state, MoveState::Executed);
+            assert!(store.is_hands_off(&row.key).unwrap());
+        }
+    }
+    assert!(mail.read_calls().is_empty());
+}

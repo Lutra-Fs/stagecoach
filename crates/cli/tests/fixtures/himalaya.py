@@ -26,11 +26,13 @@ def execute(args):
     elif "message" in args and "move" in args:
         if Path("locations.json").exists():
             locations = json.loads(Path("locations.json").read_text())
-            locations[args[-1]] = option("--to", "Archive")
+            for uid in args[args.index("--") + 1:]:
+                assert locations[uid] == option("--from", "Inbox")
+                locations[uid] = option("--to", "Archive")
             Path("locations.json").write_text(json.dumps(locations))
         else:
             Path("location").write_text(option("--to", "Archive"))
-        result = {"count": 1, "queued": False, "errors": []}
+        result = {"count": len(args) - args.index("--") - 1, "queued": False, "errors": []}
     else:
         result = {"code": "unsupported", "error": "unexpected fake command"}
     print(json.dumps(result), flush=True)

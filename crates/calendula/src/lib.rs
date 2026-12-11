@@ -8,7 +8,7 @@ pub mod testing;
 pub mod time;
 pub mod todo;
 pub use mutation::{allow_delete, revision as validate_revision, single_with as writable_event};
-pub use runner::{CommandOutput, CommandRunner, ProcessRunner};
+pub use runner::{CommandOutput, CommandRunner, ProcessRunner, SessionRunner};
 use serde::Deserialize;
 use stagecoach_types::calendar::*;
 use std::{collections::HashSet, path::PathBuf, time::Duration};
@@ -56,13 +56,13 @@ impl Config {
         Ok(())
     }
 }
-pub struct Calendula<R = ProcessRunner> {
+pub struct Calendula<R = SessionRunner> {
     config: Config,
     runner: R,
 }
-impl Calendula<ProcessRunner> {
+impl Calendula<SessionRunner> {
     pub fn new(config: Config) -> Result<Self, CalendarError> {
-        Self::with_runner(config, ProcessRunner)
+        Self::with_runner(config, SessionRunner::default())
     }
 }
 #[derive(Deserialize)]

@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+#[derive(Clone)]
 pub struct Config {
     pub binary: PathBuf,
     pub account: Option<String>,
@@ -36,12 +37,20 @@ impl Default for Config {
 pub struct Himalaya<R = SessionRunner> {
     config: Config,
     runner: R,
+    readers: Vec<SessionRunner>,
     envelopes: RefCell<HashMap<(String, String), Envelope>>,
 }
 
 impl Himalaya {
     pub fn new(config: Config) -> Self {
-        Self::with_runner(config, SessionRunner::default())
+        let runner = SessionRunner::default();
+        let readers = std::iter::once(runner.clone())
+            .chain((1..4).map(|_| SessionRunner::default()))
+            .collect();
+        Self {
+            readers,
+            ..Self::with_runner(config, runner)
+        }
     }
 }
 
@@ -50,6 +59,7 @@ impl<R: CommandRunner> Himalaya<R> {
         Self {
             config,
             runner,
+            readers: Vec::new(),
             envelopes: RefCell::new(HashMap::new()),
         }
     }
@@ -67,28 +77,8 @@ impl<R: CommandRunner> Himalaya<R> {
     }
 
     fn response(&self, args: &[&str], allow_item_errors: bool) -> Result<Value, BackendError> {
-        if self.config.timeout.is_zero() {
-            return Err(BackendError::Other(
-                "configure a positive himalaya timeout".into(),
-            ));
-        }
-        let mut argv = vec![
-            "--json".into(),
-            "--log-level=off".into(),
-            "--backend=imap".into(),
-        ];
-        if let Some(account) = &self.config.account {
-            argv.push(format!("--account={account}"));
-        }
-        argv.extend(args.iter().map(|s| s.to_string()));
         let reading = args.starts_with(&["message", "read"]);
-        let out = self
-            .runner
-            .run(&self.config.binary, &argv, self.config.timeout)
-            .map_err(|error| match error {
-                BackendError::Other(reason) if reading => BackendError::Service(reason),
-                error => error,
-            })?;
+        let out = self.output(args)?;
         let partial_exit = out.exit_code == Some(1) && allow_item_errors;
         if out.exit_code != Some(0) && !partial_exit {
             return Err(command_error(&out, reading));
@@ -118,6 +108,30 @@ impl<R: CommandRunner> Himalaya<R> {
         Ok(value)
     }
 
+    fn output(&self, args: &[&str]) -> Result<CommandOutput, BackendError> {
+        if self.config.timeout.is_zero() {
+            return Err(BackendError::Other(
+                "configure a positive himalaya timeout".into(),
+            ));
+        }
+        let mut argv = vec![
+            "--json".into(),
+            "--log-level=off".into(),
+            "--backend=imap".into(),
+        ];
+        if let Some(account) = &self.config.account {
+            argv.push(format!("--account={account}"));
+        }
+        argv.extend(args.iter().map(|s| s.to_string()));
+        let reading = args.starts_with(&["message", "read"]);
+        self.runner
+            .run(&self.config.binary, &argv, self.config.timeout)
+            .map_err(|error| match error {
+                BackendError::Other(reason) if reading => BackendError::Service(reason),
+                error => error,
+            })
+    }
+
     fn page(&self, folder: &str, size: usize) -> Result<Page, BackendError> {
         self.envelope_page(folder, size, false)
     }
@@ -141,24 +155,80 @@ impl<R: CommandRunner> Himalaya<R> {
             "--page",
             "1",
         ];
-        let v = self.response(&args, allow_unreadable)?;
-        let rows = parse::rows(&v, "envelopes")?;
-        if rows.len() > size {
+        self.decode_page(&args, folder, size, allow_unreadable, true)
+    }
+
+    fn decode_page(
+        &self,
+        args: &[&str],
+        folder: &str,
+        size: usize,
+        allow_unreadable: bool,
+        listing: bool,
+    ) -> Result<Page, BackendError> {
+        use serde_json::value::RawValue;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire<'a> {
+            #[serde(borrow)]
+            envelopes: Vec<&'a RawValue>,
+            errors: Vec<serde::de::IgnoredAny>,
+            #[serde(default, borrow, deserialize_with = "raw_field")]
+            next_page: Option<&'a RawValue>,
+            #[serde(default, borrow, deserialize_with = "raw_field")]
+            total: Option<&'a RawValue>,
+            #[serde(default, borrow, deserialize_with = "raw_field")]
+            error: Option<&'a RawValue>,
+        }
+        fn raw_field<'de, D: serde::Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<&'de RawValue>, D::Error> {
+            serde::Deserialize::deserialize(d).map(Some)
+        }
+        let out = self.output(args)?;
+        let partial = out.exit_code == Some(1) && allow_unreadable;
+        if out.exit_code != Some(0) && !partial {
+            return Err(command_error(&out, false));
+        }
+        let wire: Wire = serde_json::from_slice(&out.stdout).map_err(|_| {
+            if partial || serde_json::from_slice::<ErrorMarker>(&out.stdout).is_ok() {
+                command_error(&out, false)
+            } else {
+                parse::invalid("envelopes")
+            }
+        })?;
+        if wire.error.is_some() || (partial && wire.errors.is_empty()) {
+            return Err(command_error(&out, false));
+        }
+        let mut unreadable = wire.errors.len();
+        if unreadable > 0 && !allow_unreadable {
+            return Err(BackendError::Service(
+                "himalaya returned partial results; retry before using a census".into(),
+            ));
+        }
+        if wire.envelopes.len() > size {
             return Err(parse::invalid("oversized envelope page"));
         }
-        let next = match v.get("nextPage") {
-            Some(Value::Null) => None,
-            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-            _ => return Err(parse::invalid("nextPage")),
+        let (next, total) = if listing {
+            let next: Option<String> = serde_json::from_str(
+                wire.next_page
+                    .ok_or_else(|| parse::invalid("nextPage"))?
+                    .get(),
+            )
+            .map_err(|_| parse::invalid("nextPage"))?;
+            if next.as_deref() == Some("") {
+                return Err(parse::invalid("nextPage"));
+            }
+            (
+                next,
+                serde_json::from_str(wire.total.ok_or_else(|| parse::invalid("total"))?.get())
+                    .map_err(|_| parse::invalid("total"))?,
+            )
+        } else {
+            (None, None)
         };
-        let total = match v.get("total") {
-            Some(Value::Null) => None,
-            Some(v) => Some(v.as_u64().ok_or_else(|| parse::invalid("total"))?),
-            None => return Err(parse::invalid("total")),
-        };
-        let mut unreadable = parse::rows(&v, "errors")?.len();
-        let mut envelopes = Vec::new();
-        for row in rows {
+        let mut envelopes = Vec::with_capacity(wire.envelopes.len());
+        for row in wire.envelopes {
             match parse::envelope(row, folder) {
                 Ok(env) => envelopes.push(env),
                 Err(_) if allow_unreadable => unreadable += 1,
@@ -187,7 +257,7 @@ impl<R: CommandRunner> Himalaya<R> {
         maximum: usize,
         mut visit: impl FnMut(Envelope) -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
-        let mut page = self.page(folder, 500.min(maximum))?;
+        let mut page = self.page(folder, 5000.min(maximum))?;
         let complete = |page: &Page| match page.total {
             Some(total) => total == page.rows.len() as u64,
             None => false,
@@ -203,6 +273,7 @@ impl<R: CommandRunner> Himalaya<R> {
             // Offset cursors cannot certify a census. Discard the probe and
             // request one complete response sized from its reported total.
             let size = (total as usize).saturating_add(1).min(maximum);
+            drop(page);
             page = self.page(folder, size)?;
             if page.total != Some(total) || !complete(&page) {
                 return Err(census_error());
@@ -274,24 +345,25 @@ impl<R: CommandRunner> MailBackend for Himalaya<R> {
         }
         // Pass the DSL as one positional argument, never through a shell.
         let size = limit.min(5_000_000);
-        let v = self.call(&[
-            "envelope",
-            "search",
-            &format!("--mailbox={folder}"),
-            "--has-attachment",
-            "--page-size",
-            &size.to_string(),
-            "--page",
-            "1",
-            "--",
-            query,
-        ])?;
-        parse::rows(&v, "errors")?;
-        let rows = parse::rows(&v, "envelopes")?;
-        if rows.len() > size {
-            return Err(parse::invalid("oversized search page"));
-        }
-        rows.iter().map(|v| parse::envelope(v, folder)).collect()
+        self.decode_page(
+            &[
+                "envelope",
+                "search",
+                &format!("--mailbox={folder}"),
+                "--has-attachment",
+                "--page-size",
+                &size.to_string(),
+                "--page",
+                "1",
+                "--",
+                query,
+            ],
+            folder,
+            size,
+            false,
+            false,
+        )
+        .map(|page| page.rows)
     }
 
     fn read(&self, at: &Location) -> Result<Message, BackendError> {
@@ -328,47 +400,82 @@ impl<R: CommandRunner> MailBackend for Himalaya<R> {
         })
     }
 
+    fn read_batch(&self, locations: &[Location]) -> Vec<Result<Message, BackendError>> {
+        let readers = &self.readers;
+        if locations.len() < 2 || readers.is_empty() {
+            return locations.iter().map(|at| self.read(at)).collect();
+        }
+        let cache = self.envelopes.borrow();
+        let chunk_size = locations.len().div_ceil(readers.len());
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (runner, chunk) in readers.iter().zip(locations.chunks(chunk_size)) {
+                let mut reader = Himalaya::with_runner(self.config.clone(), runner.clone());
+                let local = reader.envelopes.get_mut();
+                for at in chunk {
+                    let key = (at.folder.clone(), at.id.clone());
+                    if let Some(e) = cache.get(&key) {
+                        local.insert(key, e.clone());
+                    }
+                }
+                workers.push(
+                    scope.spawn(move || chunk.iter().map(|at| reader.read(at)).collect::<Vec<_>>()),
+                );
+            }
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().expect("mail worker panicked"))
+                .collect()
+        })
+    }
+
     fn find(&self, folder: &str, key: &MailKey) -> Result<Option<Location>, BackendError> {
+        self.find_envelope(folder, key).map(|e| e.map(|e| e.at))
+    }
+
+    fn find_envelope(&self, folder: &str, key: &MailKey) -> Result<Option<Envelope>, BackendError> {
         let mut found = None;
-        let mut rows = Vec::new();
         self.scan(folder, |e| {
-            rows.push(e.clone());
-            if &e.key == key && found.replace(e.at).is_some() {
+            if &e.key == key && found.replace(e).is_some() {
                 return Err(BackendError::Other(
                     "multiple messages have this MailKey; inspect duplicates before moving".into(),
                 ));
             }
             Ok(())
         })?;
-        self.remember(folder, &rows);
+        self.remember(folder, found.as_slice());
         Ok(found)
     }
 
     fn move_mail(&self, at: &Location, to_folder: &str) -> Result<(), BackendError> {
-        if at.id.is_empty() {
+        self.move_mails(&at.folder, std::slice::from_ref(&at.id), to_folder)
+    }
+
+    fn move_mails(&self, from: &str, ids: &[String], to_folder: &str) -> Result<(), BackendError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if ids.iter().any(String::is_empty) {
             return Err(BackendError::Other(
                 "cannot move an empty message id; resolve its location first".into(),
             ));
         }
         self.envelopes
             .borrow_mut()
-            .retain(|(f, _), _| f != &at.folder && f != to_folder);
-        let result = self.call(&[
-            "message",
-            "move",
-            &format!("--from={}", at.folder),
-            &format!("--to={to_folder}"),
-            "--",
-            &at.id,
-        ])?;
-        if result.get("count").and_then(Value::as_u64) != Some(1)
+            .retain(|(f, _), _| f != from && f != to_folder);
+        let source = format!("--from={from}");
+        let destination = format!("--to={to_folder}");
+        let mut args = vec!["message", "move", &source, &destination, "--"];
+        args.extend(ids.iter().map(String::as_str));
+        let result = self.response(&args, true)?;
+        if !parse::rows(&result, "errors")?.is_empty()
+            || result.get("count").and_then(Value::as_u64) != Some(ids.len() as u64)
             || result.get("queued").and_then(Value::as_bool) != Some(false)
         {
             return Err(parse::invalid(
                 "move acknowledgement; reconcile before retrying",
             ));
         }
-        parse::rows(&result, "errors")?;
         Ok(())
     }
 
@@ -387,6 +494,12 @@ impl<R: CommandRunner> MailBackend for Himalaya<R> {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ErrorMarker {
+    #[serde(rename = "error")]
+    _error: serde::de::IgnoredAny,
+}
+
 struct Page {
     unreadable: usize,
     rows: Vec<Envelope>,
@@ -400,10 +513,14 @@ fn census_error() -> BackendError {
 
 fn command_error(out: &CommandOutput, reading: bool) -> BackendError {
     // Only stable codes determine classification. Never echo private diagnostics.
-    let v = serde_json::from_slice::<Value>(&out.stdout)
-        .ok()
-        .or_else(|| serde_json::from_slice::<Value>(&out.stderr).ok());
-    match v.as_ref().and_then(|v| v.get("code")).and_then(Value::as_str) {
+    #[derive(serde::Deserialize)]
+    struct Diagnostic {
+        code: Option<String>,
+    }
+    let diagnostic = serde_json::from_slice::<Diagnostic>(&out.stdout)
+        .or_else(|_| serde_json::from_slice(&out.stderr))
+        .ok();
+    match diagnostic.as_ref().and_then(|d|d.code.as_deref()) {
         Some("message-not-found" | "mailbox-not-found") => BackendError::NotFound(
             "himalaya could not find the message or folder; refresh its location".into()),
         Some("usage-invalid" | "capability-missing") if reading => BackendError::Service(

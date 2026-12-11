@@ -421,6 +421,12 @@ impl Config {
     pub fn sync(&self) -> stagecoach_sync::run::Config {
         stagecoach_sync::run::Config {
             matters_enabled: self.matters.enabled,
+            preview_owner_addresses: Some(
+                self.classifier
+                    .as_ref()
+                    .map(|c| c.owner_addresses.clone())
+                    .unwrap_or_default(),
+            ),
             events_enabled: self
                 .calendar
                 .as_ref()

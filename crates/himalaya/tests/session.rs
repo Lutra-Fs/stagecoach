@@ -240,3 +240,48 @@ fn repl_and_one_shot_keep_partial_sent_envelopes_and_reject_partial_censuses() {
         }
     }
 }
+
+#[test]
+fn parallel_reads_keep_identity_and_reuse_four_sessions_across_waves() {
+    let fake = FakeChild::new(
+        r#"
+workers=set()
+for line in sys.stdin:
+ args=shlex.split(line)
+ if args[:2]==['envelope','list']:
+  rows=[{'id':str(i),'messageId':'m%d@example.test'%i} for i in range(8)]
+  print(json.dumps({'envelopes':rows,'total':8,'nextPage':None,'errors':[]}))
+ else:
+  assert args[:2]==['message','read'] and '--seen' not in args
+  print(json.dumps({'text':args[-1]+':'+str(os.getpid()),'html':None,'parts':[]}))
+"#,
+    );
+    let mail = Himalaya::new(Config {
+        binary: fake.0.clone(),
+        account: None,
+        timeout: Duration::from_secs(3),
+    });
+    let locations: Vec<_> = mail
+        .list("Inbox", usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.at)
+        .collect();
+    let mut previous = None;
+    for _ in 0..2 {
+        let mut workers = std::collections::BTreeSet::new();
+        let results = mail.read_batch(&locations);
+        assert_eq!(results.len(), locations.len());
+        for (result, at) in results.into_iter().zip(&locations) {
+            let m = result.unwrap();
+            assert_eq!(&m.envelope.at, at);
+            let (id, pid) = m.body_text.split_once(':').unwrap();
+            assert_eq!(id, at.id);
+            workers.insert(pid.to_owned());
+        }
+        assert_eq!(workers.len(), 4);
+        if let Some(prior) = previous.replace(workers.clone()) {
+            assert_eq!(workers, prior);
+        }
+    }
+}

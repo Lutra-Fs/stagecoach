@@ -17,3 +17,8 @@ stagecoach-types = { path = "crates/types" }
 
 [profile.dev]
 debug = 0          # 2-core ARM box: keep builds and target dirs small
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

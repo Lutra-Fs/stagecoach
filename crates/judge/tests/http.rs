@@ -1100,3 +1100,54 @@ fn decider_promo_discount_trash_and_custom_folder_descriptions() {
         "Tenancy, lease, building/strata and facility notices."
     );
 }
+
+#[test]
+fn batch_judge_receives_eight_overlapping_requests_and_returns_input_order() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fixture = Fixture::new(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    let judge = fixture.judge();
+    let server = thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut pending = Vec::new();
+        while pending.len() < 8 {
+            match listener.accept() {
+                Ok((mut socket, _)) => {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let (_, payload) = request(&mut socket);
+                    let user = payload["messages"][1]["content"].as_str().unwrap();
+                    let evidence: Value =
+                        serde_json::from_str(user.lines().nth(1).unwrap()).unwrap();
+                    pending.push((socket, evidence["subject"].clone()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) => panic!("did not receive eight simultaneous requests: {e}"),
+            }
+        }
+        for (mut socket, subject) in pending.into_iter().rev() {
+            let mut verdict = output();
+            verdict["next_step"] = subject;
+            let response = success(verdict).body;
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).unwrap();
+        }
+    });
+    let messages: Vec<_> = (0..8)
+        .map(|i| {
+            let mut m = mail();
+            m.envelope.subject = format!("Receipt {i}");
+            m
+        })
+        .collect();
+    let items: Vec<_> = messages.iter().map(|m| (m, &[][..])).collect();
+    let results = judge.judge_batch(&items);
+    server.join().unwrap();
+    for (m, result) in messages.iter().zip(results) {
+        assert!(
+            matches!(result.unwrap().0,VerdictBody::Judged{next_step,..} if next_step==m.envelope.subject)
+        );
+    }
+}

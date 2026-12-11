@@ -47,6 +47,9 @@ pub struct Deps<'a> {
 
 pub struct Config {
     pub matters_enabled: bool,
+    /// When known at classification time, reduce dry-run mail to its threading
+    /// headers and quotation evidence for the subsequent matter pass.
+    pub preview_owner_addresses: Option<Vec<String>>,
     pub events_enabled: bool,
     pub now: i64,
     pub batch_cap: usize,
@@ -66,6 +69,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             matters_enabled: false,
+            preview_owner_addresses: None,
             events_enabled: false,
             now: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -136,6 +140,7 @@ pub struct Report {
     pub matter_set: Option<String>,
     pub mail_set: Option<String>,
     pub preview_mails: Vec<(Message, Verdict)>,
+    pub preview_quotes_owner: HashMap<MailKey, bool>,
     pub timings: Timings,
     /// Number of envelopes in this run's census (not the seen flag).
     pub seen: usize,
@@ -317,189 +322,232 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
     let retry_keys: std::collections::HashSet<_> =
         score_retries.iter().map(|m| m.key.clone()).collect();
     picked.extend(score_retries);
-    let mut messages = HashMap::new();
-    let mut judged_keys = std::collections::HashSet::new();
-    for mail in picked {
-        let message = match read_at(deps.mail, &mail, &mut report.timings.read) {
-            Ok(message) => message,
-            Err(BackendError::Service(e)) => {
-                report.service(e);
-                return Ok(());
-            }
-            Err(e) => {
-                report.failures += 1;
-                report.errors.push(e.to_string());
-                continue;
-            }
-        };
-        let retry = retry_keys.contains(&mail.key);
-        let mut calibration = None;
-        let mut body = if retry {
-            verdicts[&mail.key].body.clone()
+    let mut facts = HashMap::new();
+    for wave in picked.chunks(16) {
+        let locations: Vec<_> = wave.iter().map(|e| e.at.clone()).collect();
+        let start = Instant::now();
+        let reads = deps.mail.read_batch(&locations);
+        report.timings.read.total_ms += start.elapsed().as_secs_f64() * 1000.;
+        report.timings.read.count += reads.len();
+        if reads.len() != wave.len() {
+            return Err("incomplete mail read batch".into());
+        }
+        let reads: Vec<_> = wave
+            .iter()
+            .zip(reads)
+            .map(|(e, r)| r.and_then(|m| verify_identity(e, m)))
+            .collect();
+        let messages: Vec<_> = wave
+            .iter()
+            .zip(&reads)
+            .take_while(|(_, r)| !matches!(r, Err(BackendError::Service(_))))
+            .filter(|(e, _)| !retry_keys.contains(&e.key))
+            .filter_map(|(_, r)| r.as_ref().ok())
+            .collect();
+        let mut results = if messages.is_empty() {
+            Vec::new()
         } else {
             let examples = deps
                 .store
                 .recent_corrections(CORRECTION_EXAMPLE_LIMIT)
                 .map_err(|e| e.to_string())?;
-            report.attempts += 1;
+            let items: Vec<_> = messages.iter().map(|m| (*m, examples.as_slice())).collect();
             let start = Instant::now();
-            let result = deps
-                .judge
-                .judge_with_score(&message, &examples)
-                .map(|(body, score)| {
-                    calibration = score;
-                    body
-                });
-            report.timings.judge.record(start);
-            match result {
-                Err(JudgeError::Configuration(e)) => {
-                    report.classifier = ClassifierObservation::ConfigurationError;
+            let results = deps.judge.judge_batch(&items);
+            report.timings.judge.total_ms += start.elapsed().as_secs_f64() * 1000.;
+            results
+        }
+        .into_iter();
+        for (mail, read) in wave.iter().zip(reads) {
+            let message = match read {
+                Ok(message) => message,
+                Err(BackendError::Service(e)) => {
                     report.service(e);
                     return Ok(());
                 }
-                Err(JudgeError::Service(e)) => {
-                    report.classifier = ClassifierObservation::Outage;
-                    if dry_run {
-                        report.service(e);
-                    } else {
-                        report.service_failure = Some(e);
-                        report.failures += 1;
-                    }
-                    return Ok(());
-                }
-                Err(JudgeError::Mail(error)) | Ok(VerdictBody::Unjudgeable { error, .. }) => {
+                Err(e) => {
                     report.failures += 1;
-                    report.classifier = ClassifierObservation::Responded;
-                    report.unjudgeable += 1;
-                    let previous = verdicts
-                        .get(&mail.key)
-                        .filter(|v| v.policy == policy && v.model == model);
-                    let count = match previous.map(|v| &v.body) {
-                        Some(VerdictBody::Unjudgeable { fail_count, .. }) => {
-                            fail_count.saturating_add(1)
+                    report.errors.push(e.to_string());
+                    continue;
+                }
+            };
+            let retry = retry_keys.contains(&mail.key);
+            let mut calibration = None;
+            let mut body = if retry {
+                verdicts[&mail.key].body.clone()
+            } else {
+                report.attempts += 1;
+                report.timings.judge.count += 1;
+                let result =
+                    results
+                        .next()
+                        .ok_or("incomplete judgment batch")?
+                        .map(|(body, score)| {
+                            calibration = score;
+                            body
+                        });
+                match result {
+                    Err(JudgeError::Configuration(e)) => {
+                        report.classifier = ClassifierObservation::ConfigurationError;
+                        report.service(e);
+                        return Ok(());
+                    }
+                    Err(JudgeError::Service(e)) => {
+                        report.classifier = ClassifierObservation::Outage;
+                        if dry_run {
+                            report.service(e);
+                        } else {
+                            report.service_failure = Some(e);
+                            report.failures += 1;
                         }
-                        _ => 1,
-                    };
-                    VerdictBody::Unjudgeable {
-                        error,
-                        fail_count: count,
-                        retry_after: cfg
-                            .now
-                            .saturating_add(86400 * (1_i64 << count.saturating_sub(1).min(4))),
+                        return Ok(());
+                    }
+                    Err(JudgeError::Mail(error)) | Ok(VerdictBody::Unjudgeable { error, .. }) => {
+                        report.failures += 1;
+                        report.classifier = ClassifierObservation::Responded;
+                        report.unjudgeable += 1;
+                        let previous = verdicts
+                            .get(&mail.key)
+                            .filter(|v| v.policy == policy && v.model == model);
+                        let count = match previous.map(|v| &v.body) {
+                            Some(VerdictBody::Unjudgeable { fail_count, .. }) => {
+                                fail_count.saturating_add(1)
+                            }
+                            _ => 1,
+                        };
+                        VerdictBody::Unjudgeable {
+                            error,
+                            fail_count: count,
+                            retry_after: cfg
+                                .now
+                                .saturating_add(86400 * (1_i64 << count.saturating_sub(1).min(4))),
+                        }
+                    }
+                    Ok(body) => {
+                        report.classifier = ClassifierObservation::Responded;
+                        report.judged += 1;
+                        body
                     }
                 }
-                Ok(body) => {
-                    report.classifier = ClassifierObservation::Responded;
-                    report.judged += 1;
-                    body
-                }
+            };
+            if let VerdictBody::Judged {
+                attachment_unread, ..
+            } = &mut body
+            {
+                *attachment_unread |= message.has_unread_attachments();
             }
-        };
-        if let VerdictBody::Judged {
-            attachment_unread, ..
-        } = &mut body
-        {
-            *attachment_unread |= message.has_unread_attachments();
-        }
-        let score = if cfg.scorer_enabled && matches!(body, VerdictBody::Judged { .. }) {
-            let start = Instant::now();
-            let result = calibration
-                .map(Score::Ok)
-                .unwrap_or_else(|| deps.scorer.score(&message));
-            report.timings.score.record(start);
-            match result {
-                Score::Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
-                    Some(value)
-                }
-                Score::Disabled => None,
-                _ => {
-                    if !report
-                        .alerts
-                        .iter()
-                        .any(|(title, _)| title == "Scorer unavailable")
-                    {
-                        report.alert("Scorer unavailable", "The configured scorer could not score mail; affected messages stay in Inbox. Check scorer configuration and service health.".into());
+            let score = if cfg.scorer_enabled && matches!(body, VerdictBody::Judged { .. }) {
+                let start = Instant::now();
+                let result = calibration
+                    .map(Score::Ok)
+                    .unwrap_or_else(|| deps.scorer.score(&message));
+                report.timings.score.record(start);
+                match result {
+                    Score::Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
+                        Some(value)
                     }
-                    None
+                    Score::Disabled => None,
+                    _ => {
+                        if !report
+                            .alerts
+                            .iter()
+                            .any(|(title, _)| title == "Scorer unavailable")
+                        {
+                            report.alert("Scorer unavailable", "The configured scorer could not score mail; affected messages stay in Inbox. Check scorer configuration and service health.".into());
+                        }
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
-        let verdict = Verdict {
-            score,
-            key: mail.key.clone(),
-            body,
-            model: if retry {
-                verdicts[&mail.key].model.clone()
             } else {
-                model.clone()
-            },
-            policy: policy.clone(),
-            at: if retry {
-                verdicts[&mail.key].at
-            } else {
-                cfg.now
-            },
-        };
-        let enqueue = cfg.matters_enabled
-            || (cfg.events_enabled
-                && matches!(&verdict.body, VerdictBody::Judged{events,..} if !events.is_empty()));
-        if !dry_run {
-            // Publication must not race an authorized move or overwrite a
-            // verdict published while this run was classifying the message.
-            let _guard = deps.store.lock().map_err(|e| e.to_string())?;
-            let current = deps.store.verdict(&mail.key).map_err(|e| e.to_string())?;
-            if current.as_ref() != verdicts.get(&mail.key) {
-                return Err(format!(
-                    "verdict changed while classifying {}; result discarded; rerun sync",
-                    mail.key.0
-                ));
+                None
+            };
+            let verdict = Verdict {
+                score,
+                key: mail.key.clone(),
+                body,
+                model: if retry {
+                    verdicts[&mail.key].model.clone()
+                } else {
+                    model.clone()
+                },
+                policy: policy.clone(),
+                at: if retry {
+                    verdicts[&mail.key].at
+                } else {
+                    cfg.now
+                },
+            };
+            let enqueue = cfg.matters_enabled
+                || (cfg.events_enabled
+                    && matches!(&verdict.body, VerdictBody::Judged{events,..} if !events.is_empty()));
+            if !dry_run {
+                // Publication must not race an authorized move or overwrite a
+                // verdict published while this run was classifying the message.
+                let _guard = deps.store.lock().map_err(|e| e.to_string())?;
+                let current = deps.store.verdict(&mail.key).map_err(|e| e.to_string())?;
+                if current.as_ref() != verdicts.get(&mail.key) {
+                    return Err(format!(
+                        "verdict changed while classifying {}; result discarded; rerun sync",
+                        mail.key.0
+                    ));
+                }
+                if retry {
+                    deps.store.put_verdict(&verdict)
+                } else {
+                    let input = report
+                        .matter_set
+                        .as_deref()
+                        .filter(|_| enqueue)
+                        .map(|set| (&message, set));
+                    deps.store.publish_judgment(&verdict, input)
+                }
+                .map_err(|e| e.to_string())?;
             }
-            if retry {
-                deps.store.put_verdict(&verdict)
-            } else {
-                let input = report
-                    .matter_set
-                    .as_deref()
-                    .filter(|_| enqueue)
-                    .map(|set| (&message, set));
-                deps.store.publish_judgment(&verdict, input)
+            let unread = message.has_unread_attachments();
+            let envelope = message.envelope.clone();
+            if dry_run && enqueue && !retry {
+                let mut preview = message;
+                preview.attachments = Vec::new();
+                if let Some(owners) = &cfg.preview_owner_addresses {
+                    let quoted = cfg.matters_enabled
+                        && stagecoach_matters::quotes_owner(&preview.body_text, owners);
+                    report.preview_quotes_owner.insert(mail.key.clone(), quoted);
+                    preview.body_text = String::new();
+                } else if !cfg.matters_enabled {
+                    preview.body_text = String::new();
+                }
+                report.preview_mails.push((preview, verdict.clone()));
             }
-            .map_err(|e| e.to_string())?;
-        } else if enqueue && !retry {
-            report
-                .preview_mails
-                .push((message.clone(), verdict.clone()));
-        }
-        // Preserve a truthful review row even if a later read or judge call fails.
-        let planning_start = Instant::now();
-        let hands_off = deps.store.is_hands_off(&mail.key).map_err(|e| {
+            // Preserve a truthful review row even if a later read or judge call fails.
+            let planning_start = Instant::now();
+            let hands_off = deps.store.is_hands_off(&mail.key).map_err(|e| {
+                report.timings.planning.record(planning_start);
+                e.to_string()
+            })?;
+            let score = stored_score(Some(&verdict), cfg.scorer_enabled);
+            let decision = decide_current(
+                &envelope,
+                unread,
+                Some(&verdict.body),
+                hands_off,
+                score,
+                &cfg.auto_move,
+            );
             report.timings.planning.record(planning_start);
-            e.to_string()
-        })?;
-        let score = stored_score(Some(&verdict), cfg.scorer_enabled);
-        let decision = decide_current(
-            &message,
-            Some(&verdict.body),
-            hands_off,
-            score,
-            &cfg.auto_move,
-        );
-        report.timings.planning.record(planning_start);
-        report.planned_moves += usize::from(matches!(decision, Decision::Move { .. }));
-        report.plan.push(PlanLine {
-            key: mail.key.clone(),
-            from: INBOX.into(),
-            decision,
-            sender: mail.from_addr.clone(),
-            subject: mail.subject.clone(),
-            verdict: Some(verdict.body.clone()),
-            score: Some(score),
-        });
-        judged_keys.insert(mail.key.clone());
-        verdicts.insert(mail.key.clone(), verdict);
-        messages.insert(mail.key.clone(), message);
+            report.planned_moves += usize::from(matches!(decision, Decision::Move { .. }));
+            report.plan.push(PlanLine {
+                key: mail.key.clone(),
+                from: INBOX.into(),
+                decision,
+                sender: mail.from_addr.clone(),
+                subject: mail.subject.clone(),
+                verdict: Some(verdict.body.clone()),
+                score: Some(score),
+            });
+
+            facts.insert(mail.key.clone(), (envelope, unread));
+            verdicts.insert(mail.key.clone(), verdict);
+        }
     }
     if report.attempts >= cfg.failure_min_attempts
         && report.attempts > 0
@@ -558,8 +606,8 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             auto_move: &cfg.auto_move,
         };
         let score = stored_score(verdicts.get(&mail.key), cfg.scorer_enabled);
-        let decision = if let Some(message) = messages.get(&mail.key) {
-            decide_current(message, verdict, hands_off, score, &cfg.auto_move)
+        let decision = if let Some((envelope, unread)) = facts.get(&mail.key) {
+            decide_current(envelope, *unread, verdict, hands_off, score, &cfg.auto_move)
         } else {
             rules::decide(input(score))
         };
@@ -571,11 +619,11 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             decision,
             sender: mail.from_addr.clone(),
             subject: mail.subject.clone(),
-            verdict: judged_keys
-                .contains(&mail.key)
+            verdict: facts
+                .contains_key(&mail.key)
                 .then(|| verdict.cloned())
                 .flatten(),
-            score: judged_keys.contains(&mail.key).then_some(score),
+            score: facts.contains_key(&mail.key).then_some(score),
         };
         plan.push(line);
     }
@@ -586,88 +634,90 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         let act_start = Instant::now();
         // MCP accepts at most SET_CAPACITY changes in one undo. Keep each automatic set undoable.
         let mut mutations = 0;
-        for line in report
+        let mut pending = report
             .plan
             .iter()
-            .filter(|line| matches!(line.decision, Decision::Move { .. }))
-        {
-            if let Decision::Move { to } = &line.decision {
-                if mutations == stagecoach_types::SET_CAPACITY {
-                    report.deferred_moves += 1;
-                    continue;
+            .filter_map(|line| match &line.decision {
+                Decision::Move { to } => Some((&line.key, to.as_str())),
+                _ => None,
+            })
+            .peekable();
+        while pending.peek().is_some() {
+            let capacity = SET_CAPACITY - mutations;
+            if capacity == 0 {
+                report.deferred_moves = pending.count();
+                break;
+            }
+            let mut groups: Vec<(&str, Vec<MailKey>)> = Vec::new();
+            for (key, to) in pending.by_ref().take(capacity) {
+                if let Some((_, keys)) = groups.iter_mut().find(|(dest, _)| *dest == to) {
+                    keys.push(key.clone());
+                } else {
+                    groups.push((to, vec![key.clone()]));
                 }
-                let mut authorize = || {
-                    // Refresh flags and location under the operation lock without reading the body twice.
-                    let mut current_envelope = deps
-                        .mail
-                        .list(&line.from, usize::MAX)
-                        .map_err(ActError::from)?
-                        .into_iter()
-                        .filter(|e| e.key == line.key)
-                        .collect::<Vec<_>>();
-                    current_envelope.dedup();
-                    if current_envelope.len() != 1 {
-                        return Err(ActError::Rejected(
-                            "mail missing or duplicated; rerun sync".into(),
-                        ));
-                    }
-                    let mut message = match messages.get(&line.key) {
-                        Some(message) => message.clone(),
-                        None => read_at(deps.mail, &current_envelope[0], &mut report.timings.read)
-                            .map_err(ActError::from)?,
+            }
+            for (to, keys) in groups {
+                let outcomes = deps.mover.move_batch(&keys, INBOX, to, "sync", |envelope| {
+                    let key = &envelope.key;
+                    let unread = if let Some((prior, unread)) = facts.get(key) {
+                        if prior.at != envelope.at {
+                            return Err(BackendError::Other(
+                                "mail location changed; rerun sync".into(),
+                            )
+                            .into());
+                        }
+                        *unread
+                    } else {
+                        read_at(deps.mail, envelope, &mut report.timings.read)?
+                            .has_unread_attachments()
                     };
-                    if current_envelope[0].at != message.envelope.at {
-                        return Err(ActError::Rejected(
-                            "mail location changed; rerun sync".into(),
-                        ));
-                    }
-                    message.envelope = current_envelope[0].clone();
-                    let hands_off = deps.store.is_hands_off(&line.key).map_err(ActError::from)?;
-                    let current = deps.store.verdict(&line.key).map_err(ActError::from)?;
-                    if current.as_ref() != verdicts.get(&line.key) {
-                        return Err(ActError::Rejected(
+                    let current = deps.store.verdict(key)?;
+                    if current.as_ref() != verdicts.get(key) {
+                        return Err(BackendError::Other(
                             "verdict changed since planning; rerun sync".into(),
-                        ));
+                        )
+                        .into());
                     }
                     let decision = decide_current(
-                        &message,
+                        envelope,
+                        unread,
                         current.as_ref().map(|v| &v.body),
-                        hands_off,
-                        scores[&line.key],
+                        deps.store.is_hands_off(key)?,
+                        scores[key],
                         &cfg.auto_move,
                     );
-                    if decision != line.decision {
-                        return Err(ActError::Rejected(
+                    if !matches!(decision,Decision::Move{to:ref dest} if dest==to) {
+                        return Err(BackendError::Other(
                             "automatic move no longer authorized; rerun sync".into(),
-                        ));
+                        )
+                        .into());
                     }
-                    Ok(message.envelope.at)
-                };
-                match deps
-                    .mover
-                    .move_authorized(&line.key, &line.from, to, "sync", &mut authorize)
-                {
-                    Ok(outcome) if outcome.state == MoveState::Executed => {
-                        mutations += 1;
-                        if let Some(keys) = &mut report.matter_inbox {
-                            keys.remove(&line.key);
+                    Ok(())
+                });
+                match outcomes {
+                    Ok(rows) => {
+                        for (key, row) in keys.iter().zip(rows) {
+                            mutations += usize::from(row.state != MoveState::Rejected);
+                            if row.state == MoveState::Executed {
+                                report.executed += 1;
+                                if let Some(keys) = &mut report.matter_inbox {
+                                    keys.remove(key);
+                                }
+                            } else {
+                                report.failed += 1;
+                            }
                         }
-                        report.executed += 1;
                     }
-                    Ok(outcome) => {
-                        // An uncertain mutation may later reconcile as executed.
-                        mutations += usize::from(outcome.state != MoveState::Rejected);
+                    Err(error) => {
                         report.failed += 1;
-                    }
-                    Err(ActError::Rejected(error)) => {
-                        report.failed += 1;
-                        report.errors.push(error);
-                    }
-                    Err(ActError::Service(error)) => {
-                        report.failed += 1;
-                        report.service(error);
-                        report.timings.act.record(act_start);
-                        return Ok(());
+                        match ActError::from(error) {
+                            ActError::Rejected(e) => report.errors.push(e),
+                            ActError::Service(e) => {
+                                report.service(e);
+                                report.timings.act.record(act_start);
+                                return Ok(());
+                            }
+                        }
                     }
                 }
             }
@@ -694,7 +744,10 @@ fn read_at(
     let start = Instant::now();
     let result = mail.read(&envelope.at);
     timing.record(start);
-    let message = result?;
+    verify_identity(envelope, result?)
+}
+
+fn verify_identity(envelope: &Envelope, message: Message) -> Result<Message, BackendError> {
     if message.envelope.key != envelope.key || message.envelope.at != envelope.at {
         return Err(BackendError::Other(format!(
             "message identity changed while reading {}; rerun sync",
@@ -705,7 +758,8 @@ fn read_at(
 }
 
 fn decide_current(
-    message: &Message,
+    envelope: &Envelope,
+    unread: bool,
     verdict: Option<&VerdictBody>,
     hands_off: bool,
     score: Score,
@@ -716,12 +770,12 @@ fn decide_current(
         attachment_unread, ..
     }) = &mut body
     {
-        *attachment_unread |= message.has_unread_attachments();
+        *attachment_unread |= unread;
     }
     rules::decide(rules::Input {
-        flagged: message.envelope.flagged,
+        flagged: envelope.flagged,
         hands_off,
-        seen: message.envelope.seen,
+        seen: envelope.seen,
         verdict: body.as_ref(),
         score,
         auto_move: scope,

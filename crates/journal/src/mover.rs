@@ -1,3 +1,4 @@
+mod batch;
 use stagecoach_types::{anyhow_free::StoreError, *};
 use std::{
     collections::HashSet,
@@ -203,17 +204,17 @@ impl<'a> Mover<'a> {
         if from == to {
             return reject("source and destination are the same");
         }
-        let Some(at) = self.mail.find(from, key)? else {
+        let Some(envelope) = self.mail.find_envelope(from, key)? else {
             return reject("mail is absent from the planned source; refresh the plan");
         };
-        if from == INBOX && self.mail.read(&at)?.envelope.flagged {
+        if from == INBOX && envelope.flagged {
             return reject("flagged mail must stay in Inbox");
         }
         // A duplicate durable key in the destination cannot prove that this copy moved.
         if self.mail.find(to, key)?.is_some() {
             return reject("mail key already exists in destination; resolve the duplicate first");
         }
-        Ok(Prepared::Ready(at))
+        Ok(Prepared::Ready(envelope.at))
     }
 
     fn execute(
