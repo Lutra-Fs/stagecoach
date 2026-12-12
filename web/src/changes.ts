@@ -47,6 +47,17 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
   }
 
   if (data.state) return item(v, data, () => show(v, { set_id: data.set_id }));
+  // A single-item set (as `send` returns directly on the wire) renders that item without an
+  // outer "Changes" heading or extra "Refresh" button, keeping inline confirmations <= 2 buttons.
+  const only =
+    !data.memory_pending && !data.undo_note && !data.incomplete && !data.next &&
+    !items(data.pending).length && !items(data.changes).length && !items(data.calendar).length &&
+    !data.items?.next && items(data.items).length === 1
+      ? items(data.items)[0] : undefined;
+  if (only) {
+    const single: Data = { ...only, card_tokens: only.card_tokens ?? data.card_tokens, inline_ok: only.inline_ok === true && !data.next };
+    return item(v, single, () => show(v, { set_id: single.set_id ?? data.set_id }));
+  }
   const redraw = () => changes(root, data, bridge);
 
   v.heading(t("Changes"));

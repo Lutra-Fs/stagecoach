@@ -769,6 +769,15 @@ test("an inline confirmation shows the whole item unclamped and takes two taps w
   await click("Tap again to send");
   assert.deepEqual(calls[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
   assert.equal(button("Send"), undefined, "a sent message is not offered for sending again");
+  // A real `send` tool response wraps the single pending item inside a ChangeSet envelope:
+  // inline mode still renders the item directly with no outer "Changes" heading or 3rd "Refresh" button.
+  show({
+    view: "changes", set_id: "draft-1", incomplete: false,
+    changes: f.page([]), calendar: f.page([]),
+    items: f.page([{ ...f.pendingFixture, inline_ok: true }]),
+  });
+  assert.deepEqual([...root.querySelectorAll("button")].map((b) => b.textContent), ["Send", "Discard"]);
+  assert.equal(root.querySelectorAll(".clamp").length, 0);
   // Without the server's word that the whole item is here, the inline card stays a way in.
   show(f.pendingFixture);
   assert.equal(button("Send"), undefined);

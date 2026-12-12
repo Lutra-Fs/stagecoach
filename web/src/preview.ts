@@ -32,7 +32,7 @@ for (const [name, data, open] of [
   ["Decisions · inline", f.mailFixture, 0], ["Decisions · deck", f.deckFixture, 1], ["Decisions · list", f.mailFixture, 1],
   ["Reading", f.readFixture, 1],
   ["Recent changes · inline", f.recentFixture, 0], ["Change set", f.moveFixture, 1],
-  ["Confirm a reply · inline", f.pendingFixture, 0], ["Confirm a reply · open", f.pendingFixture, 1], ["Uncertain outcome", f.uncertainFixture, 0],
+  ["Confirm a reply · inline", { ...f.pendingFixture, inline_ok: true }, 0], ["Confirm a reply · open", f.pendingFixture, 1], ["Uncertain outcome", f.uncertainFixture, 0],
   ["Agenda · inline", f.agendaFixture, 0], ["Agenda · day", f.agendaFixture, 1], ["Agenda · week", f.weekFixture, 1],
   ["Matter question", f.matterFixture, 1], ["Event to review", f.reviewFixture, 1],
   ["Server error", error, 0],
