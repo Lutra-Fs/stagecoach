@@ -7,9 +7,11 @@ const env = (n: number, subject: string, from_name: string, date: string, folder
 });
 export const envelope = env(1, "A quick decision on Friday", "Alex Chen", "2026-11-15T09:12:00Z");
 export const mailFixture = {
-  total: 14,
+  view: "status", inbox_total: 14, needs_you: 7,
   counts: { todos: 3, waiting: 2, unsure: 8, unjudgeable: 1 },
-  view: "status", folders: ["Work", "Receipts", "Travel"],
+  decisions: { todos: 3, unsure: 2, unjudgeable: 1, pending_confirmations: 1 },
+  folders: ["Work", "Receipts", "Travel"],
+  pending: [{ pending_id: "pending-1", set_id: "draft-1", expires_at: Math.floor(Date.now() / 1000) + 600 }],
   groups: {
   todos: page([
     { ...envelope, reason: "Asks you to choose a date" },
@@ -21,10 +23,28 @@ export const mailFixture = {
     { ...env(5, "Re: Refund for order 88213", "Parcel Support", "2026-11-10T05:00:00Z"), reason: "" },
   ]),
   unsure: page([
-    { ...env(6, "Your statement is ready", "Community Bank", "2026-11-15T19:00:00Z"), reason: "" },
+    { ...env(6, "Your statement is ready", "Community Bank", "2026-11-15T19:00:00Z"), reason: "", suggestion: { action: "archive" } },
     { ...env(7, "Changes to our terms from 1 December and what they mean for your account", "Streamly", "2026-11-11T19:00:00Z"), reason: "" },
   ], { tool: "status", args: { _page: "fixture-unsure" } }),
   unjudgeable: page([{ ...env(8, "November statement", "Alex Chen", "2025-11-09T19:00:00Z"), reason: "The attachment could not be read" }]),
+  },
+};
+/** A status with an event candidate to review: the deck's second stop. */
+export const deckFixture = {
+  ...mailFixture, inbox_total: 30, needs_you: 9, todo_available: true,
+  counts: { todos: 3, event_reviews: 1, waiting: 2, unsure: 8, unjudgeable: 1, pending_classification: 5 },
+  decisions: { todos: 3, event_reviews: 1, unsure: 2, unjudgeable: 1, pending_confirmations: 1, open_questions: 1 },
+  groups: {
+    ...mailFixture.groups,
+    todos: page([
+      { ...envelope, reason: "Asks you to choose a date", suggestion: { action: "todo", reason: "Asks you to choose a date" } },
+      ...mailFixture.groups.todos.items.slice(1),
+    ]),
+    event_reviews: page([{
+      ...env(9, "Your appointment on Thursday", "Clinic", "2026-11-15T08:00:00Z"),
+      reason: "Rescheduled event: Dentist at 2026-11-18T03:00:00Z",
+      review: { title: "Dentist", start: "2026-11-18T03:00:00Z", reason: "reschedule", more: 0 },
+    }]),
   },
 };
 export const readFixture = {
@@ -91,6 +111,14 @@ export const weekFixture = {
     event(5, "Team planning", "2026-11-18T23:00:00Z", "2026-11-19T01:00:00Z", { calendar: "Work", place: "Level 3" }),
     event(6, "Dinner with Sam", "2026-11-20T08:00:00Z", "2026-11-20T10:00:00Z"),
   ]),
+};
+/** An agenda with an event candidate from mail that waits for review. */
+export const reviewFixture = {
+  ...agendaFixture,
+  event_reviews: page([{
+    key: "booking@example.test", folder: "Inbox", subject: "Your appointment on Thursday", sender: "clinic@example.test",
+    title: "Dentist", start: "2026-11-18T03:00:00Z", reason: "reschedule", change: "reschedule",
+  }]),
 };
 const todo = (id: number, title: string, more = {}) => ({
   id: `todo-${id}.ics`, calendar: "todo", title, status: "NEEDS-ACTION", overdue: false, revision: `"r${id}"`, completable: true, next: null, ...more,

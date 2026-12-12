@@ -180,7 +180,7 @@ pub enum Kind {
     Reference,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EventChangeKind {
     Create,
@@ -356,6 +356,8 @@ pub enum StayReason {
     AttachmentUnread,
     /// Movable by the rules, but outside the configured auto-move scope.
     OutOfScope,
+    /// An event candidate from this mail waits for the person's review; nothing files it by hand's proxy.
+    EventReview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

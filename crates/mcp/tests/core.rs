@@ -15,7 +15,7 @@ fn status_page(c: &Core) -> serde_json::Value {
         support::render(
             "status",
             &json!({}),
-            c.status(StatusInput::default()).unwrap(),
+            c.status(StatusInput::default(), &ctx()).unwrap(),
         )
         .unwrap(),
     )
@@ -73,7 +73,7 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
     let c = Core::new(mail, store, vec![]);
     let v = status_page(&c);
     assert_eq!(v["total"], 2000);
-    for group in ["todos", "waiting", "unsure", "unjudgeable"] {
+    for group in ["todos", "waiting", "unjudgeable", "pending_classification"] {
         assert_eq!(v["counts"][group], 500);
         let page = &v["groups"][group];
         assert!(page["items"].as_array().unwrap().len() <= 500);
@@ -83,7 +83,7 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
         );
     }
     assert!(v.to_string().len() < 19_000);
-    for group in ["todos", "waiting", "unsure", "unjudgeable"] {
+    for group in ["todos", "waiting", "unjudgeable", "pending_classification"] {
         let p = &v["groups"][group];
         let mut keys: std::collections::BTreeSet<String> = p["items"]
             .as_array()
@@ -171,7 +171,7 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
         let v = status_page(&c);
         assert!(v.to_string().len() < 18_000);
         let mut shown = 0;
-        for group in ["todos", "waiting", "unsure", "unjudgeable"] {
+        for group in ["todos", "waiting", "unjudgeable", "pending_classification"] {
             assert_eq!(v["counts"][group], 500);
             let n = v["groups"][group]["items"].as_array().unwrap().len();
             shown += n;

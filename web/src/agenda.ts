@@ -1,10 +1,12 @@
-import { items, View, Notice, type Data, type Bridge } from "./ui";
+import { items, View, Notice, text, type Data, type Bridge } from "./ui";
 import { changes } from "./changes";
-import { mail } from "./mail";
+import { mail, reviewLabel, reviewRequest } from "./mail";
 import { questionText, type Key } from "./i18n";
-import type { MatterQuestion, AgendaEvent, AgendaTodo, LinkedMail } from "./wire";
+import type { MatterQuestion, AgendaEvent, AgendaTodo, EventReview, LinkedMail } from "./wire";
 const answerLabels = { wait:"Move to waiting", keep_open:"Keep open", cancel:"Not doing it", restore:"Restore to-do" } satisfies Record<MatterQuestion["answers"][number], Key>;
 type Todo = AgendaTodo & { done?: string };
+/** The answers a card can offer for a question. */
+const offered = (q: MatterQuestion) => q.answers.filter((a) => Object.hasOwn(answerLabels, a));
 const HOUR = 3600000;
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
 export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
@@ -42,6 +44,49 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       const time = s.length <= 10 ? "" : new Date(s).toLocaleTimeString(v.locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: zone });
       return time && time !== "00:00" ? `${date} ${time}` : date;
     };
+    /** A question with its answers as buttons; answering refreshes the agenda it belongs to. */
+    const ask = (v: View, parent: HTMLElement, d: Todo, q: MatterQuestion) => {
+      const matter = d.matter!;
+      v.add(parent, "p", questionText(q.text, t));
+      for (const answer of offered(q)) {
+        v.button(parent, t(answerLabels[answer]), async () => {
+          const result = await v.call("act", { action:"answer_matter", uid:matter.uid, question_id:q.id, answer });
+          if (result.incomplete || result.memory_pending) return changes(root, result, bridge);
+          v.failure(result);
+          const fresh = await v.call("agenda", { date:data.date, view:week ? "week" : "day" });
+          agenda(root, fresh, bridge);
+          // Said after the redraw, so it is the one message the person reads.
+          v.say(v.t("Answer recorded."));
+        });
+      }
+    };
+    // Event candidates from mail wait here: open the mail, or settle it in the conversation.
+    const reviews = () => {
+      const waiting = items<EventReview>(data.event_reviews);
+      if (!waiting.length) return;
+      v.add(root, "h3", t("Events to review")).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(data.event_reviews?.total ?? waiting.length) }));
+      for (const r of waiting) {
+        const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
+        v.add(main, "span", r.title, "subject");
+        const why = reviewLabel(r.reason, t);
+        v.add(main, "p", [why, v.when(r.start)].filter(Boolean).join(" · "), "meta");
+        const label = [r.subject, r.sender].filter(Boolean).join(" · ");
+        v.button(main, label, () => open(r.key, r.folder), "link");
+        v.button(row, t("Review in conversation"), async () => {
+          const said = reviewRequest(t, r.title, r.start, r.subject, r.sender);
+          const x = await bridge.sendMessage({ role: "user", content: text(said) });
+          if (x?.isError) throw new Notice(t("The request was not accepted. Ask in the conversation instead."));
+          v.say(t("Asked in the conversation: review the event."));
+        }, "apart");
+      }
+      v.more(root, data.event_reviews, t("More"), "event_reviews", draw);
+    };
+    /** Open a linked mail with this agenda as the way back; a mail that cannot be read is said, never a blank list. */
+    const open = async (key: string, folder: string) => {
+      const read = await v.call("read", { key, folder });
+      if (!read?.untrusted_mail) throw Error("Missing mail");
+      mail(root, read, bridge, () => agenda(root, data, bridge));
+    };
     const todo = (d: Todo) => {
       const r = v.add(root, "article", "", "row"), main = v.add(r, "div", "", "grow");
       v.add(main, "span", d.title, "subject");
@@ -54,23 +99,12 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
         for (const m of items<LinkedMail>(matter.mails)) {
           const label = [m.subject, m.sender].filter(Boolean).join(" · ");
           if (!m.folder) v.add(main, "p", label + " · " + t("Mail location unknown"));
-          else v.button(main, label, async () =>
-            mail(root, await v.call("read", { key:m.key, folder:m.folder }), bridge));
+          // Back from the mail returns here; acting on it there keeps this agenda as the way back.
+          else v.button(main, label, () => open(m.key, m.folder!));
         }
         v.more(main, matter.mails, t("More"), undefined, draw);
         const q: MatterQuestion | null | undefined = matter.question;
-        if (q) {
-          v.add(main, "p", questionText(q.text, t));
-          for (const answer of q.answers) {
-            if (!Object.hasOwn(answerLabels, answer)) continue;
-            v.button(main, t(answerLabels[answer]), async () => {
-              const result = await v.call("act", { action:"answer_matter", uid:matter.uid, question_id:q.id, answer });
-              if (result.incomplete || result.memory_pending) return changes(root, result, bridge);
-              v.failure(result);
-              agenda(root, await v.call("agenda", { date:data.date, view:week ? "week" : "day" }), bridge);
-            });
-          }
-        }
+        if (q) ask(v, main, d, q);
       }
       if (d.done) {
         v.state(r, "executed");
@@ -119,7 +153,11 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       if (todos.length)
         v.add(root, "p", [t("{0} to-dos", data.todos?.total ?? todos.length), late ? t("{0} overdue", late) : ""].filter(Boolean).join(" · "), late ? "meta warning" : "meta");
       unreadable();
-      return void v.expand(v.actions(), draw);
+      // A question with one or two answers is answered where it stands; anything else opens.
+      const top = todos.find((d) => !d.done && d.matter?.question && offered(d.matter.question).length > 0 && offered(d.matter.question).length <= 2);
+      if (!top) return void v.expand(v.actions(), draw);
+      v.add(root, "p", [top.title, top.matter!.next_step].filter(Boolean).join(" · "), "meta");
+      return ask(v, root, top, top.matter!.question!);
     }
     if (data.week_available) {
       const bar = v.actions();
@@ -141,7 +179,9 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       free(Infinity);
       if (!events.length) v.add(root, "p", t("Nothing scheduled"), "meta");
       v.more(root, data.events, t("More"), "events", draw);
-      return todoList();
+      todoList();
+      reviews();
+      return;
     }
     for (const [d, list] of days) {
       v.add(root, "h3", title(d));
@@ -149,6 +189,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
     }
     v.more(root, data.events, t("More"), "events", draw);
     todoList();
+    reviews();
   };
   draw();
 }

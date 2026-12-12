@@ -101,6 +101,8 @@ test("no view renders a search box, text composer, form, or select; model contex
     week: f.weekFixture,
     todos: f.todoFixture,
     matter: f.matterFixture,
+    deck: f.deckFixture,
+    review: f.reviewFixture,
   };
   const dom = new JSDOM("<!doctype html><html><head></head><body><main></main></body></html>");
   Object.assign(globalThis, { window: dom.window, document: dom.window.document });
@@ -131,6 +133,9 @@ test("no view renders a search box, text composer, form, or select; model contex
   // Trigger selection + reply handoff and verify model-context and sendMessage invariants.
   host.displayMode = "fullscreen";
   await renderCard(root, structuredClone(f.mailFixture), bridge);
+  // The status card opens on the deck (nothing to select there); the list is one tap away.
+  [...root.querySelectorAll("button")].find((b) => b.textContent === "List")!.click();
+  await new Promise((r) => setTimeout(r, 0));
   const box = root.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
   box.checked = true;
   box.dispatchEvent(new window.Event("change"));
@@ -151,8 +156,11 @@ test("no view renders a search box, text composer, form, or select; model contex
 
 test("a missing optional or blank display field leaves no empty placeholder on screen", async () => {
   const wire = readFileSync(new URL("../src/wire.d.ts", import.meta.url), "utf8");
-  const optional = new Set([...wire.matchAll(/(\w+)"\?:\s*string/g)].map((m) => m[1]));
-  assert.ok(optional.size >= 8, `only ${optional.size} optional string fields found in wire.d.ts`);
+  // A name some row type requires (an event's `end`) is never swept out of the rows that need it,
+  // even where another row type may leave it out.
+  const required = new Set([...wire.matchAll(/(\w+)":\s*string/g)].map((m) => m[1]));
+  const optional = new Set([...wire.matchAll(/(\w+)"\?:\s*string/g)].map((m) => m[1]).filter((name) => !required.has(name)));
+  assert.ok(optional.size >= 6, `only ${optional.size} optional string fields found in wire.d.ts`);
   const all: Record<string, Data> = {
     mail: f.mailFixture,
     read: f.readFixture,
@@ -164,6 +172,8 @@ test("a missing optional or blank display field leaves no empty placeholder on s
     week: f.weekFixture,
     todos: f.todoFixture,
     matter: f.matterFixture,
+    deck: f.deckFixture,
+    review: f.reviewFixture,
   };
   const dom = new JSDOM("<!doctype html><html><head></head><body><main></main></body></html>");
   Object.assign(globalThis, { window: dom.window, document: dom.window.document });

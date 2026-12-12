@@ -270,6 +270,21 @@ pub struct AgendaTodo {
     pub completable: bool,
     pub description: Option<String>,
 }
+/// An event candidate from mail that waits for the person's review, oldest first.
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct AgendaReview {
+    /// The mail's durable key and folder, as `read` needs them.
+    pub key: String,
+    pub folder: String,
+    pub subject: String,
+    pub sender: String,
+    pub title: String,
+    pub start: String,
+    pub end: Option<String>,
+    /// `unconfirmed`, `attendees`, `reschedule`, `cancellation` or `invalid_time`.
+    pub reason: String,
+    pub change: core_types::EventChangeKind,
+}
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct AgendaOutput {
     pub configured: bool,
@@ -280,6 +295,9 @@ pub struct AgendaOutput {
     pub day_end: Option<String>,
     pub events: Vec<AgendaEvent>,
     pub free_gaps: Vec<BusyInterval>,
+    /// Event candidates from mail that wait for the person's review.
+    #[serde(default)]
+    pub event_reviews: Vec<AgendaReview>,
     /// Open to-dos: overdue first, then by due, then the undated ones (ties by title);
     /// never counted as busy.
     pub todos: Vec<AgendaTodo>,
@@ -466,6 +484,7 @@ fn agenda(
     });
     let gaps = time::free_gaps(&busy, &from, &to).map_err(calendar_error)?;
     Ok(AgendaOutput {
+        event_reviews: vec![],
         configured: true,
         message: (!matters.binding_conflicts.is_empty()).then(|| {
             matters
@@ -812,6 +831,7 @@ pub(crate) fn read(
                 day_end: None,
                 events: vec![],
                 free_gaps: vec![],
+                event_reviews: vec![],
                 todos: vec![],
                 unreadable: 0,
                 week_available: false,
@@ -838,7 +858,24 @@ pub(crate) fn read(
             if let (Some(a), Some(b)) = (&i.from, &i.to) {
                 valid_range(a, b)?;
             }
-            agenda(&**b, zone, i, records()?).map(|v| CallResult::Tool(ToolResult::Agenda(v)))
+            let mut output = agenda(&**b, zone, i, records()?)?;
+            // Reviews are the store's own record: they need no calendar write, only the person.
+            output.event_reviews = stagecoach_store::event_reviews(store)
+                .map_err(|_| FunctionError::OperationFailed)?
+                .into_iter()
+                .map(|r| AgendaReview {
+                    key: r.key.0,
+                    folder: r.folder,
+                    subject: r.subject,
+                    sender: r.sender,
+                    title: r.title,
+                    start: r.start,
+                    end: r.end,
+                    reason: r.reason,
+                    change: r.change_kind,
+                })
+                .collect();
+            Ok(CallResult::Tool(ToolResult::Agenda(output)))
         }
         ReadRequest::Calendars => Ok(CallResult::Calendars(CalendarsOutput {
             calendars: b.calendars().map_err(calendar_error)?,

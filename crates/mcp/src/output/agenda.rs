@@ -11,6 +11,8 @@ pub struct AgendaData {
     pub day_end: Option<String>,
     pub events: Page<AgendaRow>,
     pub free_gaps: Page<GapRow>,
+    /// Event candidates from mail that wait for the person's review, oldest first.
+    pub event_reviews: Page<ReviewRow>,
     /// Open to-dos and pending questions, ordered by due date.
     pub todos: Page<TodoRow>,
     /// Calendar objects that could not be read.
@@ -51,6 +53,35 @@ pub struct GapRow {
     pub end: String,
 }
 impl Recover for GapRow {}
+/// One event candidate from mail that waits for review, with the mail it came from.
+/// `reason` and `change` are codes a card names in its own words, never shown as they are.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewRow {
+    pub key: String,
+    pub folder: String,
+    pub subject: Clipped,
+    pub sender: Clipped,
+    pub title: Clipped,
+    pub start: String,
+    /// Absent for an open-ended or undated candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    pub reason: String,
+    pub change: stagecoach_types::EventChangeKind,
+}
+impl Recover for ReviewRow {
+    fn recovery(&self) -> Option<Next> {
+        self.clipped().then(|| {
+            Next::call(
+                "read",
+                serde_json::json!({"key":self.key,"folder":self.folder}),
+            )
+        })
+    }
+    fn clipped(&self) -> bool {
+        self.subject.was_cut() || self.sender.was_cut() || self.title.was_cut()
+    }
+}
 
 /// One to-do row: identities plain, display text clipped with its own `calendar.get` call.
 /// Every row is an open to-do, so there is no completed timestamp here.
@@ -146,15 +177,41 @@ pub(super) fn view(
         .map(|t| todo_row(t, scope))
         .collect::<Result<_, _>>()?;
     let todos = Page::build(todo_rows, ITEM, None, scope, "agenda", None)?;
+    let reviews = Page::build(
+        d.event_reviews
+            .into_iter()
+            .map(|r| ReviewRow {
+                key: r.key,
+                folder: r.folder,
+                subject: Clipped::short(&r.subject),
+                sender: Clipped::short(&r.sender),
+                title: Clipped::short(&r.title),
+                start: r.start,
+                end: r.end,
+                reason: r.reason,
+                change: r.change,
+            })
+            .collect(),
+        ITEM,
+        None,
+        scope,
+        "agenda",
+        None,
+    )?;
     // The outcome's page describes the whole view: every list's shown rows add up (free
     // gaps included, so `total` is the view's row count), and any list's continuation
     // continues the agenda.
     let mut meta = events.page.clone();
-    meta.shown += todos.page.shown + free_gaps.page.shown;
-    *meta.total.get_or_insert(0) +=
-        todos.page.total.unwrap_or(0) + free_gaps.page.total.unwrap_or(0);
+    meta.shown += todos.page.shown + free_gaps.page.shown + reviews.page.shown;
+    *meta.total.get_or_insert(0) += todos.page.total.unwrap_or(0)
+        + free_gaps.page.total.unwrap_or(0)
+        + reviews.page.total.unwrap_or(0);
     meta.recovery(free_gaps.page.next.clone());
     meta.recovery(todos.page.next.clone());
+    meta.recovery(reviews.page.next.clone());
+    for r in &reviews.items {
+        meta.recovery(r.recovery());
+    }
     for e in &events.items {
         meta.recovery(e.next.clone());
     }
@@ -173,6 +230,7 @@ pub(super) fn view(
         day_end: d.day_end,
         events,
         free_gaps,
+        event_reviews: reviews,
         todos,
         unreadable: d.unreadable,
         week_available: d.week_available,

@@ -9,6 +9,8 @@ pub struct Input<'a> {
     pub flagged: bool,
     pub hands_off: bool,
     pub seen: bool,
+    /// An event candidate from this mail waits for the person's review.
+    pub event_review: bool,
     pub verdict: Option<&'a VerdictBody>,
     pub score: Score,
     pub auto_move: &'a AutoMove,
@@ -35,6 +37,10 @@ pub fn decide(input: Input<'_>) -> Decision {
     else {
         return stay(Unjudged);
     };
+    // Filing the mail would file the question its event candidate asks with it.
+    if input.event_review {
+        return stay(EventReview);
+    }
     if *kind == Kind::UserAction {
         return stay(Todo);
     }

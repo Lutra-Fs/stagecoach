@@ -1,5 +1,6 @@
 // RFC 3339 timestamps only; dependencies for this lane are deliberately limited.
-pub(crate) fn epoch(date: &str) -> Option<i64> {
+/// Seconds since the epoch of an RFC 3339 timestamp with an explicit offset; None for anything else.
+pub fn epoch(date: &str) -> Option<i64> {
     let b = date.as_bytes();
     if b.len() < 20
         || b[4] != b'-'

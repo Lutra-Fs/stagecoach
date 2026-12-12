@@ -39,7 +39,9 @@ async function pick(...indexes: number[]) {
   await tick();
 }
 const inline = () => { host.displayMode = "inline"; };
-const all = { mail: f.mailFixture, read: f.readFixture, moves: f.moveFixture, recent: f.recentFixture, pending: f.pendingFixture, uncertain: f.uncertainFixture, agenda: f.agendaFixture, week: f.weekFixture, todos: f.todoFixture };
+const all = { mail: f.mailFixture, deck: f.deckFixture, read: f.readFixture, moves: f.moveFixture, recent: f.recentFixture, pending: f.pendingFixture, uncertain: f.uncertainFixture, agenda: f.agendaFixture, week: f.weekFixture, todos: f.todoFixture, review: f.reviewFixture, matter: f.matterFixture };
+/** The status card opens on the deck; the whole list is one tap away. */
+const list = async () => { await click("List"); };
 
 test("the inline card is a summary: no inner scrolling, no menu, at most two actions, a way to open", () => {
   inline();
@@ -47,11 +49,18 @@ test("the inline card is a summary: no inner scrolling, no menu, at most two act
     show(data);
     assert.ok(buttons().length <= 2, `${name}: ${buttons().length} actions`);
     assert.equal(root.querySelectorAll("select, textarea, input, pre").length, 0, name);
+    // Wherever an inline card offers Send or Confirm, the whole item is in view: never a clamped preview.
+    if (buttons().some((b) => ["Send", "Confirm"].includes(b.textContent ?? ""))) assert.equal(root.querySelectorAll(".clamp").length, 0, `${name} confirms from a clamp`);
   }
+  show({ ...f.pendingFixture, inline_ok: true });
+  assert.equal(root.querySelectorAll(".clamp").length, 0);
   show(f.mailFixture);
-  assert.match(root.textContent!, /Needs you14/);
-  assert.equal(root.querySelectorAll(".row").length, 4);
-  assert.ok(button("Open"));
+  // What needs the person, never the size of the Inbox; one mail and what its verdict recommends.
+  assert.match(root.textContent!, /Needs you7/);
+  assert.match(root.textContent!, /3 to-dos · 2 unsure mails · 1 unjudgeable mail · 1 waiting for your confirmation/);
+  assert.equal(root.querySelectorAll(".row").length, 1);
+  assert.match(root.textContent!, /Your statement is ready[\s\S]*Suggested: Archive/);
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Archive", "Open"]);
 });
 
 test("Open asks the host for full screen and falls back to opening in place", async () => {
@@ -62,13 +71,18 @@ test("Open asks the host for full screen and falls back to opening in place", as
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 0, "the host re-renders after granting");
   host.grant = "inline";
   await click("Open");
+  // In place it is the deck: one mail at a time, the whole list one tap away.
+  assert.ok(button("Skip") && button("Archive"));
+  await list();
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
   root.removeAttribute("data-open");
   host.availableDisplayModes = ["inline"];
   calls = [];
   show(f.mailFixture);
   await click("Open");
-  assert.deepEqual(calls, []);
+  // Nothing is asked of the host; the deck only tells the model which mail is in focus.
+  assert.deepEqual(calls.filter((c) => !c.context), []);
+  assert.equal(calls.filter((c) => c.context).length, 1);
   assert.ok(button("Archive"));
 });
 
@@ -103,6 +117,7 @@ test("every string has a Chinese translation and views render in it", () => {
 
 test("actions that cannot work are disabled and say why; selection reaches the model as ids and subjects", async () => {
   show(f.mailFixture);
+  await list();
   assert.ok(button("Archive").disabled && button("Reply").disabled && button("Work").disabled);
   assert.match(root.textContent!, /Select mail first\./);
   await pick(0, 1);
@@ -115,6 +130,7 @@ test("actions that cannot work are disabled and say why; selection reaches the m
 
 test("archive removes the rows, reports once, and undo reloads the list from the server", async () => {
   show(f.mailFixture);
+  await list();
   await pick(0, 1);
   answer = (p) => ({ structuredContent: { set_id: "moves:7", incomplete: false, changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:7" }))) } });
   await click("Archive");
@@ -130,6 +146,7 @@ test("archive removes the rows, reports once, and undo reloads the list from the
 
 test("a folder is chosen from visible buttons; a skipped or unfinished move is said in words", async () => {
   show(f.mailFixture);
+  await list();
   await pick(2);
   answer = (p) => ({ structuredContent: { set_id: "s", incomplete: false, changes: f.page([{ key: p.arguments.keys[0], state: "rejected", from: "INBOX", to: "Work" }]) } });
   await click("Work");
@@ -147,6 +164,7 @@ test("a folder is chosen from visible buttons; a skipped or unfinished move is s
 
 test("opening a mail replaces the list; reply is a readable request to the model, not a form", async () => {
   show(f.mailFixture);
+  await list();
   answer = () => ({ structuredContent: f.readFixture });
   await click("A quick decision on Friday");
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 0);
@@ -162,13 +180,14 @@ test("opening a mail replaces the list; reply is a readable request to the model
 
 test("more rows of one group are appended through its immutable continuation", async () => {
   show(f.mailFixture);
+  await list();
   answer = (p) => ({ structuredContent: { view: "row", value: { ...f.envelope, key: p.arguments._page, subject: "Next row", reason: "" }, shown: 1,
     ...(p.arguments._page === "fixture-unsure" ? { next: { tool: "status", args: { _page: "fixture-last" } }, truncated: true } : { truncated: false }) } });
   await click("More · unsure");
-  assert.deepEqual(calls[0], { name: "status", arguments: { _page: "fixture-unsure" } });
+  assert.deepEqual(calls.filter((c) => c.name), [{ name: "status", arguments: { _page: "fixture-unsure" } }]);
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 9);
   await click("More · unsure");
-  assert.deepEqual(calls[1], { name: "status", arguments: { _page: "fixture-last" } });
+  assert.deepEqual(calls.filter((c) => c.name).at(-1), { name: "status", arguments: { _page: "fixture-last" } });
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 10);
   assert.equal(button("More · unsure"), undefined);
 });
@@ -251,6 +270,8 @@ test("the week is grouped by day in the calendar's zone, with end times, all-day
 
 test("an older card is a record: it stops acting and stops telling the model", async () => {
   show(f.mailFixture);
+  await list();
+  calls = [];
   root.dataset.stale = "1";
   await pick(0);
   assert.equal(calls.length, 0);
@@ -324,6 +345,7 @@ test("an event confirmation says what it will do and needs the snapshots that op
 
 test("an unfinished archive still removes what moved and offers undo for it", async () => {
   show({ ...f.mailFixture, view: "status" });
+  await list();
   await pick(0, 1);
   answer = (p) => ({ isError: true, content: [{ type: "text", text: "1 of 2 not verified" }], structuredContent: { view: "changes", set_id: "moves:8", incomplete: true,
     changes: f.page([{ key: p.arguments.keys[0], from: "INBOX", to: "Archive", state: "executed", set_id: "moves:8" },
@@ -441,6 +463,7 @@ test("a mail becomes a to-do only where the server can do it, and the to-do can 
   show(f.mailFixture);
   assert.equal(button("Add to to-dos"), undefined);
   show({ ...f.mailFixture, todo_available: true });
+  await list();
   await pick(0);
   answer = () => ({ structuredContent: { set_id: "cal-7", incomplete: false, calendar: f.page([{ set_id: "cal-7", state: "executed", operation: "create" }]) } });
   await click("Add to to-dos");
@@ -472,12 +495,17 @@ test("a matter question offers each answer and opens its linked mail", async () 
   show(fixture);
   assert.match(root.textContent!, /Check the bill/);
   assert.ok(button("Keep open"));
-  answer = p => ({ structuredContent: p.name === "agenda" ? f.todoFixture : { incomplete:false } });
+  answer = p => ({ structuredContent: p.name === "agenda" ? f.todoFixture : p.name === "read" ? f.readFixture : { incomplete:false } });
   await click("Move to waiting");
   assert.deepEqual(calls[0], { name:"act", arguments:{ action:"answer_matter", uid:"fixture", question_id:"q1", answer:"wait" } });
   show(fixture);
   await click("Bill · shop@example.test");
   assert.deepEqual(calls.at(-1), { name:"read", arguments:{ key:"k1", folder:"Archive" } });
+  assert.match(root.textContent!, /Could you confirm/, "the linked mail replaces the agenda");
+  assert.doesNotMatch(root.textContent!, /Nothing needs you/, "no empty mail list in its place");
+  await click("Back");
+  assert.match(root.textContent!, /Check the bill/, "Back returns to the agenda it was opened from");
+  assert.ok(!calls.some((c) => c.name === "status"), "and never detours through status");
 });
 
 test("uncertain linked mail shows its location status without a read action", () => {
@@ -563,12 +591,13 @@ test("fragmented list pages append rows and preserve the next page", async () =>
     : p.arguments._page === "fragment-tail" ? frag(page.slice(middle), page.length, next)
     : { structuredContent: { view: "row", value: { ...f.envelope, key: "last-row", subject: "Final recovered row" }, shown: 1, truncated: false } };
   show(f.mailFixture);
+  await list();
   await click("More · unsure");
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 10);
   assert.match(root.textContent!, /First recovered row/);
   assert.match(root.textContent!, /Second recovered row/);
   await click("More · unsure");
-  assert.deepEqual(calls[2], { name: "status", arguments: { _page: "following" } });
+  assert.deepEqual(calls.filter((c) => c.name).at(-1), { name: "status", arguments: { _page: "following" } });
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 11);
   assert.match(root.textContent!, /Final recovered row/);
   assert.equal(button("More · unsure"), undefined);
@@ -579,4 +608,239 @@ test("agenda reports matter binding conflicts without exposing internal identifi
   show({ ...f.agendaFixture, message: {text: "Matter private-id: ambiguous binding"} });
   assert.match(root.textContent!, /部分事项关联需要核对/);
   assert.ok(!root.textContent!.includes("private-id"));
+});
+
+// ---- decisions: one call, one calm card; the deck; the way back; two taps
+const acts = () => calls.filter((c) => c.name === "act");
+const moved = (to: string, set: string) => (p: Data) => ({ structuredContent: { set_id: set, incomplete: false, changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to, state: "executed", set_id: set }))) } });
+
+test("the inline card says what needs the person and offers one recommended action beside Open", async () => {
+  inline();
+  show(f.deckFixture);
+  assert.match(root.textContent!, /Needs you9/);
+  // A calm summary of what waits, never the size of the Inbox.
+  assert.match(root.textContent!, /3 to-dos · 1 event to review · 2 unsure mails · 1 unjudgeable mail · 1 waiting for your confirmation · 1 open questions/);
+  assert.ok(!root.textContent!.includes("30"));
+  assert.equal(root.querySelectorAll(".row").length, 1);
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Add to to-dos", "Open"]);
+  // Accepting does the one thing, says it, and the next recommendation takes its place.
+  answer = () => ({ structuredContent: { set_id: "cal:3", incomplete: false, calendar: f.page([{ set_id: "cal:3", state: "executed", operation: "create" }]) } });
+  await click("Add to to-dos");
+  assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "todo", key: "<msg-1@example.test>", folder: "INBOX" } });
+  assert.match(root.textContent!, /Added to to-dos/);
+  assert.ok(root.textContent!.includes("Your statement is ready"), "the next mail with a recommendation");
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Archive", "Open"]);
+  // A to-do is recommended only where the server says mail can become one.
+  show({ ...f.deckFixture, todo_available: false });
+  assert.ok(!root.textContent!.includes("Add to to-dos"));
+  // With nothing recommended: a few rows, how many more, and a way in.
+  const plain = structuredClone(f.deckFixture);
+  for (const rows of Object.values(plain.groups) as Data[]) for (const row of rows.items) delete row.suggestion;
+  show(plain);
+  assert.equal(root.querySelectorAll(".row").length, 4);
+  assert.match(root.textContent!, /5 more/);
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Open"]);
+  // Nothing to decide: said in so many words, and nothing to tap.
+  show({ ...f.mailFixture, needs_you: 0, decisions: {}, counts: {}, pending: [], groups: { todos: f.page([]), waiting: f.page([]), unsure: f.page([]), unjudgeable: f.page([]) } });
+  assert.match(root.textContent!, /Nothing needs you/);
+  assert.equal(buttons().length, 0);
+});
+
+test("the deck takes one mail at a time, acts on it, moves on and offers undo without a running total", async () => {
+  show(f.deckFixture);
+  const text = root.textContent!;
+  assert.match(text, /Needs you3 to-dos · 1 event to review · 2 unsure mails · 1 unjudgeable mail · 1 waiting for your confirmation · 1 open questions/);
+  assert.doesNotMatch(text, /\d+ of \d+/, "no running total");
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 0, "nothing to select: one mail is in focus");
+  assert.ok(text.includes("A quick decision on Friday") && !text.includes("Lease renewal"), "one mail in focus");
+  assert.equal(button("One at a time").getAttribute("aria-pressed"), "true");
+  assert.match(text, /Waiting for your confirmation[\s\S]*Expires in \d+ min/, "a prepared send stays in sight");
+  for (const label of ["Add to to-dos", "Archive", "Trash", "Work", "Receipts", "Travel", "Reply", "Show message", "Skip"]) assert.ok(button(label), label);
+  // The model is told which mail is in focus, once per mail.
+  await tick();
+  const focus = calls.filter((c) => c.context);
+  assert.equal(focus.length, 1);
+  assert.deepEqual(focus[0].context.selected_mail.map((m: Data) => m.id), ["<msg-1@example.test>"]);
+  // Skip moves on without acting.
+  await click("Skip");
+  assert.ok(root.textContent!.includes("Lease renewal") && !root.textContent!.includes("A quick decision"));
+  assert.equal(acts().length, 0);
+  assert.deepEqual(calls.filter((c) => c.context).at(-1).context.selected_mail[0].id, "<msg-2@example.test>");
+  // Archiving the focused mail moves the deck on and leaves an undo, out of the way.
+  answer = moved("Archive", "moves:deck");
+  await click("Archive");
+  assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "archive", keys: ["<msg-2@example.test>"], folder: "INBOX" } });
+  assert.match(root.textContent!, /1 moved to Archive/);
+  assert.ok(root.textContent!.includes("Parent-teacher interview"), "the next mail is in focus");
+  assert.ok(!root.textContent!.includes("Lease renewal"));
+  // Undo puts the mail back in front of the person, where it was, without reloading.
+  answer = () => ({ structuredContent: { incomplete: false, changes: f.page([]) } });
+  await click("Undo");
+  assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "undo", set_id: "moves:deck" } });
+  assert.match(root.textContent!, /Moved back/);
+  assert.ok(root.textContent!.includes("Lease renewal"), "the undone mail is back in focus");
+  assert.ok(!calls.some((c) => c.name === "status"));
+  // An event candidate says why it waits and is settled in the conversation.
+  await click("Skip");
+  await click("Skip");
+  assert.match(root.textContent!, /Events to review/);
+  assert.match(root.textContent!, /Rescheduled event · Dentist/);
+  assert.ok(!root.textContent!.includes("reschedule") && !root.textContent!.includes("<msg-9"));
+  await click("Review in conversation");
+  assert.deepEqual(calls.at(-1), { message: "Review the event “Dentist” at 2026-11-18T03:00:00Z from the mail “Your appointment on Thursday” (Clinic): create it, update the calendar, or tell me it is not ready." });
+  assert.match(root.textContent!, /Asked in the conversation: review the event/);
+  // Trash is a first-class action here too.
+  answer = moved("Trash", "moves:bin");
+  await click("Trash");
+  assert.deepEqual(acts().at(-1)!.arguments, { action: "trash", keys: ["<msg-9@example.test>"], folder: "INBOX" });
+  assert.match(root.textContent!, /1 moved to Trash/);
+  // The body opens in place when wanted.
+  assert.equal(root.querySelectorAll("pre").length, 0);
+  answer = () => ({ structuredContent: { ...f.readFixture, untrusted_mail: { ...f.readFixture.untrusted_mail, headers: { ...f.readFixture.untrusted_mail.headers, key: "<msg-6@example.test>" } } } });
+  await click("Show message");
+  assert.deepEqual(calls.filter((c) => c.name).at(-1), { name: "read", arguments: { key: "<msg-6@example.test>", folder: "INBOX" } });
+  assert.match(root.textContent!, /Could you confirm[\s\S]*book the room by Wednesday/);
+  // The whole list is one tap away and back.
+  await click("List");
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
+  await click("One at a time");
+  assert.ok(button("Skip"));
+  // The quick jump opens the prepared send exactly where it is reviewed.
+  answer = () => ({ structuredContent: f.moveFixture });
+  await click("Review");
+  assert.deepEqual(calls.filter((c) => c.name).at(-1), { name: "changes", arguments: { set_id: "draft-1", pending_id: "pending-1" } });
+});
+
+test("skipped mail is not lost: the deck says when it has come to the end and starts over", async () => {
+  show(f.mailFixture);
+  for (let i = 0; i < 6; i++) await click("Skip");
+  assert.match(root.textContent!, /Nothing left to review/);
+  await click("Start over");
+  assert.ok(root.textContent!.includes("A quick decision on Friday"));
+});
+
+test("a mail opened from the agenda returns there with Back, and acting on it keeps that way back", async () => {
+  const agenda = structuredClone(f.reviewFixture);
+  const label = "Your appointment on Thursday · clinic@example.test";
+  show(agenda);
+  answer = () => ({ structuredContent: f.readFixture });
+  await click(label);
+  assert.deepEqual(calls.at(-1), { name: "read", arguments: { key: "booking@example.test", folder: "Inbox" } });
+  assert.match(root.textContent!, /Could you confirm/, "the linked mail replaces the agenda");
+  assert.doesNotMatch(root.textContent!, /Nothing needs you/, "no empty mail list in its place");
+  await click("Back");
+  assert.match(root.textContent!, /Dentist/, "Back returns to the agenda it was opened from");
+  assert.ok(!calls.some((c) => c.name === "status"), "and never detours through status");
+  // Filing the opened mail: the undo stays in this view, and so does the way back.
+  calls = [];
+  show(agenda);
+  answer = (p) => ({ structuredContent: p.name === "read" ? f.readFixture : { set_id: "moves:7", incomplete: false, changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:7" }))) } });
+  await click(label);
+  await click("Archive");
+  // Filed as the mail that was read, by the identity the read returned.
+  assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "archive", keys: ["<msg-1@example.test>"], folder: "INBOX" } });
+  assert.match(root.textContent!, /1 moved to Archive/);
+  assert.doesNotMatch(root.textContent!, /Nothing needs you/);
+  assert.ok(button("Back") && button("Undo"));
+  assert.ok(button("Archive").disabled, "a filed mail is not offered for filing twice");
+  answer = () => ({ structuredContent: { incomplete: false, changes: f.page([]) } });
+  await click("Undo");
+  assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "undo", set_id: "moves:7" } });
+  assert.match(root.textContent!, /Moved back/);
+  assert.ok(button("Back") && !button("Undo"));
+  assert.ok(!calls.some((c) => c.name === "status"), "undo kept the context");
+  await click("Back");
+  assert.match(root.textContent!, /Dentist/);
+});
+
+test("an inline confirmation shows the whole item unclamped and takes two taps within three seconds", async (t) => {
+  inline();
+  const data = { ...f.pendingFixture, inline_ok: true };
+  show(data);
+  // The whole message is in view, never a clamped preview, with exactly two actions.
+  assert.equal(root.querySelectorAll(".clamp").length, 0);
+  assert.match(root.textContent!, /To: Alex Chen[\s\S]*Friday at 10:00 works[\s\S]*This cannot be undone\. Expires in 14 min/);
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Send", "Discard"]);
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "confirmed" } });
+  await click("Send");
+  assert.equal(calls.length, 0, "the first tap only arms");
+  assert.ok(button("Tap again to send"));
+  assert.equal(root.querySelector(".notice")!.textContent, "Tap again to send");
+  await click("Tap again to send");
+  assert.deepEqual(calls[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
+  assert.equal(button("Send"), undefined, "a sent message is not offered for sending again");
+  // Without the server's word that the whole item is here, the inline card stays a way in.
+  show(f.pendingFixture);
+  assert.equal(button("Send"), undefined);
+  assert.ok(button("Open"));
+  // The arm lapses after three seconds: a late second tap only arms again. (While the clock is
+  // mocked the test waits with setImmediate, which keeps its own real time.)
+  const moment = () => new Promise<void>((r) => setImmediate(r));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    show(data);
+    calls = [];
+    button("Send").click();
+    await moment();
+    assert.ok(button("Tap again to send"));
+    t.mock.timers.tick(3000);
+    assert.ok(button("Send") && !button("Tap again to send"), "the arm lapsed");
+    assert.equal(root.querySelector(".notice")?.textContent ?? "", "", "and the line is clear again");
+    button("Send").click();
+    await moment();
+    assert.ok(button("Tap again to send"), "a new first tap");
+    assert.equal(calls.length, 0, "nothing was sent by the second, separate tap");
+  } finally {
+    t.mock.timers.reset();
+  }
+  // An event confirmation arms with its own words.
+  const ev = { id: "e1", uid: "u1", calendar: "Work", title: "Review with Alex", start: { kind: "date_time", value: "2026-11-20T00:00:00Z" }, end: { kind: "date_time", value: "2026-11-20T01:00:00Z" }, attendees: [] };
+  show({ ...f.pendingFixture, inline_ok: true, kind: "event", operation: "create", subject: "Review with Alex", to: "", body: "", proposed: ev });
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Confirm", "Discard"]);
+  button("Confirm").click();
+  await tick();
+  assert.ok(button("Tap again to confirm"));
+});
+
+test("Trash is offered beside Archive in the list", async () => {
+  show(f.mailFixture);
+  await list();
+  assert.ok(button("Trash").disabled, "nothing selected, nothing to trash");
+  await pick(2);
+  assert.ok(!button("Trash").disabled);
+  answer = moved("Trash", "moves:bin");
+  await click("Trash");
+  assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "trash", keys: ["<msg-3@example.test>"], folder: "INBOX" } });
+  assert.match(root.textContent!, /1 moved to Trash/);
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 7);
+});
+
+test("the agenda lists event candidates to review and hands them to the conversation", async () => {
+  show(f.reviewFixture);
+  assert.match(root.textContent!, /Events to review1/);
+  assert.match(root.textContent!, /DentistRescheduled event · Nov 18/);
+  assert.ok(!root.textContent!.includes("reschedule") && !root.textContent!.includes("booking@example"));
+  await click("Review in conversation");
+  assert.deepEqual(calls[0].message, "Review the event “Dentist” at 2026-11-18T03:00:00Z from the mail “Your appointment on Thursday” (clinic@example.test): create it, update the calendar, or tell me it is not ready.");
+  assert.match(root.textContent!, /Asked in the conversation: review the event/);
+});
+
+test("the inline agenda answers a question with one or two offered answers, and otherwise just opens", async () => {
+  inline();
+  show(f.matterFixture);
+  assert.match(root.textContent!, /You replied: is this step done\?/);
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Move to waiting", "Keep open"]);
+  answer = (p) => ({ structuredContent: p.name === "agenda" ? f.todoFixture : { incomplete: false } });
+  await click("Keep open");
+  assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "answer_matter", uid: "matter-1", question_id: "q1", answer: "keep_open" } });
+  assert.deepEqual(calls.filter((c) => c.name === "agenda").at(-1), { name: "agenda", arguments: { date: "2026-11-16", view: "day" } });
+  // The answer is recorded, the question is gone, and the card is a summary again.
+  assert.equal(root.querySelector(".notice")!.textContent, "Answer recorded.");
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Open"]);
+  // More answers than the card has room for: open.
+  const wide = structuredClone(f.matterFixture);
+  wide.todos.items[0].matter.question.answers = ["wait", "keep_open", "restore"];
+  show(wide);
+  assert.ok(!button("Keep open"));
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Open"]);
 });

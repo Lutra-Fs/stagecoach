@@ -23,6 +23,10 @@ pub struct ChangesData {
     pub sets: Option<Page<SetRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Page<PendingRef>>,
+    /// A ready call to review what this call left waiting for the person's confirmation:
+    /// `changes({set_id, pending_id})` for the first item that waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_next: Option<Next>,
     pub changes: Page<MoveRow>,
     pub calendar: Page<CalendarRow>,
     pub items: Page<PendingRow>,
@@ -120,10 +124,43 @@ pub struct PendingRow {
     pub proposed: Option<stagecoach_types::calendar::Event>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    /// True only when everything the person must see to confirm is on this row, whole and
+    /// short: the body unclipped and within the inline budget, every header and instruction
+    /// shown, no continuation, few recipients, and the snapshots the operation changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline_ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next: Option<Next>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
+}
+/// The largest body an inline card shows whole: bytes, and lines.
+pub(crate) const INLINE_BODY: usize = 600;
+pub(crate) const INLINE_LINES: usize = 8;
+/// The most recipients an inline confirmation may overlook.
+pub(crate) const INLINE_RECIPIENTS: usize = 3;
+/// Addresses separated by top-level commas: a comma inside a display name or `<...>` is part of it.
+fn recipients(to: &str) -> usize {
+    let (mut depth, mut quoted, mut commas) = (0usize, false, 0usize);
+    for c in to.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '<' if !quoted => depth += 1,
+            '>' if !quoted => depth = depth.saturating_sub(1),
+            ',' if !quoted && depth == 0 => commas += 1,
+            _ => (),
+        }
+    }
+    commas + usize::from(!to.trim().is_empty())
+}
+/// The snapshots an event confirmation must show for its operation (the card's own table).
+fn snapshots_present(operation: Option<&str>, before: bool, proposed: bool) -> bool {
+    match operation {
+        Some("create") => proposed,
+        Some("update") => before && proposed,
+        Some("delete") | Some("rsvp") => before,
+        _ => before && proposed,
+    }
 }
 impl Recover for PendingRow {
     fn pending_id(&self) -> Option<&str> {
@@ -139,6 +176,8 @@ impl Recover for PendingRow {
         self.before = None;
         self.proposed = None;
         self.result = None;
+        // A shell waits for what it left out; it can never be confirmed as it is.
+        self.inline_ok = false;
         Some(self)
     }
 }
@@ -163,7 +202,19 @@ fn snapshot_page<T: Serialize + Recover>(
     };
     page(scope, rows, details)
 }
-fn finish(data: ChangesData, ok: bool) -> Outcome {
+fn finish(mut data: ChangesData, ok: bool) -> Outcome {
+    // Whatever this call left waiting is one call away: the first pending item, as `changes` reads it.
+    data.pending_next = data
+        .items
+        .items
+        .iter()
+        .find(|r| r.state == ItemState::Pending)
+        .map(|r| {
+            Next::call(
+                "changes",
+                serde_json::json!({"set_id": r.set_id, "pending_id": r.pending_id}),
+            )
+        });
     let mut meta = PageInfo::new(0, Some(0), None);
     for p in [&data.changes.page, &data.calendar.page, &data.items.page]
         .into_iter()
@@ -203,6 +254,7 @@ fn empty(set_id: Option<String>, instructions: &str) -> ChangesData {
         undo_next: None,
         sets: None,
         pending: None,
+        pending_next: None,
         changes: Page::empty(),
         calendar: Page::empty(),
         items: Page::empty(),
@@ -395,6 +447,24 @@ fn pending_row(r: &PendingOutput, scope: &str) -> Result<PendingRow, FunctionErr
     } else {
         None
     };
+    // Deterministic on the server, from the row alone: the card never decides for itself
+    // whether a part of the message is missing.
+    let whole = !body.was_cut()
+        && !subject.was_cut()
+        && !to.was_cut()
+        && !instructions.was_cut()
+        && body_next.is_none()
+        && next.is_none();
+    let short = r.body.len() <= INLINE_BODY
+        && r.body.split('\n').count() <= INLINE_LINES
+        && (r.kind != OutboxKind::Mail || recipients(&r.to) <= INLINE_RECIPIENTS);
+    let snapshots = r.kind != OutboxKind::Event
+        || snapshots_present(
+            r.operation.as_deref(),
+            r.before.is_some(),
+            r.proposed.is_some(),
+        );
+    let inline_ok = r.state == ItemState::Pending && whole && short && snapshots;
     Ok(PendingRow {
         pending_id: r.pending_id.clone(),
         set_id: r.set_id.clone(),
@@ -412,6 +482,7 @@ fn pending_row(r: &PendingOutput, scope: &str) -> Result<PendingRow, FunctionErr
         before: r.before.clone(),
         proposed: r.proposed.clone(),
         operation: r.operation.clone(),
+        inline_ok,
         next,
         result: r.result.clone(),
     })

@@ -25,6 +25,10 @@ fn main() {
             "ChangeSetRef",
             schema_for!(stagecoach_mcp::output::SetRow).to_value(),
         ),
+        (
+            "EventReview",
+            schema_for!(stagecoach_mcp::output::ReviewRow).to_value(),
+        ),
     ] {
         println!("export type {name} = {};", typescript_type(&schema));
     }

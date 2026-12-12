@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use stagecoach_types::{
     anyhow_free::{Result, StoreError},
+    mail_event::{EventReview, EVENT_REVIEWS},
     *,
 };
 use std::{
@@ -58,6 +59,23 @@ fn write_transaction(db: &mut Connection) -> Result<rusqlite::Transaction<'_>> {
 
 fn decode<T: DeserializeOwned>(value: String) -> Result<T> {
     serde_json::from_str(&value).map_err(err)
+}
+
+/// The event reviews waiting for the person, oldest first. Stored as one typed JSON value
+/// under `EVENT_REVIEWS`, so no table is added to the version 2 format. A value that cannot be
+/// read is an error: a review is never dropped because its storage looked odd.
+pub fn event_reviews(store: &dyn Store) -> Result<Vec<EventReview>> {
+    Ok(store
+        .get_setting(EVENT_REVIEWS)?
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// Replace every event review. The caller holds the operation lock: reading, changing and
+/// writing the list back is a multi-step update.
+pub fn save_event_reviews(store: &dyn Store, reviews: &[EventReview]) -> Result<()> {
+    store.put_setting(EVENT_REVIEWS, &encode(&reviews)?)
 }
 fn is_closed(db: &Connection, set: Option<&str>) -> Result<bool> {
     db.query_row(

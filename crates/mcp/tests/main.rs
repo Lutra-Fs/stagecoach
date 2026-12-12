@@ -3,6 +3,7 @@ mod authorization;
 mod common;
 mod confirmation;
 mod continuation_cache;
+mod decisions;
 mod himalaya_writes;
 mod http;
 mod plugin;

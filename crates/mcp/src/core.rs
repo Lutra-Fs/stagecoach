@@ -169,15 +169,21 @@ impl Core {
         self.lists.mail_link = mail_link.filter(|t| !t.trim().is_empty());
         self
     }
-    pub fn status(&self, _: StatusInput) -> Result<StatusOutput, FunctionError> {
+    /// One call answers "what needs my decision?": `needs_you` and `decisions` count it, the
+    /// groups list it newest first. `group` and `limit` narrow what is listed, never the counts.
+    pub fn status(&self, input: StatusInput, ctx: &Ctx) -> Result<StatusOutput, FunctionError> {
         let state = failed(self.state.lock())?;
         status(
             &*state.0,
             &*state.1,
-            &self.auto_move,
-            self.scorer_enabled,
-            &self.folders,
-            self.todo_available(),
+            &StatusScope {
+                auto_move: &self.auto_move,
+                scorer_enabled: self.scorer_enabled,
+                folders: &self.folders,
+                todo_available: self.todo_available(),
+                subject: &ctx.subject,
+            },
+            &input,
         )
     }
     pub fn search(&self, input: SearchInput) -> Result<SearchOutput, FunctionError> {
@@ -365,6 +371,20 @@ impl Core {
             None => recent_sets(&*s.1, &ctx.subject).map(ChangesOutput::Recent),
         }
     }
+    /// Prepared items of one set that still wait for this subject's confirmation.
+    pub(crate) fn pending_in_set(
+        &self,
+        set_id: &str,
+        subject: &str,
+    ) -> Result<Vec<PendingRef>, FunctionError> {
+        let state = failed(self.state.lock())?;
+        Ok(
+            pending_confirmations(&*state.1, subject, chrono::Utc::now().timestamp())?
+                .into_iter()
+                .filter(|p| p.set_id == set_id)
+                .collect(),
+        )
+    }
     pub(crate) fn remaining_run_capacity(&self, ctx: &Ctx) -> Result<usize, FunctionError> {
         let state = failed(self.state.lock())?;
         let read_set = || failed(state.1.changes(Some(&ctx.set_id), &ctx.subject));
@@ -443,8 +463,11 @@ impl Core {
         let mut irreversible: Vec<String> = Vec::new();
         let mut undo_note = String::new();
         let mut undo_stop: Option<String> = None;
+        // A pending event review is resolved by this call: its event exists, or its mail was filed.
+        let mut event_created: Option<core::MailKey> = None;
         match input {
             ActInput::Archive { keys, folder }
+            | ActInput::Trash { keys, folder }
             | ActInput::Move {
                 keys,
                 folder,
@@ -479,6 +502,22 @@ impl Core {
                     keys,
                     &folder,
                     core::ARCHIVE,
+                    &mut reasons,
+                )?;
+            }
+            // Trash is a move like any other: flagged mail and mail that is not where the
+            // caller said are refused, and the move is undoable while the mailbox keeps it.
+            ActInput::Trash { keys, folder } => {
+                incomplete = move_batch(
+                    MoveBatch {
+                        mail,
+                        store,
+                        folders: &self.folders,
+                        ctx,
+                    },
+                    keys,
+                    &folder,
+                    core::TRASH,
                     &mut reasons,
                 )?;
             }
@@ -534,6 +573,8 @@ impl Core {
                 if input.key.trim().is_empty() || input.folder.trim().is_empty() {
                     return Err(FunctionError::InvalidArguments);
                 }
+                // The event exists (written now, or already there): the review is answered.
+                event_created = Some(core::MailKey(input.key.clone()));
                 incomplete = crate::calendar::mail_event(
                     self.calendar.as_ref(),
                     &MailWorkflow {
@@ -564,6 +605,9 @@ impl Core {
                 // A refused or unconfirmed create is an incomplete batch, exactly as a
                 // refused move is: the result's calendar rows carry the reason.
                 incomplete |= created;
+                if created {
+                    event_created = None;
+                }
             }
             ActInput::CompleteTodo {
                 calendar,
@@ -632,6 +676,26 @@ impl Core {
         if !undo_note.is_empty() {
             result.undo_note = Some(undo_note);
             result.undo_stop = undo_stop;
+        }
+        // Filing a mail answers the event review it carried: the person has dealt with it.
+        // A reversal brings mail back to Inbox and resolves nothing.
+        let filed: Vec<core::MailKey> = result
+            .changes
+            .iter()
+            .filter(|m| {
+                m.record.state == core::MoveState::Executed
+                    && m.record.reverses.is_none()
+                    && m.record.undone_by.is_none()
+                    && !m.record.to.eq_ignore_ascii_case(core::INBOX)
+            })
+            .map(|m| m.record.key.clone())
+            .chain(event_created)
+            .collect();
+        if !filed.is_empty() {
+            let _lock = failed(store.lock())?;
+            failed(stagecoach_sync::reviews::forget_absent(store, |key| {
+                !filed.contains(key)
+            }))?;
         }
         Ok(result)
     }
@@ -1160,18 +1224,174 @@ fn change_set(
     })
 }
 
+/// Prepared sends and event changes that wait for this subject, oldest first. A row whose set
+/// was closed for undo, or whose confirmation lapsed, no longer waits.
+fn pending_confirmations(
+    store: &dyn Store,
+    subject: &str,
+    now: i64,
+) -> Result<Vec<PendingRef>, FunctionError> {
+    let mut outbox: Vec<_> = failed(store.changes(None, subject))?
+        .into_iter()
+        .filter_map(|row| match row {
+            core::ChangeRecord::Outbox(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    outbox.reverse();
+    let mut closed: std::collections::HashMap<&str, bool> = Default::default();
+    let mut pending = Vec::new();
+    for row in outbox
+        .iter()
+        .filter(|r| r.state == core::OutboxState::Pending && r.expires > now)
+    {
+        match closed.entry(&row.set_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if *entry.get() {
+                    continue;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let shut = failed(store.set_is_closed(&row.set_id))?;
+                entry.insert(shut);
+                if shut {
+                    continue;
+                }
+            }
+        }
+        pending.push(PendingRef {
+            pending_id: row.id.clone(),
+            set_id: row.set_id.clone(),
+            expires_at: row.expires,
+        });
+    }
+    Ok(pending)
+}
+/// The groups of `status` in the order a person meets them. The first four ask something of
+/// the person; `waiting` and freshly arrived mail do not.
+const GROUPS: [&str; 6] = [
+    "todos",
+    "event_reviews",
+    "unsure",
+    "unjudgeable",
+    "waiting",
+    "pending_classification",
+];
+/// Rows of `pending` on the wire: enough to jump to what waits, never a second list to read.
+const PENDING_ROWS: usize = 5;
+/// What a pending event review says, in words the person can act on.
+fn review_text(review: &core::mail_event::EventReview, more: usize) -> String {
+    let what = match review.reason.as_str() {
+        "unconfirmed" => "Event not confirmed yet",
+        "attendees" => "Event with attendees",
+        "reschedule" => "Rescheduled event",
+        "cancellation" => "Cancelled event",
+        _ => "Event time missing or invalid",
+    };
+    let rest = if more > 0 {
+        format!("; {more} more events to review")
+    } else {
+        String::new()
+    };
+    format!("{what}: {} at {}{rest}", review.title, review.start)
+}
+/// What the stored verdict recommends for a mail that waits in `status`. Nothing when the
+/// verdict cannot be trusted to file the mail: an unread attachment, or a mail no classifier
+/// has judged or could not judge. A mail with a pending event review is only ever suggested
+/// as a to-do: filing it would file the question its candidate asks.
+fn suggestion(
+    body: Option<&core::VerdictBody>,
+    auto_move: &core::AutoMove,
+    todo_available: bool,
+    reviewed: bool,
+) -> Option<Suggestion> {
+    let core::VerdictBody::Judged {
+        kind,
+        folder,
+        suggest_delete,
+        next_step,
+        attachment_unread,
+        ..
+    } = body?
+    else {
+        return None;
+    };
+    if *attachment_unread {
+        return None;
+    }
+    let folder: Option<String> = folder.clone();
+    match kind {
+        // A to-do is suggested only where mail can become one.
+        core::Kind::UserAction if todo_available => Some(Suggestion {
+            action: SuggestedAction::Todo,
+            folder: None,
+            reason: (!next_step.is_empty()).then(|| next_step.clone()),
+        }),
+        core::Kind::Waiting => None,
+        // Mail that cannot become a to-do here is still the person's step; nothing is suggested.
+        core::Kind::UserAction => None,
+        _ if reviewed => None,
+        core::Kind::Reference | core::Kind::OptionalReading => Some(Suggestion {
+            action: if *suggest_delete && folder.is_none() {
+                SuggestedAction::Trash
+            } else if folder.is_some() {
+                SuggestedAction::Move
+            } else {
+                SuggestedAction::Archive
+            },
+            folder: folder.filter(|f| auto_move.folders.contains(f)),
+            reason: None,
+        }),
+    }
+}
+/// Newest first by the date the sender wrote (unknown dates last), ties by key: the order a
+/// mailbox shows, not an order of internal identities.
+fn newest_first(items: &mut [StatusItem]) {
+    items.sort_by(|a, b| {
+        stagecoach_sync::time::epoch(&b.envelope.date)
+            .cmp(&stagecoach_sync::time::epoch(&a.envelope.date))
+            .then_with(|| a.envelope.key.cmp(&b.envelope.key))
+    });
+}
+
+/// What `status` needs to know about the deployment and the caller.
+struct StatusScope<'a> {
+    auto_move: &'a core::AutoMove,
+    scorer_enabled: bool,
+    folders: &'a [String],
+    todo_available: bool,
+    subject: &'a str,
+}
+
 fn status(
     mail: &dyn MailBackend,
     store: &dyn Store,
-    auto_move: &core::AutoMove,
-    scorer_enabled: bool,
-    folders: &[String],
-    todo_available: bool,
+    scope: &StatusScope<'_>,
+    input: &StatusInput,
 ) -> Result<StatusOutput, FunctionError> {
+    let StatusScope {
+        auto_move,
+        scorer_enabled,
+        folders,
+        todo_available,
+        subject,
+    } = *scope;
+    let listed = input.group.as_deref();
+    if listed.is_some_and(|group| !GROUPS.contains(&group)) {
+        return Err(FunctionError::InvalidArguments);
+    }
+    let limit = input.limit.unwrap_or(usize::MAX);
     let inbox = failed(mail.list(core::INBOX, usize::MAX))?;
+    let mut reviews: std::collections::BTreeMap<core::MailKey, Vec<core::mail_event::EventReview>> =
+        Default::default();
+    for review in failed(stagecoach_store::event_reviews(store))? {
+        reviews.entry(review.key.clone()).or_default().push(review);
+    }
     let mut output = StatusOutput {
-        total: inbox.len(),
+        inbox_total: inbox.len(),
+        needs_you: 0,
         counts: Default::default(),
+        decisions: Default::default(),
         // The configured move targets: one list wherever mail is shown (`search` and `read`
         // carry the same source), never the backend's whole mailbox naming Inbox or Trash.
         folders: folders.to_vec(),
@@ -1180,23 +1400,34 @@ fn status(
         waiting: vec![],
         unsure: vec![],
         unjudgeable: vec![],
+        pending_classification: vec![],
+        event_reviews: vec![],
+        pending: Vec::new(),
         last_run: failed(store.get_setting(stagecoach_sync::health::LAST_RUN))?,
         open_intents: failed(store.open_intents())?,
     };
-    let delivered: std::collections::HashSet<_> = failed(store.matters())?
-        .into_iter()
+    let records = failed(store.matters())?;
+    let delivered: std::collections::HashSet<_> = records
+        .iter()
         .filter(|r| {
             r.matter.state != core::matter::State::Open
                 || (r.cache.todo.is_some() && r.question.is_none())
         })
-        .flat_map(|r| r.matter.mails.into_iter().map(|m| m.key))
+        .flat_map(|r| r.matter.mails.iter().map(|m| m.key.clone()))
         .collect();
+    let mut open_questions = 0;
+    for record in &records {
+        if record.matter.state == core::matter::State::Open && record.question.is_some() {
+            open_questions += 1;
+        }
+    }
     for envelope in inbox {
         let verdict = failed(store.verdict(&envelope.key))?;
         let decision = stagecoach_sync::rules::decide(stagecoach_sync::rules::Input {
             flagged: envelope.flagged,
             seen: envelope.seen,
             hands_off: failed(store.is_hands_off(&envelope.key))?,
+            event_review: reviews.contains_key(&envelope.key),
             verdict: verdict.as_ref().map(|v| &v.body),
             auto_move,
             score: if scorer_enabled {
@@ -1208,59 +1439,103 @@ fn status(
                 core::Score::Disabled
             },
         });
-        let (items, reason) = match verdict.map(|v| v.body) {
-            Some(core::VerdictBody::Judged {
-                kind: core::Kind::UserAction | core::Kind::Waiting,
-                ..
-            }) if delivered.contains(&envelope.key) => continue,
-            None => (
-                &mut output.unsure,
-                "No verdict; classification is pending.".into(),
-            ),
-            Some(core::VerdictBody::Unjudgeable { error, .. }) => (&mut output.unjudgeable, error),
-            Some(core::VerdictBody::Judged {
-                kind: core::Kind::UserAction,
-                next_step,
-                ..
-            }) => (&mut output.todos, next_step),
-            Some(core::VerdictBody::Judged {
-                kind: core::Kind::Waiting,
-                next_step,
-                ..
-            }) => (&mut output.waiting, next_step),
-            Some(core::VerdictBody::Judged {
-                attachment_unread: true,
-                ..
-            }) => (
-                &mut output.unsure,
-                "An attachment could not be read; review this mail.".into(),
-            ),
-            Some(core::VerdictBody::Judged { .. })
-                if matches!(
-                    decision,
-                    core::Decision::Stay {
-                        reason: core::StayReason::MaybeTodo | core::StayReason::Unsure
-                    }
-                ) =>
-            {
-                (
+        let body = verdict.as_ref().map(|v| &v.body);
+        let review = reviews.get(&envelope.key);
+        let (items, reason): (&mut Vec<StatusItem>, String) = if let Some(waiting) = review {
+            (
+                &mut output.event_reviews,
+                review_text(&waiting[0], waiting.len() - 1),
+            )
+        } else {
+            match body {
+                Some(core::VerdictBody::Judged {
+                    kind: core::Kind::UserAction | core::Kind::Waiting,
+                    ..
+                }) if delivered.contains(&envelope.key) => continue,
+                None => (
+                    &mut output.pending_classification,
+                    "No verdict; classification is pending.".into(),
+                ),
+                Some(core::VerdictBody::Unjudgeable { error, .. }) => {
+                    (&mut output.unjudgeable, error.clone())
+                }
+                Some(core::VerdictBody::Judged {
+                    kind: core::Kind::UserAction,
+                    next_step,
+                    ..
+                }) => (&mut output.todos, next_step.clone()),
+                Some(core::VerdictBody::Judged {
+                    kind: core::Kind::Waiting,
+                    next_step,
+                    ..
+                }) => (&mut output.waiting, next_step.clone()),
+                Some(core::VerdictBody::Judged {
+                    attachment_unread: true,
+                    ..
+                }) => (
                     &mut output.unsure,
-                    "Stored second opinion requires review or is unavailable.".into(),
-                )
+                    "An attachment could not be read; review this mail.".into(),
+                ),
+                Some(core::VerdictBody::Judged { .. })
+                    if matches!(
+                        decision,
+                        core::Decision::Stay {
+                            reason: core::StayReason::MaybeTodo | core::StayReason::Unsure
+                        }
+                    ) =>
+                {
+                    (
+                        &mut output.unsure,
+                        "Stored second opinion requires review or is unavailable.".into(),
+                    )
+                }
+                _ => continue,
             }
-            _ => continue,
         };
-        items.push(StatusItem { envelope, reason });
+        items.push(StatusItem {
+            envelope,
+            reason,
+            suggestion: suggestion(body, auto_move, todo_available, review.is_some()),
+            review: review.map(|waiting| ReviewRef {
+                title: waiting[0].title.clone(),
+                start: waiting[0].start.clone(),
+                end: waiting[0].end.clone(),
+                reason: waiting[0].reason.clone(),
+                more: waiting.len() - 1,
+            }),
+        });
     }
     for (name, items) in [
         ("todos", &mut output.todos),
-        ("waiting", &mut output.waiting),
+        ("event_reviews", &mut output.event_reviews),
         ("unsure", &mut output.unsure),
         ("unjudgeable", &mut output.unjudgeable),
+        ("waiting", &mut output.waiting),
+        ("pending_classification", &mut output.pending_classification),
     ] {
-        items.sort_by(|a, b| a.envelope.key.cmp(&b.envelope.key));
-        output.counts.insert(name.into(), items.len());
+        newest_first(items);
+        let total = items.len();
+        output.counts.insert(name.into(), total);
+        if listed.is_some_and(|group| group != name) || limit == 0 {
+            items.clear();
+        } else {
+            items.truncate(limit);
+        }
+        if name != "waiting" && name != "pending_classification" {
+            output.needs_you += total;
+            output.decisions.insert(name.into(), total);
+        }
     }
+    let pending = pending_confirmations(store, subject, chrono::Utc::now().timestamp())?;
+    output
+        .decisions
+        .insert("pending_confirmations".into(), pending.len());
+    output.needs_you += pending.len();
+    output.pending = pending.into_iter().take(PENDING_ROWS).collect();
+    output
+        .decisions
+        .insert("open_questions".into(), open_questions);
+    output.needs_you += open_questions;
     output
         .counts
         .insert("open_intents".into(), output.open_intents.len());

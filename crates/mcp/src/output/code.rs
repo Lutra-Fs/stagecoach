@@ -50,6 +50,13 @@ pub(super) fn view(d: crate::run::RunOutput, scope: &str) -> Result<Outcome, Fun
             set_id: d.set_id,
             error,
             result,
+            // A prepared send or attendee write waits for the person: the run cannot confirm it.
+            pending_next: d.pending.first().map(|p| {
+                Next::call(
+                    "changes",
+                    serde_json::json!({"set_id": p.set_id, "pending_id": p.pending_id}),
+                )
+            }),
         },
         page: PageInfo::new(0, None, next),
     })

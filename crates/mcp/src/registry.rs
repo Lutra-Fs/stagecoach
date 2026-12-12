@@ -12,7 +12,7 @@ pub const APP_MIME: &str = "text/html;profile=mcp-app";
 /// beside the existing `_meta.ui.resourceUri`.
 fn entrypoint(name: &str) -> Option<&'static str> {
     match name {
-        "status" => Some("Stagecoach inbox"),
+        "status" => Some("Stagecoach decisions"),
         "agenda" => Some("Stagecoach agenda"),
         _ => None,
     }
@@ -53,8 +53,14 @@ pub enum FunctionError {
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
 #[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StatusInput {}
+#[serde(deny_unknown_fields, default)]
+pub struct StatusInput {
+    /// List one group only: `todos`, `event_reviews`, `unsure`, `unjudgeable`, `waiting` or
+    /// `pending_classification`. Every group is counted either way; omit to list them all.
+    pub group: Option<String>,
+    /// The most rows to list per group; what remains follows through `next`. Zero lists counts only.
+    pub limit: Option<usize>,
+}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchInput {
@@ -89,6 +95,12 @@ pub enum ActInput {
         folder: String,
         to: String,
     },
+    /// Move mail to Trash. Undo works until the provider purges its Trash.
+    Trash {
+        #[schemars(length(min = 1, max = SET_CAPACITY))]
+        keys: Vec<String>,
+        folder: String,
+    },
     /// Turn one mail into a to-do in the configured [calendar] todo_list.
     Todo {
         key: String,
@@ -96,7 +108,8 @@ pub enum ActInput {
         /// YYYY-MM-DD in the configured calendar timezone, or an RFC 3339 date-time.
         due: Option<String>,
     },
-    /// Create a private event from one mail in the configured event calendar.
+    /// Create a private event from one mail in the configured event calendar. Resolves the
+    /// mail's pending event review.
     Event(crate::calendar::MailEvent),
     /// Complete a to-do at the revision its row was read at; the completion time is now.
     /// A custom timestamp, reopening or cancelling is `calendar.update` in code mode.
@@ -153,21 +166,79 @@ pub struct SearchOutput {
 pub struct StatusItem {
     pub envelope: Envelope,
     pub reason: String,
+    /// What the stored verdict recommends, so the person can accept it in one step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<Suggestion>,
+    /// For an event review: the candidate that waits, and how many more the mail has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewRef>,
+}
+/// The event candidate an event review waits for. `reason` is a code (`unconfirmed`,
+/// `attendees`, `reschedule`, `cancellation`, `invalid_time`) an interface names in its own words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewRef {
+    pub title: String,
+    pub start: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    pub reason: String,
+    /// Further candidates of the same mail that wait too.
+    #[serde(default)]
+    pub more: usize,
+}
+/// What the classifier's verdict recommends for one mail: file it, delete it, or make it a to-do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Suggestion {
+    pub action: SuggestedAction,
+    /// The business folder of a `move`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The classifier's next step, for a to-do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestedAction {
+    Archive,
+    Trash,
+    Move,
+    Todo,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct StatusOutput {
-    pub total: usize,
+    /// Every mail in Inbox. Not a to-do list: most of it needs nothing.
+    pub inbox_total: usize,
+    /// What waits for the person's decision: the sum of `decisions`.
+    pub needs_you: usize,
+    /// Rows per group, including `waiting` and `pending_classification`, which need no decision.
     #[serde(default)]
     pub counts: std::collections::BTreeMap<String, usize>,
+    /// What needs a decision: `todos`, `event_reviews`, `unsure`, `unjudgeable`,
+    /// `pending_confirmations` (prepared sends and event changes) and `open_questions`.
+    #[serde(default)]
+    pub decisions: std::collections::BTreeMap<String, usize>,
     pub folders: Vec<String>,
     /// Whether mail can become a to-do (calendar configured and `[calendar] todo_list`
     /// set). A card shows its "add to to-dos" control only when this is true.
     #[serde(default)]
     pub todo_available: bool,
     pub todos: Vec<StatusItem>,
+    /// Needs no decision: someone else owes the person something.
     pub waiting: Vec<StatusItem>,
     pub unsure: Vec<StatusItem>,
     pub unjudgeable: Vec<StatusItem>,
+    /// Arrived mail no classifier has judged yet; the next sync classifies it.
+    #[serde(default)]
+    pub pending_classification: Vec<StatusItem>,
+    /// Event candidates from mail that wait for the person's review.
+    #[serde(default)]
+    pub event_reviews: Vec<StatusItem>,
+    /// Prepared sends and event changes waiting for confirmation, oldest first (at most five).
+    #[serde(default)]
+    pub pending: Vec<PendingRef>,
     pub last_run: Option<String>,
     pub open_intents: Vec<MoveRecord>,
 }
@@ -280,7 +351,7 @@ pub struct SetRef {
     #[serde(default)]
     pub at: Option<i64>,
 }
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PendingRef {
     pub pending_id: String,
     pub set_id: String,
@@ -492,7 +563,9 @@ impl Function {
             };
             t.meta = Some(meta.as_object().unwrap().clone().into());
         }
-        if matches!(self.name, "apply" | "draft") {
+        // Only the token-bearing confirmation stays app-only: `draft` and `send` prepare items
+        // for the model, and the card (or a host's elicitation) carries out the confirmation.
+        if self.name == "apply" {
             t.meta = Some(
                 json!({"ui":{"visibility":["app"]}})
                     .as_object()
@@ -633,7 +706,9 @@ fn tool_view_schema(tool: &str) -> Value {
         "read" => "Read",
         "agenda" => "Agenda",
         "query" | "run" => "Code",
-        _ => "Changes",
+        // `send` and `draft` answer with one prepared item inside a change set.
+        "act" | "apply" | "draft" | "send" | "changes" => "Changes",
+        _ => "",
     };
     let mut schema = FULL.clone();
     let key = if schema.get("oneOf").is_some() {
@@ -830,10 +905,10 @@ fn build_functions() -> Vec<Function> {
     use crate::calendar::*;
     use Effect::*;
     vec![
-        entry::<StatusInput,StatusOutput>("status","Inbox counts and bounded groups; follow next for remaining rows.",Read,Some(CARD_URI),|c,v,_|c.status(parse(v)?).map(|v| CallResult::Tool(ToolResult::Status(v)))),
+        entry::<StatusInput,StatusOutput>("status","One call for what needs your decision: needs_you and decisions count it; groups list it newest first. Optional group/limit narrow the rows, never the counts; follow next.",Read,Some(CARD_URI),|c,v,x|c.status(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Status(v)))),
         entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(|v| CallResult::Tool(ToolResult::Search(v)))),
-        entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,Some(CARD_URI),|c,v,_|c.read(parse(v)?).map(|v| CallResult::Tool(ToolResult::Mail(v)))),
-        entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys, create a mail event or to-do, manage a matter, or undo set_id."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
+        entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,None,|c,v,_|c.read(parse(v)?).map(|v| CallResult::Tool(ToolResult::Mail(v)))),
+        entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys (archive, move, trash), create a mail event or to-do, manage a matter, or undo set_id. Trash keeps mail only until the provider purges it."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
         entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,_|c.calendar_read(ReadRequest::Agenda(parse(v)?))),
         entry::<ChangesInput,ChangesOutput>("changes","Read sets/set_id or pending_id; undo with act.",Read,Some(CARD_URI),|c,v,x|c.changes_receipt(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Changes(v)))),
         entry::<Empty,FoldersOutput>("mail.folders","List folder names.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.folders().map(CallResult::Folders)}),
@@ -893,13 +968,25 @@ fn build_registry() -> Vec<Function> {
                 .map(|v| CallResult::Tool(ToolResult::Pending(v)))
         },
     ));
+    // Drafts land in the account's Drafts folder for the person to finish and send later;
+    // a prepared send waits 15 minutes for confirmation in the card or through elicitation.
     tools.push(entry::<crate::confirmation::MailDraft, PendingOutput>(
         "draft",
-        "App-only: save a reversible reply draft.",
+        "Save a reversible draft to the account's Drafts folder; the person finishes or sends it later. Optional reply_key and reply_folder preserve threading.",
         Effect::Reversible,
         None,
         |c, v, x| {
             c.draft_receipt(v, x)
+                .map(|v| CallResult::Tool(ToolResult::Pending(v)))
+        },
+    ));
+    tools.push(entry::<crate::confirmation::MailDraft, PendingOutput>(
+        "send",
+        "Prepare an irreversible send when the user is ready to confirm now. Nothing is sent here: the card opens on the exact message and it expires unconfirmed after 15 minutes.",
+        Effect::Irreversible,
+        Some(CARD_URI),
+        |c, v, x| {
+            c.send_receipt(v, x)
                 .map(|v| CallResult::Tool(ToolResult::Pending(v)))
         },
     ));

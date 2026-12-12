@@ -276,6 +276,9 @@ impl Store for Mem {
         self.inner.get_setting(key)
     }
     fn put_setting(&self, key: &str, value: &str) -> Result<()> {
+        if self.require_write_lock.get() {
+            assert!(self.write_lock.load(std::sync::atomic::Ordering::SeqCst));
+        }
         self.inner.put_setting(key, value)
     }
 
@@ -566,11 +569,15 @@ impl Fixture {
         }
     }
     pub fn run(&self, dry: bool) -> Report {
+        self.run_with(&self.judge, dry)
+    }
+    /// The same pass under another classifier.
+    pub fn run_with(&self, judge: &dyn Judge, dry: bool) -> Report {
         sync(
             Deps {
                 mail: &self.mail,
                 store: &self.store,
-                judge: &self.judge,
+                judge,
                 scorer: &self.scorer,
                 notify: &self.notify,
                 mover: stagecoach_journal::Mover::new(

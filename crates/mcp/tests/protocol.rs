@@ -94,7 +94,7 @@ async fn modern_discovery_cache_headers_stateless_and_errors_are_tool_results() 
     let a = modern(&url, "tools/list", json!({}), json!({}), "owner").await;
     let b = modern(&url, "tools/list", json!({}), json!({}), "owner").await;
     assert_eq!(a, b);
-    assert_eq!(a["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(a["result"]["tools"].as_array().unwrap().len(), 11);
     let act = a["result"]["tools"]
         .as_array()
         .unwrap()
@@ -139,7 +139,12 @@ async fn modern_discovery_cache_headers_stateless_and_errors_are_tool_results() 
         "owner",
     )
     .await;
-    assert_eq!(r["result"]["structuredContent"]["total"], 1);
+    let status = &r["result"]["structuredContent"];
+    assert_eq!(status["inbox_total"], 1);
+    // The one fixture mail has no verdict: it is freshly arrived, not a decision to make.
+    assert_eq!(status["needs_you"], 0);
+    assert_eq!(status["decisions"]["todos"], 0);
+    assert_eq!(status["groups"]["pending_classification"]["total"], 1);
     assert!(r.to_string().len() < 20000);
     task.abort();
 }
@@ -1050,5 +1055,154 @@ async fn skills_discovery_and_resource_fallback_serve_the_packaged_bytes() {
         let error = call(method, args).await;
         assert_eq!(error["error"]["code"], -32602, "{error}");
     }
+    task.abort();
+}
+
+/// `send` is one call for a model whose user is ready to confirm now: on a host with cards it
+/// opens on the exact message with its token; on a host without cards the person confirms
+/// through elicitation, and nothing is sent until they do.
+#[tokio::test]
+async fn send_opens_its_card_or_asks_through_elicitation_and_never_sends_by_itself() {
+    let (url, mail, _core, task) = start().await;
+    let list = modern(&url, "tools/list", json!({}), json!({}), "owner").await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap().clone();
+    let send = tool("send");
+    assert_eq!(
+        send["_meta"]["ui"]["resourceUri"],
+        stagecoach_mcp::registry::CARD_URI
+    );
+    assert!(send.get("title").is_none(), "not an entry point");
+    assert!(send["_meta"].get("openai/ui").is_none());
+    assert_eq!(send["annotations"]["destructiveHint"], true);
+    assert_eq!(send["annotations"]["readOnlyHint"], false);
+    assert_eq!(send["inputSchema"]["required"], json!(["body"]));
+    // The model may draft instead: reversible, and requesting no card.
+    let save = tool("draft");
+    assert_eq!(save["annotations"]["destructiveHint"], false);
+    assert!(save.get("_meta").is_none());
+    assert_eq!(save["inputSchema"], send["inputSchema"]);
+    // A model mail read stays text: `read` requests no card.
+    assert!(tool("read").get("_meta").is_none());
+    assert_eq!(
+        tool("changes")["_meta"]["ui"]["resourceUri"],
+        stagecoach_mcp::registry::CARD_URI
+    );
+
+    // Apps host: one call returns the prepared item and its card token, nothing sent.
+    let apps = json!({"extensions":{"io.modelcontextprotocol/ui":{}}});
+    let r = modern(
+        &url,
+        "tools/call",
+        json!({"name":"send","arguments":draft()}),
+        apps,
+        "owner",
+    )
+    .await;
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    let sc = &r["result"]["structuredContent"];
+    assert_eq!(sc["view"], "changes");
+    let row = &sc["items"]["items"][0];
+    assert_eq!(row["state"], "pending");
+    assert_eq!(row["kind"], "mail");
+    assert_eq!(row["body"], "Exact body");
+    assert_eq!(row["inline_ok"], true);
+    assert_eq!(
+        sc["pending_next"],
+        json!({"tool":"changes","args":{"set_id":row["set_id"],"pending_id":row["pending_id"]}})
+    );
+    let id = row["pending_id"].as_str().unwrap();
+    let token = r["result"]["_meta"]["card_tokens"][id]
+        .as_str()
+        .expect("the card token rides along");
+    assert!(!sc.to_string().contains(token));
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!(
+            "changes({{set_id:\"{}\",pending_id:\"{id}\"}})",
+            row["set_id"].as_str().unwrap()
+        )),
+        "{text}"
+    );
+    assert!(text.contains("cannot be given here"), "{text}");
+    assert!(mail.sent().is_empty());
+
+    // A host without cards: the same call asks the person. Declining discards; nothing is sent.
+    let caps = json!({"elicitation":{"form":{}}});
+    let ask = json!({"name":"send","arguments":draft()});
+    let required = modern(&url, "tools/call", ask.clone(), caps.clone(), "owner").await;
+    assert_eq!(
+        required["result"]["resultType"], "input_required",
+        "{required}"
+    );
+    assert!(
+        required["result"]["inputRequests"]["confirm"]["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Exact body")
+    );
+    let mut answer = ask.clone();
+    answer["requestState"] = required["result"]["requestState"].clone();
+    answer["inputResponses"] = json!({"confirm":{"action":"decline"}});
+    let declined = modern(&url, "tools/call", answer, caps.clone(), "owner").await;
+    let row = &declined["result"]["structuredContent"]["items"]["items"][0];
+    let declined_id = row["pending_id"].as_str().unwrap();
+    assert_eq!(row["state"], "discarded", "{declined}");
+    assert_eq!(row["body"], "Exact body");
+    assert!(mail.sent().is_empty());
+
+    // Accepting sends exactly that message once; the answered request cannot be replayed.
+    let required = modern(&url, "tools/call", ask.clone(), caps.clone(), "owner").await;
+    assert_eq!(required["result"]["resultType"], "input_required");
+    let mut accept = ask.clone();
+    accept["requestState"] = required["result"]["requestState"].clone();
+    accept["inputResponses"] = json!({"confirm":{"action":"accept","content":{"confirm":true}}});
+    let sent = modern(&url, "tools/call", accept.clone(), caps.clone(), "owner").await;
+    assert_eq!(sent["result"]["isError"], false, "{sent}");
+    assert_eq!(
+        sent["result"]["structuredContent"]["items"]["items"][0]["state"],
+        "confirmed"
+    );
+    let sent_id = sent["result"]["structuredContent"]["items"]["items"][0]["pending_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(mail.sent().len(), 1);
+    assert_eq!(mail.sent()[0].body, "Exact body");
+    assert_eq!(
+        modern(&url, "tools/call", accept, caps.clone(), "owner").await["result"]["isError"],
+        true
+    );
+    assert_eq!(mail.sent().len(), 1);
+    // Another subject's answer is refused: the request is bound to its subject.
+    let required = modern(&url, "tools/call", ask.clone(), caps.clone(), "owner").await;
+    let mut wrong = ask.clone();
+    wrong["requestState"] = required["result"]["requestState"].clone();
+    wrong["inputResponses"] = json!({"confirm":{"action":"accept","content":{"confirm":true}}});
+    assert_eq!(
+        modern(&url, "tools/call", wrong, caps.clone(), "other").await["result"]["isError"],
+        true
+    );
+    assert_eq!(mail.sent().len(), 1);
+    // The two sends nobody answered are the person's decisions in `status`; the sent and the
+    // discarded ones are not.
+    let status = modern(
+        &url,
+        "tools/call",
+        json!({"name":"status","arguments":{}}),
+        json!({}),
+        "owner",
+    )
+    .await;
+    let sc = &status["result"]["structuredContent"];
+    assert_eq!(sc["decisions"]["pending_confirmations"], 2);
+    assert_eq!(sc["needs_you"], 2);
+    let waiting: Vec<&str> = sc["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["pending_id"].as_str().unwrap())
+        .collect();
+    assert!(waiting.contains(&id), "{waiting:?}");
+    assert!(waiting.iter().all(|p| *p != sent_id && *p != declined_id));
     task.abort();
 }

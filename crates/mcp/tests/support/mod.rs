@@ -157,7 +157,7 @@ pub fn fixture_result(
         "search" => R::Search(decode(value)?),
         "read" => R::Mail(decode(value)?),
         "agenda" => R::Agenda(decode(value)?),
-        "draft" | "apply" => R::Pending(decode(value)?),
+        "draft" | "send" | "apply" => R::Pending(decode(value)?),
         "changes" | "act" => R::Changes(decode(value)?),
         "query" | "run" => R::Run(decode(value)?),
         _ => return Err(E::InvalidArguments),

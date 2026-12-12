@@ -6,8 +6,12 @@ use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;
 
-// The catalog including the mail-event action measures 30,851 bytes.
-const TOOLS_LIST_BUDGET: usize = 30_900;
+// The catalog measures 34,766 bytes: 30,851 before the decisions redesign, plus the `send`
+// tool (the model-visible way to prepare a send), `act` `trash`, the `status` narrowing fields
+// (`group`, `limit`) with `inbox_total`/`needs_you`/`decisions`/`pending`, the per-row
+// `suggestion` and event `review`, the agenda's `event_reviews`, and the `inline_ok` and
+// `pending_next` fields the cards and the model use to reach a waiting confirmation.
+const TOOLS_LIST_BUDGET: usize = 34_900;
 
 #[test]
 fn exact_tools_annotations_and_budgets() {
@@ -16,7 +20,7 @@ fn exact_tools_annotations_and_budgets() {
     assert_eq!(
         f.iter().map(|f| f.name).collect::<Vec<_>>(),
         [
-            "act", "agenda", "apply", "changes", "draft", "query", "read", "run", "search",
+            "act", "agenda", "apply", "changes", "draft", "query", "read", "run", "search", "send",
             "status"
         ]
     );
@@ -54,9 +58,18 @@ fn exact_tools_annotations_and_budgets() {
         assert_eq!(t["annotations"]["idempotentHint"], read);
         assert_eq!(t["annotations"]["openWorldHint"], true);
         assert_eq!(t["outputSchema"].is_object(), read);
-        if ["apply", "draft"].contains(&f.name) {
-            assert_eq!(t["_meta"]["ui"]["visibility"], serde_json::json!(["app"]));
-        }
+        // Only the token-bearing confirmation is app-only. `draft` and the model-visible `send`
+        // carry no visibility restriction; `send` opens its card directly (see below).
+        assert_eq!(
+            t["_meta"]["ui"]["visibility"],
+            if f.name == "apply" {
+                serde_json::json!(["app"])
+            } else {
+                serde_json::Value::Null
+            },
+            "{}",
+            f.name
+        );
     }
     let run = f.iter().find(|f| f.name == "run").unwrap();
     let query = f.iter().find(|f| f.name == "query").unwrap();
@@ -98,12 +111,25 @@ fn exact_tools_annotations_and_budgets() {
             serde_json::from_value::<stagecoach_mcp::registry::StatusInput>(serde_json::json!({}))
                 .is_ok()
         );
+        // The optional narrowing never makes `{}` invalid, and neither field is required.
+        for narrowed in [
+            serde_json::json!({"group":"todos"}),
+            serde_json::json!({"limit":3}),
+            serde_json::json!({"group":"event_reviews","limit":0}),
+        ] {
+            assert!(
+                serde_json::from_value::<stagecoach_mcp::registry::StatusInput>(narrowed).is_ok()
+            );
+        }
+        assert!(properties["group"]["type"].is_array());
+        assert!(properties["limit"]["type"].is_array());
+        assert!(status.input_schema.get("required").is_none());
     }
     // status and agenda carry global entry point metadata.
     {
         let tools = registry::registry();
         for (name, title) in [
-            ("status", "Stagecoach inbox"),
+            ("status", "Stagecoach decisions"),
             ("agenda", "Stagecoach agenda"),
         ] {
             let f = tools.iter().find(|f| f.name == name).unwrap();
@@ -125,7 +151,8 @@ fn exact_tools_annotations_and_budgets() {
             );
         }
         // The other card tools keep exactly their resource uri: no entry point, no extra fields.
-        for name in ["read", "changes"] {
+        // `send` is one of them: one call opens the confirmation card on the exact message.
+        for name in ["changes", "send"] {
             let f = tools.iter().find(|f| f.name == name).unwrap();
             let t = serde_json::to_value(f.tool()).unwrap();
             assert!(t.get("title").is_none(), "{name} is not an entry point");
@@ -137,6 +164,25 @@ fn exact_tools_annotations_and_budgets() {
                 t["_meta"]["ui"]["resourceUri"].is_string(),
                 "{name} keeps its card resource uri"
             );
+        }
+        // A model mail read stays lightweight text: `read` requests no card of its own (the
+        // card calls it through the host when it needs a body).
+        assert!(serde_json::to_value(
+            registry::registry()
+                .iter()
+                .find(|f| f.name == "read")
+                .unwrap()
+                .tool()
+        )
+        .unwrap()
+        .get("_meta")
+        .is_none());
+        // `draft` is model-visible and reversible; `send` is model-visible and destructive.
+        for (name, destructive) in [("draft", false), ("send", true)] {
+            let t = serde_json::to_value(tools.iter().find(|f| f.name == name).unwrap().tool())
+                .unwrap();
+            assert_eq!(t["annotations"]["destructiveHint"], destructive, "{name}");
+            assert_eq!(t["annotations"]["readOnlyHint"], false, "{name}");
         }
         // Both still answer `{}` with a useful start (every input optional).
         let mail = FakeMail::new((0..2).map(message));
@@ -162,7 +208,7 @@ fn exact_tools_annotations_and_budgets() {
         };
         let act = tool("act");
         let schema = &act["inputSchema"];
-        for action in ["archive", "move"] {
+        for action in ["archive", "move", "trash"] {
             let variant = schema["oneOf"]
                 .as_array()
                 .unwrap()
@@ -175,6 +221,19 @@ fn exact_tools_annotations_and_budgets() {
             .as_str()
             .unwrap()
             .contains(&format!("<={SET_CAPACITY} keys")));
+        // Trash is a first-class action and says what it risks.
+        let act = tool("act");
+        let trash = act["inputSchema"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["properties"]["action"]["const"] == "trash")
+            .unwrap();
+        assert_eq!(
+            trash["required"],
+            serde_json::json!(["action", "keys", "folder"])
+        );
+        assert!(act["description"].as_str().unwrap().contains("purges"));
         assert!(tool("run")["description"]
             .as_str()
             .unwrap()

@@ -2,14 +2,14 @@
 pub mod change_set;
 pub mod health;
 pub mod pass;
+pub mod reviews;
 pub mod rules;
 pub mod run;
 pub mod select;
-mod time;
+pub mod time;
 
 mod events;
 pub mod matters;
-
 use run::{Config, Deps, Report};
 use stagecoach_journal::{MoveError, Mover};
 use stagecoach_types::{BackendError, Judge, MailBackend, MoveState, Notify, Scorer, Store};

@@ -540,7 +540,7 @@ fn status_and_read_report_todo_available() {
         SqliteStore::in_memory().unwrap(),
         vec![],
     );
-    let status = bare.status(Default::default()).unwrap();
+    let status = bare.status(Default::default(), &ctx()).unwrap();
     assert!(!status.todo_available);
     let read = bare
         .read(stagecoach_mcp::registry::ReadInput {
@@ -557,15 +557,24 @@ fn status_and_read_report_todo_available() {
         vec![],
     )
     .with_calendar(Box::new(two_calendars()), "UTC".into());
-    assert!(!no_list.status(Default::default()).unwrap().todo_available);
+    assert!(
+        !no_list
+            .status(Default::default(), &ctx())
+            .unwrap()
+            .todo_available
+    );
     // Both: true, and rendered views carry it too.
     let c = core_with_lists(
         mail_with_subject("Check the meter"),
         SqliteStore::in_memory().unwrap(),
     );
-    assert!(c.status(Default::default()).unwrap().todo_available);
-    let view =
-        support::render("status", &json!({}), c.status(Default::default()).unwrap()).unwrap();
+    assert!(c.status(Default::default(), &ctx()).unwrap().todo_available);
+    let view = support::render(
+        "status",
+        &json!({}),
+        c.status(Default::default(), &ctx()).unwrap(),
+    )
+    .unwrap();
     assert_eq!(serde_json::to_value(&view).unwrap()["todo_available"], true);
     let read = c
         .read(stagecoach_mcp::registry::ReadInput {
@@ -2551,8 +2560,8 @@ fn status_counts_only_undelivered_mail_and_open_questions() {
     );
     store.save_matter(&question).unwrap();
     let c = Core::new(FakeMail::new(inbox), store, vec![]);
-    let status = c.status(Default::default()).unwrap();
-    assert_eq!(status.total, 6);
+    let status = c.status(Default::default(), &ctx()).unwrap();
+    assert_eq!(status.inbox_total, 6);
     assert_eq!(status.counts["todos"], 1);
     assert_eq!(status.counts["waiting"], 1);
     assert_eq!(status.todos[0].envelope.key.0, "5@fixture");

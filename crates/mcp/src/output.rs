@@ -5,9 +5,9 @@ mod changes;
 mod code;
 mod continuation;
 mod mail;
-use crate::registry::FunctionError;
+use crate::registry::{FunctionError, ItemState};
 use agenda::AgendaData;
-pub use agenda::{AgendaRow, LinkedRow, TodoRow};
+pub use agenda::{AgendaRow, LinkedRow, ReviewRow, TodoRow};
 pub use changes::SetRow;
 use changes::{ChangesData, MoveRow};
 use continuation::Deferred;
@@ -254,6 +254,9 @@ pub enum View {
         set_id: String,
         error: Option<code::Error>,
         result: Value,
+        /// A ready call to confirm or discard the first item this run left waiting.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pending_next: Option<Next>,
     },
     Fragment {
         value: String,
@@ -319,6 +322,17 @@ impl Outcome {
                         text.push_str(&format!(". Group {name}: {}({})", n.tool, n.args));
                     }
                 }
+                text.push_str(&format!(
+                    "; {} need{} you",
+                    data.needs_you,
+                    if data.needs_you == 1 { "s" } else { "" }
+                ));
+                for p in &data.pending {
+                    text.push_str(&format!(
+                        "; waiting for your confirmation: changes({{set_id:{:?},pending_id:{:?}}})",
+                        p.set_id, p.pending_id
+                    ));
+                }
             }
             View::Agenda { data } if data.unreadable > 0 => {
                 text.push_str(&format!(
@@ -358,9 +372,34 @@ impl Outcome {
                         text.push_str(&format!("; {}", clip(error, 300)));
                     }
                 }
+                if let Some(next) = &data.pending_next {
+                    let waiting = data
+                        .items
+                        .items
+                        .iter()
+                        .filter(|r| r.state == ItemState::Pending)
+                        .count();
+                    let items = if waiting == 1 { "item" } else { "items" };
+                    text.push_str(&format!(
+                        "; {waiting} {items} wait{} for the user's confirmation (it cannot be given here): open it with changes({{set_id:{},pending_id:{}}})",
+                        if waiting == 1 { "s" } else { "" },
+                        next.args["set_id"], next.args["pending_id"]
+                    ));
+                }
             }
-            View::Code { set_id, error, .. } => {
+            View::Code {
+                set_id,
+                error,
+                pending_next,
+                ..
+            } => {
                 text.push_str(&format!("; inspect changes({{set_id:{set_id:?}}}); aggregate inside the script, do not replay writes"));
+                if let Some(n) = pending_next {
+                    text.push_str(&format!(
+                        "; a prepared send or event change waits for the user's confirmation, never yours: open it with changes({{set_id:{},pending_id:{}}})",
+                        n.args["set_id"], n.args["pending_id"]
+                    ));
+                }
                 if let Some(e) = error {
                     text.push_str(&format!("; {}: {}", e.kind, e.message.as_str()));
                 }
@@ -466,7 +505,7 @@ pub fn check(mut outcome: Outcome, tool: &str, scope: &str) -> Result<Outcome, F
 fn tool_for_fragments(tool: &str) -> &str {
     match tool {
         "run" | "query" => "query",
-        "act" | "apply" | "draft" => "changes",
+        "act" | "apply" | "draft" | "send" => "changes",
         t => t,
     }
 }

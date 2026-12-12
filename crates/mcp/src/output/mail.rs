@@ -19,6 +19,12 @@ pub struct MailRow {
     pub state: Option<crate::registry::ItemState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Clipped>,
+    /// What the stored verdict recommends (`status` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<SuggestionRow>,
+    /// The event candidate an `event_reviews` row waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewRow>,
 }
 impl Recover for MailRow {
     fn recovery(&self) -> Option<Next> {
@@ -28,7 +34,40 @@ impl Recover for MailRow {
         self.subject.was_cut()
             || self.from_name.was_cut()
             || self.reason.as_ref().is_some_and(Clipped::was_cut)
+            || self
+                .suggestion
+                .as_ref()
+                .is_some_and(|s| s.reason.as_ref().is_some_and(Clipped::was_cut))
+            || self.review.as_ref().is_some_and(|r| r.title.was_cut())
     }
+}
+/// A recommendation with its display text clipped like the row it belongs to.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SuggestionRow {
+    pub action: SuggestedAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<Clipped>,
+}
+/// The event candidate an `event_reviews` row waits for. `reason` is a code (`unconfirmed`,
+/// `attendees`, `reschedule`, `cancellation`, `invalid_time`) a card names in its own words.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewRow {
+    pub title: Clipped,
+    pub start: String,
+    /// Absent for an open-ended or undated candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    /// `unconfirmed`, `attendees`, `reschedule`, `cancellation` or `invalid_time`: a code a card
+    /// names in its own words, never shown as it is.
+    pub reason: String,
+    /// Further candidates of the same mail that wait too.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: usize,
+}
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct MailContent {
@@ -50,6 +89,14 @@ pub struct MailHeaders {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StatusData {
+    /// Every mail in Inbox; most of it needs nothing.
+    pub inbox_total: usize,
+    /// What waits for the person's decision: the sum of `decisions`.
+    pub needs_you: usize,
+    /// What needs a decision, by kind.
+    #[serde(default)]
+    pub decisions: std::collections::BTreeMap<String, usize>,
+    #[serde(default)]
     pub counts: std::collections::BTreeMap<String, usize>,
     pub folders: Vec<String>,
     /// Whether mail can become a to-do here (calendar configured, `[calendar] todo_list`
@@ -57,11 +104,27 @@ pub struct StatusData {
     pub todo_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run: Option<Clipped>,
+    /// Prepared sends and event changes waiting for confirmation: each one opens on its review.
+    #[serde(default)]
+    pub pending: Vec<crate::registry::PendingRef>,
     pub open_intents: Page<MoveRow>,
     pub groups: std::collections::BTreeMap<String, Page<MailRow>>,
 }
 
-use crate::registry::{Envelope, MailOutput, SearchOutput, StatusOutput};
+use crate::registry::{
+    Envelope, MailOutput, SearchOutput, StatusItem, StatusOutput, SuggestedAction, Suggestion,
+};
+/// Where one group of `status` keeps its rows.
+type RowsOf = fn(&StatusOutput) -> &[StatusItem];
+/// The listed groups of `status`, in the order a person meets them.
+const GROUPS: [(&str, RowsOf); 6] = [
+    ("todos", |d| &d.todos),
+    ("event_reviews", |d| &d.event_reviews),
+    ("unsure", |d| &d.unsure),
+    ("unjudgeable", |d| &d.unjudgeable),
+    ("waiting", |d| &d.waiting),
+    ("pending_classification", |d| &d.pending_classification),
+];
 fn row(e: &Envelope, raw_reason: Option<&str>) -> MailRow {
     let subject = Clipped::short(&e.subject);
     let from_name = Clipped::short(&e.from_name);
@@ -86,7 +149,30 @@ fn row(e: &Envelope, raw_reason: Option<&str>) -> MailRow {
         flagged: e.flagged,
         has_attachment: e.has_attachment,
         state: None,
+        suggestion: None,
+        review: None,
     }
+}
+fn suggested(s: &Suggestion) -> SuggestionRow {
+    SuggestionRow {
+        action: s.action,
+        folder: s.folder.clone(),
+        reason: s.reason.as_deref().map(Clipped::short),
+    }
+}
+/// A `status` row: the mail, why it is listed, and what its verdict recommends.
+fn status_row(i: &StatusItem) -> MailRow {
+    let mut row = row(&i.envelope, Some(&i.reason));
+    row.suggestion = i.suggestion.as_ref().map(suggested);
+    // One review is shown in full; the count says whether the mail has more.
+    row.review = i.review.as_ref().map(|r| ReviewRow {
+        title: Clipped::short(&r.title),
+        start: r.start.clone(),
+        end: r.end.clone(),
+        reason: r.reason.clone(),
+        more: r.more,
+    });
+    row
 }
 pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionError> {
     let mut groups = std::collections::BTreeMap::new();
@@ -102,18 +188,20 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
         saved = Some(next.clone());
         Ok(next)
     };
-    let mut meta = PageInfo::new(0, Some(d.total), None);
-    for (name, items) in [
-        ("todos", &d.todos),
-        ("waiting", &d.waiting),
-        ("unsure", &d.unsure),
-        ("unjudgeable", &d.unjudgeable),
-    ] {
-        let total = items.len();
-        let mut rows = items
-            .iter()
-            .map(|i| row(&i.envelope, Some(&i.reason)))
-            .collect::<Vec<_>>();
+    // The rows share one budget across the groups that have rows, so an empty group costs the
+    // others nothing; a reserve keeps room for the counts, the waiting confirmations and the
+    // text beside the data.
+    let live = GROUPS
+        .iter()
+        .filter(|(_, items)| !items(&d).is_empty())
+        .count()
+        .max(1);
+    let share = ((STATUS_ITEM - 1_200) / live).min(STATUS_ITEM / 2);
+    let mut meta = PageInfo::new(0, Some(0), None);
+    for (name, items) in GROUPS {
+        let items = items(&d);
+        let total = d.counts.get(name).copied().unwrap_or(items.len());
+        let mut rows = items.iter().map(status_row).collect::<Vec<_>>();
         // The census is authoritative: one shared snapshot recovers every clipped row,
         // including rows deferred by paging.
         for row in &mut rows {
@@ -121,8 +209,11 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
                 row.next = Some(snapshot()?);
             }
         }
-        let mut p = Page::build(rows, STATUS_ITEM / 4, None, scope, "status", None)?;
-        p.page.total = Some(total);
+        // A narrowed listing (`limit`) names the call that lists the whole group.
+        let after = (total > items.len())
+            .then(|| Next::call("status", serde_json::json!({ "group": name })));
+        let p = Page::build(rows, share, after, scope, "status", None)?;
+        *meta.total.as_mut().unwrap() += total;
         meta.shown += p.items.len();
         meta.recovery(p.page.next.clone());
         for r in &p.items {
@@ -160,10 +251,14 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
         )?));
     }
     let data = StatusData {
+        inbox_total: d.inbox_total,
+        needs_you: d.needs_you,
+        decisions: d.decisions,
         counts: d.counts,
         folders: d.folders,
         todo_available: d.todo_available,
         last_run,
+        pending: d.pending,
         open_intents,
         groups,
     };

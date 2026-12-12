@@ -146,7 +146,7 @@ fn long_identity_row_is_deferred_whole_and_neighbours_are_shown() {
     ));
     let first = call(&c, "status", json!({}), &ctx()).unwrap();
     assert!(first.to_string().len() < 18_000);
-    let group = &first["groups"]["unsure"];
+    let group = &first["groups"]["pending_classification"];
     assert_eq!(group["total"], 20);
     // No row is silently dropped: the oversized one continues, the rest are shown.
     assert!(group["truncated"] == true);
@@ -183,7 +183,9 @@ fn long_identity_row_is_deferred_whole_and_neighbours_are_shown() {
         ));
         let first = call(&c, "status", json!({}), &ctx()).unwrap();
         // Progress: at least one row is shown even though one row exceeds its share.
-        let items = first["groups"]["unsure"]["items"].as_array().unwrap();
+        let items = first["groups"]["pending_classification"]["items"]
+            .as_array()
+            .unwrap();
         assert!(!items.is_empty(), "no progress: {first}");
         // The remaining rows are reachable through the cursor or the continuation.
         let mut seen: Vec<String> = items
@@ -200,7 +202,7 @@ fn long_identity_row_is_deferred_whole_and_neighbours_are_shown() {
                 &ctx(),
             )
             .unwrap();
-            if let Some(rows) = page["groups"]["unsure"]["items"].as_array() {
+            if let Some(rows) = page["groups"]["pending_classification"]["items"].as_array() {
                 for r in rows {
                     seen.push(r["key"].as_str().unwrap().into());
                 }

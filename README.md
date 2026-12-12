@@ -66,7 +66,7 @@ Configure `[mcp]` (including `allowed_subjects` for exact JWT `sub` matching) an
 stagecoach serve --config ~/.config/stagecoach/stagecoach.toml
 ```
 
-Bind loopback behind a TLS reverse proxy preserving `Host`. Model-visible tools are `status`, `search`, `read`, `agenda`, `changes`, `query`, `act`, and `run` (`apply` and `draft` are app-only). Irreversible writes wait in the outbox for user confirmation in the card or via elicitation.
+Bind loopback behind a TLS reverse proxy preserving `Host`. Model-visible tools are `status`, `search`, `read`, `agenda`, `changes`, `query`, `act`, `run`, `draft`, and `send` (`apply` is app-only). One `status` call answers what needs a decision: `needs_you` and `decisions` count it and the groups list it. `draft` saves a reversible draft; `send` prepares an irreversible send that waits in the outbox for the user to confirm in the card or via elicitation (15-minute expiry). Event candidates a mail proposes are recorded as `event_reviews` until the event is created or the mail is filed; such mail is never filed automatically.
 
 ## Develop & test
 

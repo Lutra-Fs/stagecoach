@@ -29,11 +29,12 @@ theme({ theme: params.get("theme") === "dark" ? "dark" : "light", locale });
 root.replaceChildren();
 const error = { ...f.mailFixture, tool_error: "The mail server did not answer. Nothing was changed." };
 for (const [name, data, open] of [
-  ["Inbox · inline", f.mailFixture, 0], ["Inbox · open", f.mailFixture, 1], ["Reading", f.readFixture, 1],
+  ["Decisions · inline", f.mailFixture, 0], ["Decisions · deck", f.deckFixture, 1], ["Decisions · list", f.mailFixture, 1],
+  ["Reading", f.readFixture, 1],
   ["Recent changes · inline", f.recentFixture, 0], ["Change set", f.moveFixture, 1],
   ["Confirm a reply · inline", f.pendingFixture, 0], ["Confirm a reply · open", f.pendingFixture, 1], ["Uncertain outcome", f.uncertainFixture, 0],
   ["Agenda · inline", f.agendaFixture, 0], ["Agenda · day", f.agendaFixture, 1], ["Agenda · week", f.weekFixture, 1],
-  ["Matter question", f.matterFixture, 1],
+  ["Matter question", f.matterFixture, 1], ["Event to review", f.reviewFixture, 1],
   ["Server error", error, 0],
 ] as const) {
   root.append(el("p", name, "preview-label"));

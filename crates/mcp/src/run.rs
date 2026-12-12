@@ -26,6 +26,9 @@ pub struct RunOutput {
     pub result: Option<Value>,
     pub error: Option<RunError>,
     pub incomplete: bool,
+    /// Prepared sends and event changes this run left waiting for the user's confirmation.
+    #[serde(default)]
+    pub pending: Vec<crate::registry::PendingRef>,
 }
 fn name(name: &str) -> String {
     match name {
@@ -119,11 +122,16 @@ pub fn execute(core: Arc<Core>, source: &str, ctx: &Ctx, read_only: bool) -> Run
         ),
     };
 
+    let pending = core
+        .pending_in_set(&ctx.set_id, &ctx.subject)
+        .map_err(|e| e.to_string())
+        .unwrap_or_default();
     RunOutput {
         set_id: ctx.set_id.clone(),
         incomplete: error.is_some() || incomplete.get(),
         result,
         error,
+        pending,
     }
 }
 fn write_slots(name: &str, args: &Value) -> usize {
@@ -131,7 +139,7 @@ fn write_slots(name: &str, args: &Value) -> usize {
         return 1;
     }
     match args["action"].as_str() {
-        Some("archive" | "move") => args["keys"].as_array().map_or(1, Vec::len),
+        Some("archive" | "move" | "trash") => args["keys"].as_array().map_or(1, Vec::len),
         Some("undo") => SET_CAPACITY,
         Some("answer_matter") => match args["answer"].as_str() {
             Some("wait") => 3,    // Transfer the to-do and record the answer.

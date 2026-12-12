@@ -177,6 +177,7 @@ fn legacy_rules_table() {
             decide(Input {
                 flagged,
                 hands_off,
+                event_review: false,
                 seen,
                 verdict: body.as_ref(),
                 score,
@@ -194,6 +195,7 @@ fn new_safety_rules_and_precedence() {
     let mut input = Input {
         flagged: false,
         hands_off: false,
+        event_review: false,
         seen: true,
         verdict: Some(&body),
         score: Score::Failing,
@@ -209,6 +211,7 @@ fn new_safety_rules_and_precedence() {
     input = Input {
         flagged: false,
         hands_off: false,
+        event_review: false,
         seen: true,
         verdict: Some(&body),
         score: Score::Disabled,
@@ -221,6 +224,7 @@ fn new_safety_rules_and_precedence() {
         decide(Input {
             flagged: false,
             hands_off: false,
+            event_review: false,
             seen: true,
             verdict: Some(&body),
             score: Score::Ok(0.0),
@@ -239,6 +243,7 @@ fn new_safety_rules_and_precedence() {
         decide(Input {
             flagged: false,
             hands_off: false,
+            event_review: false,
             seen: true,
             verdict: Some(&bad),
             score: Score::Failing,
@@ -257,6 +262,7 @@ fn malformed_scores_fail_closed() {
             decide(Input {
                 flagged: false,
                 hands_off: false,
+                event_review: false,
                 seen: true,
                 verdict: Some(&body),
                 score: Score::Ok(score),
@@ -282,6 +288,7 @@ fn default_scope_requires_seen_promotions_with_or_without_scorer() {
                 decide(Input {
                     flagged: false,
                     hands_off: false,
+                    event_review: false,
                     seen,
                     verdict: Some(&body),
                     score,
@@ -305,6 +312,7 @@ fn default_scope_requires_seen_promotions_with_or_without_scorer() {
         decide(Input {
             flagged: false,
             hands_off: false,
+            event_review: false,
             seen: false,
             verdict: Some(&body),
             score: Score::Disabled,
@@ -370,6 +378,7 @@ fn trash_requires_explicit_authorization_and_all_local_guards() {
         let decision = decide(Input {
             flagged: veto == "flagged",
             hands_off: veto == "hands_off",
+            event_review: false,
             seen: veto != "seen",
             verdict: Some(&v),
             score: match veto {
@@ -385,4 +394,41 @@ fn trash_requires_explicit_authorization_and_all_local_guards() {
             "{veto}"
         );
     }
+}
+
+/// A pending event review keeps the mail where it is, whatever else would authorize a move:
+/// filing the mail would file the question its candidate asks.
+#[test]
+fn a_pending_event_review_keeps_the_mail_in_place_even_from_trash() {
+    let mut policy = scope();
+    policy.allow_trash = true;
+    let body = verdict(Kind::OptionalReading, None, false);
+    let input = |event_review| Input {
+        flagged: false,
+        hands_off: false,
+        event_review,
+        seen: true,
+        verdict: Some(&body),
+        score: Score::Disabled,
+        auto_move: &policy,
+    };
+    assert_eq!(
+        decide(input(true)),
+        Decision::Stay {
+            reason: StayReason::EventReview
+        }
+    );
+    assert_eq!(decide(input(false)), Decision::Move { to: TRASH.into() });
+    // A review never overrides a flag or the person's own hands-off mark.
+    let mut flagged = input(true);
+    flagged.flagged = true;
+    assert_eq!(
+        decide(flagged),
+        Decision::Stay {
+            reason: StayReason::Flagged
+        }
+    );
+    let mut hands_off = input(true);
+    hands_off.hands_off = true;
+    assert_eq!(decide(hands_off), Decision::HandsOff);
 }

@@ -264,6 +264,18 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         .into_iter()
         .filter(|m| keys.insert(m.key.clone()))
         .collect();
+    // Mail with an event candidate waiting for review is never filed automatically.
+    let mut reviewed = crate::reviews::pending(deps.store).map_err(|e| e.to_string())?;
+    // Only a complete census may settle a review: mail it no longer lists left Inbox.
+    if !dry_run && cfg.inbox_limit == usize::MAX && !reviewed.is_empty() {
+        let guard = OpLockGuard::acquire(deps.store).map_err(|e| e.to_string())?;
+        if crate::reviews::forget_absent(&*guard, |key| keys.contains(key))
+            .map_err(|e| e.to_string())?
+            > 0
+        {
+            reviewed = crate::reviews::pending(&*guard).map_err(|e| e.to_string())?;
+        }
+    }
     if report.matter_set.is_some() && cfg.inbox_limit == usize::MAX {
         report.matter_inbox = Some(keys);
     }
@@ -309,6 +321,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             rules::decide(rules::Input {
                 flagged: candidate.mail.flagged,
                 hands_off,
+                event_review: reviewed.contains(&candidate.mail.key),
                 seen: candidate.mail.seen,
                 verdict: candidate.verdict.map(|v| &v.body),
                 score: Score::Disabled,
@@ -480,6 +493,15 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             let enqueue = cfg.matters_enabled
                 || (cfg.events_enabled
                     && matches!(&verdict.body, VerdictBody::Judged{events,..} if !events.is_empty()));
+            let unread = message.has_unread_attachments();
+            let envelope = message.envelope.clone();
+            // A fresh verdict is asked about its own event candidates only: its predecessor's
+            // questions go with it. Recorded before planning, so this run already protects the mail.
+            let fresh = if retry {
+                Vec::new()
+            } else {
+                crate::reviews::of(&verdict, mail, cfg.events_enabled, cfg.now)
+            };
             if !dry_run {
                 // Publication must not race an authorized move or overwrite a
                 // verdict published while this run was classifying the message.
@@ -502,9 +524,19 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                     deps.store.publish_judgment(&verdict, input)
                 }
                 .map_err(|e| e.to_string())?;
+                if !retry {
+                    // Under the publication's lock: one read-modify-write of the review list.
+                    crate::reviews::replace(deps.store, &mail.key, fresh.clone())
+                        .map_err(|e| e.to_string())?;
+                }
             }
-            let unread = message.has_unread_attachments();
-            let envelope = message.envelope.clone();
+            if !retry {
+                if fresh.is_empty() {
+                    reviewed.remove(&mail.key);
+                } else {
+                    reviewed.insert(mail.key.clone());
+                }
+            }
             if dry_run && enqueue && !retry {
                 let mut preview = message;
                 preview.attachments = Vec::new();
@@ -531,6 +563,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 Some(&verdict.body),
                 hands_off,
                 score,
+                reviewed.contains(&mail.key),
                 &cfg.auto_move,
             );
             report.timings.planning.record(planning_start);
@@ -600,6 +633,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         let input = |score| rules::Input {
             flagged: mail.flagged,
             hands_off,
+            event_review: reviewed.contains(&mail.key),
             seen: mail.seen,
             verdict,
             score,
@@ -607,7 +641,15 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         };
         let score = stored_score(verdicts.get(&mail.key), cfg.scorer_enabled);
         let decision = if let Some((envelope, unread)) = facts.get(&mail.key) {
-            decide_current(envelope, *unread, verdict, hands_off, score, &cfg.auto_move)
+            decide_current(
+                envelope,
+                *unread,
+                verdict,
+                hands_off,
+                score,
+                reviewed.contains(&mail.key),
+                &cfg.auto_move,
+            )
         } else {
             rules::decide(input(score))
         };
@@ -684,6 +726,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                         current.as_ref().map(|v| &v.body),
                         deps.store.is_hands_off(key)?,
                         scores[key],
+                        reviewed.contains(key),
                         &cfg.auto_move,
                     );
                     if !matches!(decision,Decision::Move{to:ref dest} if dest==to) {
@@ -763,6 +806,7 @@ fn decide_current(
     verdict: Option<&VerdictBody>,
     hands_off: bool,
     score: Score,
+    event_review: bool,
     scope: &AutoMove,
 ) -> Decision {
     let mut body = verdict.cloned();
@@ -775,6 +819,7 @@ fn decide_current(
     rules::decide(rules::Input {
         flagged: envelope.flagged,
         hands_off,
+        event_review,
         seen: envelope.seen,
         verdict: body.as_ref(),
         score,

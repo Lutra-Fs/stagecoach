@@ -1,7 +1,7 @@
 //! Write independent private event candidates under the mail intake lock.
 use stagecoach_journal::calendar::{execute_locked, preview_locked, Write, WriteIntent};
 use stagecoach_matters::live::{resolve_list, IntakeOutcome};
-use stagecoach_types::{calendar::*, EventChangeKind, OpLockGuard, Verdict, VerdictBody};
+use stagecoach_types::{calendar::*, OpLockGuard, Verdict, VerdictBody};
 
 pub(crate) struct EventIntake<'a> {
     pub backend: &'a dyn CalendarBackend,
@@ -64,18 +64,11 @@ impl EventIntake<'_> {
         let mut target = None;
         for (idx, candidate) in events.iter().enumerate() {
             let key = &verdict.key.0;
-            let review = if !candidate.confirmed {
-                Some("unconfirmed")
-            } else if candidate.has_attendees {
-                Some("attendees")
-            } else {
-                match candidate.change_kind {
-                    EventChangeKind::Reschedule => Some("reschedule"),
-                    EventChangeKind::Cancel => Some("cancellation"),
-                    EventChangeKind::Create => None,
-                }
-            };
             let times = candidate.times();
+            // The same verdict already recorded these candidates for review when it was published.
+            let review = candidate
+                .review_reason()
+                .or_else(|| times.is_none().then_some("missing or invalid time range"));
             if let Some(reason) =
                 review.or_else(|| times.is_none().then_some("missing or invalid time range"))
             {

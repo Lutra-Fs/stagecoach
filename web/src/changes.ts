@@ -84,7 +84,8 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
   for (const it of items(data.items)) rows.set(it.pending_id ?? Math.random().toString(36), it);
   for (const it of rows.values()) {
     const section = v.add(root, "section");
-    changes(section, { ...it, card_tokens: it.card_tokens ?? data.card_tokens }, bridge);
+    // A whole page: an item may be confirmed inline only when nothing of this response was left out.
+    changes(section, { ...it, card_tokens: it.card_tokens ?? data.card_tokens, inline_ok: it.inline_ok === true && !data.next }, bridge);
   }
   v.more(root, data.items, t("More"), "items", redraw);
   if (!data.set_id) return;
@@ -109,6 +110,8 @@ function item(v: View, data: Data, refresh: () => Promise<void>): void {
   const t = v.t, root = v.root, head = v.heading(data.subject || t(data.kind === "event" ? "Calendar change" : "Draft"));
   v.state(head, data.state);
   const event = data.kind === "event";
+  // The server says when the whole item is here and short enough to confirm where it stands.
+  const inline = !v.full && data.state === "pending" && data.inline_ok === true;
   const proposal = Object.hasOwn(PROPOSALS, data.operation) ? PROPOSALS[data.operation] : undefined;
   const needs = event ? proposal?.needs ?? ["before", "proposed"] : [];
   const todo = (data.proposed ?? data.before)?.component === "todo";
@@ -133,7 +136,8 @@ function item(v: View, data: Data, refresh: () => Promise<void>): void {
     }
   } else {
     if (data.to) v.add(root, "p", `${t("To")}: ${data.to}`, "meta");
-    v.add(root, "p", data.body ?? "", v.full ? "prose" : "clamp");
+    // Never a clamped preview where a tap could send it.
+    v.add(root, "p", data.body ?? "", v.full || inline ? "prose" : "clamp");
   }
   if (uncertain(data.state))
     v.say(t("The outcome is uncertain. Check the mailbox or calendar; do not repeat it."), true);
@@ -163,9 +167,7 @@ function item(v: View, data: Data, refresh: () => Promise<void>): void {
     }, "primary");
     return;
   }
-  if (!v.full) return void v.expand(v.actions(), () => item(new View(root, v.bridge, data), data, refresh));
   const token = data.card_token ?? data.card_tokens?.[data.pending_id];
-  if (!token) return void v.add(root, "p", t("Confirmation is not available here."), "meta");
   const apply = async (action: string, body?: string) => {
     const r = await v.call("apply", { pending_id: data.pending_id, card_token: token, action, ...(body === undefined ? {} : { body }) });
     await refresh();
@@ -176,6 +178,28 @@ function item(v: View, data: Data, refresh: () => Promise<void>): void {
     v.button(v.actions(), t("Discard"), () => apply("discard"));
     return;
   }
+  if (inline) {
+    // The whole item is in view, so it can be confirmed here: two taps, the second within three
+    // seconds. One tap only says what the next one does.
+    if (!token) return void v.add(root, "p", t("Confirmation is not available here."), "meta");
+    const expiry = data.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((data.expires_at * 1000 - Date.now()) / 60000))) : "";
+    v.add(root, "p", [t("This cannot be undone."), expiry].filter(Boolean).join(" "), "meta");
+    const bar = v.actions();
+    const label = t(event ? "Confirm" : "Send"), again = t(event ? "Tap again to confirm" : "Tap again to send");
+    let armed = false, timer: ReturnType<typeof setTimeout> | undefined;
+    const standDown = () => { armed = false; clearTimeout(timer); primary.textContent = label; };
+    const primary = v.button(bar, label, async () => {
+      if (armed) { standDown(); return apply("confirm"); }
+      armed = true;
+      primary.textContent = again;
+      v.say(again);
+      timer = setTimeout(() => { standDown(); v.say(); }, 3000);
+    }, "primary");
+    v.button(bar, t("Discard"), () => apply("discard"));
+    return;
+  }
+  if (!v.full) return void v.expand(v.actions(), () => item(new View(root, v.bridge, data), data, refresh));
+  if (!token) return void v.add(root, "p", t("Confirmation is not available here."), "meta");
   v.add(root, "p", [t("This cannot be undone."), data.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((data.expires_at * 1000 - Date.now()) / 60000))) : ""].filter(Boolean).join(" "), "meta");
   const bar = v.actions();
   v.button(bar, t(data.kind === "event" ? "Confirm" : "Send"), () => apply("confirm"), "primary");

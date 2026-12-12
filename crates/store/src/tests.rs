@@ -1069,3 +1069,87 @@ fn disk_connections_bound_page_cache_and_disable_mmap_without_changing_schema() 
         }
     }
 }
+
+/// Event reviews are one typed JSON value in the existing `settings` table: the format stays
+/// at version 2, the list survives a reopen, and a value that cannot be read is never
+/// mistaken for "nothing waits".
+#[test]
+fn event_reviews_are_typed_json_in_settings_without_a_schema_change() {
+    use stagecoach_types::mail_event::{EventReview, EVENT_REVIEWS};
+    let review = |index: usize, at: i64| EventReview {
+        key: MailKey(format!("mail{index}@example.test")),
+        event_index: index,
+        title: format!("Visit {index}"),
+        reason: "unconfirmed".into(),
+        change_kind: EventChangeKind::Reschedule,
+        start: "2026-12-11T10:00:00+11:00".into(),
+        end: Some("2026-12-11T10:30:00+11:00".into()),
+        has_attendees: false,
+        confirmed: false,
+        subject: "Your appointment".into(),
+        sender: "clinic@example.test".into(),
+        folder: INBOX.into(),
+        recorded_at: at,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reviews.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    assert!(super::event_reviews(&store).unwrap().is_empty());
+    assert_eq!(store.get_setting(EVENT_REVIEWS).unwrap(), None);
+    let reviews = vec![review(1, 10), review(2, 10)];
+    super::save_event_reviews(&store, &reviews).unwrap();
+    assert_eq!(super::event_reviews(&store).unwrap(), reviews);
+    // An empty list is stored as `[]`, and a reopen reads the same rows.
+    super::save_event_reviews(&store, &[review(3, 11)]).unwrap();
+    drop(store);
+    let reopened = SqliteStore::open(&path).unwrap();
+    assert_eq!(
+        super::event_reviews(&reopened).unwrap(),
+        vec![review(3, 11)]
+    );
+    super::save_event_reviews(&reopened, &[]).unwrap();
+    assert_eq!(
+        reopened.get_setting(EVENT_REVIEWS).unwrap().as_deref(),
+        Some("[]")
+    );
+    assert!(super::event_reviews(&reopened).unwrap().is_empty());
+    // Nothing was added to the schema: the settings table holds it under version 2.
+    let version: i64 = reopened
+        .db()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    // Unreadable stored JSON is an error, never an empty list that would file reviewed mail.
+    reopened.put_setting(EVENT_REVIEWS, "{not json").unwrap();
+    assert!(super::event_reviews(&reopened).is_err());
+    // A review names why its candidate waits; a confirmed private creation needs no review.
+    let candidate = |confirmed: bool, kind: EventChangeKind| MailEventCandidate {
+        title: "Visit".into(),
+        start: "2026-12-11".into(),
+        end: None,
+        location: None,
+        confirmed,
+        has_attendees: false,
+        change_kind: kind,
+    };
+    assert_eq!(
+        candidate(true, EventChangeKind::Create).needs_review(),
+        None
+    );
+    assert_eq!(
+        candidate(false, EventChangeKind::Create).needs_review(),
+        Some("unconfirmed")
+    );
+    assert_eq!(
+        candidate(true, EventChangeKind::Reschedule).needs_review(),
+        Some("reschedule")
+    );
+    assert_eq!(
+        candidate(true, EventChangeKind::Cancel).needs_review(),
+        Some("cancellation")
+    );
+    let mut invalid = candidate(true, EventChangeKind::Create);
+    invalid.start = "next Tuesday".into();
+    assert_eq!(invalid.needs_review(), Some("invalid_time"));
+}
