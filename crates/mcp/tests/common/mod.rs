@@ -4,7 +4,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use rsa::{
     pkcs8::{EncodePrivateKey, LineEnding},
     traits::PublicKeyParts,
-    RsaPrivateKey,
+    PrivateKey,
 };
 use serde_json::{json, Value};
 use stagecoach_mcp::config::Config;
@@ -13,12 +13,28 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 
-pub fn key() -> &'static RsaPrivateKey {
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap())
+struct TestRng;
+impl rsa::rand_core::TryRng for TestRng {
+    type Error = std::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(rand::RngCore::next_u32(&mut rand::thread_rng()))
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(rand::RngCore::next_u64(&mut rand::thread_rng()))
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), dst);
+        Ok(())
+    }
+}
+impl rsa::rand_core::TryCryptoRng for TestRng {}
+
+pub fn key() -> &'static PrivateKey {
+    static KEY: OnceLock<PrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| PrivateKey::new(&mut TestRng, 2048).unwrap())
 }
 pub fn jwk(kid: &str) -> Value {
-    json!({"kty":"RSA", "kid":kid, "alg":"RS256", "use":"sig", "n":URL_SAFE_NO_PAD.encode(key().n().to_bytes_be()), "e":URL_SAFE_NO_PAD.encode(key().e().to_bytes_be())})
+    json!({"kty":"RSA", "kid":kid, "alg":"RS256", "use":"sig", "n":URL_SAFE_NO_PAD.encode(key().n().to_be_bytes_trimmed_vartime()), "e":URL_SAFE_NO_PAD.encode(key().e().to_be_bytes_trimmed_vartime())})
 }
 pub fn claims() -> Value {
     let now = std::time::SystemTime::now()

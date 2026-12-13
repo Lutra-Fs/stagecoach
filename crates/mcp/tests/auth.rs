@@ -95,7 +95,7 @@ async fn none_and_hs256_cannot_confuse_rsa_keys() {
     let confused = jsonwebtoken::encode(
         &header,
         &claims(),
-        &EncodingKey::from_secret(jwk("old").to_string().as_bytes()),
+        &EncodingKey::from_secret(jwk("old").to_string().as_bytes()).unwrap(),
     )
     .unwrap();
     assert!(verifier.verify(&confused).await.is_err());
