@@ -378,6 +378,71 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                     report.service(e);
                     return Ok(());
                 }
+                // Mail the backend cannot read is unjudgeable, like mail the classifier
+                // rejects: recorded with the same backoff, never an error retried every run.
+                // A score retry keeps its judged verdict and stays loud.
+                Err(BackendError::Unreadable(error)) if !retry_keys.contains(&mail.key) => {
+                    report.attempts += 1;
+                    report.failures += 1;
+                    report.unjudgeable += 1;
+                    let previous = verdicts
+                        .get(&mail.key)
+                        .filter(|v| v.policy == policy && v.model == model);
+                    let verdict = Verdict {
+                        score: None,
+                        key: mail.key.clone(),
+                        body: unjudgeable(error, previous.map(|v| &v.body), cfg.now),
+                        model: model.clone(),
+                        policy: policy.clone(),
+                        at: cfg.now,
+                    };
+                    if !dry_run {
+                        let _guard = deps.store.lock().map_err(|e| e.to_string())?;
+                        let current = deps.store.verdict(&mail.key).map_err(|e| e.to_string())?;
+                        if current.as_ref() != verdicts.get(&mail.key) {
+                            return Err(format!(
+                                "verdict changed while reading {}; result discarded; rerun sync",
+                                mail.key.0
+                            ));
+                        }
+                        deps.store
+                            .publish_judgment(&verdict, None)
+                            .map_err(|e| e.to_string())?;
+                        crate::reviews::replace(deps.store, &mail.key, Vec::new())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    reviewed.remove(&mail.key);
+                    let planning_start = Instant::now();
+                    let hands_off = deps.store.is_hands_off(&mail.key).map_err(|e| {
+                        report.timings.planning.record(planning_start);
+                        e.to_string()
+                    })?;
+                    let score = stored_score(Some(&verdict), cfg.scorer_enabled);
+                    // Attachments were never seen: treat them as unread.
+                    let decision = decide_current(
+                        mail,
+                        true,
+                        Some(&verdict.body),
+                        hands_off,
+                        score,
+                        false,
+                        &cfg.auto_move,
+                    );
+                    report.timings.planning.record(planning_start);
+                    report.planned_moves += usize::from(matches!(decision, Decision::Move { .. }));
+                    report.plan.push(PlanLine {
+                        key: mail.key.clone(),
+                        from: INBOX.into(),
+                        decision,
+                        sender: mail.from_addr.clone(),
+                        subject: mail.subject.clone(),
+                        verdict: Some(verdict.body.clone()),
+                        score: Some(score),
+                    });
+                    facts.insert(mail.key.clone(), (mail.clone(), true));
+                    verdicts.insert(mail.key.clone(), verdict);
+                    continue;
+                }
                 Err(e) => {
                     report.failures += 1;
                     report.errors.push(e.to_string());
@@ -422,19 +487,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                         let previous = verdicts
                             .get(&mail.key)
                             .filter(|v| v.policy == policy && v.model == model);
-                        let count = match previous.map(|v| &v.body) {
-                            Some(VerdictBody::Unjudgeable { fail_count, .. }) => {
-                                fail_count.saturating_add(1)
-                            }
-                            _ => 1,
-                        };
-                        VerdictBody::Unjudgeable {
-                            error,
-                            fail_count: count,
-                            retry_after: cfg
-                                .now
-                                .saturating_add(86400 * (1_i64 << count.saturating_sub(1).min(4))),
-                        }
+                        unjudgeable(error, previous.map(|v| &v.body), cfg.now)
                     }
                     Ok(body) => {
                         report.classifier = ClassifierObservation::Responded;
@@ -798,6 +851,20 @@ fn verify_identity(envelope: &Envelope, message: Message) -> Result<Message, Bac
         )));
     }
     Ok(message)
+}
+
+/// An unjudgeable verdict whose retry waits one day, doubling per consecutive
+/// failure under the same policy and model, capped at sixteen days.
+fn unjudgeable(error: String, previous: Option<&VerdictBody>, now: i64) -> VerdictBody {
+    let count = match previous {
+        Some(VerdictBody::Unjudgeable { fail_count, .. }) => fail_count.saturating_add(1),
+        _ => 1,
+    };
+    VerdictBody::Unjudgeable {
+        error,
+        fail_count: count,
+        retry_after: now.saturating_add(86400 * (1_i64 << count.saturating_sub(1).min(4))),
+    }
 }
 
 fn decide_current(

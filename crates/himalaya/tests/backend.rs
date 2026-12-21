@@ -983,3 +983,31 @@ fn batch_move_submits_all_ids_once_and_requires_complete_acknowledgement() {
         assert_eq!(h.move_mails("Inbox", &ids, "Archive").is_ok(), ok);
     }
 }
+#[test]
+fn unreadable_message_codes_name_only_that_message_and_usage_codes_stay_outages() {
+    for (code, unreadable) in [
+        ("message-too-complex", true),
+        ("message-unreadable", true),
+        ("usage-invalid", false),
+        ("capability-missing", false),
+    ] {
+        let h = backend(vec![
+            (page(5000, 1), output(ENVELOPES)),
+            (
+                read_args(),
+                failed(
+                    1,
+                    json!({"error":"PRIVATE_DIAGNOSTIC","code":code,"sources":[],"backtrace":null}),
+                    "PRIVATE_STDERR",
+                ),
+            ),
+        ]);
+        let error = h.read(&at()).unwrap_err();
+        if unreadable {
+            assert!(matches!(error, BackendError::Unreadable(_)), "{code}");
+        } else {
+            assert!(matches!(error, BackendError::Service(_)), "{code}");
+        }
+        assert!(!error.to_string().contains("PRIVATE"), "{code}");
+    }
+}

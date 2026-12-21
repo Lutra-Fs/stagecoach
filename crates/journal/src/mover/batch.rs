@@ -67,7 +67,9 @@ impl Mover<'_> {
                         continue;
                     }
                     Err(MoveError::Backend(
-                        error @ (BackendError::Other(_) | BackendError::NotFound(_)),
+                        error @ (BackendError::Other(_)
+                        | BackendError::NotFound(_)
+                        | BackendError::Unreadable(_)),
                     )) => error.to_string(),
                     Err(error) => return Err(error),
                 },

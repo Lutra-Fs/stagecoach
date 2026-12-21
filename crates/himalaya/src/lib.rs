@@ -525,6 +525,8 @@ fn command_error(out: &CommandOutput, reading: bool) -> BackendError {
             "himalaya could not find the message or folder; refresh its location".into()),
         Some("usage-invalid" | "capability-missing") if reading => BackendError::Service(
             "himalaya cannot read messages; check CLI version and mailbox capabilities".into()),
+        Some("message-too-complex" | "message-unreadable") if reading => BackendError::Unreadable(
+            "himalaya could not read this message; it exceeds supported size or structure limits".into()),
         Some("usage-invalid" | "search-invalid" | "search-unsupported" | "capability-missing" | "message-too-complex" | "message-unreadable") => BackendError::Other(
             "himalaya refused the command or message; check CLI version, query and supported message limits".into()),
         _ => BackendError::Service(

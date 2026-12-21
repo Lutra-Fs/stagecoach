@@ -79,9 +79,13 @@ pub enum BackendError {
     /// The service is unreachable or refuses us (network, auth, rate limit). Stop the run; blame no mail.
     #[error("mail service failure: {0}")]
     Service(String),
-    /// This one mail or folder is the problem (gone, unreadable).
+    /// This one mail or folder is gone; refresh its location.
     #[error("not found: {0}")]
     NotFound(String),
+    /// This one mail exists but the backend cannot read it (size or structure limits).
+    /// Retrying soon will not help: classify it as unjudgeable and back off.
+    #[error("{0}")]
+    Unreadable(String),
     #[error("{0}")]
     Other(String),
 }

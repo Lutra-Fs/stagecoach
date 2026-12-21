@@ -363,6 +363,8 @@ pub struct Mail {
     pub relocate: Cell<bool>,
     pub unflag_after_list: Cell<bool>,
     pub wrong_identity: Cell<bool>,
+    /// Mail ids whose read fails with this error, per message.
+    pub read_errors: RefCell<std::collections::HashMap<String, fn() -> BackendError>>,
     pub reads: RefCell<Vec<Location>>,
     pub moves: Moves,
 }
@@ -428,6 +430,9 @@ impl MailBackend for Mail {
         }
         if self.read_missing.get() {
             return Err(BackendError::NotFound("gone".into()));
+        }
+        if let Some(error) = self.read_errors.borrow().get(&at.id) {
+            return Err(error());
         }
         Ok(Message {
             envelope: if self.wrong_identity.get() {
@@ -551,6 +556,7 @@ impl Fixture {
                 relocate: Cell::new(false),
                 unflag_after_list: Cell::new(false),
                 wrong_identity: Cell::new(false),
+                read_errors: RefCell::default(),
                 reads: RefCell::new(vec![]),
                 moves: Moves::default(),
             },

@@ -1042,3 +1042,105 @@ fn later_wave_outage_keeps_only_the_ordered_published_prefix_and_matter_inputs()
     assert_eq!(published, calls[..19]);
     assert_eq!(f.mail.reads.borrow().len(), 32);
 }
+fn unreadable() -> BackendError {
+    BackendError::Unreadable("cannot read this message".into())
+}
+#[test]
+fn unreadable_mail_is_unjudgeable_with_the_classifier_backoff_and_no_run_error() {
+    let mut f = Fixture::new(4);
+    f.mail
+        .read_errors
+        .borrow_mut()
+        .insert("1".into(), unreadable);
+    let r = f.run(false);
+    assert_eq!(
+        (
+            r.judged,
+            r.unjudgeable,
+            r.attempts,
+            r.executed,
+            r.exit_code()
+        ),
+        (3, 1, 4, 3, 0)
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(!f.judge.calls.borrow().contains(&envelope(1).key));
+    let v = f.store.verdict(&envelope(1).key).unwrap().unwrap();
+    assert_eq!((v.policy.as_str(), v.model.as_str()), ("p1", "fake"));
+    assert_eq!(
+        v.body,
+        VerdictBody::Unjudgeable {
+            error: "cannot read this message".into(),
+            fail_count: 1,
+            retry_after: f.cfg.now + 86400
+        }
+    );
+    // Reported as this run's unjudgeable verdict, and `status` lists it as unjudgeable.
+    let line = r.plan.iter().find(|p| p.key == envelope(1).key).unwrap();
+    assert_eq!(line.verdict.as_ref(), Some(&v.body));
+    assert!(!matches!(line.decision, Decision::Move { .. }));
+    assert_eq!(
+        f.store
+            .unjudgeable()
+            .unwrap()
+            .into_iter()
+            .map(|v| v.key)
+            .collect::<Vec<_>>(),
+        [envelope(1).key]
+    );
+    // Before its retry time the mail is not read again; quiet runs succeed.
+    f.mail.reads.borrow_mut().clear();
+    f.cfg.now += 86399;
+    let r = f.run(false);
+    assert_eq!((r.attempts, r.exit_code()), (0, 0));
+    assert!(r.errors.is_empty() && f.mail.reads.borrow().is_empty());
+    assert!(r.plan.iter().all(|p| p.verdict.is_none()));
+    // At its retry time it is read once more and backs off twice as long. Like any mail
+    // that failed while nothing was judged, that one run reports failure.
+    f.cfg.now += 1;
+    let r = f.run(false);
+    assert_eq!((r.attempts, r.unjudgeable, r.judged), (1, 1, 0));
+    assert!(r.errors.is_empty());
+    assert_eq!(r.exit_code(), 1);
+    assert!(matches!(
+        f.store.verdict(&envelope(1).key).unwrap().unwrap().body,
+        VerdictBody::Unjudgeable { fail_count: 2, retry_after, .. } if retry_after == f.cfg.now + 2 * 86400
+    ));
+    // A dry run reports it the same way and writes nothing.
+    let f = Fixture::new(1);
+    f.mail
+        .read_errors
+        .borrow_mut()
+        .insert("0".into(), unreadable);
+    let r = f.run(true);
+    assert_eq!((r.unjudgeable, r.attempts), (1, 1));
+    assert!(r.errors.is_empty());
+    assert_eq!(f.store.writes.get(), 0);
+    assert!(f.store.verdict(&envelope(0).key).unwrap().is_none());
+}
+#[test]
+fn missing_or_refused_reads_and_unreadable_score_retries_record_no_unjudgeable_verdict() {
+    let missing = || BackendError::NotFound("gone".into());
+    let refused = || BackendError::Other("refused".into());
+    for error in [missing as fn() -> BackendError, refused] {
+        let f = Fixture::new(1);
+        f.mail.read_errors.borrow_mut().insert("0".into(), error);
+        let r = f.run(false);
+        assert_eq!((r.unjudgeable, r.errors.len(), r.exit_code()), (0, 1, 1));
+        assert!(f.store.verdict(&envelope(0).key).unwrap().is_none());
+        assert!(f.store.unjudgeable().unwrap().is_empty());
+    }
+    // A judged mail awaiting only its score keeps its verdict and stays loud.
+    let f = Fixture::new(1);
+    f.store.put_verdict(&stored(0, good())).unwrap();
+    f.mail
+        .read_errors
+        .borrow_mut()
+        .insert("0".into(), unreadable);
+    let r = f.run(false);
+    assert_eq!((r.unjudgeable, r.errors.len(), r.exit_code()), (0, 1, 1));
+    assert_eq!(
+        f.store.verdict(&envelope(0).key).unwrap().unwrap().body,
+        good()
+    );
+}
