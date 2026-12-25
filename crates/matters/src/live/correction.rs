@@ -1,5 +1,41 @@
 use super::*;
 
+/// Correct one matter receipt by id without unwinding unrelated items in its set.
+pub fn correct_single(
+    backend: &dyn CalendarBackend,
+    store: &dyn Store,
+    action: &str,
+    waiting: &str,
+    groups: &ListGroups,
+    correction_set: &str,
+    receipt_id: i64,
+) -> Result<()> {
+    let mut session = Session::census(
+        backend,
+        store,
+        crate::live::ListScope {
+            action,
+            waiting,
+            groups,
+        },
+        correction_set,
+        true,
+        false,
+    )?;
+    let history = store.calendar_changes().map_err(fail)?;
+    let receipt = history
+        .iter()
+        .find(|c| c.id == receipt_id)
+        .ok_or("missing matter receipt")?;
+    if receipt.undone_by.is_some() {
+        return Ok(());
+    }
+    let Some(CalendarUndo::Matter { uid, .. }) = &receipt.undo else {
+        return Err("receipt is not a reversible matter change".into());
+    };
+    session.correct(uid, &[receipt], &history)
+}
+
 /// Correct consecutive matter actions at this point in an ordered undo walk.
 /// Linked calendar writes belong to their metadata receipt. An unrelated row is a barrier.
 pub fn correct_run(

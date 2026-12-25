@@ -271,6 +271,227 @@ pub(super) fn walk(
     }
     Ok(Walk { stop, irreversible })
 }
+pub(super) struct SingleOutcome {
+    pub(super) set_id: Option<String>,
+    pub(super) walk: Walk,
+}
+
+pub(super) enum SingleTarget {
+    Move(i64),
+    Change(i64),
+    Pending(String),
+}
+
+/// Undo a single reversible record without closing or reversing sibling rows in its set.
+pub(super) fn single(
+    calendar: Option<&crate::calendar::Backend>,
+    lists: &crate::calendar::Lists,
+    workflow: &MailWorkflow<'_>,
+    folders: &[String],
+    target: SingleTarget,
+    ctx: &Ctx,
+) -> Result<SingleOutcome, FunctionError> {
+    let store = workflow.store;
+    let mail = workflow.writer;
+    let roles = lists
+        .todo
+        .as_deref()
+        .map(|action| (action, lists.waiting.as_deref().unwrap_or(action)));
+    fn uncertain(kind: &str, what: &str) -> String {
+        format!("the {kind} of {what} has an unverified outcome")
+    }
+    let mut irreversible = Vec::new();
+    match target {
+        SingleTarget::Move(move_id) => {
+            if move_id <= 0 {
+                return Err(FunctionError::InvalidArguments);
+            }
+            let m = failed(store.get_move(move_id))?.ok_or(FunctionError::InvalidArguments)?;
+            let source_set = m.set_id.clone();
+            let stop = if m.undone_by.is_some()
+                || m.state == core::MoveState::Rejected
+                || (m.state == core::MoveState::Executed && m.reverses.is_some())
+            {
+                None
+            } else if matches!(
+                m.state,
+                core::MoveState::Intent | core::MoveState::Unverified
+            ) {
+                Some(uncertain(
+                    if m.reverses.is_some() {
+                        "reversal"
+                    } else {
+                        "move"
+                    },
+                    &m.key.0,
+                ))
+            } else {
+                let mover = Mover::new(mail, store, folders.iter().cloned())
+                    .with_set(Some(&ctx.set_id), None);
+                match mover.undo(m.id, ctx.via()) {
+                    Ok(o) if o.state == core::MoveState::Executed => None,
+                    _ => Some(format!("mail {} could not be moved back", m.key.0)),
+                }
+            };
+            Ok(SingleOutcome {
+                set_id: source_set,
+                walk: Walk { stop, irreversible },
+            })
+        }
+        SingleTarget::Change(change_id) => {
+            if change_id <= 0 {
+                return Err(FunctionError::InvalidArguments);
+            }
+            let c =
+                failed(store.calendar_change(change_id))?.ok_or(FunctionError::InvalidArguments)?;
+            let source_set = c.set_id.clone();
+            let row = core::ChangeRecord::Calendar(c.clone());
+            // Claimed `matter_edit` child steps must be undone through their parent matter receipt.
+            if c.matter_edit && c.undone_by.is_none() && !c.rejected {
+                let claimed = failed(store.calendar_changes())?.into_iter().any(|other| {
+                    other.set_id == c.set_id
+                        && matches!(
+                            &other.undo,
+                            Some(core::calendar::CalendarUndo::Matter { steps, .. })
+                                if steps.contains(&c.id)
+                        )
+                });
+                if claimed {
+                    return Err(FunctionError::CalendarRefused(
+                        "undo the parent matter change instead of its internal to-do step".into(),
+                    ));
+                }
+            }
+            let check_scope = || {
+                if c.undo.is_none()
+                    || (c.operation != "matter"
+                        && !c
+                            .before
+                            .iter()
+                            .chain(&c.proposed)
+                            .any(|snapshot| snapshot.event.component == Component::Todo))
+                {
+                    return Ok(());
+                }
+                let matter = c.matter_edit || c.operation == "matter";
+                let scope = resolve_undo_scope(calendar, lists, roles, matter)?;
+                if !scope.contains(&c.calendar) {
+                    return Err(FunctionError::CalendarRefused(
+                        "matter set contains a to-do outside the configured lists".into(),
+                    ));
+                }
+                Ok(())
+            };
+            let stop = if c.rejected || (c.undone_by.is_some() && c.reverses.is_none()) {
+                None
+            } else if c.reverses.is_some() {
+                match c.mutation {
+                    Some(core::calendar::CalendarMutation::Applied { .. }) => None,
+                    _ => Some(uncertain("calendar reversal", &identity(&row))),
+                }
+            } else if c.undone_by.is_some() {
+                None
+            } else {
+                check_scope()?;
+                if matches!(c.undo, Some(core::calendar::CalendarUndo::Matter { .. })) {
+                    let (action, waiting) = roles.ok_or(FunctionError::CalendarUnavailable)?;
+                    let backend = calendar
+                        .ok_or(FunctionError::CalendarUnavailable)?
+                        .lock()
+                        .map_err(|_| FunctionError::CalendarFailed)?;
+                    stagecoach_matters::live::correct_single(
+                        &**backend,
+                        store,
+                        action,
+                        waiting,
+                        &lists.groups,
+                        &ctx.set_id,
+                        c.id,
+                    )
+                    .err()
+                } else if c.transfer_matter.is_some() {
+                    Some("transfer is unfinished; inspect both to-do lists".into())
+                } else if c.undo.is_some() {
+                    match crate::calendar::undo(calendar, c.id, workflow, ctx) {
+                        Ok(crate::calendar::CalendarWriteOutput::Pending(_)) => Some(format!(
+                            "the calendar change to {} now waits for your confirmation before it can be undone",
+                            identity(&row)
+                        )),
+                        Ok(crate::calendar::CalendarWriteOutput::Applied(v)) if v.rejected => {
+                            Some(format!("the calendar change to {} was refused", identity(&row)))
+                        }
+                        Ok(v) if v.incomplete() => {
+                            Some(uncertain("calendar reversal", &identity(&row)))
+                        }
+                        Ok(_) => None,
+                        Err(_) => Some(format!(
+                            "the calendar change to {} could not be undone",
+                            identity(&row)
+                        )),
+                    }
+                } else if matches!(
+                    c.mutation,
+                    Some(core::calendar::CalendarMutation::Applied { .. })
+                ) {
+                    irreversible.push(format!(
+                        "the calendar change to {} cannot be undone",
+                        identity(&row)
+                    ));
+                    None
+                } else {
+                    Some(format!(
+                        "the calendar change to {} is unfinished or unconfirmed",
+                        identity(&row)
+                    ))
+                }
+            };
+            Ok(SingleOutcome {
+                set_id: source_set,
+                walk: Walk { stop, irreversible },
+            })
+        }
+        SingleTarget::Pending(pending_id) => {
+            if pending_id.trim().is_empty() {
+                return Err(FunctionError::InvalidArguments);
+            }
+            let r = failed(store.outbox(&pending_id))?
+                .filter(|r| r.subject == ctx.subject)
+                .ok_or(FunctionError::InvalidArguments)?;
+            let source_set = Some(r.set_id.clone());
+            let state = r.state;
+            let attempt = match state {
+                stagecoach_types::OutboxState::Pending => {
+                    Some(workflow.discard_pending(ctx, &r.id).is_ok())
+                }
+                stagecoach_types::OutboxState::Saved
+                    if r.kind == stagecoach_types::OutboxKind::Draft =>
+                {
+                    Some(workflow.undo_draft(ctx, &r.id).is_ok())
+                }
+                _ => None,
+            };
+            let res = match attempt {
+                None => outbox_settled(&r, &mut irreversible),
+                Some(true) => Ok(()),
+                Some(false) => match store.outbox(&r.id).ok().flatten() {
+                    Some(now) if now.state != r.state => outbox_settled(&now, &mut irreversible),
+                    _ if r.kind == stagecoach_types::OutboxKind::Draft => {
+                        Err(format!("the draft {} could not be deleted", r.id))
+                    }
+                    _ => Err(format!("the send {} could not be discarded", r.id)),
+                },
+            };
+            Ok(SingleOutcome {
+                set_id: source_set,
+                walk: Walk {
+                    stop: res.err(),
+                    irreversible,
+                },
+            })
+        }
+    }
+}
+
 /// The outcome of an outbox row in a state the walk does not act on: terminal rows are
 /// history, a sent one is final (said, and the walk goes on), anything in flight stops the
 /// walk because a person must look.

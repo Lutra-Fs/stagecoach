@@ -853,3 +853,35 @@ test("the inline agenda answers a question with one or two offered answers, and 
   assert.ok(!button("Keep open"));
   assert.deepEqual(buttons().map((b) => b.textContent), ["Open"]);
 });
+
+test("row-level Undo reverses one move or calendar change without undoing the whole set", async () => {
+  const mixed = {
+    view: "changes",
+    set_id: "moves:mix",
+    incomplete: false,
+    changes: f.page([
+      { id: 11, key: "<a@x>", from: "Inbox", to: "Archive", state: "executed", label: "First mail" },
+      { id: 12, key: "<b@x>", from: "Inbox", to: "Archive", state: "executed", undone_by: 99, label: "Already undone" },
+      { id: 13, key: "<c@x>", from: "Inbox", to: "Archive", state: "unverified", label: "Uncertain mail" },
+    ]),
+    calendar: f.page([
+      { change_id: 21, set_id: "moves:mix", operation: "create", subject: "Dentist", calendar: "Personal", state: "executed", undo_available: true, incomplete: false },
+      { change_id: 22, set_id: "moves:mix", operation: "create", subject: "Shared", calendar: "Work", state: "executed", undo_available: false, incomplete: false },
+    ]),
+    items: f.page([]),
+  };
+  show(mixed);
+  // Only the reversible move (#11) and reversible calendar item (#21) get row-level Undo buttons.
+  assert.equal(buttons().filter((b) => b.textContent === "Undo").length, 2);
+  assert.ok(button("Undo all"));
+  answer = (p) => ({ structuredContent: p.name === "act" ? { incomplete: false, changes: f.page([]), calendar: f.page([]) } : mixed });
+  buttons().filter((b) => b.textContent === "Undo")[0].click();
+  await tick();
+  assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", move_id: 11 } });
+  assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
+  calls = [];
+  buttons().filter((b) => b.textContent === "Undo")[1].click();
+  await tick();
+  assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", change_id: 21 } });
+  assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
+});

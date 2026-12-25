@@ -6,12 +6,10 @@ use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;
 
-// The catalog measures 34,766 bytes: 30,851 before the decisions redesign, plus the `send`
-// tool (the model-visible way to prepare a send), `act` `trash`, the `status` narrowing fields
-// (`group`, `limit`) with `inbox_total`/`needs_you`/`decisions`/`pending`, the per-row
-// `suggestion` and event `review`, the agenda's `event_reviews`, and the `inline_ok` and
-// `pending_next` fields the cards and the model use to reach a waiting confirmation.
-const TOOLS_LIST_BUDGET: usize = 34_900;
+// The catalog measures 35,137 bytes: 34,766 after the decisions redesign, plus +371 bytes
+// for single-item undo (`act` `undo_item` by move_id/change_id/pending_id and `CalendarRow`'s
+// `change_id`/`undone_by` fields).
+const TOOLS_LIST_BUDGET: usize = 35_250;
 
 #[test]
 fn exact_tools_annotations_and_budgets() {

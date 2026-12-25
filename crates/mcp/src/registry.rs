@@ -123,6 +123,15 @@ pub enum ActInput {
     Undo {
         set_id: String,
     },
+    // Undo one reversible record by move_id, change_id, or pending_id (supply exactly one).
+    UndoItem {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        move_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_id: Option<String>,
+    },
 }
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -905,7 +914,7 @@ fn build_functions() -> Vec<Function> {
         entry::<StatusInput,StatusOutput>("status","One call for what needs your decision: needs_you and decisions count it; groups list it newest first. Optional group/limit narrow the rows, never the counts; follow next.",Read,Some(CARD_URI),|c,v,x|c.status(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Status(v)))),
         entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(|v| CallResult::Tool(ToolResult::Search(v)))),
         entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,None,|c,v,_|c.read(parse(v)?).map(|v| CallResult::Tool(ToolResult::Mail(v)))),
-        entry::<ActInput,ChangesOutput>("act","Move keys (archive, move, trash), create a mail event or to-do, manage a matter, or undo set_id. Trash keeps mail only until the provider purges it.",Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
+        entry::<ActInput,ChangesOutput>("act","Move keys (archive, move, trash), create a mail event or to-do, manage a matter, undo set_id, or undo_item. Trash keeps mail until provider purges it.",Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
         entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,_|c.calendar_read(ReadRequest::Agenda(parse(v)?))),
         entry::<ChangesInput,ChangesOutput>("changes","Read sets/set_id or pending_id; undo with act.",Read,Some(CARD_URI),|c,v,x|c.changes_receipt(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Changes(v)))),
         entry::<Empty,FoldersOutput>("mail.folders","List folder names.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.folders().map(CallResult::Folders)}),

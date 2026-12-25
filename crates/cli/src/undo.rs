@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 pub enum Target {
     Move(i64),
+    Change(i64),
     Set(String),
 }
 
@@ -12,9 +13,25 @@ impl FromStr for Target {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid = || "undo requires a positive move id or set id".to_owned();
+        let invalid = || "undo requires a positive move id, change:<id>, or set id".to_owned();
         if value.is_empty() || value.starts_with('-') || value.chars().any(char::is_whitespace) {
             return Err(invalid());
+        }
+        if let Some(rest) = value.strip_prefix("move:") {
+            return rest
+                .parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Self::Move)
+                .ok_or_else(invalid);
+        }
+        if let Some(rest) = value.strip_prefix("change:") {
+            return rest
+                .parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Self::Change)
+                .ok_or_else(invalid);
         }
         if let Ok(id) = value.parse::<i64>() {
             return (id > 0).then_some(Self::Move(id)).ok_or_else(invalid);
@@ -63,6 +80,27 @@ pub fn execute_set(core: &stagecoach_mcp::core::Core, set: &str) -> Result<(Valu
     Ok((result, code))
 }
 
+/// Single calendar or matter change uses Core's single-item undo and receipt format.
+pub fn execute_change(
+    core: &stagecoach_mcp::core::Core,
+    change_id: i64,
+) -> Result<(Value, i32), String> {
+    let receipt = core
+        .act_receipt(
+            stagecoach_mcp::registry::ActInput::UndoItem {
+                move_id: None,
+                change_id: Some(change_id),
+                pending_id: None,
+            },
+            &stagecoach_mcp::core::Ctx::for_cli(),
+        )
+        .map_err(|e| e.to_string())?;
+    let code = i32::from(receipt.incomplete);
+    let mut result = receipt.into_value().map_err(|e| e.to_string())?;
+    result["undo_of"] = json!(format!("change:{change_id}"));
+    Ok((result, code))
+}
+
 pub fn configured(
     cfg: &crate::config::Config,
     store: stagecoach_store::SqliteStore,
@@ -70,6 +108,7 @@ pub fn configured(
 ) -> Result<(Value, i32), String> {
     match target {
         Target::Set(set) => execute_set(&cfg.build_core(store)?, set),
+        Target::Change(id) => execute_change(&cfg.build_core(store)?, *id),
         Target::Move(id) => execute(
             &stagecoach_himalaya::Himalaya::new(cfg.backend()),
             &store,
@@ -132,10 +171,29 @@ mod tests {
     #[test]
     fn parses_existing_move_ids_and_set_ids() {
         assert!(matches!("42".parse::<Target>().unwrap(), Target::Move(42)));
+        assert!(matches!(
+            "move:42".parse::<Target>().unwrap(),
+            Target::Move(42)
+        ));
+        assert!(matches!(
+            "change:7".parse::<Target>().unwrap(),
+            Target::Change(7)
+        ));
         assert!(
             matches!("local-abc".parse::<Target>().unwrap(), Target::Set(id) if id == "local-abc")
         );
-        for value in ["", "0", "-1", "--json", " 42", "9223372036854775808"] {
+        for value in [
+            "",
+            "0",
+            "-1",
+            "--json",
+            " 42",
+            "9223372036854775808",
+            "change:0",
+            "change:-1",
+            "change:abc",
+            "move:0",
+        ] {
             assert!(value.parse::<Target>().is_err(), "{value}");
         }
     }

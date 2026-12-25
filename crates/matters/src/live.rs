@@ -17,7 +17,7 @@ mod census;
 mod completion;
 pub use completion::completion_target;
 mod correction;
-pub use correction::correct_run;
+pub use correction::{correct_run, correct_single};
 mod edit;
 mod history;
 use history::History;

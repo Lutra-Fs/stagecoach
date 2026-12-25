@@ -2575,3 +2575,176 @@ fn mail_event_is_private_idempotent_across_dates_and_undoable() {
     );
     assert!(events()["events"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn undo_item_reverses_one_move_matter_or_draft_without_touching_siblings() {
+    use stagecoach_types::{MailBackend, MailKey};
+    use std::sync::Arc;
+
+    let mail = Arc::new(FakeMail::new([
+        message(1),
+        message(2),
+        message(3),
+        message(4),
+    ]));
+    let store = SqliteStore::in_memory().unwrap();
+    let core = Core::new(Mail(mail.clone()), store, vec![])
+        .with_calendar(Box::new(two_calendars()), "UTC".into())
+        .with_todo_lists(lists().todo, lists().waiting, None)
+        .with_matters(Default::default(), vec![]);
+    let set = ctx();
+
+    // 1. Archive 2 mails in one set, then undo_item only the first move.
+    let archived = core
+        .act(
+            ActInput::Archive {
+                keys: vec!["1@fixture".into(), "2@fixture".into()],
+                folder: "Inbox".into(),
+            },
+            &set,
+        )
+        .unwrap();
+    let first_move_id = archived["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["key"] == "1@fixture")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let undone_move = core
+        .act(
+            ActInput::UndoItem {
+                move_id: Some(first_move_id),
+                change_id: None,
+                pending_id: None,
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(undone_move["incomplete"], false, "{undone_move}");
+    // Only mail 1 moved back to Inbox; mail 2 stays in Archive.
+    assert!(mail
+        .find("Inbox", &MailKey("1@fixture".into()))
+        .unwrap()
+        .is_some());
+    assert!(mail
+        .find("Archive", &MailKey("2@fixture".into()))
+        .unwrap()
+        .is_some());
+
+    // 2. Create 2 matters in the same set; changes() folds child steps, and undo_item cancels only one.
+    core.act(
+        ActInput::Todo {
+            key: "3@fixture".into(),
+            folder: "Inbox".into(),
+            due: None,
+        },
+        &set,
+    )
+    .unwrap();
+    core.act(
+        ActInput::Todo {
+            key: "4@fixture".into(),
+            folder: "Inbox".into(),
+            due: None,
+        },
+        &set,
+    )
+    .unwrap();
+    let inspected = core
+        .changes(
+            ChangesInput {
+                set_id: Some(set.set_id.clone()),
+                pending_id: None,
+            },
+            &set,
+        )
+        .unwrap();
+    let cal_rows = inspected["calendar"].as_array().unwrap();
+    assert_eq!(cal_rows.len(), 2, "{inspected}");
+    let matter_change_id = cal_rows[0]["change_id"].as_i64().unwrap();
+    let undone_matter = core
+        .act(
+            ActInput::UndoItem {
+                move_id: None,
+                change_id: Some(matter_change_id),
+                pending_id: None,
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(undone_matter["incomplete"], false, "{undone_matter}");
+    let todos = core
+        .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+            serde_json::from_value(json!({})).unwrap(),
+        ))
+        .unwrap()
+        .into_value()
+        .unwrap();
+    let statuses: Vec<_> = todos["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["status"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        statuses.iter().filter(|&&s| s == "CANCELLED").count(),
+        1,
+        "{todos}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|&&s| s != "CANCELLED").count(),
+        1,
+        "{todos}"
+    );
+
+    // 3. Save 2 drafts in one set; undo_item deletes only the first without closing the set.
+    let d1 = core.draft(draft(), &set).unwrap();
+    let d2 = core.draft(draft(), &set).unwrap();
+    let p1 = d1["pending_id"].as_str().unwrap().to_owned();
+    let p2 = d2["pending_id"].as_str().unwrap().to_owned();
+    let undone_draft = core
+        .act(
+            ActInput::UndoItem {
+                move_id: None,
+                change_id: None,
+                pending_id: Some(p1.clone()),
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(undone_draft["incomplete"], false, "{undone_draft}");
+    assert_eq!(mail.list("Drafts", 100).unwrap().len(), 1);
+    // Foreign subject cannot undo another subject's draft; invalid combinations are refused.
+    assert!(core
+        .act(
+            ActInput::UndoItem {
+                move_id: None,
+                change_id: None,
+                pending_id: Some(p2),
+            },
+            &Ctx::new("stranger"),
+        )
+        .is_err());
+    assert!(core
+        .act(
+            ActInput::UndoItem {
+                move_id: None,
+                change_id: None,
+                pending_id: None,
+            },
+            &ctx(),
+        )
+        .is_err());
+    assert!(core
+        .act(
+            ActInput::UndoItem {
+                move_id: Some(1),
+                change_id: Some(1),
+                pending_id: None,
+            },
+            &ctx(),
+        )
+        .is_err());
+}

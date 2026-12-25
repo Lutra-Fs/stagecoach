@@ -631,6 +631,34 @@ impl Core {
                 }
                 irreversible.extend(walked.irreversible);
             }
+            ActInput::UndoItem {
+                move_id,
+                change_id,
+                pending_id,
+            } => {
+                let target = match (move_id, change_id, pending_id) {
+                    (Some(id), None, None) => undo::SingleTarget::Move(id),
+                    (None, Some(id), None) => undo::SingleTarget::Change(id),
+                    (None, None, Some(id)) => undo::SingleTarget::Pending(id),
+                    _ => return Err(FunctionError::InvalidArguments),
+                };
+                let outcome = undo::single(
+                    self.calendar.as_ref(),
+                    &self.lists,
+                    &MailWorkflow {
+                        store,
+                        writer: mail,
+                    },
+                    &self.folders,
+                    target,
+                    ctx,
+                )?;
+                incomplete |= outcome.walk.stop.is_some() || !outcome.walk.irreversible.is_empty();
+                if let Some(stop) = outcome.walk.stop {
+                    stops.push((stop, outcome.set_id.unwrap_or_else(|| ctx.set_id.clone())));
+                }
+                irreversible.extend(outcome.walk.irreversible);
+            }
         }
         // The walk's stop names the set that holds the blocking item, because this call's
         // own set may hold no rows at all: an unverified item stops the walk before any

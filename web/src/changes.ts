@@ -76,18 +76,30 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
     v.add(v.add(row, "div", "", "grow"), "span", t("Waiting for your confirmation"), "subject");
     v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary");
   }
+  const runUndo = async (args: Data) => {
+    const r = await v.call("act", args);
+    if (r.undo_note || items(r.calendar).some(c => c.operation === "undo_matter"))
+      return changes(root, r, bridge);
+    await show(v, { set_id: data.set_id });
+    if (r.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
+    v.failure(r);
+  };
   for (const m of items(data.changes)) {
     const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
     v.add(main, "span", m.label ?? m.subject ?? t("Mail moves"), "subject");
     v.add(main, "p", `${m.from} → ${m.to}`, "meta");
     v.state(row, m.undone_by ? "undone" : m.state);
+    if (v.full && m.id && m.state === "executed" && !m.undone_by && !m.reverses)
+      v.button(row, t("Undo"), () => runUndo({ action: "undo_item", move_id: m.id }));
   }
   v.more(root, data.changes, t("More"), "changes", redraw);
   for (const c of items(data.calendar)) {
     const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
     v.add(main, "span", c.subject || t("Calendar change"), "subject");
     v.add(main, "p", [t(OPERATIONS[c.operation] ?? "updated"), c.calendar].filter(Boolean).join(" · "), "meta");
-    v.state(row, c.state);
+    v.state(row, c.undone_by ? "undone" : c.state);
+    if (v.full && c.change_id && c.undo_available)
+      v.button(row, t("Undo"), () => runUndo({ action: "undo_item", change_id: c.change_id }));
   }
   v.more(root, data.calendar, t("More"), "calendar", redraw);
   // A proposal too large for its page arrives as a shell first and whole later; the whole row replaces the shell.
@@ -105,14 +117,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
     items(data.calendar).some((c: Data) => c.undo_available) ||
     items(data.items).some((i: Data) => i.state === "saved");
   if (undoable)
-    v.button(bar, t("Undo all"), async () => {
-      const r = await v.call("act", { action: "undo", set_id: data.set_id });
-      if (r.undo_note || items(r.calendar).some(c => c.operation === "undo_matter"))
-        return changes(root, r, bridge);
-      await show(v, { set_id: data.set_id });
-      if (r.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
-      v.failure(r);
-    });
+    v.button(bar, t("Undo all"), () => runUndo({ action: "undo", set_id: data.set_id }));
   v.button(bar, t("Refresh"), () => show(v, { set_id: data.set_id }));
 }
 
@@ -154,7 +159,12 @@ function item(v: View, data: Data, refresh: () => Promise<void>): void {
     v.say(t("The outcome is uncertain. Check the mailbox or calendar; do not repeat it."), true);
   if (data.state === "saved")
     v.button(v.actions(), t("Undo"), async () => {
-      await v.call("act", { action: "undo", set_id: data.set_id });
+      await v.call(
+        "act",
+        data.pending_id
+          ? { action: "undo_item", pending_id: data.pending_id }
+          : { action: "undo", set_id: data.set_id },
+      );
       await refresh();
     });
   if (data.state !== "pending") return;

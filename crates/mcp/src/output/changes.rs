@@ -84,12 +84,15 @@ impl Recover for MoveRow {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CalendarRow {
+    pub change_id: i64,
     pub set_id: String,
     pub operation: String,
     pub subject: Clipped,
     pub state: ItemState,
     pub calendar: String,
     pub object_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub undone_by: Option<i64>,
     pub undo_available: bool,
     pub incomplete: bool,
     pub undo_instructions: Clipped,
@@ -315,6 +318,7 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
                 d.calendar
                     .iter()
                     .map(|r| CalendarRow {
+                        change_id: r.change_id,
                         set_id: r.set_id.clone(),
                         operation: r.operation.clone(),
                         subject: Clipped::short(&r.subject),
@@ -333,6 +337,7 @@ pub(super) fn view(d: ChangesOutput, read: bool, scope: &str) -> Result<Outcome,
                                     object_id,
                                 } => object_id.clone(),
                             }),
+                        undone_by: r.undone_by,
                         undo_available: r.undo_available,
                         incomplete: r.incomplete,
                         undo_instructions: Clipped::short(&r.undo_instructions),
