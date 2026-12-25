@@ -25,6 +25,10 @@ impl JevScorer {
     }
 }
 impl Scorer for JevScorer {
+    fn score_batch(&self, items: &[&Message]) -> Vec<Score> {
+        crate::parallel_scores(self, items)
+    }
+
     fn score(&self, mail: &Message) -> Score {
         let body = mail.body_text.trim();
         if body.is_empty() || self.config.body_chars == 0 || self.config.timeout.is_zero() {

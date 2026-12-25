@@ -359,7 +359,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             .filter(|(e, _)| !retry_keys.contains(&e.key))
             .filter_map(|(_, r)| r.as_ref().ok())
             .collect();
-        let mut results = if messages.is_empty() {
+        let results = if messages.is_empty() {
             Vec::new()
         } else {
             let examples = deps
@@ -371,8 +371,44 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             let results = deps.judge.judge_batch(&items);
             report.timings.judge.total_ms += start.elapsed().as_secs_f64() * 1000.;
             results
+        };
+        let mut to_score = Vec::new();
+        if cfg.scorer_enabled {
+            let mut judge_results = results.iter();
+            for (mail, read) in wave.iter().zip(&reads) {
+                let message = match read {
+                    Ok(message) => message,
+                    Err(BackendError::Service(_)) => break,
+                    Err(_) => continue,
+                };
+                if retry_keys.contains(&mail.key) {
+                    if matches!(verdicts[&mail.key].body, VerdictBody::Judged { .. }) {
+                        to_score.push(message);
+                    }
+                    continue;
+                }
+                match judge_results.next() {
+                    None | Some(Err(JudgeError::Configuration(_) | JudgeError::Service(_))) => {
+                        break;
+                    }
+                    Some(Ok((VerdictBody::Judged { .. }, None))) => to_score.push(message),
+                    Some(Ok(_) | Err(JudgeError::Mail(_))) => {}
+                }
+            }
+        }
+        let mut scores = if to_score.is_empty() {
+            Vec::new()
+        } else {
+            let start = Instant::now();
+            let scores = deps.scorer.score_batch(&to_score);
+            report.timings.score.total_ms += start.elapsed().as_secs_f64() * 1000.;
+            if scores.len() != to_score.len() {
+                return Err("incomplete score batch".into());
+            }
+            scores
         }
         .into_iter();
+        let mut results = results.into_iter();
         for (mail, read) in wave.iter().zip(reads) {
             let message = match read {
                 Ok(message) => message,
@@ -505,11 +541,11 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 *attachment_unread |= message.has_unread_attachments();
             }
             let score = if cfg.scorer_enabled && matches!(body, VerdictBody::Judged { .. }) {
-                let start = Instant::now();
-                let result = calibration
-                    .map(Score::Ok)
-                    .unwrap_or_else(|| deps.scorer.score(&message));
-                report.timings.score.record(start);
+                report.timings.score.count += 1;
+                let result = match calibration {
+                    Some(value) => Score::Ok(value),
+                    None => scores.next().ok_or("incomplete score batch")?,
+                };
                 match result {
                     Score::Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
                         Some(value)

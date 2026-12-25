@@ -1150,3 +1150,332 @@ fn missing_or_refused_reads_and_unreadable_score_retries_record_no_unjudgeable_v
         good()
     );
 }
+#[test]
+fn score_batch_receives_only_uncalibrated_judged_messages_and_retries() {
+    use stagecoach_sync::run::{sync, Deps};
+    use std::cell::RefCell;
+
+    struct MixedJudge;
+    impl Judge for MixedJudge {
+        fn judge(
+            &self,
+            mail: &Message,
+            _: &[Correction],
+        ) -> std::result::Result<VerdictBody, JudgeError> {
+            self.judge_with_score(mail, &[]).map(|(body, _)| body)
+        }
+        fn judge_with_score(
+            &self,
+            mail: &Message,
+            _: &[Correction],
+        ) -> std::result::Result<(VerdictBody, Option<f32>), JudgeError> {
+            if mail.envelope.key == envelope(1).key {
+                Ok((good(), Some(0.25)))
+            } else if mail.envelope.key == envelope(3).key {
+                Err(JudgeError::Mail("unjudgeable".into()))
+            } else {
+                Ok((good(), None))
+            }
+        }
+        fn model(&self) -> String {
+            "fake".into()
+        }
+        fn policy_hash(&self) -> String {
+            "p1".into()
+        }
+    }
+
+    struct BatchScorer {
+        batches: RefCell<Vec<Vec<MailKey>>>,
+    }
+    impl Scorer for BatchScorer {
+        fn score(&self, _: &Message) -> Score {
+            panic!("sync wave must call score_batch")
+        }
+        fn score_batch(&self, items: &[&Message]) -> Vec<Score> {
+            self.batches
+                .borrow_mut()
+                .push(items.iter().map(|m| m.envelope.key.clone()).collect());
+            items
+                .iter()
+                .map(|m| {
+                    if m.envelope.key == envelope(0).key {
+                        Score::Ok(0.05)
+                    } else if m.envelope.key == envelope(2).key {
+                        Score::Ok(0.15)
+                    } else if m.envelope.key == envelope(4).key {
+                        Score::Ok(0.35)
+                    } else {
+                        panic!("unexpected message in score_batch: {:?}", m.envelope.key)
+                    }
+                })
+                .collect()
+        }
+    }
+
+    let f = Fixture::new(5);
+    // Message 0 is a score-only retry (judged, score: None).
+    f.store.put_verdict(&stored(0, good())).unwrap();
+    let scorer = BatchScorer {
+        batches: RefCell::new(Vec::new()),
+    };
+    let r = sync(
+        Deps {
+            mail: &f.mail,
+            store: &f.store,
+            judge: &MixedJudge,
+            scorer: &scorer,
+            notify: &f.notify,
+            mover: stagecoach_journal::Mover::new(
+                &f.mail,
+                &f.store,
+                f.cfg.auto_move.folders.iter().cloned(),
+            ),
+        },
+        &f.cfg,
+        false,
+    );
+    let batches = scorer.batches.borrow();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0],
+        vec![envelope(4).key, envelope(2).key, envelope(0).key]
+    );
+    assert_eq!(r.timings.score.count, 4);
+    assert_eq!(
+        f.store.verdict(&envelope(0).key).unwrap().unwrap().score,
+        Some(0.05)
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(1).key).unwrap().unwrap().score,
+        Some(0.25)
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(2).key).unwrap().unwrap().score,
+        Some(0.15)
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(3).key).unwrap().unwrap().score,
+        None
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(4).key).unwrap().unwrap().score,
+        Some(0.35)
+    );
+}
+#[test]
+fn score_batch_stops_at_fatal_read_or_judge_error_mid_wave() {
+    use stagecoach_sync::run::{sync, Deps};
+    use std::cell::RefCell;
+
+    struct RecordingScorer {
+        batches: RefCell<Vec<Vec<MailKey>>>,
+    }
+    impl Scorer for RecordingScorer {
+        fn score(&self, _: &Message) -> Score {
+            panic!("sync wave must call score_batch")
+        }
+        fn score_batch(&self, items: &[&Message]) -> Vec<Score> {
+            self.batches
+                .borrow_mut()
+                .push(items.iter().map(|m| m.envelope.key.clone()).collect());
+            vec![Score::Ok(0.1); items.len()]
+        }
+    }
+
+    // Fatal BackendError::Service mid-wave (wave order is newest-first: 3, 2, 1, 0).
+    let f = Fixture::new(4);
+    f.mail
+        .read_errors
+        .borrow_mut()
+        .insert("1".into(), || BackendError::Service("imap down".into()));
+    let scorer = RecordingScorer {
+        batches: RefCell::new(Vec::new()),
+    };
+    let r = sync(
+        Deps {
+            mail: &f.mail,
+            store: &f.store,
+            judge: &f.judge,
+            scorer: &scorer,
+            notify: &f.notify,
+            mover: stagecoach_journal::Mover::new(
+                &f.mail,
+                &f.store,
+                f.cfg.auto_move.folders.iter().cloned(),
+            ),
+        },
+        &f.cfg,
+        false,
+    );
+    assert_eq!(r.exit_code(), 1);
+    assert_eq!(
+        scorer.batches.borrow().as_slice(),
+        &[vec![envelope(3).key, envelope(2).key]]
+    );
+    assert!(f.store.verdict(&envelope(3).key).unwrap().is_some());
+    assert!(f.store.verdict(&envelope(2).key).unwrap().is_some());
+    assert!(f.store.verdict(&envelope(1).key).unwrap().is_none());
+    assert!(f.store.verdict(&envelope(0).key).unwrap().is_none());
+
+    // Fatal JudgeError::Service mid-wave stops before remaining messages.
+    let f = Fixture::new(4);
+    f.judge.service_after.set(Some(2));
+    let scorer = RecordingScorer {
+        batches: RefCell::new(Vec::new()),
+    };
+    let r = sync(
+        Deps {
+            mail: &f.mail,
+            store: &f.store,
+            judge: &f.judge,
+            scorer: &scorer,
+            notify: &f.notify,
+            mover: stagecoach_journal::Mover::new(
+                &f.mail,
+                &f.store,
+                f.cfg.auto_move.folders.iter().cloned(),
+            ),
+        },
+        &f.cfg,
+        false,
+    );
+    assert_eq!(r.exit_code(), 1);
+    assert_eq!(
+        scorer.batches.borrow().as_slice(),
+        &[vec![envelope(3).key, envelope(2).key]]
+    );
+    assert!(f.store.verdict(&envelope(1).key).unwrap().is_none());
+    assert!(f.store.verdict(&envelope(0).key).unwrap().is_none());
+
+    // Fatal JudgeError::Configuration mid-wave stops before remaining messages.
+    struct ConfigFailOnSecond;
+    impl Judge for ConfigFailOnSecond {
+        fn judge(
+            &self,
+            mail: &Message,
+            _: &[Correction],
+        ) -> std::result::Result<VerdictBody, JudgeError> {
+            if mail.envelope.key == envelope(1).key {
+                Err(JudgeError::Configuration("bad key".into()))
+            } else {
+                Ok(good())
+            }
+        }
+        fn model(&self) -> String {
+            "fake".into()
+        }
+        fn policy_hash(&self) -> String {
+            "p1".into()
+        }
+    }
+    let f = Fixture::new(3);
+    let scorer = RecordingScorer {
+        batches: RefCell::new(Vec::new()),
+    };
+    let r = sync(
+        Deps {
+            mail: &f.mail,
+            store: &f.store,
+            judge: &ConfigFailOnSecond,
+            scorer: &scorer,
+            notify: &f.notify,
+            mover: stagecoach_journal::Mover::new(
+                &f.mail,
+                &f.store,
+                f.cfg.auto_move.folders.iter().cloned(),
+            ),
+        },
+        &f.cfg,
+        false,
+    );
+    assert_eq!(r.exit_code(), 1);
+    assert_eq!(scorer.batches.borrow().as_slice(), &[vec![envelope(2).key]]);
+    assert!(f.store.verdict(&envelope(2).key).unwrap().is_some());
+    assert!(f.store.verdict(&envelope(1).key).unwrap().is_none());
+    assert!(f.store.verdict(&envelope(0).key).unwrap().is_none());
+}
+#[test]
+fn incomplete_score_batch_errors_and_failing_scores_alert_once() {
+    use stagecoach_sync::run::{sync, Deps};
+
+    struct ShortBatchScorer;
+    impl Scorer for ShortBatchScorer {
+        fn score(&self, _: &Message) -> Score {
+            Score::Ok(0.1)
+        }
+        fn score_batch(&self, _: &[&Message]) -> Vec<Score> {
+            vec![Score::Ok(0.1)]
+        }
+    }
+    let f = Fixture::new(2);
+    let r = sync(
+        Deps {
+            mail: &f.mail,
+            store: &f.store,
+            judge: &f.judge,
+            scorer: &ShortBatchScorer,
+            notify: &f.notify,
+            mover: stagecoach_journal::Mover::new(
+                &f.mail,
+                &f.store,
+                f.cfg.auto_move.folders.iter().cloned(),
+            ),
+        },
+        &f.cfg,
+        false,
+    );
+    assert_eq!(r.exit_code(), 1);
+    assert!(
+        r.errors
+            .iter()
+            .any(|e| e.contains("incomplete score batch")),
+        "expected incomplete score batch error, got {:?}",
+        r.errors
+    );
+    assert!(f.store.verdict(&envelope(0).key).unwrap().is_none());
+    assert!(f.store.verdict(&envelope(1).key).unwrap().is_none());
+
+    struct FailingBatchScorer;
+    impl Scorer for FailingBatchScorer {
+        fn score(&self, _: &Message) -> Score {
+            Score::Failing
+        }
+        fn score_batch(&self, _: &[&Message]) -> Vec<Score> {
+            vec![Score::Failing, Score::Ok(f32::NAN)]
+        }
+    }
+    let f = Fixture::new(2);
+    let r = sync(
+        Deps {
+            mail: &f.mail,
+            store: &f.store,
+            judge: &f.judge,
+            scorer: &FailingBatchScorer,
+            notify: &f.notify,
+            mover: stagecoach_journal::Mover::new(
+                &f.mail,
+                &f.store,
+                f.cfg.auto_move.folders.iter().cloned(),
+            ),
+        },
+        &f.cfg,
+        false,
+    );
+    assert_eq!(r.timings.score.count, 2);
+    assert_eq!(
+        r.alerts
+            .iter()
+            .filter(|(title, _)| title == "Scorer unavailable")
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(0).key).unwrap().unwrap().score,
+        None
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(1).key).unwrap().unwrap().score,
+        None
+    );
+}

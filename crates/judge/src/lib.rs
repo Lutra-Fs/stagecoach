@@ -10,13 +10,36 @@ mod scorer;
 
 pub use llm::{JudgeConfig, LlmJudge};
 pub use scorer::{JevConfig, JevScorer, QUESTION};
-use stagecoach_types::{Correction, Judge, JudgeError, Message, VerdictBody};
+use stagecoach_types::{Correction, Judge, JudgeError, Message, Score, Scorer, VerdictBody};
 
 fn parallel_judgments(
     judge: &(impl Judge + Sync),
     items: &[(&Message, &[Correction])],
 ) -> Vec<Result<(VerdictBody, Option<f32>), JudgeError>> {
     parallel_judgments_with(judge, items, 8)
+}
+
+fn parallel_scores(scorer: &(impl Scorer + Sync), items: &[&Message]) -> Vec<Score> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(items.len().div_ceil(8).max(1))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|mail| scorer.score(mail))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("scorer worker panicked"))
+            .collect()
+    })
 }
 
 fn parallel_judgments_with(

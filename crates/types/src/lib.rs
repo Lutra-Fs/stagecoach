@@ -327,6 +327,10 @@ pub enum Score {
 
 pub trait Scorer {
     fn score(&self, mail: &Message) -> Score;
+    /// Results follow input order.
+    fn score_batch(&self, items: &[&Message]) -> Vec<Score> {
+        items.iter().map(|mail| self.score(mail)).collect()
+    }
 }
 
 // ------------------------------------------------------------------ decisions and moves
