@@ -355,31 +355,32 @@ impl Core {
         subject: &str,
     ) -> Result<Vec<PendingRef>, FunctionError> {
         let state = failed(self.state.lock())?;
-        Ok(
-            pending_confirmations(&*state.1, subject, chrono::Utc::now().timestamp())?
-                .into_iter()
-                .filter(|p| p.set_id == set_id)
-                .collect(),
-        )
+        Ok(failed(
+            state
+                .1
+                .pending_outbox(Some(set_id), subject, chrono::Utc::now().timestamp()),
+        )?
+        .into_iter()
+        .map(|row| PendingRef {
+            pending_id: row.id,
+            set_id: row.set_id,
+            expires_at: row.expires,
+        })
+        .collect())
     }
     pub(crate) fn ensure_run_settled(&self, ctx: &Ctx) -> Result<(), FunctionError> {
         let state = failed(self.state.lock())?;
-        let read_set = || failed(state.1.changes(Some(&ctx.set_id), &ctx.subject));
-        let mut rows = read_set()?;
+        let mut status = failed(state.1.set_move_status(&ctx.set_id))?;
         // A lost move reply may already have changed the mailbox. Resolve the intent
         // before the next write proceeds.
-        if rows.iter().any(
-            |row| matches!(row, core::ChangeRecord::Move(m) if m.state == core::MoveState::Intent),
-        ) {
+        if status.has_intent_move {
             check_reconciliation(
                 Mover::new(&*state.0, &*state.1, self.folders.iter().cloned()).reconcile(),
             )?;
-            rows = read_set()?;
+            status = failed(state.1.set_move_status(&ctx.set_id))?;
         }
         // An ambiguous move in this run's set halts the run, also after a caught error.
-        if rows.iter().any(
-            |row| matches!(row, core::ChangeRecord::Move(m) if m.state == core::MoveState::Unverified),
-        ) {
+        if status.has_unverified_move {
             return Err(FunctionError::OperationFailed);
         }
         Ok(())
@@ -1286,41 +1287,14 @@ fn pending_confirmations(
     subject: &str,
     now: i64,
 ) -> Result<Vec<PendingRef>, FunctionError> {
-    let mut outbox: Vec<_> = failed(store.changes(None, subject))?
+    Ok(failed(store.pending_outbox(None, subject, now))?
         .into_iter()
-        .filter_map(|row| match row {
-            core::ChangeRecord::Outbox(r) => Some(r),
-            _ => None,
-        })
-        .collect();
-    outbox.reverse();
-    let mut closed: std::collections::HashMap<&str, bool> = Default::default();
-    let mut pending = Vec::new();
-    for row in outbox
-        .iter()
-        .filter(|r| r.state == core::OutboxState::Pending && r.expires > now)
-    {
-        match closed.entry(&row.set_id) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                if *entry.get() {
-                    continue;
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let shut = failed(store.set_is_closed(&row.set_id))?;
-                entry.insert(shut);
-                if shut {
-                    continue;
-                }
-            }
-        }
-        pending.push(PendingRef {
-            pending_id: row.id.clone(),
-            set_id: row.set_id.clone(),
+        .map(|row| PendingRef {
+            pending_id: row.id,
+            set_id: row.set_id,
             expires_at: row.expires,
-        });
-    }
-    Ok(pending)
+        })
+        .collect())
 }
 /// The groups of `status` in the order a person meets them. The first four ask something of
 /// the person; `waiting` and freshly arrived mail do not.

@@ -407,6 +407,21 @@ pub struct OutboxRecord {
     pub at: i64,
 }
 
+/// Narrow view of a pending confirmation row, excluding private payload and token material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOutbox {
+    pub id: String,
+    pub set_id: String,
+    pub expires: i64,
+}
+
+/// Narrow move-settlement summary for one change set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SetMoveStatus {
+    pub has_intent_move: bool,
+    pub has_unverified_move: bool,
+}
+
 mod change;
 pub use change::{ChangeRecord, OutboxKind, OutboxState};
 
@@ -513,6 +528,58 @@ pub trait Store {
         set_id: Option<&str>,
         subject: &str,
     ) -> anyhow_free::Result<Vec<ChangeRecord>>;
+    /// Pending, unexpired outbox rows in open sets for this subject, oldest creation sequence first.
+    fn pending_outbox(
+        &self,
+        set_id: Option<&str>,
+        subject: &str,
+        now: i64,
+    ) -> anyhow_free::Result<Vec<PendingOutbox>> {
+        let mut outbox: Vec<_> = self
+            .changes(set_id, subject)?
+            .into_iter()
+            .filter_map(|row| match row {
+                ChangeRecord::Outbox(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        outbox.reverse();
+        let mut closed = std::collections::HashMap::new();
+        let mut pending = Vec::new();
+        for row in outbox
+            .into_iter()
+            .filter(|r| r.state == OutboxState::Pending && r.expires > now)
+        {
+            let is_closed = match closed.entry(row.set_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    *entry.insert(self.set_is_closed(&row.set_id)?)
+                }
+            };
+            if !is_closed {
+                pending.push(PendingOutbox {
+                    id: row.id,
+                    set_id: row.set_id,
+                    expires: row.expires,
+                });
+            }
+        }
+        Ok(pending)
+    }
+    /// Whether one change set currently contains any `Intent` or `Unverified` mail moves.
+    fn set_move_status(&self, set_id: &str) -> anyhow_free::Result<SetMoveStatus> {
+        let mut status = SetMoveStatus::default();
+        for row in self.changes(Some(set_id), "")? {
+            if let ChangeRecord::Move(m) = row {
+                match m.state {
+                    MoveState::Intent => status.has_intent_move = true,
+                    MoveState::Unverified => status.has_unverified_move = true,
+                    _ => {}
+                }
+            }
+        }
+        Ok(status)
+    }
 
     /// Seal this set before undo only if every outbox item is visible to this subject.
     fn close_set(&self, set: &str, subject: &str, at: i64) -> anyhow_free::Result<()>;

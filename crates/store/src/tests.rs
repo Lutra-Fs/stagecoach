@@ -1148,3 +1148,497 @@ fn event_reviews_are_typed_json_in_settings_without_a_schema_change() {
     invalid.start = "next Tuesday".into();
     assert_eq!(invalid.needs_review(), Some("invalid_time"));
 }
+
+fn query_plan(store: &SqliteStore, sql: &str) -> Vec<String> {
+    let db = store.db().unwrap();
+    let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+}
+
+#[test]
+fn targeted_queries_use_indexes_without_table_scans_and_keep_read_only_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("indexed.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+
+    let pending_all_plan = query_plan(
+        &store,
+        "SELECT o.id, o.set_id, o.expires
+         FROM outbox o
+         WHERE o.subject='owner' AND o.state='pending' AND o.expires>100
+           AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
+         ORDER BY o.seq ASC",
+    );
+    let pending_all_text = pending_all_plan.join("\n");
+    assert!(
+        pending_all_text.contains("USING INDEX outbox_subject_pending"),
+        "expected outbox_subject_pending in plan:\n{pending_all_text}"
+    );
+    assert!(
+        !pending_all_text.contains("SCAN outbox"),
+        "unexpected full table scan on outbox:\n{pending_all_text}"
+    );
+    assert!(
+        !pending_all_text.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort:\n{pending_all_text}"
+    );
+
+    let pending_set_plan = query_plan(
+        &store,
+        "SELECT o.id, o.set_id, o.expires
+         FROM outbox o
+         WHERE o.set_id='s1' AND o.subject='owner' AND o.state='pending' AND o.expires>100
+           AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
+         ORDER BY o.seq ASC",
+    );
+    let pending_set_text = pending_set_plan.join("\n");
+    assert!(
+        pending_set_text.contains("USING INDEX outbox_set")
+            || pending_set_text.contains("USING INDEX outbox_subject_pending"),
+        "expected outbox_set or outbox_subject_pending in plan:\n{pending_set_text}"
+    );
+    assert!(
+        !pending_set_text.contains("SCAN outbox"),
+        "unexpected full table scan on outbox:\n{pending_set_text}"
+    );
+
+    let move_status_plan = query_plan(
+        &store,
+        "SELECT
+           EXISTS(SELECT 1 FROM moves WHERE set_id='s1' AND state='\"intent\"'),
+           EXISTS(SELECT 1 FROM moves WHERE set_id='s1' AND state='\"unverified\"')",
+    );
+    let move_status_text = move_status_plan.join("\n");
+    assert!(
+        move_status_text.contains("USING INDEX move_set"),
+        "expected move_set in plan:\n{move_status_text}"
+    );
+    assert!(
+        !move_status_text.contains("SCAN moves"),
+        "unexpected full table scan on moves:\n{move_status_text}"
+    );
+
+    let single_set_changes_plan = query_plan(
+        &store,
+        "SELECT kind, at, body FROM (
+           SELECT 'move' AS kind, at, seq, json_object('id',id) AS body FROM moves WHERE set_id='s1'
+           UNION ALL
+           SELECT 'calendar' AS kind, at, seq, body FROM calendar_changes WHERE set_id='s1'
+           UNION ALL
+           SELECT 'outbox' AS kind, at, seq, json_object('id',id) AS body FROM outbox WHERE set_id='s1' AND subject='owner'
+         ) ORDER BY seq DESC",
+    );
+    let changes_text = single_set_changes_plan.join("\n");
+    for idx in [
+        "USING INDEX move_set",
+        "USING INDEX calendar_set",
+        "USING INDEX outbox_set",
+    ] {
+        assert!(
+            changes_text.contains(idx),
+            "expected {idx} in plan:\n{changes_text}"
+        );
+    }
+    for scan in ["SCAN moves", "SCAN calendar_changes", "SCAN outbox"] {
+        assert!(
+            !changes_text.contains(scan),
+            "unexpected {scan} in plan:\n{changes_text}"
+        );
+    }
+
+    // Existing v2 database lacking outbox_subject_pending: open_read_only must not write DDL,
+    // and open() must add the index while keeping user_version == 2.
+    store
+        .db()
+        .unwrap()
+        .execute("DROP INDEX outbox_subject_pending", [])
+        .unwrap();
+    drop(store);
+
+    let ro = SqliteStore::open_read_only(&path).unwrap();
+    let has_index = |s: &SqliteStore| -> bool {
+        s.db()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='outbox_subject_pending')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert!(!has_index(&ro));
+    assert!(ro.pending_outbox(None, "owner", 0).unwrap().is_empty());
+    drop(ro);
+
+    let rw = SqliteStore::open(&path).unwrap();
+    assert!(has_index(&rw));
+    let version: i64 = rw
+        .db()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn pending_outbox_and_set_move_status_match_full_change_semantics() {
+    let store = SqliteStore::in_memory().unwrap();
+    let now = 1_000;
+
+    let make_outbox = |id: &str,
+                       set_id: &str,
+                       subject: &str,
+                       kind: OutboxKind,
+                       state: OutboxState,
+                       expires: i64| OutboxRecord {
+        id: id.into(),
+        set_id: set_id.into(),
+        subject: subject.into(),
+        kind,
+        state,
+        payload: "{\"body\":\"hello\"}".into(),
+        backend_id: None,
+        token_hash: None,
+        expires,
+        result: None,
+        at: 500,
+    };
+
+    // Pending rows across kinds, sets, expiry boundaries, subjects, and closed sets.
+    store
+        .insert_outbox(&make_outbox(
+            "p-first",
+            "set-a",
+            "owner",
+            OutboxKind::Send,
+            OutboxState::Pending,
+            now + 1,
+        ))
+        .unwrap();
+    store
+        .insert_outbox(&make_outbox(
+            "p-expired-eq",
+            "set-a",
+            "owner",
+            OutboxKind::Send,
+            OutboxState::Pending,
+            now,
+        ))
+        .unwrap();
+    store
+        .insert_outbox(&make_outbox(
+            "p-expired-lt",
+            "set-a",
+            "owner",
+            OutboxKind::Event,
+            OutboxState::Pending,
+            now - 10,
+        ))
+        .unwrap();
+    store
+        .insert_outbox(&make_outbox(
+            "p-other-subject",
+            "set-a",
+            "stranger",
+            OutboxKind::Send,
+            OutboxState::Pending,
+            now + 50,
+        ))
+        .unwrap();
+    store
+        .insert_outbox(&make_outbox(
+            "p-closed-set",
+            "set-closed",
+            "owner",
+            OutboxKind::Event,
+            OutboxState::Pending,
+            now + 50,
+        ))
+        .unwrap();
+    store.close_set("set-closed", "owner", now).unwrap();
+    store
+        .insert_outbox(&make_outbox(
+            "p-second",
+            "set-b",
+            "owner",
+            OutboxKind::Event,
+            OutboxState::Pending,
+            now + 10,
+        ))
+        .unwrap();
+    store
+        .insert_outbox(&make_outbox(
+            "p-third",
+            "set-a",
+            "owner",
+            OutboxKind::Draft,
+            OutboxState::Pending,
+            now + 20,
+        ))
+        .unwrap();
+
+    // Non-pending states should never appear in pending_outbox.
+    for (idx, state) in [
+        OutboxState::Sending,
+        OutboxState::Confirmed,
+        OutboxState::Unverified,
+        OutboxState::Discarded,
+        OutboxState::Rejected,
+        OutboxState::Saving,
+        OutboxState::Saved,
+        OutboxState::Deleting,
+        OutboxState::Deleted,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store
+            .insert_outbox(&make_outbox(
+                &format!("non-pending-{idx}"),
+                "set-a",
+                "owner",
+                OutboxKind::Send,
+                state,
+                now + 100,
+            ))
+            .unwrap();
+    }
+
+    assert_eq!(
+        store.pending_outbox(None, "owner", now).unwrap(),
+        vec![
+            PendingOutbox {
+                id: "p-first".into(),
+                set_id: "set-a".into(),
+                expires: now + 1,
+            },
+            PendingOutbox {
+                id: "p-second".into(),
+                set_id: "set-b".into(),
+                expires: now + 10,
+            },
+            PendingOutbox {
+                id: "p-third".into(),
+                set_id: "set-a".into(),
+                expires: now + 20,
+            },
+        ]
+    );
+    assert_eq!(
+        store.pending_outbox(Some("set-a"), "owner", now).unwrap(),
+        vec![
+            PendingOutbox {
+                id: "p-first".into(),
+                set_id: "set-a".into(),
+                expires: now + 1,
+            },
+            PendingOutbox {
+                id: "p-third".into(),
+                set_id: "set-a".into(),
+                expires: now + 20,
+            },
+        ]
+    );
+    assert!(store
+        .pending_outbox(Some("set-closed"), "owner", now)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store.pending_outbox(None, "stranger", now).unwrap(),
+        vec![PendingOutbox {
+            id: "p-other-subject".into(),
+            set_id: "set-a".into(),
+            expires: now + 50,
+        }]
+    );
+
+    // Move states across sets.
+    let intent = |key_id: &str, set: &'static str| MoveIntent {
+        key: Box::leak(Box::new(MailKey(key_id.into()))),
+        from: INBOX,
+        to: ARCHIVE,
+        via: "mcp",
+        at: now,
+        set_id: Some(set),
+        label: None,
+    };
+    let m_exec = store.begin_move(intent("m1", "moves-clean"), None).unwrap();
+    store.finish_move(m_exec, MoveState::Executed).unwrap();
+    store.record_rejected(intent("m2", "moves-clean")).unwrap();
+    assert_eq!(
+        store.set_move_status("moves-clean").unwrap(),
+        SetMoveStatus {
+            has_intent_move: false,
+            has_unverified_move: false,
+        }
+    );
+
+    let _m_intent = store
+        .begin_move(intent("m3", "moves-intent"), None)
+        .unwrap();
+    assert_eq!(
+        store.set_move_status("moves-intent").unwrap(),
+        SetMoveStatus {
+            has_intent_move: true,
+            has_unverified_move: false,
+        }
+    );
+
+    let m_unv = store
+        .begin_move(intent("m4", "moves-unverified"), None)
+        .unwrap();
+    store.finish_move(m_unv, MoveState::Unverified).unwrap();
+    assert_eq!(
+        store.set_move_status("moves-unverified").unwrap(),
+        SetMoveStatus {
+            has_intent_move: false,
+            has_unverified_move: true,
+        }
+    );
+
+    let _m_both_1 = store.begin_move(intent("m5", "moves-both"), None).unwrap();
+    let m_both_2 = store.begin_move(intent("m6", "moves-both"), None).unwrap();
+    store.finish_move(m_both_2, MoveState::Unverified).unwrap();
+    assert_eq!(
+        store.set_move_status("moves-both").unwrap(),
+        SetMoveStatus {
+            has_intent_move: true,
+            has_unverified_move: true,
+        }
+    );
+
+    // Single-set changes() returns rows in seq DESC order and respects subject isolation.
+    let set_a_owner = store.changes(Some("set-a"), "owner").unwrap();
+    assert!(set_a_owner.iter().all(|row| match row {
+        ChangeRecord::Outbox(o) => o.set_id == "set-a" && o.subject == "owner",
+        _ => false,
+    }));
+    assert_eq!(set_a_owner.len(), 13);
+    let set_a_stranger = store.changes(Some("set-a"), "stranger").unwrap();
+    assert_eq!(set_a_stranger.len(), 1);
+}
+
+#[test]
+fn targeted_queries_stay_fast_with_large_history_and_64k_payloads() {
+    let store = SqliteStore::in_memory().unwrap();
+    let now = 2_000;
+    let big_payload = format!("{{\"body\":\"{}\"}}", "a".repeat(65_000));
+
+    // Seed thousands of historical rows across moves and 64 KiB outbox payloads in one transaction.
+    {
+        let mut db = store.db().unwrap();
+        let tx = super::write_transaction(&mut db).unwrap();
+        let executed = super::encode(&MoveState::Executed).unwrap();
+        let mut seq = 1_i64;
+        for i in 0..1_500 {
+            tx.execute(
+                "INSERT INTO moves(key,source,destination,via,state,at,set_id,seq)
+                 VALUES(?1,'Inbox','Archive','sync',?2,1000,?3,?4)",
+                rusqlite::params![
+                    format!("hist-{i}@example.test"),
+                    executed,
+                    format!("old-set-{}", i / 5),
+                    seq
+                ],
+            )
+            .unwrap();
+            seq += 1;
+        }
+        for i in 0..250 {
+            tx.execute(
+                "INSERT INTO outbox(id,set_id,subject,kind,state,payload,expires,at,seq)
+                 VALUES(?1,?2,'owner','send','confirmed',?3,1500,1000,?4)",
+                rusqlite::params![
+                    format!("hist-outbox-{i}"),
+                    format!("old-outbox-set-{i}"),
+                    big_payload,
+                    seq
+                ],
+            )
+            .unwrap();
+            seq += 1;
+        }
+        tx.execute("UPDATE change_seq SET next=?1 WHERE slot=0", [seq])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // Add one active set with a pending 64 KiB outbox item and one executed move.
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "active-pending".into(),
+            set_id: "active-set".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: big_payload,
+            backend_id: None,
+            token_hash: None,
+            expires: now + 600,
+            result: None,
+            at: now,
+        })
+        .unwrap();
+    let move_id = store
+        .begin_move(
+            MoveIntent {
+                key: &MailKey("active@example.test".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "mcp",
+                at: now,
+                set_id: Some("active-set"),
+                label: None,
+            },
+            None,
+        )
+        .unwrap();
+    store.finish_move(move_id, MoveState::Executed).unwrap();
+
+    let t_full = std::time::Instant::now();
+    let full_rows = store.changes(None, "owner").unwrap();
+    let full_elapsed = t_full.elapsed();
+    assert!(!full_rows.is_empty());
+
+    let t_pending_all = std::time::Instant::now();
+    let pending_all = store.pending_outbox(None, "owner", now).unwrap();
+    let pending_all_elapsed = t_pending_all.elapsed();
+    assert_eq!(pending_all.len(), 1);
+    assert_eq!(pending_all[0].id, "active-pending");
+
+    let t_pending_set = std::time::Instant::now();
+    let pending_set = store
+        .pending_outbox(Some("active-set"), "owner", now)
+        .unwrap();
+    let pending_set_elapsed = t_pending_set.elapsed();
+    assert_eq!(pending_set, pending_all);
+
+    let t_move_status = std::time::Instant::now();
+    let status = store.set_move_status("active-set").unwrap();
+    let move_status_elapsed = t_move_status.elapsed();
+    assert_eq!(status, SetMoveStatus::default());
+
+    let t_single_changes = std::time::Instant::now();
+    let single_changes = store.changes(Some("active-set"), "owner").unwrap();
+    let single_changes_elapsed = t_single_changes.elapsed();
+    assert_eq!(single_changes.len(), 2);
+
+    eprintln!(
+        "benchmark (1500 moves + 250x64KiB outbox): changes(None)={full_elapsed:?}, \
+         pending_outbox(None)={pending_all_elapsed:?}, \
+         pending_outbox(Some)={pending_set_elapsed:?}, \
+         set_move_status={move_status_elapsed:?}, \
+         changes(Some)={single_changes_elapsed:?}"
+    );
+    assert!(
+        pending_all_elapsed < full_elapsed,
+        "expected pending_outbox(None) ({pending_all_elapsed:?}) < changes(None) ({full_elapsed:?})"
+    );
+    assert!(
+        move_status_elapsed < full_elapsed,
+        "expected set_move_status ({move_status_elapsed:?}) < changes(None) ({full_elapsed:?})"
+    );
+}

@@ -495,25 +495,8 @@ impl Store for SqliteStore {
     }
     fn changes(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<ChangeRecord>> {
         let db = self.db()?;
-        let mut stmt = db.prepare("WITH records(kind,set_id,at,seq,id,body) AS (
-          SELECT 'move',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'label',label,'key',key,'from',source,'to',destination,'via',via,'state',json(state),'undone_by',undone_by,'reverses',reverses,'at',at) FROM moves WHERE set_id IS NOT NULL
-          UNION ALL SELECT 'calendar',set_id,at,seq,id,body FROM calendar_changes WHERE set_id IS NOT NULL
-          UNION ALL SELECT 'outbox',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) FROM outbox WHERE subject=?2
-        ), recent AS (SELECT set_id FROM records GROUP BY set_id ORDER BY MAX(seq) DESC, set_id DESC LIMIT 20)
-        SELECT kind,at,body FROM records WHERE (?1 IS NOT NULL AND set_id=?1) OR (?1 IS NULL AND set_id IN (SELECT set_id FROM recent)) OR (?1 IS NULL AND kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch()
-          AND NOT EXISTS (SELECT 1 FROM closed_sets closed WHERE closed.set_id=records.set_id)
-          ORDER BY at DESC,id DESC LIMIT 20)) ORDER BY seq DESC").map_err(err)?;
-        let rows = stmt
-            .query_map(params![set_id, subject], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(err)?;
-        rows.map(|r| {
-            let (kind, at, body) = r.map_err(err)?;
+        let decode_row = |row: rusqlite::Result<(String, i64, String)>| {
+            let (kind, at, body) = row.map_err(err)?;
             match kind.as_str() {
                 "move" => decode(body).map(ChangeRecord::Move),
                 "calendar" => decode::<calendar::CalendarChange>(body).map(|mut c| {
@@ -524,8 +507,114 @@ impl Store for SqliteStore {
                 }),
                 _ => decode(body).map(ChangeRecord::Outbox),
             }
+        };
+        if let Some(set_id) = set_id {
+            let mut stmt = db
+                .prepare(
+                    "SELECT kind, at, body FROM (
+                      SELECT 'move' AS kind, at, seq, json_object('id',id,'set_id',set_id,'label',label,'key',key,'from',source,'to',destination,'via',via,'state',json(state),'undone_by',undone_by,'reverses',reverses,'at',at) AS body
+                      FROM moves WHERE set_id=?1
+                      UNION ALL
+                      SELECT 'calendar' AS kind, at, seq, body
+                      FROM calendar_changes WHERE set_id=?1
+                      UNION ALL
+                      SELECT 'outbox' AS kind, at, seq, json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) AS body
+                      FROM outbox WHERE set_id=?1 AND subject=?2
+                    ) ORDER BY seq DESC",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![set_id, subject], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(err)?;
+            return rows.map(decode_row).collect();
+        }
+        let mut stmt = db.prepare("WITH records(kind,set_id,at,seq,id,body) AS (
+          SELECT 'move',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'label',label,'key',key,'from',source,'to',destination,'via',via,'state',json(state),'undone_by',undone_by,'reverses',reverses,'at',at) FROM moves WHERE set_id IS NOT NULL
+          UNION ALL SELECT 'calendar',set_id,at,seq,id,body FROM calendar_changes WHERE set_id IS NOT NULL
+          UNION ALL SELECT 'outbox',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) FROM outbox WHERE subject=?1
+        ), recent AS (SELECT set_id FROM records GROUP BY set_id ORDER BY MAX(seq) DESC, set_id DESC LIMIT 20)
+        SELECT kind,at,body FROM records WHERE set_id IN (SELECT set_id FROM recent) OR (kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch()
+          AND NOT EXISTS (SELECT 1 FROM closed_sets closed WHERE closed.set_id=records.set_id)
+          ORDER BY at DESC,id DESC LIMIT 20)) ORDER BY seq DESC").map_err(err)?;
+        let rows = stmt
+            .query_map(params![subject], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(err)?;
+        rows.map(decode_row).collect()
+    }
+    fn pending_outbox(
+        &self,
+        set_id: Option<&str>,
+        subject: &str,
+        now: i64,
+    ) -> Result<Vec<PendingOutbox>> {
+        let db = self.db()?;
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok(PendingOutbox {
+                id: r.get(0)?,
+                set_id: r.get(1)?,
+                expires: r.get(2)?,
+            })
+        };
+        if let Some(set_id) = set_id {
+            let mut stmt = db
+                .prepare(
+                    "SELECT o.id, o.set_id, o.expires
+                     FROM outbox o
+                     WHERE o.set_id=?1 AND o.subject=?2 AND o.state='pending' AND o.expires>?3
+                       AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
+                     ORDER BY o.seq ASC",
+                )
+                .map_err(err)?;
+            let rows = stmt
+                .query_map(params![set_id, subject, now], map_row)
+                .map_err(err)?;
+            return rows.map(|r| r.map_err(err)).collect();
+        }
+        let mut stmt = db
+            .prepare(
+                "SELECT o.id, o.set_id, o.expires
+                 FROM outbox o
+                 WHERE o.subject=?1 AND o.state='pending' AND o.expires>?2
+                   AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
+                 ORDER BY o.seq ASC",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map(params![subject, now], map_row)
+            .map_err(err)?;
+        rows.map(|r| r.map_err(err)).collect()
+    }
+    fn set_move_status(&self, set_id: &str) -> Result<SetMoveStatus> {
+        let db = self.db()?;
+        let (has_intent_move, has_unverified_move): (bool, bool) = db
+            .query_row(
+                "SELECT
+                   EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?2),
+                   EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?3)",
+                params![
+                    set_id,
+                    encode(&MoveState::Intent)?,
+                    encode(&MoveState::Unverified)?
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(err)?;
+        Ok(SetMoveStatus {
+            has_intent_move,
+            has_unverified_move,
         })
-        .collect()
     }
     fn close_set(&self, set: &str, subject: &str, at: i64) -> Result<()> {
         let mut db = self.db()?;

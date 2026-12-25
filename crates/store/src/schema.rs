@@ -24,6 +24,7 @@ CREATE TABLE outbox (id TEXT PRIMARY KEY, set_id TEXT NOT NULL, subject TEXT NOT
     payload TEXT NOT NULL, backend_id TEXT,
     token_hash BLOB, expires INTEGER NOT NULL, result TEXT, at INTEGER NOT NULL, seq INTEGER NOT NULL);
 CREATE INDEX outbox_set ON outbox(set_id, subject);
+CREATE INDEX IF NOT EXISTS outbox_subject_pending ON outbox(subject, seq, expires) WHERE state = 'pending';
 CREATE TABLE change_seq (slot INTEGER PRIMARY KEY CHECK (slot=0), next INTEGER NOT NULL);
 INSERT INTO change_seq (slot, next) VALUES (0, 1);
 
@@ -107,5 +108,10 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
     if empty && version == 0 {
         tx.execute_batch(SCHEMA).map_err(err)?;
     }
-    check_version(tx)
+    check_version(tx)?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS outbox_subject_pending ON outbox(subject, seq, expires) WHERE state = 'pending';",
+    )
+    .map_err(err)?;
+    Ok(())
 }
