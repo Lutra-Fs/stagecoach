@@ -1957,7 +1957,7 @@ fn public_sent_undo_respects_list_scope_and_survives_two_syncs() {
         policy: "fixture".into(),
         score: None,
     };
-    store.publish_matter_mail(&first, &v, "initial").unwrap();
+    store.publish_matter_mail(&first, &v).unwrap();
     let sync = |store: &SqliteStore, mail: &FakeMail, set: &str| {
         let mut report = stagecoach_sync::run::Report {
             matter_set: Some(set.into()),
@@ -2254,96 +2254,73 @@ fn agent_reads_show_a_frozen_matter_in_its_current_calendar() {
 }
 
 #[test]
-fn mixed_run_capacity_in_both_orders_preserves_undo() {
-    use stagecoach_types::{MailBackend, SET_CAPACITY};
+fn mixed_run_writes_above_twenty_preserve_full_undo_and_fold_matter_steps() {
+    use stagecoach_types::MailBackend;
     use std::sync::Arc;
 
     for matter_first in [false, true] {
-        for archives in [SET_CAPACITY - 2, SET_CAPACITY - 1] {
-            let messages: Vec<_> = (0..=archives).map(message).collect();
-            let keys: Vec<_> = messages[1..].iter().map(|m| &m.envelope.key.0).collect();
-            let batch = format!(
-                "await mail.act({{action:'archive',folder:'Inbox',keys:{}}});",
-                json!(keys)
-            );
-            let matter = "await mail.act({action:'todo',folder:'Inbox',key:'0@fixture'});";
-            let script = if matter_first {
-                format!("{matter}{batch}return null;")
-            } else {
-                format!("{batch}{matter}return null;")
-            };
-            let mail = Arc::new(FakeMail::new(messages.clone()));
-            let core = Arc::new(
-                Core::new(
-                    Mail(mail.clone()),
-                    SqliteStore::in_memory().unwrap(),
-                    vec![],
-                )
-                .with_calendar(Box::new(two_calendars()), "UTC".into())
-                .with_todo_lists(lists().todo, lists().waiting, None)
-                .with_matters(Default::default(), vec![]),
-            );
-            let set = ctx();
-            let result = run::execute(core.clone(), &script, &set, false);
-            let over = archives + 2 > SET_CAPACITY;
-            assert_eq!(result.incomplete, over, "{script}");
-            assert_eq!(result.error.as_ref().is_some(), over, "{script}");
-            if let Some(error) = result.error {
-                assert!(
-                    error
-                        .message
-                        .contains(&format!("run permits at most {SET_CAPACITY} write items")),
-                    "{error:?}"
-                );
-            }
-            let archived = !matter_first || !over;
-            let created = matter_first || !over;
-            let changes = core
-                .changes(
-                    ChangesInput {
-                        set_id: Some(set.set_id.clone()),
-                        pending_id: None,
-                    },
-                    &set,
-                )
-                .unwrap();
-            assert_eq!(
-                changes["changes"].as_array().unwrap().len(),
-                if archived { archives } else { 0 }
-            );
-            assert_eq!(
-                changes["calendar"].as_array().unwrap().len(),
-                if created { 2 } else { 0 }
-            );
-            assert_eq!(
-                mail.list("Archive", usize::MAX).unwrap().len(),
-                if archived { archives } else { 0 }
-            );
-            let undo = core
-                .act(ActInput::Undo { set_id: set.set_id }, &ctx())
-                .unwrap();
-            assert_eq!(undo["incomplete"], false, "{undo}");
-            assert_eq!(
-                mail.list("Inbox", usize::MAX).unwrap().len(),
-                messages.len()
-            );
-            let calendar = core
-                .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
-                    serde_json::from_value(json!({})).unwrap(),
-                ))
-                .unwrap()
-                .into_value()
-                .unwrap();
-            let items = calendar["items"].as_array().unwrap();
-            assert_eq!(items.len(), usize::from(created));
-            if created {
-                assert_eq!(items[0]["status"], "CANCELLED");
-            }
-        }
+        let archives = 22;
+        let messages: Vec<_> = (0..=archives).map(message).collect();
+        let keys: Vec<_> = messages[1..].iter().map(|m| &m.envelope.key.0).collect();
+        let batch = format!(
+            "await mail.act({{action:'archive',folder:'Inbox',keys:{}}});",
+            json!(keys)
+        );
+        let matter = "await mail.act({action:'todo',folder:'Inbox',key:'0@fixture'});";
+        let script = if matter_first {
+            format!("{matter}{batch}return null;")
+        } else {
+            format!("{batch}{matter}return null;")
+        };
+        let mail = Arc::new(FakeMail::new(messages.clone()));
+        let core = Arc::new(
+            Core::new(
+                Mail(mail.clone()),
+                SqliteStore::in_memory().unwrap(),
+                vec![],
+            )
+            .with_calendar(Box::new(two_calendars()), "UTC".into())
+            .with_todo_lists(lists().todo, lists().waiting, None)
+            .with_matters(Default::default(), vec![]),
+        );
+        let set = ctx();
+        let result = run::execute(core.clone(), &script, &set, false);
+        assert!(!result.incomplete, "{script}");
+        assert!(result.error.is_none(), "{:?}", result.error);
+        let changes = core
+            .changes(
+                ChangesInput {
+                    set_id: Some(set.set_id.clone()),
+                    pending_id: None,
+                },
+                &set,
+            )
+            .unwrap();
+        assert_eq!(changes["changes"].as_array().unwrap().len(), archives);
+        // The underlying matter_edit create row is folded under its parent matter receipt.
+        assert_eq!(changes["calendar"].as_array().unwrap().len(), 1);
+        assert_eq!(mail.list("Archive", usize::MAX).unwrap().len(), archives);
+        let undo = core
+            .act(ActInput::Undo { set_id: set.set_id }, &ctx())
+            .unwrap();
+        assert_eq!(undo["incomplete"], false, "{undo}");
+        assert_eq!(
+            mail.list("Inbox", usize::MAX).unwrap().len(),
+            messages.len()
+        );
+        let calendar = core
+            .calendar_read(stagecoach_mcp::calendar::ReadRequest::Items(
+                serde_json::from_value(json!({})).unwrap(),
+            ))
+            .unwrap()
+            .into_value()
+            .unwrap();
+        let items = calendar["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["status"], "CANCELLED");
     }
-    // matter intake reserves capacity for the owners saved drafts.
+    // Drafts and matter intake share one set without an artificial cap, and undo reverses all.
     {
-        use stagecoach_types::SET_CAPACITY;
         let core = std::sync::Arc::new(
             core_with_lists(
                 FakeMail::new([message(0)]),
@@ -2352,12 +2329,16 @@ fn mixed_run_capacity_in_both_orders_preserves_undo() {
             .with_matters(Default::default(), vec![]),
         );
         let set = ctx();
-        let run = run::execute(core.clone(), &format!(
-            "for (let i=0; i<{}; i++) await mail.draft({}); await mail.act({{action:'todo',folder:'Inbox',key:'0@fixture'}});",
-            SET_CAPACITY - 1, draft()
-        ), &set, false);
-        let error = run.error.expect("the over-capacity call must be refused");
-        assert!(error.message.contains("run permits at most"), "{error:?}");
+        let run = run::execute(
+            core.clone(),
+            &format!(
+                "for (let i=0; i<21; i++) await mail.draft({}); await mail.act({{action:'todo',folder:'Inbox',key:'0@fixture'}}); return null;",
+                draft()
+            ),
+            &set,
+            false,
+        );
+        assert!(run.error.is_none(), "{:?}", run.error);
         let changes = core
             .changes(
                 ChangesInput {
@@ -2367,53 +2348,12 @@ fn mixed_run_capacity_in_both_orders_preserves_undo() {
                 &set,
             )
             .unwrap();
-        assert_eq!(changes["items"].as_array().unwrap().len(), SET_CAPACITY - 1);
-        assert!(changes["calendar"].as_array().unwrap().is_empty());
+        assert_eq!(changes["items"].as_array().unwrap().len(), 21);
+        assert_eq!(changes["calendar"].as_array().unwrap().len(), 1);
         let undo = core
             .act(ActInput::Undo { set_id: set.set_id }, &ctx())
             .unwrap();
         assert_eq!(undo["incomplete"], false, "{undo}");
-    }
-    // a queued todo keeps room for its calendar readback.
-    {
-        use stagecoach_types::{calendar::CalendarMutation, SET_CAPACITY};
-        let backend = two_calendars();
-        *backend.next_mutation.borrow_mut() = Some(Ok(CalendarMutation::Queued {
-            object_id: "queued-todo".into(),
-        }));
-        let core = std::sync::Arc::new(
-            Core::new(
-                FakeMail::new((0..=SET_CAPACITY).map(message)),
-                SqliteStore::in_memory().unwrap(),
-                vec![],
-            )
-            .with_calendar(Box::new(backend), "UTC".into())
-            .with_todo_lists(lists().todo, lists().waiting, None),
-        );
-        let keys: Vec<_> = (1..SET_CAPACITY).map(|n| format!("{n}@fixture")).collect();
-        let set = ctx();
-        let run = run::execute(core.clone(), &format!(
-            "await mail.act({{action:'todo',folder:'Inbox',key:'0@fixture'}});
-             await mail.act({{action:'archive',folder:'Inbox',keys:{}}});
-             await mail.act({{action:'archive',folder:'Inbox',keys:['{SET_CAPACITY}@fixture']}}); return null;",
-            json!(keys)
-        ), &set, false);
-        let error = run.error.expect("the over-capacity call must be refused");
-        assert!(error.message.contains("run permits at most"), "{error:?}");
-        let changes = core
-            .changes(
-                ChangesInput {
-                    set_id: Some(set.set_id.clone()),
-                    pending_id: None,
-                },
-                &set,
-            )
-            .unwrap();
-        assert_eq!(changes["calendar"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            changes["changes"].as_array().unwrap().len(),
-            SET_CAPACITY - 1
-        );
     }
 }
 

@@ -326,7 +326,7 @@ fn one_run_groups_draft_and_dependent_move_and_undo_restores_before_deletion() {
     }
 }
 #[test]
-fn interruption_and_write_cap_leave_completed_writes_inspectable() {
+fn interruption_leaves_completed_writes_inspectable_and_unbounded_runs_succeed() {
     let mail = Arc::new(FakeMail::default());
     let c = Arc::new(Core::new(
         Mail(mail.clone()),
@@ -334,9 +334,14 @@ fn interruption_and_write_cap_leave_completed_writes_inspectable() {
         vec![],
     ));
     let x = ctx();
-    let r=run::execute(c.clone(),"for(let i=0;i<21;i++) await mail.draft({to:'a@example.test',subject:'draft',body:'body'});",&x,false);
+    let r = run::execute(
+        c.clone(),
+        "for(let i=0;i<5;i++) await mail.draft({to:'a@example.test',subject:'draft',body:'body'}); throw new Error('stop');",
+        &x,
+        false,
+    );
     assert!(r.error.is_some());
-    assert_eq!(mail.saved().len(), 20);
+    assert_eq!(mail.saved().len(), 5);
     assert_eq!(
         c.changes(
             ChangesInput {
@@ -349,7 +354,30 @@ fn interruption_and_write_cap_leave_completed_writes_inspectable() {
             .as_array()
             .unwrap()
             .len(),
-        20
+        5
+    );
+    // More than 20 reversible drafts in one run succeed without an artificial cap.
+    let y = ctx();
+    let r = run::execute(
+        c.clone(),
+        "for(let i=0;i<21;i++) await mail.draft({to:'a@example.test',subject:'draft',body:'body'}); return null;",
+        &y,
+        false,
+    );
+    assert!(r.error.is_none(), "{:?}", r.error);
+    assert_eq!(
+        c.changes(
+            ChangesInput {
+                pending_id: None,
+                set_id: Some(y.set_id)
+            },
+            &ctx()
+        )
+        .unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        21
     );
 }
 
@@ -657,7 +685,7 @@ fn edited_discarded_history_does_not_consume_undo_capacity() {
         c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap()["incomplete"],
         false
     );
-    // actual undo operations still have a twenty write cap.
+    // Sets larger than 20 drafts undo completely without refusal.
     {
         let mail = Arc::new(FakeMail::default());
         let c = Core::new(
@@ -669,8 +697,10 @@ fn edited_discarded_history_does_not_consume_undo_capacity() {
         for _ in 0..21 {
             c.draft(draft(), &x).unwrap();
         }
-        assert!(c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).is_err());
-        assert_eq!(mail.list("Drafts", 100).unwrap().len(), 21);
+        let undo = c.act(ActInput::Undo { set_id: x.set_id }, &ctx()).unwrap();
+        assert_eq!(undo["incomplete"], false, "{undo}");
+        assert!(mail.list("Drafts", 100).unwrap().is_empty());
+        assert_eq!(mail.list("Trash", 100).unwrap().len(), 21);
     }
 }
 
@@ -1349,7 +1379,7 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         fn publish_judgment(
             &self,
             verdict: &Verdict,
-            input: Option<(&Message, &str)>,
+            input: Option<&Message>,
         ) -> stagecoach_types::anyhow_free::Result<()> {
             self.inner.publish_judgment(verdict, input)
         }
@@ -1359,14 +1389,8 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         ) -> stagecoach_types::anyhow_free::Result<Option<MoveRecord>> {
             self.inner.matter_mail_location(key)
         }
-        fn matter_inputs(
-            &self,
-        ) -> stagecoach_types::anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>>
-        {
+        fn matter_inputs(&self) -> stagecoach_types::anyhow_free::Result<Vec<MatterInput>> {
             self.inner.matter_inputs()
-        }
-        fn handoff_matter_mail(&self, key: &MailKey) -> stagecoach_types::anyhow_free::Result<()> {
-            self.inner.handoff_matter_mail(key)
         }
         fn finish_matter_mail(&self, key: &MailKey) -> stagecoach_types::anyhow_free::Result<()> {
             self.inner.finish_matter_mail(key)
@@ -1829,19 +1853,17 @@ fn a_clipped_undo_note_keeps_its_identity_and_recovers_whole() {
 
 #[test]
 fn refused_keys_leave_room_for_later_writes_in_the_run() {
-    let mut flagged = message(SET_CAPACITY);
+    let mut flagged = message(25);
     flagged.envelope.flagged = true;
-    let mail = Arc::new(FakeMail::new(
-        (0..SET_CAPACITY).map(message).chain([flagged]),
-    ));
+    let mail = Arc::new(FakeMail::new((0..25).map(message).chain([flagged])));
     let core = Arc::new(Core::new(
         Mail(mail.clone()),
         SqliteStore::in_memory().unwrap(),
         vec![],
     ));
-    let keys: Vec<_> = (0..SET_CAPACITY).map(|n| format!("{n}@fixture")).collect();
+    let keys: Vec<_> = (0..25).map(|n| format!("{n}@fixture")).collect();
     let script = format!(
-        "await mail.act({{action:'archive',folder:'Inbox',keys:['{SET_CAPACITY}@fixture']}});
+        "await mail.act({{action:'archive',folder:'Inbox',keys:['25@fixture']}});
          await mail.act({{action:'archive',folder:'Inbox',keys:{}}});
          return null;",
         json!(keys)
@@ -1850,30 +1872,24 @@ fn refused_keys_leave_room_for_later_writes_in_the_run() {
     let result = run::execute(core.clone(), &script, &set, false);
     assert!(result.incomplete);
     assert!(result.error.is_none(), "{:?}", result.error);
-    assert_eq!(
-        mail.list("Archive", usize::MAX).unwrap().len(),
-        SET_CAPACITY
-    );
+    assert_eq!(mail.list("Archive", usize::MAX).unwrap().len(), 25);
     let undo = core
         .act(ActInput::Undo { set_id: set.set_id }, &ctx())
         .unwrap();
     assert_eq!(undo["incomplete"], false, "{undo}");
-    assert_eq!(
-        mail.list("Inbox", usize::MAX).unwrap().len(),
-        SET_CAPACITY + 1
-    );
+    assert_eq!(mail.list("Inbox", usize::MAX).unwrap().len(), 26);
 }
 
 #[test]
-fn a_move_reconciled_after_a_lost_reply_consumes_its_slot() {
-    let mail = Arc::new(FakeMail::new((0..=SET_CAPACITY).map(message)));
+fn a_move_reconciled_after_a_lost_reply_allows_later_writes_and_full_undo() {
+    let mail = Arc::new(FakeMail::new((0..=21).map(message)));
     mail.script(MoveFault::ServiceAfter);
     let core = Arc::new(Core::new(
         Mail(mail.clone()),
         SqliteStore::in_memory().unwrap(),
         vec![],
     ));
-    let keys: Vec<_> = (1..=SET_CAPACITY).map(|n| format!("{n}@fixture")).collect();
+    let keys: Vec<_> = (1..=21).map(|n| format!("{n}@fixture")).collect();
     let set = ctx();
     let run = run::execute(
         core.clone(),
@@ -1885,9 +1901,8 @@ fn a_move_reconciled_after_a_lost_reply_consumes_its_slot() {
         &set,
         false,
     );
-    let error = run.error.expect("the over-capacity call must be refused");
-    assert!(error.message.contains("run permits at most"), "{error:?}");
-    assert_eq!(mail.list("Archive", usize::MAX).unwrap().len(), 1);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(mail.list("Archive", usize::MAX).unwrap().len(), 22);
     let undo = core
         .act(ActInput::Undo { set_id: set.set_id }, &ctx())
         .unwrap();
@@ -2066,8 +2081,8 @@ fn act_undo_changes_and_pending_send_wire_bytes() {
 }
 
 #[test]
-fn a_run_cannot_reverse_two_full_sets() {
-    let mail = Arc::new(FakeMail::new((0..2 * SET_CAPACITY).map(message)));
+fn a_run_can_reverse_multiple_large_sets() {
+    let mail = Arc::new(FakeMail::new((0..44).map(message)));
     let core = Arc::new(Core::new(
         Mail(mail.clone()),
         SqliteStore::in_memory().unwrap(),
@@ -2076,7 +2091,7 @@ fn a_run_cannot_reverse_two_full_sets() {
     let mut script = String::new();
     for batch in 0..2 {
         let set = ctx();
-        let keys = (batch * SET_CAPACITY..(batch + 1) * SET_CAPACITY)
+        let keys = (batch * 22..(batch + 1) * 22)
             .map(|i| message(i).envelope.key.0)
             .collect();
         core.act(
@@ -2092,21 +2107,16 @@ fn a_run_cannot_reverse_two_full_sets() {
             json!(set.set_id)
         ));
     }
-    assert_eq!(
-        mail.list(ARCHIVE, usize::MAX).unwrap().len(),
-        2 * SET_CAPACITY
-    );
+    script.push_str("return null;");
+    assert_eq!(mail.list(ARCHIVE, usize::MAX).unwrap().len(), 44);
     let run = run::execute(core, &script, &ctx(), false);
-    assert!(run
-        .error
-        .expect("the second undo must exceed the run limit")
-        .message
-        .contains("run permits at most"));
-    assert_eq!(mail.list(ARCHIVE, usize::MAX).unwrap().len(), SET_CAPACITY);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert!(mail.list(ARCHIVE, usize::MAX).unwrap().is_empty());
+    assert_eq!(mail.list(INBOX, usize::MAX).unwrap().len(), 44);
 }
 
 #[test]
-fn an_undo_of_another_sets_outbox_spends_only_the_items_it_changes() {
+fn an_undo_of_another_sets_outbox_does_not_cap_later_drafts() {
     let mail = Arc::new(FakeMail::default());
     let core = Arc::new(Core::new(
         Mail(mail.clone()),
@@ -2118,17 +2128,13 @@ fn an_undo_of_another_sets_outbox_spends_only_the_items_it_changes() {
     core.draft(draft(), &source).unwrap();
     let script = format!(
         "await mail.act({{action:'undo',set_id:{}}});
-         for (let i=0; i<{}; i++) await mail.draft({});",
+         for (let i=0; i<22; i++) await mail.draft({});
+         return null;",
         json!(source.set_id),
-        SET_CAPACITY - 1,
         draft(),
     );
     let run = run::execute(core, &script, &ctx(), false);
-    assert!(run
-        .error
-        .expect("discard and draft deletion both spent a slot")
-        .message
-        .contains("run permits at most"));
-    assert_eq!(mail.list("Drafts", 100).unwrap().len(), SET_CAPACITY - 2);
+    assert!(run.error.is_none(), "{:?}", run.error);
+    assert_eq!(mail.list("Drafts", 100).unwrap().len(), 22);
     assert_eq!(mail.list("Trash", 100).unwrap().len(), 1);
 }

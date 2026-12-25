@@ -138,6 +138,7 @@ pub struct Report {
     pub matter_folders: Vec<String>,
     pub matter_plan: Vec<String>,
     pub matter_set: Option<String>,
+    pub event_set: Option<String>,
     pub mail_set: Option<String>,
     pub preview_mails: Vec<(Message, Verdict)>,
     pub preview_quotes_owner: HashMap<MailKey, bool>,
@@ -154,7 +155,7 @@ pub struct Report {
     pub deferred_todo_creates: usize,
     pub planned_moves: usize,
     pub executed: usize,
-    /// Planned moves left for the next run so this set fits the undo limit.
+    /// Kept for report schema stability; automatic moves are no longer deferred for set capacity.
     pub deferred_moves: usize,
     /// Failed or unverified moves.
     pub failed: usize,
@@ -216,13 +217,13 @@ pub fn sync(deps: Deps<'_>, cfg: &Config, dry_run: bool) -> Report {
         ..deps
     };
     let mut report = Report::default();
+    if cfg.matters_enabled {
+        report.matter_set = Some(format!("matters-{set_id}"));
+    }
+    if cfg.events_enabled {
+        report.event_set = Some(format!("events-{set_id}"));
+    }
     if cfg.matters_enabled || cfg.events_enabled {
-        let role = if cfg.matters_enabled {
-            "matters"
-        } else {
-            "events"
-        };
-        report.matter_set = Some(format!("{role}-{set_id}"));
         report.mail_set = Some(set_id.clone());
     }
     if let Err(error) = pass(&deps, cfg, dry_run, &mut report) {
@@ -276,7 +277,8 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             reviewed = crate::reviews::pending(&*guard).map_err(|e| e.to_string())?;
         }
     }
-    if report.matter_set.is_some() && cfg.inbox_limit == usize::MAX {
+    if (report.matter_set.is_some() || report.event_set.is_some()) && cfg.inbox_limit == usize::MAX
+    {
         report.matter_inbox = Some(keys);
     }
     report.seen = inbox.len();
@@ -569,11 +571,9 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 if retry {
                     deps.store.put_verdict(&verdict)
                 } else {
-                    let input = report
-                        .matter_set
-                        .as_deref()
-                        .filter(|_| enqueue)
-                        .map(|set| (&message, set));
+                    let input = ((report.matter_set.is_some() || report.event_set.is_some())
+                        && enqueue)
+                        .then_some(&message);
                     deps.store.publish_judgment(&verdict, input)
                 }
                 .map_err(|e| e.to_string())?;
@@ -733,92 +733,76 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
     report.timings.planning.record(planning_start);
     if !dry_run {
         let act_start = Instant::now();
-        // MCP accepts at most SET_CAPACITY changes in one undo. Keep each automatic set undoable.
-        let mut mutations = 0;
-        let mut pending = report
-            .plan
-            .iter()
-            .filter_map(|line| match &line.decision {
-                Decision::Move { to } => Some((&line.key, to.as_str())),
-                _ => None,
-            })
-            .peekable();
-        while pending.peek().is_some() {
-            let capacity = SET_CAPACITY - mutations;
-            if capacity == 0 {
-                report.deferred_moves = pending.count();
-                break;
+        let mut groups: Vec<(&str, Vec<MailKey>)> = Vec::new();
+        for line in &report.plan {
+            let Decision::Move { to } = &line.decision else {
+                continue;
+            };
+            if let Some((_, keys)) = groups.iter_mut().find(|(dest, _)| *dest == to.as_str()) {
+                keys.push(line.key.clone());
+            } else {
+                groups.push((to.as_str(), vec![line.key.clone()]));
             }
-            let mut groups: Vec<(&str, Vec<MailKey>)> = Vec::new();
-            for (key, to) in pending.by_ref().take(capacity) {
-                if let Some((_, keys)) = groups.iter_mut().find(|(dest, _)| *dest == to) {
-                    keys.push(key.clone());
+        }
+        for (to, keys) in groups {
+            let outcomes = deps.mover.move_batch(&keys, INBOX, to, "sync", |envelope| {
+                let key = &envelope.key;
+                let unread = if let Some((prior, unread)) = facts.get(key) {
+                    if prior.at != envelope.at {
+                        return Err(BackendError::Other(
+                            "mail location changed; rerun sync".into(),
+                        )
+                        .into());
+                    }
+                    *unread
                 } else {
-                    groups.push((to, vec![key.clone()]));
+                    read_at(deps.mail, envelope, &mut report.timings.read)?.has_unread_attachments()
+                };
+                let current = deps.store.verdict(key)?;
+                if current.as_ref() != verdicts.get(key) {
+                    return Err(BackendError::Other(
+                        "verdict changed since planning; rerun sync".into(),
+                    )
+                    .into());
                 }
-            }
-            for (to, keys) in groups {
-                let outcomes = deps.mover.move_batch(&keys, INBOX, to, "sync", |envelope| {
-                    let key = &envelope.key;
-                    let unread = if let Some((prior, unread)) = facts.get(key) {
-                        if prior.at != envelope.at {
-                            return Err(BackendError::Other(
-                                "mail location changed; rerun sync".into(),
-                            )
-                            .into());
-                        }
-                        *unread
-                    } else {
-                        read_at(deps.mail, envelope, &mut report.timings.read)?
-                            .has_unread_attachments()
-                    };
-                    let current = deps.store.verdict(key)?;
-                    if current.as_ref() != verdicts.get(key) {
-                        return Err(BackendError::Other(
-                            "verdict changed since planning; rerun sync".into(),
-                        )
-                        .into());
-                    }
-                    let decision = decide_current(
-                        envelope,
-                        unread,
-                        current.as_ref().map(|v| &v.body),
-                        deps.store.is_hands_off(key)?,
-                        scores[key],
-                        reviewed.contains(key),
-                        &cfg.auto_move,
-                    );
-                    if !matches!(decision,Decision::Move{to:ref dest} if dest==to) {
-                        return Err(BackendError::Other(
-                            "automatic move no longer authorized; rerun sync".into(),
-                        )
-                        .into());
-                    }
-                    Ok(())
-                });
-                match outcomes {
-                    Ok(rows) => {
-                        for (key, row) in keys.iter().zip(rows) {
-                            mutations += usize::from(row.state != MoveState::Rejected);
-                            if row.state == MoveState::Executed {
-                                report.executed += 1;
-                                if let Some(keys) = &mut report.matter_inbox {
-                                    keys.remove(key);
-                                }
-                            } else {
-                                report.failed += 1;
+                let decision = decide_current(
+                    envelope,
+                    unread,
+                    current.as_ref().map(|v| &v.body),
+                    deps.store.is_hands_off(key)?,
+                    scores[key],
+                    reviewed.contains(key),
+                    &cfg.auto_move,
+                );
+                if !matches!(decision,Decision::Move{to:ref dest} if dest==to) {
+                    return Err(BackendError::Other(
+                        "automatic move no longer authorized; rerun sync".into(),
+                    )
+                    .into());
+                }
+                Ok(())
+            });
+            match outcomes {
+                Ok(rows) => {
+                    for (key, row) in keys.iter().zip(rows) {
+                        if row.state == MoveState::Executed {
+                            report.executed += 1;
+                            if let Some(keys) = &mut report.matter_inbox {
+                                keys.remove(key);
                             }
+                        } else {
+                            report.failed += 1;
                         }
                     }
-                    Err(error) => {
-                        report.failed += 1;
-                        match ActError::from(error) {
-                            ActError::Rejected(e) => report.errors.push(e),
-                            ActError::Service(e) => {
-                                report.service(e);
-                                report.timings.act.record(act_start);
-                                return Ok(());
-                            }
+                }
+                Err(error) => {
+                    report.failed += 1;
+                    match ActError::from(error) {
+                        ActError::Rejected(e) => report.errors.push(e),
+                        ActError::Service(e) => {
+                            report.service(e);
+                            report.timings.act.record(act_start);
+                            return Ok(());
                         }
                     }
                 }

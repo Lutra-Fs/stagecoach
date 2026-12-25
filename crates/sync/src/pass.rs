@@ -52,7 +52,7 @@ impl Pass<'_> {
                     dry,
                     self.folders,
                 );
-                if report.matter_set.is_some() {
+                if report.matter_set.is_some() || report.event_set.is_some() {
                     if let Err(error) = matters(&mut report) {
                         if !dry {
                             self.notify.notify("Matter sync failed", &error);

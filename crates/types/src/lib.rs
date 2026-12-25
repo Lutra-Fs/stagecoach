@@ -282,9 +282,6 @@ pub const CORRECTION_EXAMPLE_LIMIT: usize = 20;
 /// Maximum size of the Sent inventory used to correlate a reply with a matter.
 pub const SENT_PAGE_SIZE: usize = 60;
 
-/// Most changes in one change set. Undo reverses a whole set, and MCP undo accepts at most this many.
-pub const SET_CAPACITY: usize = 20;
-
 pub trait Judge {
     fn judge(&self, mail: &Message, examples: &[Correction]) -> Result<VerdictBody, JudgeError>;
     /// A cascade can return its first layer's calibration with the verdict.
@@ -411,7 +408,7 @@ pub struct OutboxRecord {
 }
 
 mod change;
-pub use change::{remaining_set_capacity, ChangeRecord, OutboxKind, OutboxState, UndoSlot};
+pub use change::{ChangeRecord, OutboxKind, OutboxState};
 
 /// The operation lock and the exact store that granted it. Taking the store from this
 /// guard keeps a locked write from using a different database handle by mistake.
@@ -453,7 +450,7 @@ pub struct MoveIntent<'a> {
     pub label: Option<&'a str>,
 }
 
-pub type MatterInput = (Message, Verdict, Option<String>);
+pub type MatterInput = (Message, Verdict);
 pub type MatterInputs<'a> = Box<dyn Iterator<Item = anyhow_free::Result<MatterInput>> + 'a>;
 
 /// Local observations, queued matter inputs and protective history. See README for retention.
@@ -466,21 +463,16 @@ pub trait Store {
         space: &str,
         pointer: &str,
     ) -> anyhow_free::Result<()>;
-    fn publish_matter_mail(
-        &self,
-        mail: &Message,
-        verdict: &Verdict,
-        set: &str,
-    ) -> anyhow_free::Result<()> {
-        self.publish_judgment(verdict, Some((mail, set)))
+    fn publish_matter_mail(&self, mail: &Message, verdict: &Verdict) -> anyhow_free::Result<()> {
+        self.publish_judgment(verdict, Some(mail))
     }
     fn publish_judgment(
         &self,
         verdict: &Verdict,
-        input: Option<(&Message, &str)>,
+        input: Option<&Message>,
     ) -> anyhow_free::Result<()>;
     fn matter_mail_location(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>>;
-    fn matter_inputs(&self) -> anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>>;
+    fn matter_inputs(&self) -> anyhow_free::Result<Vec<MatterInput>>;
     /// Iterate in journal order under the caller's operation lock. Release the
     /// database connection between items so intake can commit each outcome.
     fn pending_matter_inputs(&self) -> anyhow_free::Result<MatterInputs<'_>> {
@@ -489,7 +481,6 @@ pub trait Store {
     fn sent_header(&self, key: &MailKey) -> anyhow_free::Result<Option<Message>>;
     fn cache_sent_header(&self, header: &Message) -> anyhow_free::Result<()>;
     fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> anyhow_free::Result<bool>;
-    fn handoff_matter_mail(&self, key: &MailKey) -> anyhow_free::Result<()>;
     fn finish_matter_mail(&self, key: &MailKey) -> anyhow_free::Result<()>;
     fn commit_matter(
         &self,

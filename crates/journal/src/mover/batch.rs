@@ -36,10 +36,8 @@ impl Mover<'_> {
         let guard = OpLockGuard::acquire(self.store)?;
         Self::require_reconciled(&guard)?;
         let wanted: HashSet<_> = keys.iter().collect();
-        if wanted.len() != keys.len() || keys.len() > SET_CAPACITY {
-            return Err(
-                BackendError::Other("invalid batch size or duplicate move request".into()).into(),
-            );
+        if wanted.len() != keys.len() {
+            return Err(BackendError::Other("duplicate move request".into()).into());
         }
         if !self.allowed.contains(from) || !self.allowed.contains(to) || from == to {
             return keys

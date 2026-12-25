@@ -947,10 +947,12 @@ fn public_undo_closes_published_matter_set_before_first_receipt() {
         },
     };
     let set = "matters-local-fixture";
-    store.publish_matter_mail(&mail, &verdict, set).unwrap();
+    store.publish_matter_mail(&mail, &verdict).unwrap();
     value(command(dir.path(), &["undo", set, "--json"]), 0);
     assert!(store.set_is_closed(set).unwrap());
-    assert!(store.publish_matter_mail(&mail, &verdict, set).is_err());
+    // Pending matter inputs are decoupled from historical set_ids, so closing an empty set
+    // does not drop or block queued mail.
+    assert_eq!(store.matter_inputs().unwrap().len(), 1);
     assert!(store.calendar_changes().unwrap().is_empty());
 }
 

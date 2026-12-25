@@ -105,7 +105,11 @@ impl CalendarWriteOutput {
 pub(crate) fn public_change(change: CalendarChange) -> CalendarChangeOutput {
     let incomplete =
         !change.rejected && !matches!(change.mutation, Some(CalendarMutation::Applied { .. }));
-    let undo_available = !incomplete && change.undo_slot() == core_types::UndoSlot::Reversible;
+    let undo_available = !incomplete
+        && !change.rejected
+        && change.undone_by.is_none()
+        && change.reverses.is_none()
+        && change.undo.is_some();
     let mut instructions = if undo_available {
         format!(
             "Call act({{action:'undo',set_id:{:?}}}).",
@@ -744,11 +748,6 @@ pub(crate) fn mail_todo(
             false,
         )
         .map_err(FunctionError::CalendarRefused)?;
-        if ctx.subject != "cli" || ctx.outbox_undo_writes() > 0 {
-            session
-                .select_set(&ctx.set_id, &ctx.subject, ctx.outbox_undo_writes())
-                .map_err(FunctionError::CalendarRefused)?;
-        }
         let outcome = session
             .intake_with_due(
                 &message,
@@ -761,7 +760,6 @@ pub(crate) fn mail_todo(
         use stagecoach_matters::live::IntakeOutcome;
         return match outcome {
             IntakeOutcome::Applied => Ok(false),
-            IntakeOutcome::Capacity => Err(FunctionError::RunCapacity),
             IntakeOutcome::Deferred | IntakeOutcome::Refused(_) => Ok(true),
         };
     }

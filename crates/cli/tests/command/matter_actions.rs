@@ -428,6 +428,7 @@ fn completion_checks_the_live_status_of_the_former_transfer_step() {
             matter_origin: None,
             transfer_matter: Some("stable".into()),
             restore_origin: None,
+            at: None,
             set_id: Some("transfer".into()),
             id: 0,
             calendar: "Waiting".into(),

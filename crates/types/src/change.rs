@@ -1,5 +1,5 @@
-//! Which durable changes occupy a slot in a reversible set.
-use super::{calendar, MoveRecord, MoveState, OutboxRecord, SET_CAPACITY};
+//! Unified protective change records and outbox state transitions.
+use super::{calendar, MoveRecord, OutboxRecord};
 
 /// The typed outbox states. Stored as these strings (never `Expired`: a lapsed pending row
 /// reads as expired without a write). The store validates transitions before persisting them.
@@ -107,79 +107,4 @@ pub enum ChangeRecord {
     Move(MoveRecord),
     Calendar(calendar::CalendarChange),
     Outbox(OutboxRecord),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UndoSlot {
-    Free,
-    /// A pending write may still gain a reversal during reconciliation.
-    Reserved,
-    /// The undo walk can act on this record.
-    Reversible,
-    /// A completed reversal used a write in this set and cannot itself be reversed.
-    Spent,
-}
-
-impl ChangeRecord {
-    pub fn undo_slot(&self) -> UndoSlot {
-        match self {
-            Self::Move(m) => m.undo_slot(),
-            Self::Calendar(c) => c.undo_slot(),
-            Self::Outbox(row) => match row.state {
-                OutboxState::Pending => UndoSlot::Reversible,
-                OutboxState::Saved if row.kind == OutboxKind::Draft => UndoSlot::Reversible,
-                OutboxState::Saving if row.kind == OutboxKind::Draft => UndoSlot::Reserved,
-                _ => UndoSlot::Free,
-            },
-        }
-    }
-}
-
-impl MoveRecord {
-    pub fn undo_slot(&self) -> UndoSlot {
-        if self.undone_by.is_some() {
-            return UndoSlot::Free;
-        }
-        match self.state {
-            MoveState::Executed if self.reverses.is_none() => UndoSlot::Reversible,
-            MoveState::Executed => UndoSlot::Spent,
-            MoveState::Intent | MoveState::Unverified => UndoSlot::Reserved,
-            MoveState::Rejected => UndoSlot::Free,
-        }
-    }
-}
-
-impl calendar::CalendarChange {
-    pub fn undo_slot(&self) -> UndoSlot {
-        if self.rejected || self.undone_by.is_some() {
-            return UndoSlot::Free;
-        }
-        let applied = matches!(
-            self.mutation,
-            Some(calendar::CalendarMutation::Applied { .. })
-        );
-        if self.reverses.is_some() && applied {
-            UndoSlot::Spent
-        } else if self.undo.is_some() {
-            UndoSlot::Reversible
-        } else if !applied
-            && !self.involves_attendees()
-            && self
-                .proposed
-                .as_ref()
-                .is_some_and(|s| s.event.component == calendar::Component::Todo)
-        {
-            UndoSlot::Reserved
-        } else {
-            UndoSlot::Free
-        }
-    }
-}
-
-pub fn remaining_set_capacity(rows: &[ChangeRecord]) -> usize {
-    SET_CAPACITY.saturating_sub(
-        rows.iter()
-            .filter(|r| r.undo_slot() != UndoSlot::Free)
-            .count(),
-    )
 }

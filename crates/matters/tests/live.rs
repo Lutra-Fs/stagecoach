@@ -338,25 +338,18 @@ fn quoted_alias_and_sent_references_ask_once_and_link_the_next_reply() {
     assert_eq!(r.cache.mails[2].folder.as_deref(), Some("Sent"));
 }
 #[test]
-fn later_runs_take_deferred_matters_without_exceeding_the_undo_cap() {
+fn single_run_takes_more_than_ten_matters_without_capacity_deferral() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let mut run = session(&b, &s, "full", false);
-    for k in 0..10 {
+    for k in 0..11 {
         assert!(intake(
             &mut run,
             &fixture(&format!("m{k}"), None),
             Kind::UserAction
         ));
     }
-    let deferred = fixture("deferred", None);
-    assert!(!intake(&mut run, &deferred, Kind::UserAction));
     drop(run);
-    assert_eq!(s.changes(Some("full"), "owner").unwrap().len(), 20);
-    assert!(intake(
-        &mut session(&b, &s, "next", false),
-        &deferred,
-        Kind::UserAction
-    ));
+    assert_eq!(s.changes(Some("full"), "owner").unwrap().len(), 22);
     assert_eq!(s.matters().unwrap().len(), 11);
 }
 
@@ -959,7 +952,7 @@ fn stale_wait_questions_are_refused_after_a_new_ask_or_a_phone_edit() {
 }
 
 #[test]
-fn preview_matches_capacity_and_preserved_phone_fields() {
+fn preview_matches_live_plan_and_preserved_phone_fields() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     intake(
         &mut session(&b, &s, "old", false),
@@ -984,7 +977,7 @@ fn preview_matches_capacity_and_preserved_phone_fields() {
     assert_eq!(plans[0], plans[1]);
     assert_eq!(
         plans[1].iter().filter(|s| s.starts_with("Defer")).count(),
-        2
+        0
     );
 }
 
@@ -1245,24 +1238,15 @@ fn pending_create_blocks_the_same_mail_in_a_new_destination_before_or_after_capa
         assert!(s.matters().unwrap().is_empty());
         assert!(b.events.borrow().is_empty());
     }
-    for n in 0..10 {
+    // Sets have no artificial 20-row capacity ceiling: creating 12 matters in one set succeeds.
+    for n in 0..12 {
         assert!(intake(
             &mut session(&b, &s, "full", false),
             &fixture(&format!("other-{n}"), None),
             Kind::UserAction
         ));
     }
-    let receipts = s.calendar_changes().unwrap();
-    for dry in [true, false] {
-        let mut run = session(&b, &s, "full", dry);
-        assert_eq!(
-            run.intake(&mail, &verdict(&mail, Kind::UserAction), today, &[])
-                .unwrap(),
-            IntakeOutcome::Capacity
-        );
-        assert!(run.plan.last().unwrap().contains("stays undoable"));
-        assert_eq!(json!(s.calendar_changes().unwrap()), json!(receipts));
-    }
+    assert_eq!(s.matters().unwrap().len(), 12);
 }
 
 #[test]
@@ -1293,9 +1277,7 @@ fn queued_create_is_linked_after_live_verification_without_resubmission() {
     let news = fixture("news", Some("first"));
     let plan = |dry| {
         let mut run = session(&b, &s, "later", dry);
-        run.select_set("original", "cli", 0).unwrap();
         assert!(intake(&mut run, &m, Kind::UserAction));
-        run.select_set("later", "cli", 0).unwrap();
         assert!(intake(&mut run, &news, Kind::Reference));
         run.plan
     };
@@ -1316,8 +1298,8 @@ fn queued_create_is_linked_after_live_verification_without_resubmission() {
         r.cache.mails.iter().map(|m| &m.key).collect::<Vec<_>>(),
         [&m.envelope.key.0, &news.envelope.key.0]
     );
-    assert_eq!(s.changes(Some("original"), "cli").unwrap().len(), 2);
-    assert_eq!(s.changes(Some("later"), "cli").unwrap().len(), 1);
+    assert_eq!(s.changes(Some("original"), "cli").unwrap().len(), 1);
+    assert_eq!(s.changes(Some("later"), "cli").unwrap().len(), 2);
 }
 
 #[test]
@@ -1401,7 +1383,8 @@ fn sent_consumption_survives_receipt_undo_and_two_restarts() {
     let mail = FakeMail::new([m]);
     let mut run = session(&b, &s, "intake", false);
     intake(&mut run, &fixture("one", None), Kind::UserAction);
-    run.select_set("sent", "cli", 0).unwrap();
+    drop(run);
+    let mut run = session(&b, &s, "sent", false);
     run.apply_sent(
         stagecoach_matters::live::read_sent(&s, &mail, false)
             .unwrap()
@@ -1451,7 +1434,8 @@ fn memory_undo(undo_during_search: bool, name: &str) {
     intake(&mut run, &fixture("one", None), Kind::UserAction);
     intake(&mut run, &fixture("wait", Some("one")), Kind::Waiting);
     let r = s.matters().unwrap().pop().unwrap();
-    run.select_set("answer", "cli", 0).unwrap();
+    drop(run);
+    let mut run = session(&b, &s, "answer", false);
     run.answer(
         &r.matter.uid,
         &r.question.unwrap().prompt.id,
@@ -1645,7 +1629,8 @@ fn undo_wait_reissues_question_and_allows_a_fresh_transfer() {
     intake(&mut run, &fixture("two", Some("one")), Kind::Waiting);
     let r = s.matters().unwrap().pop().unwrap();
     let old = r.question.unwrap().prompt.id;
-    run.select_set("answer", "cli", 0).unwrap();
+    drop(run);
+    let mut run = session(&b, &s, "answer", false);
     run.answer(&r.matter.uid, &old, Answer::Wait).unwrap();
     let old_destination = b.todos("waiting").unwrap().todos[0].uid.clone();
     drop(run);
@@ -2191,7 +2176,7 @@ fn failed_judgment_publication_preserves_the_pending_input() {
     let s = stagecoach_store::SqliteStore::open(&path).unwrap();
     let m = fixture("pending", None);
     let old = verdict(&m, Kind::Waiting);
-    s.publish_matter_mail(&m, &old, "source").unwrap();
+    s.publish_matter_mail(&m, &old).unwrap();
     let mut new = old.clone();
     new.body = VerdictBody::Unjudgeable {
         error: "invalid".into(),
@@ -2510,7 +2495,7 @@ fn recovery_waits_for_a_complete_census_and_the_original_resource_id() {
 #[test]
 fn rejected_mail_history_leaves_room_for_a_follow_up_in_the_same_set() {
     let (calendar, store) = (calendar(), SqliteStore::in_memory().unwrap());
-    for n in 0..SET_CAPACITY {
+    for n in 0..25 {
         store
             .record_rejected(stagecoach_types::MoveIntent {
                 key: &MailKey(format!("refused-{n}")),

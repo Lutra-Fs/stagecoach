@@ -82,12 +82,6 @@ impl Session<'_> {
             todo.completed = None;
             record.matter.state = State::Cancelled;
             record.question = None;
-            if self.writes + edit.cost(&record) > self.limit {
-                self.plan.push(format!(
-                    "Defer mailbox reconciliation for {uid} until the next change set"
-                ));
-                continue;
-            }
             self.journal(record, edit).map_err(fail)?;
             self.plan.push(format!(
                 "Cancel matter {uid}: all linked mail is absent from monitored folders"

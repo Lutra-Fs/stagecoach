@@ -248,40 +248,19 @@ mod tests {
     }
 
     #[test]
-    fn cli_and_mcp_reject_the_same_oversized_set_before_reversing_anything() {
-        let (_dir, _mail, store, core) = fixture(vec![]);
-        for i in 0..=SET_CAPACITY {
-            let id = store
-                .begin_move(
-                    stagecoach_types::MoveIntent {
-                        key: &message(i).envelope.key,
-                        from: INBOX,
-                        to: ARCHIVE,
-                        via: "sync",
-                        at: 1,
-                        set_id: Some("oversized"),
-                        label: None,
-                    },
-                    None,
-                )
-                .unwrap();
-            store.finish_move(id, MoveState::Executed).unwrap();
-        }
-        assert!(execute_set(&core, "oversized").is_err());
-        assert!(core
-            .act_receipt(
-                stagecoach_mcp::registry::ActInput::Undo {
-                    set_id: "oversized".into()
-                },
-                &stagecoach_mcp::core::Ctx::new("cli")
-            )
-            .is_err());
-        assert_eq!(store.recent_moves(100).unwrap().len(), SET_CAPACITY + 1);
-        assert!(store
-            .recent_moves(100)
-            .unwrap()
-            .iter()
-            .all(|m| m.undone_by.is_none()));
+    fn cli_and_mcp_undo_sets_larger_than_twenty_items() {
+        let (_dir, mail, store, core) = fixture((0..25).map(message).collect());
+        let mover = stagecoach_journal::Mover::new(&mail, &store, [ARCHIVE.to_owned()])
+            .with_set(Some("large"), None);
+        let keys: Vec<_> = (0..25).map(|i| message(i).envelope.key).collect();
+        let moved = mover
+            .move_batch(&keys, INBOX, ARCHIVE, "sync", |_| Ok(()))
+            .unwrap();
+        assert_eq!(moved.len(), 25);
+        let (value, exit) = execute_set(&core, "large").unwrap();
+        assert_eq!(exit, 0, "{value}");
+        assert_eq!(mail.list(INBOX, usize::MAX).unwrap().len(), 25);
+        assert!(mail.list(ARCHIVE, usize::MAX).unwrap().is_empty());
     }
 
     #[test]

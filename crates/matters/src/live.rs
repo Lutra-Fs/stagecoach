@@ -51,16 +51,6 @@ enum CalendarEdit {
     Change(Event),
 }
 
-impl CalendarEdit {
-    fn cost(&self, record: &Record) -> usize {
-        match self {
-            Self::None => 1,
-            Self::Change(old) if old.calendar != record.calendar => 3,
-            _ => 2,
-        }
-    }
-}
-
 /// Configured list roles used by census and synchronization.
 #[derive(Clone, Copy)]
 pub struct ListScope<'a> {
@@ -80,8 +70,6 @@ pub struct Session<'a> {
     records: BTreeMap<String, Record>,
     unlinked: BTreeMap<String, Event>,
     pub plan: Vec<String>,
-    writes: usize,
-    limit: usize,
     census_complete: bool,
     calendars: Vec<Calendar>,
     outside: Option<(BTreeMap<String, String>, bool)>,
@@ -92,21 +80,10 @@ pub struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    pub fn select_set(&mut self, set: &str, subject: &str, preview_cost: usize) -> Result<()> {
-        self.set = set.into();
-        self.writes = preview_cost;
-        self.limit = stagecoach_types::remaining_set_capacity(
-            &self.store.changes(Some(set), subject).map_err(fail)?,
-        );
-        Ok(())
-    }
     pub fn guard(&self) -> &OpLockGuard<'a> {
         &self.store
     }
 
-    pub fn used(&self) -> usize {
-        self.writes
-    }
     fn journal(
         &mut self,
         mut record: Record,
@@ -117,7 +94,6 @@ impl<'a> Session<'a> {
             record.cache.source = Some(source.clone());
         }
         let uid = record.matter.uid.clone();
-        let cost = edit.cost(&record);
         if !self.dry {
             let steps = match edit {
                 CalendarEdit::None => vec![],
@@ -132,7 +108,6 @@ impl<'a> Session<'a> {
                 steps,
             )?;
         }
-        self.writes += cost;
         self.records.insert(uid, record);
         Ok(())
     }
@@ -164,9 +139,6 @@ impl<'a> Session<'a> {
             };
             if linked.contains(&env.key) {
                 continue;
-            }
-            if self.writes >= self.limit {
-                break;
             }
             let mut matches: std::collections::BTreeSet<_> = message
                 .in_reply_to

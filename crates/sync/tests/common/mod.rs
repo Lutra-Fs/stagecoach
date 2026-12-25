@@ -90,7 +90,7 @@ impl Store for Mem {
     ) -> stagecoach_types::anyhow_free::Result<()> {
         self.inner.finish_matter_delivery(delivery, space, pointer)
     }
-    fn publish_judgment(&self, v: &Verdict, input: Option<(&Message, &str)>) -> Result<()> {
+    fn publish_judgment(&self, v: &Verdict, input: Option<&Message>) -> Result<()> {
         if self.require_write_lock.get() {
             assert!(self.write_lock.load(std::sync::atomic::Ordering::SeqCst));
         }
@@ -106,13 +106,8 @@ impl Store for Mem {
     ) -> stagecoach_types::anyhow_free::Result<Option<MoveRecord>> {
         self.inner.matter_mail_location(key)
     }
-    fn matter_inputs(
-        &self,
-    ) -> stagecoach_types::anyhow_free::Result<Vec<(Message, Verdict, Option<String>)>> {
+    fn matter_inputs(&self) -> stagecoach_types::anyhow_free::Result<Vec<MatterInput>> {
         self.inner.matter_inputs()
-    }
-    fn handoff_matter_mail(&self, key: &MailKey) -> stagecoach_types::anyhow_free::Result<()> {
-        self.inner.handoff_matter_mail(key)
     }
     fn finish_matter_mail(&self, key: &MailKey) -> stagecoach_types::anyhow_free::Result<()> {
         self.inner.finish_matter_mail(key)

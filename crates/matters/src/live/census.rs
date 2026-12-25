@@ -46,9 +46,6 @@ impl<'a> Session<'a> {
             read = ListedTodos::read(backend, &roles).map_err(fail)?;
         }
         let mut history = History::read(&lock, &read, &roles, dry).map_err(fail)?;
-        let limit = stagecoach_types::remaining_set_capacity(
-            &store.changes(Some(set), "cli").map_err(fail)?,
-        );
         let mut session = Self {
             backend,
             store: lock,
@@ -60,8 +57,6 @@ impl<'a> Session<'a> {
             records: BTreeMap::new(),
             unlinked: Default::default(),
             plan: vec![],
-            writes: 0,
-            limit,
             calendars: calendars.clone(),
             outside: None,
             census_complete: read.complete,

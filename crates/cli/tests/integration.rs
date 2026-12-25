@@ -1058,17 +1058,10 @@ fn automatic_sets_are_bounded_and_remaining_moves_get_a_new_set() {
             first.deferred_moves,
             first.exit_code()
         ),
-        (21, 20, 1, 0)
+        (21, 21, 0, 0)
     );
     let first_set = store.recent_moves(1).unwrap()[0].set_id.clone().unwrap();
-    assert_eq!(store.changes(Some(&first_set), "owner").unwrap().len(), 20);
-    let second = run();
-    assert_eq!(
-        (second.executed, second.deferred_moves, second.exit_code()),
-        (1, 0, 0)
-    );
-    let second_set = store.recent_moves(1).unwrap()[0].set_id.clone().unwrap();
-    assert_ne!(first_set, second_set);
+    assert_eq!(store.changes(Some(&first_set), "owner").unwrap().len(), 21);
     assert_eq!(run().executed, 0);
     assert_eq!(store.changes(None, "owner").unwrap().len(), 21);
     let core = stagecoach_mcp::core::Core::new(mail, store, vec![]);
@@ -1080,11 +1073,6 @@ fn automatic_sets_are_bounded_and_remaining_moves_get_a_new_set() {
         )
         .unwrap();
     assert_eq!(result["incomplete"], false);
-    core.act(
-        stagecoach_mcp::registry::ActInput::Undo { set_id: second_set },
-        &stagecoach_mcp::core::Ctx::new("owner"),
-    )
-    .unwrap();
     for id in 1..=21 {
         core.read(stagecoach_mcp::registry::ReadInput {
             key: message(id).envelope.key.0,
@@ -1236,7 +1224,7 @@ fn sync_publishes_only_new_matter_inputs_and_keeps_dry_runs_read_only() {
     assert_eq!(live.judged, 2);
     let pending = store.matter_inputs().unwrap();
     assert_eq!(pending.len(), 2);
-    for (m, v, _) in pending {
+    for (m, v) in pending {
         assert_eq!(m.envelope.key, v.key);
         assert_eq!(store.verdict(&v.key).unwrap().as_ref(), Some(&v));
     }
@@ -1292,7 +1280,7 @@ fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
             at: 0,
             score: None,
         };
-        publisher.publish_matter_mail(&m, &v, "A").unwrap();
+        publisher.publish_matter_mail(&m, &v).unwrap();
     }
     drop(publisher);
     let apply = |set: &str| {
@@ -1321,12 +1309,8 @@ fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
         .unwrap();
     };
     apply("B");
-    assert_eq!(consumer.changes(Some("A"), "cli").unwrap().len(), 20);
-    assert!(consumer.changes(Some("B"), "cli").unwrap().is_empty());
-    assert_eq!(consumer.matter_inputs().unwrap().len(), 1);
-    assert!(consumer.matter_inputs().unwrap()[0].2.is_none());
-    apply("C");
-    assert_eq!(consumer.changes(Some("C"), "cli").unwrap().len(), 2);
+    assert_eq!(consumer.changes(Some("B"), "cli").unwrap().len(), 22);
+    assert!(consumer.matter_inputs().unwrap().is_empty());
     assert_eq!(consumer.matters().unwrap().len(), 11);
     let old = message(12);
     let verdict = Verdict {
@@ -1337,28 +1321,16 @@ fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
         at: 0,
         score: None,
     };
-    consumer
-        .publish_matter_mail(&old, &verdict, "local-legacy-mail")
-        .unwrap();
+    consumer.close_set("local-legacy-mail", "cli", 1).unwrap();
+    consumer.publish_matter_mail(&old, &verdict).unwrap();
     apply("current-matter");
     assert_eq!(
         consumer
-            .changes(Some("local-legacy-mail"), "cli")
+            .changes(Some("current-matter"), "cli")
             .unwrap()
             .len(),
         2
     );
-    assert!(consumer
-        .changes(Some("current-matter"), "cli")
-        .unwrap()
-        .is_empty());
-    consumer.close_set("local-legacy-mail", "cli", 1).unwrap();
-    let closed = message(13);
-    let mut verdict = verdict;
-    verdict.key = closed.envelope.key.clone();
-    assert!(consumer
-        .publish_matter_mail(&closed, &verdict, "local-legacy-mail")
-        .is_err());
 }
 
 #[test]
@@ -1373,7 +1345,7 @@ fn sent_failure_reports_the_verified_matter_and_undo_set() {
         at: 0,
         score: None,
     };
-    s.publish_matter_mail(&m, &v, "A").unwrap();
+    s.publish_matter_mail(&m, &v).unwrap();
     let cal = stagecoach_calendula::testing::FakeCalendar::new(
         ["Tasks", "Waiting"]
             .map(|id| calendar::Calendar {
@@ -1432,7 +1404,7 @@ fn matter_preview_has_a_separate_budget_and_replaces_old_pending_judgments() {
     };
     let mut old = v.clone();
     old.body = body(Kind::Waiting, None);
-    s.publish_matter_mail(&m, &old, "old-policy").unwrap();
+    s.publish_matter_mail(&m, &old).unwrap();
     drop(s);
     let s = SqliteStore::open(&db).unwrap();
     let cal = stagecoach_calendula::testing::FakeCalendar::new(
@@ -1495,7 +1467,7 @@ fn matter_preview_has_a_separate_budget_and_replaces_old_pending_judgments() {
             .unwrap();
         s.finish_move(id, MoveState::Executed).unwrap();
     }
-    s.publish_matter_mail(&m, &v, "live").unwrap();
+    s.publish_matter_mail(&m, &v).unwrap();
     let mut r = stagecoach_sync::run::Report {
         matter_set: Some("live".into()),
         ..Default::default()
@@ -1622,7 +1594,7 @@ fn publish_action(store: &dyn Store, id: usize) {
         policy: "test".into(),
         model: "test".into(),
     };
-    store.publish_matter_mail(&m, &v, "original").unwrap();
+    store.publish_matter_mail(&m, &v).unwrap();
 }
 
 #[test]
@@ -1670,7 +1642,7 @@ fn lost_calendar_response_and_revision_refusal_fail_sync() {
         let receipt = &store.calendar_changes().unwrap()[0];
         if lost {
             assert!(
-                report.errors[0].contains("original")
+                report.errors[0].contains("next")
                     && report.errors[0].contains("stagecoach-matter-mail-1@example.test")
             );
             assert!(matches!(
@@ -1734,9 +1706,9 @@ fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
         false,
         &[],
     );
-    let (_, mut old, _) = store.matter_inputs().unwrap().pop().unwrap();
+    let (_, mut old) = store.matter_inputs().unwrap().pop().unwrap();
     old.policy = "earlier-policy".into();
-    store.publish_matter_mail(&m, &old, "old").unwrap();
+    store.publish_matter_mail(&m, &old).unwrap();
     let judge = ScriptedJudge::new([(
         1,
         VerdictBody::Unjudgeable {
@@ -2224,7 +2196,7 @@ fn calendar_intake_creates_private_events_alongside_action_and_reviews_sensitive
     }
     assert_eq!(cal.events.borrow().len(), 3);
     let set = live.matter_set.as_deref().unwrap();
-    store.publish_matter_mail(&m, &cached, set).unwrap();
+    store.publish_matter_mail(&m, &cached).unwrap();
     let mut again = run(false);
     apply(false, &mut again);
     assert!(again.errors.is_empty(), "{:?}", again.errors);
@@ -2255,7 +2227,7 @@ fn calendar_intake_creates_private_events_alongside_action_and_reviews_sensitive
 }
 
 #[test]
-fn event_only_sync_hands_off_full_set_and_finishes_remaining_events_once() {
+fn event_only_sync_creates_all_events_in_one_dedicated_event_set() {
     let mail = FakeMail::new([message(1), message(2)]);
     let store = SqliteStore::in_memory().unwrap();
     let cal = matter_calendar();
@@ -2263,7 +2235,7 @@ fn event_only_sync_hands_off_full_set_and_finishes_remaining_events_once() {
     let VerdictBody::Judged { events, .. } = &mut booking else {
         panic!()
     };
-    for i in 0..=SET_CAPACITY {
+    for i in 0..21 {
         events.push(MailEventCandidate {
             title: format!("Visit {i}"),
             start: "2026-12-11T10:00:00+11:00".into(),
@@ -2313,30 +2285,24 @@ fn event_only_sync_hands_off_full_set_and_finishes_remaining_events_once() {
     };
     let mut preview = run(true);
     assert_eq!(preview.preview_mails.len(), 1);
+    assert!(preview.matter_set.is_none());
+    assert!(preview
+        .event_set
+        .as_deref()
+        .is_some_and(|s| s.starts_with("events-")));
     apply(true, &mut preview);
     assert!(cal.events.borrow().is_empty());
     let mut live = run(false);
     assert_eq!(store.matter_inputs().unwrap().len(), 1);
     apply(false, &mut live);
     assert_eq!(preview.matter_plan, live.matter_plan);
-    assert_eq!(cal.events.borrow().len(), SET_CAPACITY);
+    assert_eq!(cal.events.borrow().len(), 21);
     assert_eq!(
         store
-            .changes(live.matter_set.as_deref(), "cli")
+            .changes(live.event_set.as_deref(), "cli")
             .unwrap()
             .len(),
-        SET_CAPACITY
-    );
-    assert!(store.matter_inputs().unwrap()[0].2.is_none());
-    let mut again = run(false);
-    apply(false, &mut again);
-    assert_eq!(cal.events.borrow().len(), SET_CAPACITY + 1);
-    assert_eq!(
-        store
-            .changes(again.matter_set.as_deref(), "cli")
-            .unwrap()
-            .len(),
-        1
+        21
     );
     assert!(store.matter_inputs().unwrap().is_empty());
     assert!(cal.todo_reads.borrow().is_empty());
@@ -2369,9 +2335,7 @@ fn queued_event_requires_exact_readback_before_finishing_or_enabling_undo() {
         score: None,
         at: 0,
     };
-    store
-        .publish_matter_mail(&m, &v, "events-original")
-        .unwrap();
+    store.publish_matter_mail(&m, &v).unwrap();
     let apply = |dry| {
         let mut r = stagecoach_sync::run::Report {
             matter_set: Some("events-current".into()),
@@ -2422,7 +2386,7 @@ fn queued_event_requires_exact_readback_before_finishing_or_enabling_undo() {
         stagecoach_journal::calendar::Write::Undo(verified[0].id),
     )
     .unwrap();
-    store.publish_matter_mail(&m, &v, "events-retry").unwrap();
+    store.publish_matter_mail(&m, &v).unwrap();
     assert!(apply(false).errors.is_empty());
     assert!(cal.events.borrow().is_empty());
 }

@@ -2,7 +2,6 @@ use rmcp::model::{Tool, ToolAnnotations};
 use schemars::{schema_for, JsonSchema};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use stagecoach_types::SET_CAPACITY;
 use std::sync::Arc;
 
 pub const CARD_URI: &str = "ui://stagecoach/card.html";
@@ -29,8 +28,6 @@ pub enum Effect {
 pub enum FunctionError {
     #[error("output continuation expired or is unavailable; repeat the original read or aggregate its data in query; never replay a write")]
     ContinuationUnavailable,
-    #[error("run permits at most {SET_CAPACITY} write items; inspect changes before another run")]
-    RunCapacity,
     #[error("invalid arguments; use this function's input schema")]
     InvalidArguments,
     #[error("mail operation failed; inspect status and open intents before retrying")]
@@ -85,19 +82,19 @@ pub struct ReadInput {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActInput {
     Archive {
-        #[schemars(length(min = 1, max = SET_CAPACITY))]
+        #[schemars(length(min = 1))]
         keys: Vec<String>,
         folder: String,
     },
     Move {
-        #[schemars(length(min = 1, max = SET_CAPACITY))]
+        #[schemars(length(min = 1))]
         keys: Vec<String>,
         folder: String,
         to: String,
     },
     /// Move mail to Trash. Undo works until the provider purges its Trash.
     Trash {
-        #[schemars(length(min = 1, max = SET_CAPACITY))]
+        #[schemars(length(min = 1))]
         keys: Vec<String>,
         folder: String,
     },
@@ -908,7 +905,7 @@ fn build_functions() -> Vec<Function> {
         entry::<StatusInput,StatusOutput>("status","One call for what needs your decision: needs_you and decisions count it; groups list it newest first. Optional group/limit narrow the rows, never the counts; follow next.",Read,Some(CARD_URI),|c,v,x|c.status(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Status(v)))),
         entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(|v| CallResult::Tool(ToolResult::Search(v)))),
         entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,None,|c,v,_|c.read(parse(v)?).map(|v| CallResult::Tool(ToolResult::Mail(v)))),
-        entry::<ActInput,ChangesOutput>("act",&format!("Move <={SET_CAPACITY} keys (archive, move, trash), create a mail event or to-do, manage a matter, or undo set_id. Trash keeps mail only until the provider purges it."),Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
+        entry::<ActInput,ChangesOutput>("act","Move keys (archive, move, trash), create a mail event or to-do, manage a matter, or undo set_id. Trash keeps mail only until the provider purges it.",Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
         entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,_|c.calendar_read(ReadRequest::Agenda(parse(v)?))),
         entry::<ChangesInput,ChangesOutput>("changes","Read sets/set_id or pending_id; undo with act.",Read,Some(CARD_URI),|c,v,x|c.changes_receipt(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Changes(v)))),
         entry::<Empty,FoldersOutput>("mail.folders","List folder names.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.folders().map(CallResult::Folders)}),

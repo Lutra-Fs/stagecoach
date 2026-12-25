@@ -1,11 +1,10 @@
 use super::*;
 
-/// The disposition of one published mail. Only a capacity deferral changes its owning set.
+/// The disposition of one published mail.
 #[derive(Debug, PartialEq, Eq)]
 pub enum IntakeOutcome {
     Applied,
     Deferred,
-    Capacity,
     Refused(String),
 }
 
@@ -316,12 +315,6 @@ impl Session<'_> {
                 (r, link.mail, edit)
             }
         };
-        if self.writes + edit.cost(&record) > self.limit {
-            self.plan.push(format!(
-                "Defer {key} until the next sync so this run stays undoable"
-            ));
-            return Ok(IntakeOutcome::Capacity);
-        }
         if self.dry && matches!(edit, CalendarEdit::Create) {
             stagecoach_journal::calendar::check_pending_create(&self.creates, record.todo_uid())?;
         }

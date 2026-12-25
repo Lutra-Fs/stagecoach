@@ -407,15 +407,13 @@ impl Store for SqliteStore {
     ) -> Result<()> {
         matter_store::finish_delivery(&mut *self.db()?, delivery, space, pointer)
     }
-    fn publish_judgment(&self, verdict: &Verdict, input: Option<(&Message, &str)>) -> Result<()> {
+    fn publish_judgment(&self, verdict: &Verdict, input: Option<&Message>) -> Result<()> {
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
         let input = input.filter(|_| matches!(verdict.body, VerdictBody::Judged { .. }));
-        let set = input.map(|(_, set)| set);
-        require_open_set(&tx, set)?;
         let key = &verdict.key.0;
         let body = encode(verdict)?;
-        let message = input.map(|(mail, _)| encode(mail)).transpose()?;
+        let message = input.map(encode).transpose()?;
         tx.execute("DELETE FROM deferred_matter_mails WHERE key=?", [key])
             .map_err(err)?;
         tx.execute(
@@ -425,8 +423,8 @@ impl Store for SqliteStore {
         .map_err(err)?;
         if let Some(message) = message {
             tx.execute(
-                "INSERT INTO deferred_matter_mails(key,message,verdict,set_id) VALUES(?,?,?,?)",
-                params![key, message, body, set],
+                "INSERT INTO deferred_matter_mails(key,message,verdict,set_id) VALUES(?,?,?,NULL)",
+                params![key, message, body],
             )
             .map_err(err)?;
         }
@@ -441,25 +439,16 @@ impl Store for SqliteStore {
     fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> Result<bool> {
         matter_store::has_sent_receipt(self, uid, key)
     }
-    fn handoff_matter_mail(&self, key: &MailKey) -> Result<()> {
-        self.db()?
-            .execute(
-                "UPDATE deferred_matter_mails SET set_id=NULL WHERE key=?",
-                [&key.0],
-            )
-            .map_err(err)?;
-        Ok(())
-    }
-    fn matter_inputs(&self) -> Result<Vec<(Message, Verdict, Option<String>)>> {
+    fn matter_inputs(&self) -> Result<Vec<MatterInput>> {
         let db = self.db()?;
-        let query = "SELECT message,verdict,set_id FROM deferred_matter_mails ORDER BY id";
+        let query = "SELECT message,verdict FROM deferred_matter_mails ORDER BY id";
         let mut stmt = db.prepare(query).map_err(err)?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(err)?;
         rows.map(|r| {
-            let (m, v, set) = r.map_err(err)?;
-            Ok((decode(m)?, decode(v)?, set))
+            let (m, v) = r.map_err(err)?;
+            Ok((decode(m)?, decode(v)?))
         })
         .collect()
     }
@@ -475,14 +464,14 @@ impl Store for SqliteStore {
             .map_err(err)?;
         Ok(Box::new(ids.into_iter().map(|id| {
             let db = self.db()?;
-            let (message, verdict, set): (String, String, Option<String>) = db
+            let (message, verdict): (String, String) = db
                 .query_row(
-                    "SELECT message, verdict, set_id FROM deferred_matter_mails WHERE id=?",
+                    "SELECT message, verdict FROM deferred_matter_mails WHERE id=?",
                     [id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(err)?;
-            Ok((decode(message)?, decode(verdict)?, set))
+            Ok((decode(message)?, decode(verdict)?))
         })))
     }
     fn finish_matter_mail(&self, key: &MailKey) -> Result<()> {
@@ -511,19 +500,28 @@ impl Store for SqliteStore {
           UNION ALL SELECT 'calendar',set_id,at,seq,id,body FROM calendar_changes WHERE set_id IS NOT NULL
           UNION ALL SELECT 'outbox',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) FROM outbox WHERE subject=?2
         ), recent AS (SELECT set_id FROM records GROUP BY set_id ORDER BY MAX(seq) DESC, set_id DESC LIMIT 20)
-        SELECT kind,body FROM records WHERE (?1 IS NOT NULL AND set_id=?1) OR (?1 IS NULL AND set_id IN (SELECT set_id FROM recent)) OR (?1 IS NULL AND kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch()
+        SELECT kind,at,body FROM records WHERE (?1 IS NOT NULL AND set_id=?1) OR (?1 IS NULL AND set_id IN (SELECT set_id FROM recent)) OR (?1 IS NULL AND kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch()
           AND NOT EXISTS (SELECT 1 FROM closed_sets closed WHERE closed.set_id=records.set_id)
           ORDER BY at DESC,id DESC LIMIT 20)) ORDER BY seq DESC").map_err(err)?;
         let rows = stmt
             .query_map(params![set_id, subject], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             })
             .map_err(err)?;
         rows.map(|r| {
-            let (kind, body) = r.map_err(err)?;
+            let (kind, at, body) = r.map_err(err)?;
             match kind.as_str() {
                 "move" => decode(body).map(ChangeRecord::Move),
-                "calendar" => decode(body).map(ChangeRecord::Calendar),
+                "calendar" => decode::<calendar::CalendarChange>(body).map(|mut c| {
+                    if c.at.is_none() {
+                        c.at = Some(at);
+                    }
+                    ChangeRecord::Calendar(c)
+                }),
                 _ => decode(body).map(ChangeRecord::Outbox),
             }
         })
@@ -720,21 +718,41 @@ impl Store for SqliteStore {
     }
     fn calendar_change(&self, id: i64) -> Result<Option<calendar::CalendarChange>> {
         self.db()?
-            .query_row("SELECT body FROM calendar_changes WHERE id=?", [id], |r| {
-                r.get::<_, String>(0)
-            })
+            .query_row(
+                "SELECT body, at FROM calendar_changes WHERE id=?",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
             .optional()
             .map_err(err)?
-            .map(decode)
+            .map(|(body, at)| {
+                decode::<calendar::CalendarChange>(body).map(|mut c| {
+                    if c.at.is_none() {
+                        c.at = Some(at);
+                    }
+                    c
+                })
+            })
             .transpose()
     }
     fn calendar_changes(&self) -> Result<Vec<calendar::CalendarChange>> {
         let db = self.db()?;
         let mut stmt = db
-            .prepare("SELECT body FROM calendar_changes ORDER BY id")
+            .prepare("SELECT body, at FROM calendar_changes ORDER BY id")
             .map_err(err)?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
-        rows.map(|r| decode(r.map_err(err)?)).collect()
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .map_err(err)?;
+        rows.map(|r| {
+            let (body, at) = r.map_err(err)?;
+            decode::<calendar::CalendarChange>(body).map(|mut c| {
+                if c.at.is_none() {
+                    c.at = Some(at);
+                }
+                c
+            })
+        })
+        .collect()
     }
     fn get_setting(&self, key: &str) -> Result<Option<String>> {
         self.db()?
@@ -1053,6 +1071,7 @@ mod calendar_tests {
             matter_origin: None,
             transfer_matter: None,
             restore_origin: None,
+            at: None,
             set_id: None,
             id: 0,
             calendar: "private".into(),

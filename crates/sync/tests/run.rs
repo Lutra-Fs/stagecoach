@@ -1039,7 +1039,7 @@ fn later_wave_outage_keeps_only_the_ordered_published_prefix_and_matter_inputs()
         .matter_inputs()
         .unwrap()
         .into_iter()
-        .map(|(m, v, _)| {
+        .map(|(m, v)| {
             assert_eq!(m.envelope.key, v.key);
             assert_eq!(f.store.verdict(&v.key).unwrap().unwrap(), v);
             v.key

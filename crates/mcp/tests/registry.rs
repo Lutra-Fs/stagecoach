@@ -198,10 +198,8 @@ fn exact_tools_annotations_and_budgets() {
         let agenda = call(&core, "agenda", serde_json::json!({}), &ctx).unwrap();
         assert_eq!(agenda["view"], "agenda");
     }
-    // emitted catalog publishes set capacity.
+    // emitted catalog publishes unbounded reversible actions and trash risk.
     {
-        use stagecoach_types::SET_CAPACITY;
-
         let catalog = registry::registry();
         let tool = |name| {
             serde_json::to_value(catalog.iter().find(|f| f.name == name).unwrap().tool()).unwrap()
@@ -215,14 +213,14 @@ fn exact_tools_annotations_and_budgets() {
                 .iter()
                 .find(|v| v["properties"]["action"]["const"] == action)
                 .unwrap();
-            assert_eq!(variant["properties"]["keys"]["maxItems"], SET_CAPACITY);
+            assert_eq!(variant["properties"]["keys"]["minItems"], 1);
+            assert!(variant["properties"]["keys"].get("maxItems").is_none());
         }
         assert!(act["description"]
             .as_str()
             .unwrap()
-            .contains(&format!("<={SET_CAPACITY} keys")));
+            .contains("Move keys (archive, move, trash)"));
         // Trash is a first-class action and says what it risks.
-        let act = tool("act");
         let trash = act["inputSchema"]["oneOf"]
             .as_array()
             .unwrap()
@@ -237,7 +235,7 @@ fn exact_tools_annotations_and_budgets() {
         assert!(tool("run")["description"]
             .as_str()
             .unwrap()
-            .contains(&format!("Max {SET_CAPACITY} undoable records")));
+            .contains("Reversible writes run now and can be undone"));
     }
 }
 #[test]

@@ -118,6 +118,7 @@ pub(super) fn record_matter_locked(
         matter_origin: None,
         transfer_matter: None,
         restore_origin: None,
+        at: None,
         id: 0,
         set_id: Some(set.into()),
         calendar: record.calendar.clone(),

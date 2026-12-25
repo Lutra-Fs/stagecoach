@@ -216,6 +216,8 @@ pub struct CalendarChange {
     pub transfer_matter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_origin: Option<RestoreOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<i64>,
     pub set_id: Option<String>,
     pub id: i64,
     pub calendar: String,

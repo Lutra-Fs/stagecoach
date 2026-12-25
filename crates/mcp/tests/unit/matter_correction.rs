@@ -86,7 +86,7 @@ fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
         let s = SqliteStore::in_memory().unwrap();
         let set = "mixed";
         let (first, v) = mail(1, None, Kind::UserAction);
-        s.publish_matter_mail(&first, &v, set).unwrap();
+        s.publish_matter_mail(&first, &v).unwrap();
         sync(&b, &s, set);
         let pending = s
             .begin_move(
@@ -105,7 +105,7 @@ fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
         s.finish_move(pending, stagecoach_types::MoveState::Unverified)
             .unwrap();
         let (second, v) = mail(2, parent, Kind::UserAction);
-        s.publish_matter_mail(&second, &v, set).unwrap();
+        s.publish_matter_mail(&second, &v).unwrap();
         sync(&b, &s, set);
         let core = core(b, s);
         let result = undo(&core, set);
@@ -124,9 +124,7 @@ fn undo_corrects_interleaved_matter_histories_in_reverse_order() {
     let store = SqliteStore::in_memory().unwrap();
     for (key, parent) in [(1, None), (2, None), (3, Some(1))] {
         let (message, verdict) = mail(key, parent, Kind::UserAction);
-        store
-            .publish_matter_mail(&message, &verdict, "one-set")
-            .unwrap();
+        store.publish_matter_mail(&message, &verdict).unwrap();
         sync(&backend, &store, "one-set");
     }
     let core = core(backend, store);
@@ -140,7 +138,7 @@ fn newer_uncertain_move_stops_undo_before_an_older_calendar_requires_configurati
     let store = SqliteStore::in_memory().unwrap();
     let set = "mixed-no-calendar";
     let (message, verdict) = mail(1, None, Kind::UserAction);
-    store.publish_matter_mail(&message, &verdict, set).unwrap();
+    store.publish_matter_mail(&message, &verdict).unwrap();
     sync(&backend, &store, set);
     let pending = store
         .begin_move(
@@ -175,7 +173,7 @@ fn an_interrupted_older_receipt_preserves_the_reversal_of_a_complete_later_edit(
     let set = "interleaved-receipts";
     for (n, parent) in [(1, None), (2, Some(1))] {
         let (message, verdict) = mail(n, parent, Kind::UserAction);
-        store.publish_matter_mail(&message, &verdict, set).unwrap();
+        store.publish_matter_mail(&message, &verdict).unwrap();
         sync(&backend, &store, set);
     }
     // Reproduce a concurrent outbox insert between the first write and its metadata commit.
@@ -231,7 +229,7 @@ fn public_transfer_correction_refuses_phone_move_or_edit_before_writing() {
             ("before", mail(1, None, Kind::Waiting)),
             ("transfer", mail(2, Some(1), Kind::UserAction)),
         ] {
-            s.publish_matter_mail(&m, &v, set).unwrap();
+            s.publish_matter_mail(&m, &v).unwrap();
             sync(&b, &s, set);
         }
         let mut events = b.events.borrow_mut();
@@ -274,7 +272,7 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
     let b = calendar();
     let s = SqliteStore::in_memory().unwrap();
     let (first, v) = mail(1, None, Kind::UserAction);
-    s.publish_matter_mail(&first, &v, "initial").unwrap();
+    s.publish_matter_mail(&first, &v).unwrap();
     sync(&b, &s, "initial");
     let missing = b.events.borrow_mut().pop().unwrap().uid;
     drop(
@@ -323,7 +321,7 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
     let s = &*guard.1;
     sync(&**b, s, "after-undo");
     let (reply, v) = mail(2, Some(1), Kind::UserAction);
-    s.publish_matter_mail(&reply, &v, "reply").unwrap();
+    s.publish_matter_mail(&reply, &v).unwrap();
     sync(&**b, s, "reply");
     let r = s.matters().unwrap().pop().unwrap();
     assert_eq!(r.todo_uid(), missing);
@@ -381,7 +379,7 @@ fn public_adoption_transfer_undo_keeps_the_parent_for_the_next_reply() {
     use stagecoach_journal::calendar::{execute_in_set, Write};
     execute_in_set(&b, &s, Write::Create(event), Some("card")).unwrap();
     let (m, v) = mail(2, Some(1), Kind::UserAction);
-    s.publish_matter_mail(&m, &v, "adopt").unwrap();
+    s.publish_matter_mail(&m, &v).unwrap();
     sync(&b, &s, "adopt");
     assert_eq!(s.matters().unwrap()[0].calendar, "action");
     let core = core(b, s);
@@ -403,7 +401,7 @@ fn public_adoption_transfer_undo_keeps_the_parent_for_the_next_reply() {
     assert_eq!(returned[0].0, "waiting");
     assert_ne!(returned[0].1, parent);
     let (next, v) = mail(3, Some(1), Kind::UserAction);
-    s.publish_matter_mail(&next, &v, "next").unwrap();
+    s.publish_matter_mail(&next, &v).unwrap();
     sync(&**b, s, "next");
     let copies = active();
     assert_eq!(copies.len(), 1);

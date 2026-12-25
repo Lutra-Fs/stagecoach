@@ -4,10 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use stagecoach_journal::Mover;
 use stagecoach_types::{self as core, calendar::Component, MailBackend, Store};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc, Mutex,
-};
+use std::sync::Mutex;
 
 pub(crate) mod undo;
 
@@ -23,9 +20,6 @@ pub struct Ctx {
     origin: Origin,
     pub subject: String,
     pub set_id: String,
-    // Discarded confirmations and deleted drafts are updated in their source set.
-    // They have no row in the current run's journal.
-    outbox_undo_writes: Option<Arc<AtomicUsize>>,
 }
 impl Ctx {
     pub fn new(subject: impl Into<String>) -> Self {
@@ -33,7 +27,6 @@ impl Ctx {
             origin: Origin::Mcp,
             subject: subject.into(),
             set_id: crate::confirmation::new_id(),
-            outbox_undo_writes: None,
         }
     }
     pub fn for_cli() -> Self {
@@ -47,22 +40,6 @@ impl Ctx {
             Origin::Cli => "cli",
             Origin::Mcp => "mcp",
         }
-    }
-    pub(crate) fn for_run(&self) -> Self {
-        Self {
-            outbox_undo_writes: Some(Arc::new(AtomicUsize::new(0))),
-            ..self.clone()
-        }
-    }
-    pub(crate) fn count_outbox_undo(&self) {
-        if let Some(count) = &self.outbox_undo_writes {
-            count.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    pub(crate) fn outbox_undo_writes(&self) -> usize {
-        self.outbox_undo_writes
-            .as_ref()
-            .map_or(0, |c| c.load(Ordering::Relaxed))
     }
 }
 pub struct Core {
@@ -385,12 +362,12 @@ impl Core {
                 .collect(),
         )
     }
-    pub(crate) fn remaining_run_capacity(&self, ctx: &Ctx) -> Result<usize, FunctionError> {
+    pub(crate) fn ensure_run_settled(&self, ctx: &Ctx) -> Result<(), FunctionError> {
         let state = failed(self.state.lock())?;
         let read_set = || failed(state.1.changes(Some(&ctx.set_id), &ctx.subject));
         let mut rows = read_set()?;
         // A lost move reply may already have changed the mailbox. Resolve the intent
-        // before the next write can spend its slot.
+        // before the next write proceeds.
         if rows.iter().any(
             |row| matches!(row, core::ChangeRecord::Move(m) if m.state == core::MoveState::Intent),
         ) {
@@ -405,7 +382,7 @@ impl Core {
         ) {
             return Err(FunctionError::OperationFailed);
         }
-        Ok(core::remaining_set_capacity(&rows).saturating_sub(ctx.outbox_undo_writes()))
+        Ok(())
     }
     pub fn act(&self, input: ActInput, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.act_receipt(input, ctx).and_then(ChangeSet::into_value)
@@ -736,7 +713,7 @@ fn move_batch(
         folders,
         ctx,
     } = batch;
-    if keys.len() > stagecoach_types::SET_CAPACITY
+    if keys.is_empty()
         || keys.iter().any(|k| k.trim().is_empty())
         || keys.iter().collect::<std::collections::HashSet<_>>().len() != keys.len()
     {
@@ -978,10 +955,35 @@ fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
         }
         return Some(format!("{n} mails moved: {}", parts.join(", ")));
     }
-    if let Some(c) = records.iter().find_map(|r| match r {
-        core::ChangeRecord::Calendar(c) => Some(c),
-        _ => None,
-    }) {
+    let claimed = claimed_matter_steps(records);
+    let visible_calendar: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            core::ChangeRecord::Calendar(c)
+                if !(c.matter_edit && claimed.contains(&c.id) && is_applied_calendar(c)) =>
+            {
+                Some(c)
+            }
+            _ => None,
+        })
+        .collect();
+    if visible_calendar.len() > 1 {
+        let n = visible_calendar.len();
+        let all_todos = visible_calendar.iter().all(|c| {
+            c.operation == "matter"
+                || c.proposed
+                    .as_ref()
+                    .or(c.before.as_ref())
+                    .is_some_and(|s| s.event.component == Component::Todo)
+        });
+        let noun = if all_todos {
+            "to-do changes"
+        } else {
+            "calendar changes"
+        };
+        return Some(format!("{n} {noun}"));
+    }
+    if let Some(c) = visible_calendar.first().copied() {
         let title = || {
             c.proposed
                 .as_ref()
@@ -1114,11 +1116,9 @@ fn recent_sets(store: &dyn Store, subject: &str) -> Result<RecentSets, FunctionE
     let mut outbox = Vec::new();
     let mut sets: Vec<RecentSet> = Vec::new();
     for row in rows {
-        // `CalendarChange` carries no creation time in the typed contract; a calendar row
-        // contributes its set membership but no timestamp.
         let (id, at) = match &row {
             core::ChangeRecord::Move(m) => (m.set_id.as_deref(), Some(m.at)),
-            core::ChangeRecord::Calendar(c) => (c.set_id.as_deref(), None),
+            core::ChangeRecord::Calendar(c) => (c.set_id.as_deref(), c.at),
             core::ChangeRecord::Outbox(r) => (Some(r.set_id.as_str()), Some(r.at)),
         };
         if let Some(id) = id {
@@ -1178,21 +1178,48 @@ fn recent_sets(store: &dyn Store, subject: &str) -> Result<RecentSets, FunctionE
             .into(),
     })
 }
+fn is_applied_calendar(c: &core::calendar::CalendarChange) -> bool {
+    !c.rejected
+        && matches!(
+            c.mutation,
+            Some(core::calendar::CalendarMutation::Applied { .. })
+        )
+}
+
+fn claimed_matter_steps(rows: &[core::ChangeRecord]) -> std::collections::HashSet<i64> {
+    rows.iter()
+        .filter_map(|r| match r {
+            core::ChangeRecord::Calendar(c) => match &c.undo {
+                Some(core::calendar::CalendarUndo::Matter { steps, .. }) => Some(steps),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect()
+}
+
 fn change_set(
     mail: &dyn MailBackend,
     store: &dyn Store,
     set: &str,
     subject: &str,
 ) -> Result<ChangeSet, FunctionError> {
+    let all_rows = failed(store.changes(Some(set), subject))?;
+    let claimed = claimed_matter_steps(&all_rows);
     let mut records = Vec::new();
     let mut calendar = Vec::new();
     let mut outbox = Vec::new();
-    for row in failed(store.changes(Some(set), subject))? {
+    for row in all_rows {
         match row {
             core::ChangeRecord::Move(m) if m.set_id.as_deref() == Some(set) => {
                 records.push(move_item(mail, m)?)
             }
             core::ChangeRecord::Calendar(c) if c.set_id.as_deref() == Some(set) => {
+                if c.matter_edit && claimed.contains(&c.id) && is_applied_calendar(&c) {
+                    continue;
+                }
                 calendar.push(crate::calendar::public_change(c))
             }
             core::ChangeRecord::Outbox(r) => outbox.push(r),

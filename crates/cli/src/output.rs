@@ -14,8 +14,11 @@ pub fn status(store: &dyn Store) -> Result<Value, String> {
 
 pub fn sync_verbose(report: &Report, verbose: bool) -> Value {
     let mut value = report.summary();
-    if report.matter_set.is_some() {
-        value["set_id"] = json!(report.matter_set);
+    if report.matter_set.is_some() || report.event_set.is_some() {
+        value["set_id"] = json!(report.matter_set.as_ref().or(report.event_set.as_ref()));
+        if report.matter_set.is_some() && report.event_set.is_some() {
+            value["event_set_id"] = json!(report.event_set);
+        }
         value["matters"] = json!(report.matter_plan);
         if report.executed > 0 {
             value["mail_set_id"] = json!(report.mail_set);
@@ -148,6 +151,9 @@ pub fn human(command: &str, value: &Value) -> String {
             }
             if let Some(set) = value["set_id"].as_str() {
                 text.push_str(&format!("Matter change set {set}\n"));
+            }
+            if let Some(set) = value["event_set_id"].as_str() {
+                text.push_str(&format!("Event change set {set}\n"));
             }
             if let Some(set) = value["mail_set_id"].as_str() {
                 text.push_str(&format!("Mail change set {set}\n"));

@@ -981,9 +981,7 @@ fn pending_messages_survive_cache_deletion_and_restart() {
         events: vec![],
         attachment_unread: false,
     };
-    store
-        .publish_matter_mail(&message, &v, "source-set")
-        .unwrap();
+    store.publish_matter_mail(&message, &v).unwrap();
     store
         .db()
         .unwrap()
@@ -991,10 +989,7 @@ fn pending_messages_survive_cache_deletion_and_restart() {
         .unwrap();
     drop(store);
     let reopened = SqliteStore::open(&target).unwrap();
-    assert_eq!(
-        reopened.matter_inputs().unwrap(),
-        vec![(message, v, Some("source-set".into()))]
-    );
+    assert_eq!(reopened.matter_inputs().unwrap(), vec![(message, v)]);
 }
 
 /// The typed outbox states: transitions are checked in one place, and the states that can

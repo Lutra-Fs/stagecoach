@@ -292,7 +292,6 @@ impl MailWorkflow<'_> {
         db(self
             .store
             .finish_outbox(id, OutboxState::Saved, OutboxState::Deleting, None, None))?;
-        ctx.count_outbox_undo();
         db(self.writer.delete_draft(&saved))?;
         db(self
             .store
@@ -316,7 +315,6 @@ impl MailWorkflow<'_> {
         db(self
             .store
             .finish_outbox(id, OutboxState::Pending, OutboxState::Discarded, None, None))?;
-        ctx.count_outbox_undo();
         Ok(())
     }
     pub fn pending(

@@ -94,7 +94,7 @@ pub struct Config<'a> {
     pub mem: &'a stagecoach_matters::mem::Config,
 }
 
-/// Apply the published inputs in a dedicated matter change set.
+/// Apply the published inputs in dedicated matter and event change sets.
 pub fn apply(
     calendar: &dyn CalendarBackend,
     store: &dyn Store,
@@ -110,13 +110,25 @@ pub fn apply(
         owners,
         mem,
     } = config;
-    let set = report
-        .matter_set
-        .as_deref()
-        .ok_or("missing matter change set")?;
+    let matter_set = report.matter_set.as_deref();
+    let event_set = report.event_set.as_deref().or(matter_set);
+    if lists.is_some() && matter_set.is_none() {
+        return Err("missing matter change set".into());
+    }
+    if event_calendar.is_some() && event_set.is_none() {
+        return Err("missing event change set".into());
+    }
     let headers = lists.map(|_| stagecoach_matters::live::read_sent(store, mail, dry));
     let mut session = lists
-        .map(|lists| stagecoach_matters::live::Session::open(calendar, store, lists, set, dry))
+        .map(|lists| {
+            stagecoach_matters::live::Session::open(
+                calendar,
+                store,
+                lists,
+                matter_set.expect("checked matter_set"),
+                dry,
+            )
+        })
         .transpose()?;
     let event_lock = if let Some(session) = &mut session {
         report.matter_plan.append(&mut session.plan);
@@ -130,16 +142,13 @@ pub fn apply(
         if replaced.insert(verdict.key.clone())
             && matches!(verdict.body, stagecoach_types::VerdictBody::Judged { .. })
         {
-            previews.push(Ok((message, verdict, Some(set.to_owned()))));
+            previews.push(Ok((message, verdict)));
         }
     }
     let pending = store
         .pending_matter_inputs()
         .map_err(|e| e.to_string())?
-        .filter(|row| {
-            !row.as_ref()
-                .is_ok_and(|(_, v, _)| replaced.contains(&v.key))
-        })
+        .filter(|row| !row.as_ref().is_ok_and(|(_, v)| replaced.contains(&v.key)))
         .chain(previews.into_iter().rev());
     let mut locations = report.matter_inbox.as_ref().map(|inbox| MailLocations {
         backend: mail,
@@ -159,26 +168,8 @@ pub fn apply(
             )
             .collect(),
     });
-    let mut simulated = HashMap::new();
     for row in pending {
-        let (mut message, verdict, owner) = row.map_err(|e| e.to_string())?;
-        // Keep previously queued matter work intact while its lists are disabled.
-        if lists.is_none()
-            && owner
-                .as_deref()
-                .is_some_and(|id| id.starts_with("matters-"))
-        {
-            continue;
-        }
-        let owner = owner.as_deref().unwrap_or(set);
-        if store.set_is_closed(owner).map_err(|e| e.to_string())? {
-            if !dry {
-                store
-                    .finish_matter_mail(&message.envelope.key)
-                    .map_err(|e| e.to_string())?;
-            }
-            continue;
-        }
+        let (mut message, verdict) = row.map_err(|e| e.to_string())?;
         if report.matter_inbox.is_none() && report.service_failure.is_some() {
             report
                 .matter_plan
@@ -212,10 +203,8 @@ pub fn apply(
                 }
             }
         }
-        let mut used = simulated.get(owner).copied().unwrap_or(0);
         let mut plan = Vec::new();
         let mut outcome = if let Some(session) = &mut session {
-            session.select_set(owner, "cli", used)?;
             let today = stagecoach_matters::local_day(verdict.at, zone)?;
             let intake = match report.preview_quotes_owner.remove(&verdict.key) {
                 Some(quoted) => {
@@ -243,7 +232,6 @@ pub fn apply(
                     IntakeOutcome::Deferred
                 }
             };
-            used = session.used();
             plan.append(&mut session.plan);
             result
         } else {
@@ -260,47 +248,29 @@ pub fn apply(
                 guard,
                 destination,
                 zone,
-                set: owner,
+                set: event_set.expect("checked event_set"),
                 dry,
             };
-            match intake.apply(&verdict, &mut used, &mut plan) {
-                Ok(IntakeOutcome::Capacity) if outcome == IntakeOutcome::Applied => {
-                    outcome = IntakeOutcome::Capacity
-                }
-                Err(error) => {
-                    report
-                        .errors
-                        .push(format!("Defer events from {}: {error}", verdict.key.0));
-                    outcome = IntakeOutcome::Deferred;
-                }
-                _ => {}
+            if let Err(error) = intake.apply(&verdict, &mut plan) {
+                report
+                    .errors
+                    .push(format!("Defer events from {}: {error}", verdict.key.0));
+                outcome = IntakeOutcome::Deferred;
             }
         }
         if let IntakeOutcome::Refused(reason) = &outcome {
             report.errors.push(reason.clone());
         }
-        if owner != set {
-            for line in &mut plan {
-                *line = format!("[{owner}] {line}");
-            }
-        }
         report.matter_plan.append(&mut plan);
-        if dry {
-            simulated.insert(owner.to_owned(), used);
-        } else if outcome == IntakeOutcome::Applied {
+        if !dry && outcome == IntakeOutcome::Applied {
             store
                 .finish_matter_mail(&message.envelope.key)
-                .map_err(|e| e.to_string())?;
-        } else if outcome == IntakeOutcome::Capacity {
-            store
-                .handoff_matter_mail(&message.envelope.key)
                 .map_err(|e| e.to_string())?;
         }
     }
     let (Some(mut session), Some(headers)) = (session, headers) else {
         return Ok(());
     };
-    session.select_set(set, "cli", simulated.get(set).copied().unwrap_or(0))?;
     let sent = headers.and_then(|(h, unreadable)| {
         if unreadable > 0 {
             report.matter_plan.push(format!(

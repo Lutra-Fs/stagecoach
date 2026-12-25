@@ -360,9 +360,7 @@ fn live_matter_intake_link_complete_and_undo() {
             report.matter_plan
         );
     };
-    store
-        .publish_matter_mail(&fixture, &verdict, "initial")
-        .unwrap();
+    store.publish_matter_mail(&fixture, &verdict).unwrap();
     sync("initial");
     let record = store.matters().unwrap().pop().unwrap();
     let mut event = record.cache.todo.unwrap();
@@ -379,9 +377,7 @@ fn live_matter_intake_link_complete_and_undo() {
     sync("phone");
     assert_eq!(store.matters().unwrap()[0].matter.state, State::Done);
     verdict.key = reply.envelope.key.clone();
-    store
-        .publish_matter_mail(&reply, &verdict, "reply-intake")
-        .unwrap();
+    store.publish_matter_mail(&reply, &verdict).unwrap();
     sync("reply-intake");
     assert_eq!(store.matters().unwrap()[0].matter.mails.len(), 2);
     assert_eq!(store.matters().unwrap()[0].matter.state, State::Open);

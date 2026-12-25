@@ -52,7 +52,6 @@ impl EventIntake<'_> {
     pub fn apply(
         &self,
         verdict: &Verdict,
-        used: &mut usize,
         plan: &mut Vec<String>,
     ) -> Result<IntakeOutcome, String> {
         let VerdictBody::Judged { events, .. } = &verdict.body else {
@@ -107,19 +106,6 @@ impl EventIntake<'_> {
             {
                 continue;
             }
-            let capacity = stagecoach_types::remaining_set_capacity(
-                &self
-                    .guard
-                    .changes(Some(self.set), "cli")
-                    .map_err(|e| e.to_string())?,
-            );
-            if capacity <= if self.dry { *used } else { 0 } {
-                plan.push(format!(
-                    "Defer mail {key} event {}: change set full",
-                    idx + 1
-                ));
-                return Ok(IntakeOutcome::Capacity);
-            }
             let event = Event {
                 uid,
                 id: String::new(),
@@ -149,7 +135,6 @@ impl EventIntake<'_> {
             let write = Write::Create(event);
             if self.dry {
                 preview_locked(self.backend, self.guard, write).map_err(|e| e.to_string())?;
-                *used += 1;
             } else {
                 let receipt = execute_locked(
                     self.backend,
