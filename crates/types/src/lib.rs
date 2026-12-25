@@ -480,6 +480,12 @@ pub trait Store {
     }
     fn sent_header(&self, key: &MailKey) -> anyhow_free::Result<Option<Message>>;
     fn cache_sent_header(&self, header: &Message) -> anyhow_free::Result<()>;
+    fn cache_sent_headers(&self, headers: &[Message]) -> anyhow_free::Result<()> {
+        for header in headers {
+            self.cache_sent_header(header)?;
+        }
+        Ok(())
+    }
     fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> anyhow_free::Result<bool>;
     fn finish_matter_mail(&self, key: &MailKey) -> anyhow_free::Result<()>;
     fn commit_matter(

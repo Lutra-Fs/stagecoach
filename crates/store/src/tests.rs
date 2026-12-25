@@ -939,6 +939,82 @@ fn v2_sent_header_cache_is_bounded_and_separate_from_reply_receipts() {
 }
 
 #[test]
+fn sent_header_batch_caches_atomically_and_enforces_capacity() {
+    let store = SqliteStore::in_memory().unwrap();
+    store.cache_sent_headers(&[]).unwrap();
+    let count = |s: &SqliteStore| {
+        s.db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM sent_headers", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(&store), 0);
+
+    let make_header = |key: &str| -> Message {
+        serde_json::from_value(serde_json::json!({
+            "envelope":{"key":key,"at":{"id":key,"folder":"Sent"},"from_name":"Owner","from_addr":"owner@example.test",
+            "subject":"Reply","date":"2026-02-01","seen":true,"flagged":false,"has_attachment":false},
+            "body_text":"","attachments":[],"references":["thread"]
+        }))
+        .unwrap()
+    };
+
+    // Reject entire batch before writing if any header has non-empty body_text.
+    let valid = make_header("valid-before-body");
+    let mut with_body = make_header("has-body");
+    with_body.body_text = "private".into();
+    assert!(store
+        .cache_sent_headers(&[valid.clone(), with_body])
+        .is_err());
+    assert!(store.sent_header(&valid.envelope.key).unwrap().is_none());
+    assert_eq!(count(&store), 0);
+
+    // Reject entire batch before writing if any header has non-empty attachments.
+    let mut with_attachment = make_header("has-attachment");
+    with_attachment.attachments.push(Attachment {
+        filename: "doc.pdf".into(),
+        content_type: "application/pdf".into(),
+        text: None,
+    });
+    assert!(store
+        .cache_sent_headers(&[valid.clone(), with_attachment])
+        .is_err());
+    assert!(store.sent_header(&valid.envelope.key).unwrap().is_none());
+    assert_eq!(count(&store), 0);
+
+    // Batch larger than CAPACITY retains the newest CAPACITY rows in slice order
+    // and leaves matter_sent_receipts untouched.
+    store
+        .db()
+        .unwrap()
+        .execute(
+            "INSERT INTO matter_sent_receipts(uid,mail_key) VALUES('uid','0')",
+            [],
+        )
+        .unwrap();
+    let capacity = SENT_PAGE_SIZE * 2;
+    let total = capacity + 10;
+    let batch: Vec<Message> = (0..total).map(|i| make_header(&i.to_string())).collect();
+    store.cache_sent_headers(&batch).unwrap();
+    assert_eq!(count(&store), capacity);
+    for i in 0..10 {
+        assert!(store
+            .sent_header(&MailKey(i.to_string()))
+            .unwrap()
+            .is_none());
+    }
+    for (i, expected) in batch.iter().enumerate().skip(10) {
+        assert_eq!(
+            store.sent_header(&MailKey(i.to_string())).unwrap(),
+            Some(expected.clone())
+        );
+    }
+    assert!(store.has_sent_receipt("uid", &MailKey("0".into())).unwrap());
+}
+
+#[test]
 fn fresh_stores_use_v2_without_compatibility_views() {
     let store = SqliteStore::in_memory().unwrap();
     let db = store.db().unwrap();
