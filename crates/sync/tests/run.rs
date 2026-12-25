@@ -165,17 +165,23 @@ fn oldest_unjudged_alert_waits_for_the_threshold_and_ignores_mail_judged_this_ru
     f.cfg.now = 48 * 3600;
     f.cfg.batch_cap = 0;
     assert!(f.run(false).alerts.is_empty());
+    // Past the threshold, genuinely unjudged mail alerts.
     f.cfg.now += 1;
+    assert_eq!(f.run(false).alerts.len(), 1);
+    // Unjudgeable mail parked in backoff does not alert every hour.
     f.store
         .put_verdict(&stored(
             0,
             VerdictBody::Unjudgeable {
                 error: "bad".into(),
                 fail_count: 1,
-                retry_after: i64::MAX,
+                retry_after: f.cfg.now + 86400,
             },
         ))
         .unwrap();
+    assert!(f.run(false).alerts.is_empty());
+    // Once its backoff expires without being retried/judged, it alerts again.
+    f.cfg.now += 86400;
     assert_eq!(f.run(false).alerts.len(), 1);
 }
 #[test]

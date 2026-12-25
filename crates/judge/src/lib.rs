@@ -16,9 +16,18 @@ fn parallel_judgments(
     judge: &(impl Judge + Sync),
     items: &[(&Message, &[Correction])],
 ) -> Vec<Result<(VerdictBody, Option<f32>), JudgeError>> {
+    parallel_judgments_with(judge, items, 8)
+}
+
+fn parallel_judgments_with(
+    judge: &(impl Judge + Sync),
+    items: &[(&Message, &[Correction])],
+    max_workers: usize,
+) -> Vec<Result<(VerdictBody, Option<f32>), JudgeError>> {
+    let workers = max_workers.max(1);
     std::thread::scope(|scope| {
         let workers: Vec<_> = items
-            .chunks(items.len().div_ceil(8).max(1))
+            .chunks(items.len().div_ceil(workers).max(1))
             .map(|chunk| {
                 scope.spawn(move || {
                     chunk

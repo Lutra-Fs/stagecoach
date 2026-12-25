@@ -196,7 +196,8 @@ impl Judge for CascadeJudge {
         &self,
         items: &[(&Message, &[Correction])],
     ) -> Vec<Result<(VerdictBody, Option<f32>), JudgeError>> {
-        crate::parallel_judgments(self, items)
+        // Keep decider burst concurrency gentle for free-tier rate limits.
+        crate::parallel_judgments_with(self, items, 3)
     }
 
     fn judge(&self, mail: &Message, examples: &[Correction]) -> Result<VerdictBody, JudgeError> {

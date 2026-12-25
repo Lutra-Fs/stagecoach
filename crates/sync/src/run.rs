@@ -650,9 +650,15 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
     let oldest = inbox
         .iter()
         .filter(|m| {
-            !verdicts
-                .get(&m.key)
-                .is_some_and(|v| v.policy == policy && matches!(v.body, VerdictBody::Judged { .. }))
+            !verdicts.get(&m.key).is_some_and(|v| {
+                v.policy == policy
+                    && match v.body {
+                        VerdictBody::Judged { .. } => true,
+                        // Backed-off unjudgeable mail is already tracked in `status`
+                        // and should not fire the unjudged backlog alert every hour.
+                        VerdictBody::Unjudgeable { retry_after, .. } => retry_after > cfg.now,
+                    }
+            })
         })
         .filter_map(|m| time::epoch(&m.date))
         .min();
