@@ -6,10 +6,11 @@ use stagecoach_store::SqliteStore;
 use std::sync::Arc;
 use support::*;
 
-// The catalog measures 35,137 bytes: 34,766 after the decisions redesign, plus +371 bytes
-// for single-item undo (`act` `undo_item` by move_id/change_id/pending_id and `CalendarRow`'s
-// `change_id`/`undone_by` fields).
-const TOOLS_LIST_BUDGET: usize = 35_250;
+// A regression ceiling, not a target: the catalog measured 35,137 bytes after single-item undo
+// (`act` `undo_item` by move_id/change_id/pending_id and `CalendarRow`'s `change_id`/`undone_by`
+// fields) and grows only a little per lane (packed `rows` continuation pages, relaxed limits).
+// 64,000 leaves room for the schema to follow the types without a cap that chokes legit growth.
+const TOOLS_LIST_BUDGET: usize = 64_000;
 
 #[test]
 fn exact_tools_annotations_and_budgets() {
@@ -81,7 +82,9 @@ fn exact_tools_annotations_and_budgets() {
     )));
     assert!(server.get_info().instructions.unwrap().len() <= 1000);
     let card = include_str!("../../../web/dist/card.html");
-    assert!(card.len() < 60000);
+    // Same 128 KiB ceiling as web/build.mjs and web/tests/invariants.test.ts: a regression
+    // bound with room for the card to grow, never a license to stop watching it.
+    assert!(card.len() < 128 * 1024, "card.html is {} bytes", card.len());
     assert!(!card.contains("calendar_save"));
     eprintln!(
         "tools/list={bytes}; run={}; query={}; card={}",

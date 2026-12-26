@@ -26,19 +26,24 @@ pub struct MailRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<ReviewRow>,
 }
-impl Recover for MailRow {
-    fn recovery(&self) -> Option<Next> {
-        self.next.clone()
-    }
-    fn clipped(&self) -> bool {
-        self.subject.was_cut()
-            || self.from_name.was_cut()
-            || self.reason.as_ref().is_some_and(Clipped::was_cut)
+impl MailRow {
+    /// Whether a field only `status` knows was clipped: the reason the mail is listed, the
+    /// suggestion's reason, or the event review's title.
+    fn status_clipped(&self) -> bool {
+        self.reason.as_ref().is_some_and(Clipped::was_cut)
             || self
                 .suggestion
                 .as_ref()
                 .is_some_and(|s| s.reason.as_ref().is_some_and(Clipped::was_cut))
             || self.review.as_ref().is_some_and(|r| r.title.was_cut())
+    }
+}
+impl Recover for MailRow {
+    fn recovery(&self) -> Option<Next> {
+        self.next.clone()
+    }
+    fn clipped(&self) -> bool {
+        self.subject.was_cut() || self.from_name.was_cut() || self.status_clipped()
     }
 }
 /// A recommendation with its display text clipped like the row it belongs to.
@@ -190,22 +195,23 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
     };
     // The rows share one budget across the groups that have rows, so an empty group costs the
     // others nothing; a reserve keeps room for the counts, the waiting confirmations and the
-    // text beside the data.
+    // text beside the data. A single group takes the whole share.
     let live = GROUPS
         .iter()
         .filter(|(_, items)| !items(&d).is_empty())
         .count()
         .max(1);
-    let share = ((STATUS_ITEM - 1_200) / live).min(STATUS_ITEM / 2);
+    let share = (STATUS_ITEM - 1_200) / live;
     let mut meta = PageInfo::new(0, Some(0), None);
     for (name, items) in GROUPS {
         let items = items(&d);
         let total = d.counts.get(name).copied().unwrap_or(items.len());
         let mut rows = items.iter().map(status_row).collect::<Vec<_>>();
-        // The census is authoritative: one shared snapshot recovers every clipped row,
-        // including rows deferred by paging.
+        // The census is authoritative: one shared snapshot recovers every clipped row, including
+        // rows deferred by paging. Any field only `status` knows (the reason, the suggestion's
+        // reason, the review title) qualifies; a clipped subject or sender already names `read`.
         for row in &mut rows {
-            if row.reason.as_ref().is_some_and(Clipped::was_cut) {
+            if row.status_clipped() {
                 row.next = Some(snapshot()?);
             }
         }

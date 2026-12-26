@@ -879,9 +879,12 @@ async fn continued_changes_responses_carry_card_tokens_like_first_responses() {
             .filter(|r| r["state"] == "pending")
             .filter_map(|r| r["pending_id"].as_str().map(str::to_owned))
             .collect();
-        if sc["view"] == "row" && sc["value"]["state"] == "pending" {
-            if let Some(id) = sc["value"]["pending_id"].as_str() {
-                ids.push(id.to_owned());
+        // A continuation page may carry one pending row or several packed together.
+        for row in support::rows_of(sc) {
+            if row["state"] == "pending" {
+                if let Some(id) = row["pending_id"].as_str() {
+                    ids.push(id.to_owned());
+                }
             }
         }
         ids.sort();

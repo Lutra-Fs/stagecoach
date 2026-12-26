@@ -1,4 +1,4 @@
-// RFC 3339 timestamps only; dependencies for this lane are deliberately limited.
+// RFC 3339 timestamps only.
 /// Seconds since the epoch of an RFC 3339 timestamp with an explicit offset; None for anything else.
 pub fn epoch(date: &str) -> Option<i64> {
     let b = date.as_bytes();

@@ -735,8 +735,8 @@ fn tool_view_schema(tool: &str) -> Value {
                     "agenda" => tag == "Agenda",
                     "code" => tag == "Code",
                     "changes" => tag == "Changes",
-                    // Every tool can answer a continuation with a fragment or a deferred row.
-                    "fragment" | "row" => true,
+                    // Every tool can answer a continuation with a fragment or deferred rows.
+                    "fragment" | "row" | "rows" => true,
                     _ => false,
                 })
         });

@@ -135,6 +135,15 @@ fn thread_ids(headers: &Value, field: &str) -> Result<Vec<MailKey>, BackendError
     Ok(ids)
 }
 
+/// Whether a MIME type is an image, by its essence (`image/png`, `IMAGE/SVG+xml; ...`).
+fn is_image(mime: &str) -> bool {
+    mime.split_once(';')
+        .map_or(mime, |(essence, _)| essence)
+        .trim_start()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
+}
+
 pub(crate) fn message_parts(v: &Value) -> Result<(String, Vec<Attachment>), BackendError> {
     let text = v.get("text").ok_or_else(|| invalid("message text"))?;
     let html = v.get("html").ok_or_else(|| invalid("message html"))?;
@@ -163,6 +172,10 @@ pub(crate) fn message_parts(v: &Value) -> Result<(String, Vec<Attachment>), Back
             .ok_or_else(|| invalid("part MIME type"))?;
         match part.get("role").and_then(Value::as_str) {
             Some("body") => {}
+            // An inline image (a signature logo, a banner) is part of the rendered page, not
+            // something the person must open: it never counts as an unread attachment. An
+            // image attached as a file, and an inline document of any other type, still does.
+            Some("inline") if is_image(mime) => {}
             Some("attachment" | "inline") => attachments.push(Attachment {
                 filename: optional_string(part, "filename")?.into(),
                 content_type: mime.into(),

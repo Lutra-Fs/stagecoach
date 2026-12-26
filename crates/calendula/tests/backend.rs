@@ -863,6 +863,33 @@ fn free_gaps_use_absolute_time_across_midnight_offsets_and_overlaps() {
     assert_eq!(gaps[1].start, "2026-11-16T02:30:00+00:00");
 }
 
+/// Half an hour is worth showing as free time; anything shorter is not a gap a person can use.
+#[test]
+fn free_gaps_start_at_half_an_hour() {
+    let busy = |start: &str, end: &str| BusyInterval {
+        start: start.into(),
+        end: end.into(),
+    };
+    // 45 minutes before the first meeting counts; the 20 minutes between the two do not.
+    let intervals = vec![
+        busy("2026-11-16T01:00:00Z", "2026-11-16T02:00:00Z"),
+        busy("2026-11-16T02:20:00Z", "2026-11-16T03:00:00Z"),
+    ];
+    let gaps = time::free_gaps(&intervals, "2026-11-16T00:15:00Z", "2026-11-16T03:20:00Z").unwrap();
+    assert_eq!(
+        (gaps[0].start.as_str(), gaps[0].end.as_str()),
+        ("2026-11-16T00:15:00+00:00", "2026-11-16T01:00:00+00:00")
+    );
+    // The 20-minute tail after the last meeting is dropped too.
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    // Exactly thirty minutes is a gap.
+    let gaps = time::free_gaps(&[], "2026-11-16T00:00:00Z", "2026-11-16T00:30:00Z").unwrap();
+    assert_eq!(gaps.len(), 1);
+    // Twenty-nine minutes is not.
+    let gaps = time::free_gaps(&[], "2026-11-16T00:00:00Z", "2026-11-16T00:29:00Z").unwrap();
+    assert!(gaps.is_empty(), "{gaps:?}");
+}
+
 #[test]
 fn changed_private_property_after_write_is_unconfirmed() {
     let (backend, runner) = adapter();

@@ -129,16 +129,25 @@ pub fn resolve(tool: &str, args: &Value, scope: &str) -> Result<Option<Resolutio
             Payload::Call(args) => return Ok(Some(Resolution::Arguments(args.clone()))),
             // Each row keeps its own recovery call for clipped display fields, so a row
             // delivered after its page still reports truncation and how to read it whole.
+            // Rows are packed to the item budget, always at least one: a row larger than the
+            // budget still advances instead of looping.
             Payload::Rows(rows) => {
-                let row = rows.get(at).ok_or(FunctionError::ContinuationUnavailable)?;
-                (
-                    View::Row {
+                let rest = rows
+                    .get(at..)
+                    .ok_or(FunctionError::ContinuationUnavailable)?;
+                let count = packed_rows(rest);
+                let page = &rest[..count];
+                let view = match page {
+                    [row] => View::Row {
                         value: row.value.clone(),
                         pending_id: row.pending_id.clone(),
                     },
-                    at + 1,
-                    rows.len(),
-                )
+                    _ => View::Rows {
+                        values: page.iter().map(|r| r.value.clone()).collect(),
+                        pending_ids: page.iter().map(|r| r.pending_id.clone()).collect(),
+                    },
+                };
+                (view, at + count, rows.len())
             }
             Payload::Text(text) => {
                 let rest = text
@@ -162,7 +171,12 @@ pub fn resolve(tool: &str, args: &Value, scope: &str) -> Result<Option<Resolutio
             e.after.clone()
         };
         let row_recovery = match (&e.payload, &view) {
-            (Payload::Rows(rows), _) => rows.get(at).and_then(|r| r.recovery.clone()),
+            (Payload::Rows(rows), _) => rows
+                .get(at..end)
+                .into_iter()
+                .flatten()
+                .rev()
+                .find_map(|r| r.recovery.clone()),
             _ => None,
         };
         let page = PageInfo::new(end - at, Some(total), next).recovered(row_recovery);
@@ -181,4 +195,19 @@ pub fn resolve(tool: &str, args: &Value, scope: &str) -> Result<Option<Resolutio
         }
     };
     Ok(Some(Resolution::Output(super::check(result, tool, scope)?)))
+}
+/// How many rows from the start of `rows` share one continuation page: as many as fit the
+/// item budget, and one row even when it alone exceeds it.
+fn packed_rows(rows: &[Deferred]) -> usize {
+    let mut used = 0;
+    let mut count = 0;
+    for row in rows {
+        let size = serde_json::to_vec(&row.value).map_or(0, |b| b.len() + 1);
+        if count > 0 && used + size > ITEM {
+            break;
+        }
+        used += size;
+        count += 1;
+    }
+    count
 }

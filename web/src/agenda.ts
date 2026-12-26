@@ -8,6 +8,8 @@ type Todo = AgendaTodo & { done?: string };
 /** The answers a card can offer for a question. */
 const offered = (q: MatterQuestion) => q.answers.filter((a) => Object.hasOwn(answerLabels, a));
 const HOUR = 3600000;
+/** The shortest free gap worth a line: the server already dropped anything shorter. */
+const FREE_GAP = 30 * 60_000;
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
 export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
   const draw = () => {
@@ -172,7 +174,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       const free = (until: number) => {
         while (gaps.length && stamp(gaps[0].start) <= until) {
           const g = gaps.shift()!;
-          if (stamp(g.end) - stamp(g.start) >= HOUR) v.add(root, "p", `${clock(g.start)} · ${t("Free until {0}", clock(g.end))}`, "free meta");
+          if (stamp(g.end) - stamp(g.start) >= FREE_GAP) v.add(root, "p", `${clock(g.start)} · ${t("Free until {0}", clock(g.end))}`, "free meta");
         }
       };
       for (const e of events) { if (!allDay(e)) free(stamp(e.start)); row(e); }

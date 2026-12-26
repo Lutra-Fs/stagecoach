@@ -413,7 +413,9 @@ impl Core {
     pub fn act(&self, input: ActInput, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.act_receipt(input, ctx).and_then(ChangeSet::into_value)
     }
-    /// Complete the unique open copy of a matter and retain its operation lock through the receipt.
+    /// Complete the unique open copy of a matter. The write runs under the locks in their
+    /// global order (`Core::mail`, `Core::calendar`, then the store's operation lock); all
+    /// three are released before the receipt is read, which takes only what it needs.
     pub fn complete_matter_uid(&self, uid: &str, ctx: &Ctx) -> Result<ChangeSet, String> {
         let backend = self
             .calendar
@@ -767,7 +769,9 @@ impl From<stagecoach_journal::MoveError> for Authorization {
         Self::Failed
     }
 }
-/// Services already borrowed under Core's operation locks.
+/// What a batch move runs with: the mail backend, already borrowed under `Core::mail` for the
+/// whole batch by the caller, and the store, which is thread-safe and needs no guard here
+/// (`OpLockGuard` is for the writes that must hold the operation lock end to end).
 struct MoveBatch<'a> {
     mail: &'a dyn MailBackend,
     store: &'a dyn Store,

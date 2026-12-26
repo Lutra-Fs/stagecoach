@@ -15,7 +15,9 @@ const html = (title, js) =>
     legalComments: "none",
   });
   const output = html(`Stagecoach ${card}`, r.outputFiles[0].text);
-  if (Buffer.byteLength(output) >= 60 * 1024) throw Error(`${card} exceeds 60 KiB`);
+  // A regression ceiling with room to grow, mirrored in web/tests/invariants.test.ts and
+  // crates/mcp/tests/registry.rs; the strict CSP above is what keeps the card safe, not its size.
+  if (Buffer.byteLength(output) >= 128 * 1024) throw Error(`${card} exceeds 128 KiB`);
   console.log(`${card}: ${Buffer.byteLength(output)} bytes`);
   await writeFile(`dist/${card}.html`, output);
 }

@@ -82,7 +82,8 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
             "no progress in {group}"
         );
     }
-    assert!(v.to_string().len() < 19_000);
+    // The first page stays inside the status wire budget (36,000), rows clipped to fit.
+    assert!(v.to_string().len() < 36_000);
     for group in ["todos", "waiting", "unjudgeable", "pending_classification"] {
         let p = &v["groups"][group];
         let mut keys: std::collections::BTreeSet<String> = p["items"]
@@ -105,12 +106,22 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
             else {
                 panic!("missing continuation");
             };
-            assert!(out.wire_bytes("status") <= 24000);
+            // A continuation page is bounded by the item budget whichever tool it continues.
+            assert!(out.wire_bytes("status") <= 24_000);
             let page = serde_json::to_value(out).unwrap();
+            // Deferred rows arrive packed to that budget, several to a page.
+            let rows = rows_of(&page);
             assert!(
-                keys.insert(page["value"]["key"].as_str().unwrap().into()),
-                "repeated row in {group}"
+                !rows.is_empty(),
+                "a continuation page always advances: {page}"
             );
+            assert_eq!(page["shown"].as_u64(), Some(rows.len() as u64));
+            for row in &rows {
+                assert!(
+                    keys.insert(row["key"].as_str().unwrap().into()),
+                    "repeated row in {group}"
+                );
+            }
             next = page.get("next").cloned();
             steps += 1;
             assert!(steps <= 500, "group {group} never terminated");
@@ -169,7 +180,7 @@ fn two_thousand_messages_are_bounded_and_page_without_changing_identity() {
         }
         let c = Core::new(mail, store, vec![]);
         let v = status_page(&c);
-        assert!(v.to_string().len() < 18_000);
+        assert!(v.to_string().len() < 36_000);
         let mut shown = 0;
         for group in ["todos", "waiting", "unjudgeable", "pending_classification"] {
             assert_eq!(v["counts"][group], 500);

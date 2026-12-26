@@ -134,18 +134,20 @@ fn jsonschema_check(schema: &Value, args: &Value) {
     }
 }
 
-/// The 18 KB key: the row is deferred whole, both rows stay reachable, the cursor advances.
+/// A key longer than a group's whole share (18,800 bytes): the row is deferred whole, every
+/// other row stays reachable, and the cursor advances.
 #[test]
 fn long_identity_row_is_deferred_whole_and_neighbours_are_shown() {
     let mut huge = message(0);
-    huge.envelope.key.0 = "!".repeat(18_000);
+    huge.envelope.key.0 = "!".repeat(30_000);
     let c = Arc::new(Core::new(
         FakeMail::new(std::iter::once(huge).chain((1..20).map(message))),
         SqliteStore::in_memory().unwrap(),
         vec![],
     ));
     let first = call(&c, "status", json!({}), &ctx()).unwrap();
-    assert!(first.to_string().len() < 18_000);
+    // One live group takes the whole share: the first page may use most of the status budget.
+    assert!(first.to_string().len() < 36_000);
     let group = &first["groups"]["pending_classification"];
     assert_eq!(group["total"], 20);
     // No row is silently dropped: the oversized one continues, the rest are shown.
@@ -169,7 +171,8 @@ fn long_identity_row_is_deferred_whole_and_neighbours_are_shown() {
     )
     .unwrap();
     // The deferred row arrives whole: its full key is usable for `read`.
-    assert_eq!(page["value"]["key"], "!".repeat(18_000));
+    assert_eq!(page["view"], "row");
+    assert_eq!(page["value"]["key"], "!".repeat(30_000));
     // status group pages always advance even with one huge row.
     {
         let mut huge = message(0);
@@ -439,7 +442,8 @@ fn reply_draft_recovers_the_full_authoritative_body() {
     let property_names = serde_json::to_string(&schema).unwrap();
     assert!(property_names.contains("\"body_next\""));
     assert!(!property_names.contains("\"body_truncated\""));
-    let body = "B".repeat(10000);
+    // Longer than one body part (16,000 bytes), so every draft preview links to the rest.
+    let body = "B".repeat(40_000);
     for reply in [false, true] {
         let mut m = message(1);
         m.envelope.subject = "x".repeat(200);
@@ -699,8 +703,11 @@ fn many_pending_confirmations_are_paged_not_failed() {
     ));
     let mut owner = ctx();
     owner.set_id = "s".repeat(1100);
+    // Forty items of ~1.2 KB: the first page shows a pageful, and the rest need more than one
+    // packed continuation page at the item budget.
+    const PENDING: usize = 40;
     let mut expected = Vec::new();
-    for _ in 0..20 {
+    for _ in 0..PENDING {
         expected.push(
             c.send(draft(), &owner).unwrap()["pending_id"]
                 .as_str()
@@ -710,24 +717,43 @@ fn many_pending_confirmations_are_paged_not_failed() {
     }
     let first = call(&c, "changes", json!({}), &owner).unwrap();
     assert_eq!(first["ok"], true);
-    assert!(first.to_string().len() < 24000);
+    assert!(first.to_string().len() < 48_000);
     let pending = &first["pending"];
-    assert_eq!(pending["total"], 20);
+    assert_eq!(pending["total"], PENDING);
     let mut ids: Vec<_> = pending["items"]
         .as_array()
         .unwrap()
         .iter()
         .map(|r| r["pending_id"].as_str().unwrap().to_owned())
         .collect();
-    assert!(!ids.is_empty() && ids.len() < 20);
+    assert!(!ids.is_empty() && ids.len() < PENDING);
     let mut next = Some(pending["next"].as_object().unwrap().clone());
+    let mut pages = 0;
+    let mut packed = 0;
     while let Some(n) = next {
         let p = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &owner).unwrap();
-        assert!(p.to_string().len() < 24000);
-        ids.push(p["value"]["pending_id"].as_str().unwrap().to_owned());
-        assert!(ids.len() <= 20);
+        assert!(p.to_string().len() < 48_000);
+        // Rows arrive packed to the item budget, several per page once they fit together.
+        let rows = rows_of(&p);
+        assert!(
+            !rows.is_empty(),
+            "a continuation page always delivers a row: {p}"
+        );
+        assert_eq!(p["shown"].as_u64(), Some(rows.len() as u64));
+        for row in &rows {
+            ids.push(row["pending_id"].as_str().unwrap().to_owned());
+        }
+        assert!(ids.len() <= PENDING);
+        packed += rows.len();
         next = p["next"].as_object().cloned();
+        pages += 1;
+        assert!(pages < 10);
     }
+    assert!(
+        pages >= 2 && pages < packed,
+        "{packed} deferred rows came in {pages} pages"
+    );
+    assert_eq!(ids.len(), PENDING, "every pending item exactly once");
     ids.sort();
     expected.sort();
     assert_eq!(ids, expected);
@@ -814,7 +840,7 @@ fn wire(tool: &str, args: Value, raw: impl Into<Fixture>) -> output::Outcome {
         Unique,
     )
     .unwrap();
-    assert!(out.wire_bytes(tool) <= 24_000);
+    assert!(out.wire_bytes(tool) <= 48_000);
     out
 }
 
@@ -852,7 +878,12 @@ fn deferred_search_rows_precede_the_opaque_backend_cursor() {
             panic!()
         };
         let v = serde_json::to_value(&p).unwrap();
-        keys.push(v["value"]["key"].as_str().unwrap().into());
+        // Deferred rows come several to a page, as many as fit the item budget.
+        let rows = rows_of(&v);
+        assert!(!rows.is_empty(), "a page without rows cannot advance: {v}");
+        for row in &rows {
+            keys.push(row["key"].as_str().unwrap().into());
+        }
         next = p.page.next;
         assert!(keys.len() <= 100);
     }
@@ -1050,7 +1081,7 @@ fn oversized_identity_in_a_read_cursor_cannot_make_a_continuation_loop() {
     let mut body = String::new();
     let mut steps = 0;
     loop {
-        assert!(p.wire_bytes("read") <= 24000);
+        assert!(p.wire_bytes("read") <= 48_000);
         let page = serde_json::to_value(&p).unwrap();
         let read = if page["view"] == "fragment" {
             fragment.push_str(page["value"].as_str().unwrap());
@@ -1278,20 +1309,29 @@ fn the_last_deferred_row_keeps_clipping_and_recovery_metadata() {
     assert!(moved["truncated"] == true, "this set must page: {moved}");
     let mut next = moved["next"].as_object().cloned();
     let mut last: Option<Value> = None;
+    let mut delivered = 0;
     let mut steps = 0;
     while let Some(n) = next {
         let page = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
         next = page.get("next").and_then(Value::as_object).cloned();
-        // The chain ends with the last deferred row; a trailing details fragment is that row's
-        // recovery text, not another row.
-        if page["view"] == "row" {
+        // The chain ends with the last deferred rows (packed several to a page); a trailing
+        // details fragment is those rows' recovery text, not another row.
+        let rows = rows_of(&page);
+        if !rows.is_empty() {
+            delivered += rows.len();
+            assert_eq!(page["shown"].as_u64(), Some(rows.len() as u64));
             last = Some(page);
         }
         steps += 1;
         assert!(steps < 40);
     }
     let last = last.expect("a deferred chain with a last row");
-    let row = &last["value"];
+    assert!(
+        delivered > 1 && steps < delivered,
+        "rows are packed several to a page: {delivered} rows in {steps} pages"
+    );
+    let rows = rows_of(&last);
+    let row = rows.last().unwrap();
     // The final deferred row still reports truncation of its own display field…
     assert!(
         last["truncated"] == true,
@@ -1355,8 +1395,9 @@ fn clipped_open_intent_labels_recover_from_the_original_status_snapshot() {
             if page["view"] == "fragment" {
                 text.push_str(page["value"].as_str().unwrap());
             }
-            if page["view"] == "row" {
-                deferred += 1;
+            let rows = rows_of(&page);
+            if !rows.is_empty() {
+                deferred += rows.len();
                 assert_eq!(page["truncated"], true);
                 assert!(
                     page.get("next").is_some(),
@@ -1374,4 +1415,183 @@ fn clipped_open_intent_labels_recover_from_the_original_status_snapshot() {
             assert!(text.contains(&label), "full original label is recoverable");
         }
     }
+}
+
+/// Deferred rows travel together: a continuation page carries as many as fit the item budget,
+/// a retry re-delivers exactly that page, and a row larger than the budget still advances alone.
+#[test]
+fn continuation_pages_pack_rows_to_the_item_budget_and_always_advance() {
+    let x = ctx();
+    // 300 rows of roughly half a kilobyte each: dozens to a page, never one per call.
+    let messages = (0..300).map(|n| {
+        let mut m = message(n);
+        m.envelope.from_name = format!("{n:03}{}", "n".repeat(300));
+        m
+    });
+    let c = Arc::new(Core::new(
+        FakeMail::new(messages),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
+    let first = call(&c, "status", json!({}), &x).unwrap();
+    let group = &first["groups"]["pending_classification"];
+    assert_eq!(group["total"], 300);
+    assert_eq!(group["truncated"], true, "this census must page: {group}");
+    let mut keys: Vec<String> = group["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap().to_owned())
+        .collect();
+    let mut next = group["next"].as_object().cloned();
+    let (mut pages, mut packed) = (0, 0);
+    while let Some(n) = next {
+        assert!(
+            n["args"].get("_page").is_some(),
+            "rows continue through the immutable handle: {n:?}"
+        );
+        let page = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
+        let rows = rows_of(&page);
+        assert!(
+            rows.len() >= 2,
+            "rows that fit together travel together: {page}"
+        );
+        assert_eq!(page["view"], "rows");
+        assert_eq!(page["shown"].as_u64(), Some(rows.len() as u64));
+        // A page's total counts the rows still to deliver, not the whole group.
+        assert_eq!(page["total"], 300 - 36);
+        let retry = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
+        assert_eq!(
+            retry, page,
+            "a retry re-delivers the same page, seq included"
+        );
+        for row in &rows {
+            keys.push(row["key"].as_str().unwrap().to_owned());
+        }
+        packed += rows.len();
+        next = page.get("next").and_then(Value::as_object).cloned();
+        pages += 1;
+        assert!(pages < 20, "the continuation never terminated");
+    }
+    assert!(
+        pages >= 2 && pages < packed,
+        "{packed} rows came in {pages} pages"
+    );
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 300, "every row exactly once");
+    // A row larger than the item budget is a page of its own, and the rows after it still come.
+    let mut huge = message(999);
+    huge.envelope.key.0 = "!".repeat(19_900);
+    let others = (0..60).map(|n| {
+        let mut m = message(n);
+        m.envelope.from_name = "n".repeat(300);
+        m
+    });
+    let c = Arc::new(Core::new(
+        FakeMail::new(std::iter::once(huge).chain(others)),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    ));
+    let first = call(&c, "status", json!({}), &x).unwrap();
+    let group = &first["groups"]["pending_classification"];
+    let mut keys: Vec<String> = group["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap().to_owned())
+        .collect();
+    let mut next = group["next"].as_object().cloned();
+    let (mut seen_huge, mut pages) = (false, 0);
+    while let Some(n) = next {
+        let page = call(&c, n["tool"].as_str().unwrap(), n["args"].clone(), &x).unwrap();
+        let rows = rows_of(&page);
+        assert!(!rows.is_empty(), "a page always advances: {page}");
+        if rows[0]["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("!!!"))
+        {
+            assert_eq!(rows.len(), 1, "an oversized row is alone on its page");
+            assert_eq!(page["view"], "row");
+            seen_huge = true;
+        } else {
+            assert!(rows.len() >= 2, "the rows after it travel together: {page}");
+        }
+        for row in &rows {
+            keys.push(row["key"].as_str().unwrap().to_owned());
+        }
+        next = page.get("next").and_then(Value::as_object).cloned();
+        pages += 1;
+        assert!(pages < 10);
+    }
+    assert!(seen_huge, "the oversized row was never delivered");
+    assert!(pages >= 2, "the rows after it need a page of their own");
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 61, "every row exactly once");
+}
+
+/// Any field only `status` knows, clipped in a row, names the census snapshot as that row's
+/// recovery: the suggestion's reason and the review title, not only the row's own reason.
+#[test]
+fn every_clipped_status_field_names_the_census_snapshot_as_its_recovery() {
+    let envelope = json!({"key":"1@fixture","at":{"folder":"Inbox","id":"1"},"from_name":"Sender","from_addr":"sender@example.test","subject":"Subject","date":"","seen":true,"flagged":false,"has_attachment":false});
+    let long = "r".repeat(500);
+    let item = |reason: &str, suggestion: Value, review: Value| json!({"envelope": envelope, "reason": reason, "suggestion": suggestion, "review": review});
+    let out = wire(
+        "status",
+        json!({}),
+        json!({
+            "inbox_total": 2, "needs_you": 2,
+            "counts": {"todos": 1, "event_reviews": 1}, "decisions": {"todos": 1, "event_reviews": 1},
+            "folders": [], "todo_available": true,
+            "todos": [item("Asks you to choose a date", json!({"action":"todo","reason":long}), Value::Null)],
+            "event_reviews": [item("Event not confirmed yet: Dentist at 2026-11-18T03:00:00Z", Value::Null,
+                json!({"title":long,"start":"2026-11-18T03:00:00Z","reason":"unconfirmed","more":0}))],
+            "waiting": [], "unsure": [], "unjudgeable": [], "pending_classification": [],
+            "pending": [], "last_run": null, "open_intents": []
+        }),
+    );
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(v["truncated"], true, "{v}");
+    for (group, field, clipped) in [
+        ("todos", "suggestion", "reason"),
+        ("event_reviews", "review", "title"),
+    ] {
+        let row = &v["groups"][group]["items"][0];
+        assert!(
+            row[field][clipped]
+                .as_str()
+                .is_some_and(|s| s.ends_with('…')),
+            "{field}.{clipped} must be clipped in the row: {row}"
+        );
+        assert_eq!(row["next"]["tool"], "status", "{row}");
+        assert_eq!(
+            row["next"]["args"], v["next"]["args"],
+            "one shared snapshot"
+        );
+    }
+    // Following it re-delivers the census, which holds both fields whole.
+    let mut page = v["next"].as_object().unwrap().clone();
+    let mut text = String::new();
+    for _ in 0..10 {
+        let Some(output::Resolution::Output(p)) = output::resolve(
+            page["tool"].as_str().unwrap(),
+            &page["args"],
+            "wire-fixture",
+        )
+        .unwrap() else {
+            panic!("the snapshot must deliver output")
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["view"], "fragment");
+        text.push_str(v["value"].as_str().unwrap());
+        match v.get("next").and_then(Value::as_object) {
+            Some(n) => page = n.clone(),
+            None => break,
+        }
+    }
+    let census: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(census["todos"][0]["suggestion"]["reason"], long);
+    assert_eq!(census["event_reviews"][0]["review"]["title"], long);
 }

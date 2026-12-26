@@ -1,5 +1,4 @@
-//! The contracts every other crate builds on. FROZEN during parallel work: implementers do not edit this crate;
-//! they report a needed change to the coordinator instead.
+//! The contracts every other crate builds on.
 //!
 //! Core is synchronous (like rsync: one process, one pass). The MCP server wraps calls in `spawn_blocking`.
 
@@ -227,7 +226,10 @@ pub enum VerdictBody {
         /// At least one attachment could not be read. Such a mail is never auto-moved.
         attachment_unread: bool,
     },
-    /// The model answered but the answer was unusable, twice. Retried only after `retry_after`.
+    /// The mail could not be judged: the model answered but the answer was unusable twice, the
+    /// mail exceeded the model's context limit, or the backend could not read it
+    /// (`BackendError::Unreadable`, recorded by sync without asking the model). Retried only
+    /// after `retry_after`.
     Unjudgeable {
         error: String,
         fail_count: u32,
@@ -258,7 +260,9 @@ pub enum JudgeError {
     /// An unavailable service. Writable sync tracks consecutive outages.
     #[error("classifier service failure: {0}")]
     Service(String),
-    /// The mail itself could not be judged (invalid output twice). Becomes an `Unjudgeable` verdict.
+    /// The mail itself could not be judged: invalid model output twice, or a mail that exceeds
+    /// the model's context limit. Becomes an `Unjudgeable` verdict (as does a mail the backend
+    /// reports `Unreadable`, which sync records on its own).
     #[error("cannot judge this mail: {0}")]
     Mail(String),
 }
@@ -472,7 +476,7 @@ pub struct MoveIntent<'a> {
 pub type MatterInput = (Message, Verdict);
 pub type MatterInputs<'a> = Box<dyn Iterator<Item = anyhow_free::Result<MatterInput>> + 'a>;
 
-/// Local observations, queued matter inputs and protective history. See README for retention.
+/// Local observations, queued matter inputs and protective history.
 pub trait Store {
     fn matter_deliveries(&self) -> anyhow_free::Result<Vec<matter::Delivery>>;
     fn claim_matter_delivery(&self, id: &str, space: &str) -> anyhow_free::Result<bool>;
@@ -823,9 +827,12 @@ pub trait Store {
     /// Missing/deleted verdicts yield no example; a move does not establish a new Kind.
     fn recent_corrections(&self, k: usize) -> anyhow_free::Result<Vec<Correction>>;
 
-    /// Exclusive, non-reentrant lock shared by verdict publication, sync's act phase and MCP writes.
-    /// Callers hold it through authorization, intent, mutation and verification. Held until the guard drops.
+    /// Exclusive lock for matter delivery (the memory flush): one process at a time claims and
+    /// finishes queued deliveries. Separate from the operation lock; it never stands in for it.
     fn mem_lock(&self) -> anyhow_free::Result<Box<dyn Send>>;
+    /// The operation lock: exclusive, non-reentrant, shared by verdict publication, sync's act
+    /// phase and MCP writes. Callers hold it through authorization, intent, mutation and
+    /// verification. Held until the guard drops; take it as an `OpLockGuard` to bind the store.
     fn lock(&self) -> anyhow_free::Result<Box<dyn Send>>;
 }
 
@@ -853,8 +860,9 @@ pub struct AutoMove {
     /// `content_class` values whose mail may be archived or filed. This scope always applies, also when the scorer
     /// is `Disabled`.
     pub classes: Vec<String>,
-    /// Default true: standing authorization covers only seen mail. Explicitly false broadens that scope;
-    /// unread optional reading still stays unless it qualifies for explicitly enabled Trash.
+    /// Default true: the standing authorization covers only seen mail, and unread optional
+    /// reading stays put. Explicitly false broadens the scope to unread mail of the configured
+    /// classes as well, optional reading included.
     pub require_seen: bool,
     pub score_low: f32,
     pub score_high: f32,

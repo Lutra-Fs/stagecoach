@@ -240,6 +240,66 @@ fn recorded_read_renders_plain_html_and_attachments_with_the_census_metadata() {
     }
 }
 #[test]
+fn inline_images_are_not_attachments_but_image_files_and_inline_documents_are() {
+    // The same image is part of the page when inline and a file to open when attached; an
+    // inline document is still something the person must be able to read, so it stays an
+    // attachment and protects the mail like any other unreadable part.
+    let plain: Value = serde_json::from_str(MESSAGE).unwrap();
+    let part = |id: usize, role: &str, mime: &str, filename: &str| {
+        json!({
+            "id":format!("part-{id}"), "role":role, "mime":mime,
+            "filename":filename, "size":2, "contentId":null, "charset":null, "method":null
+        })
+    };
+    for (parts, kept) in [
+        (vec![part(1, "inline", "image/png", "logo.png")], vec![]),
+        (
+            vec![part(
+                1,
+                "inline",
+                "IMAGE/SVG+xml; name=logo.svg",
+                "logo.svg",
+            )],
+            vec![],
+        ),
+        (
+            vec![part(1, "attachment", "image/png", "photo.png")],
+            vec!["image/png"],
+        ),
+        (
+            vec![part(1, "attachment", "application/pdf", "garden.pdf")],
+            vec!["application/pdf"],
+        ),
+        (
+            vec![part(1, "inline", "application/pdf", "notes.pdf")],
+            vec!["application/pdf"],
+        ),
+        (
+            vec![
+                part(1, "inline", "image/png", "logo.png"),
+                part(2, "attachment", "application/pdf", "garden.pdf"),
+            ],
+            vec!["application/pdf"],
+        ),
+    ] {
+        let mut wire = plain.clone();
+        wire["parts"].as_array_mut().unwrap().extend(parts);
+        let h = backend(vec![
+            (page(5000, 1), output(ENVELOPES)),
+            (read_args(), output(&wire.to_string())),
+        ]);
+        let m = h.read(&at()).unwrap();
+        let types: Vec<&str> = m
+            .attachments
+            .iter()
+            .map(|a| a.content_type.as_str())
+            .collect();
+        assert_eq!(types, kept, "{wire}");
+        assert_eq!(m.envelope.has_attachment, !kept.is_empty(), "{wire}");
+        assert_eq!(m.has_unread_attachments(), !kept.is_empty(), "{wire}");
+    }
+}
+#[test]
 fn find_matches_exact_or_fallback_key_and_handles_absence() {
     for (key, expected) in [("garden-0@example.org", Some(at())), ("garden", None)] {
         let h = backend(vec![(page(5000, 1), output(ENVELOPES))]);
@@ -935,6 +995,10 @@ fn bounded_sent_counts_item_errors_and_census_rejects_the_same_page() {
             Err(BackendError::Service(_))
         ));
     }
+    // The caller's limit reaches the page request as given: no hidden cap below it.
+    let h = backend(vec![(sent_args(500), output(ENVELOPES))]);
+    let (rows, unreadable) = h.recent_sent(500).unwrap();
+    assert_eq!((rows.len(), unreadable), (2, 0));
 
     for (exit_code, response) in [
         (Some(1), ENVELOPES.to_owned()),

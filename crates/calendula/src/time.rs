@@ -82,8 +82,9 @@ pub fn item_bounds(item: &Event, zone: Option<&str>) -> Result<(), CalendarError
     }
     Ok(())
 }
-/// When one item is due: a to-do's DUE as an absolute instant, an event's start. None for
-/// an undated to-do or a component of the other kind.
+/// When a to-do is due: its DUE as an absolute instant (midnight in the calendar timezone for
+/// a date-only DUE). `None` for an undated to-do and for any other component; never an event's
+/// start.
 pub fn due_at(
     item: &Event,
     zone: Option<&str>,
@@ -158,6 +159,8 @@ pub fn merge_busy(
         })
         .collect())
 }
+/// The shortest gap worth showing as free time.
+const FREE_GAP_SECONDS: i64 = 30 * 60;
 pub fn free_gaps(
     intervals: &[BusyInterval],
     from: &str,
@@ -167,7 +170,7 @@ pub fn free_gaps(
     let mut gaps = Vec::new();
     for interval in merge_busy(intervals, from, to)? {
         let start = timestamp(&interval.start)?;
-        if start.signed_duration_since(cursor).num_seconds() >= 3600 {
+        if start.signed_duration_since(cursor).num_seconds() >= FREE_GAP_SECONDS {
             gaps.push(BusyInterval {
                 start: cursor.to_rfc3339(),
                 end: start.to_rfc3339(),
@@ -175,7 +178,7 @@ pub fn free_gaps(
         }
         cursor = timestamp(&interval.end)?;
     }
-    if end.signed_duration_since(cursor).num_seconds() >= 3600 {
+    if end.signed_duration_since(cursor).num_seconds() >= FREE_GAP_SECONDS {
         gaps.push(BusyInterval {
             start: cursor.to_rfc3339(),
             end: end.to_rfc3339(),

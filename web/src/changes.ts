@@ -13,8 +13,12 @@ const OPERATIONS: Record<string, Key> = {
   matter: "Matter updated", undo_matter: "Matter restored",
   restore_delete: "restored", restore_update: "restored", undo_create: "undone",
 };
-/** What a change set is, in words. Sets carry their durable id, display label and timestamp. */
-const kind = (id: string): Key => id.startsWith("moves") ? "Mail moves" : id.startsWith("cal") ? "Calendar change" : id.startsWith("draft") ? "Draft" : "Change";
+/** What a change set is, in words, when the server sent no label: read from the id's kind prefix (the ids the backend
+ * mints: `local-` for sync and cli sets, `move-` for a move on its own, `matters-`/`events-` for a sync's matter and
+ * event records). Sets carry their durable id, display label and timestamp. */
+const kind = (id: string): Key =>
+  id.startsWith("matters-") ? "Matter updated" : id.startsWith("events-") ? "Calendar change"
+  : id.startsWith("local-") || id.startsWith("move-") ? "Mail moves" : "Change";
 /** Recent change sets, one change set, or one item waiting for confirmation. */
 export function changes(root: HTMLElement, data: Data, bridge: Bridge): void {
   const show = async (v: View, args: Data): Promise<void> => changes(root, await v.call("changes", args), bridge);
@@ -200,23 +204,28 @@ function item(v: View, data: Data, refresh: () => Promise<void>): void {
     return;
   }
   if (inline) {
-    // The whole item is in view, so it can be confirmed here: two taps, the second within three
-    // seconds. One tap only says what the next one does.
+    // The whole item is in view, so it can be confirmed here: two taps. The first only arms and says
+    // what the next one does; the arm has no time limit (nothing here depends on how fast the person
+    // reacts) and stands down only when they tap Cancel, which brings Discard back.
     if (!token) return void v.add(root, "p", t("Confirmation is not available here."), "meta");
     const expiry = data.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((data.expires_at * 1000 - Date.now()) / 60000))) : "";
     v.add(root, "p", [t("This cannot be undone."), expiry].filter(Boolean).join(" "), "meta");
     const bar = v.actions();
     const label = t(event ? "Confirm" : "Send"), again = t(event ? "Tap again to confirm" : "Tap again to send");
-    let armed = false, timer: ReturnType<typeof setTimeout> | undefined;
-    const standDown = () => { armed = false; clearTimeout(timer); primary.textContent = label; };
+    const discard = t("Discard"), cancel = t("Cancel");
+    let armed = false;
+    const standDown = () => { armed = false; primary.textContent = label; secondary.textContent = discard; v.say(); };
     const primary = v.button(bar, label, async () => {
-      if (armed) { standDown(); return apply("confirm"); }
-      armed = true;
-      primary.textContent = again;
-      v.say(again);
-      timer = setTimeout(() => { standDown(); v.say(); }, 3000);
+      if (!armed) {
+        armed = true;
+        primary.textContent = again;
+        secondary.textContent = cancel;
+        v.say(again);
+        return;
+      }
+      await apply("confirm");
     }, "primary");
-    v.button(bar, t("Discard"), () => apply("discard"));
+    const secondary = v.button(bar, discard, () => (armed ? standDown() : apply("discard")));
     return;
   }
   if (!v.full) return void v.expand(v.actions(), () => item(new View(root, v.bridge, data), data, refresh));

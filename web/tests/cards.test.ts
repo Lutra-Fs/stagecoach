@@ -92,7 +92,7 @@ test("nothing on screen is an internal identifier or a raw state name", () => {
     for (const [name, data] of Object.entries(all)) {
       show(data);
       const seen = root.textContent!;
-      for (const raw of ["msg-", "moves:", "cal:", "draft-", "draft:", "pending-", "executed", "unverified", "frozen", "event-", "cursor-", "test-card-token", "undefined", "null", "[object"])
+      for (const raw of ["msg-", "moves:", "cal:", "draft-", "draft:", "pending-", "local-", "move-", "matters-", "events-", "executed", "unverified", "frozen", "event-", "cursor-", "test-card-token", "undefined", "null", "[object"])
         assert.ok(!seen.includes(raw), `${name}/${mode} shows ${raw}`);
     }
   }
@@ -243,11 +243,11 @@ test("unknown and uncertain receipts warn consistently, and the skipped state ha
 
 test("recent changes and a change set read as what happened, with one undo for the set", async () => {
   show(f.recentFixture);
-  assert.match(root.textContent!, /Waiting for your confirmation[\s\S]*3 mails archived[\s\S]*Draft/);
+  assert.match(root.textContent!, /Waiting for your confirmation[\s\S]*3 mails archived[\s\S]*Matter updated/);
   answer = () => ({ structuredContent: f.moveFixture });
   await buttons().filter((b) => b.textContent === "Review")[1].click();
   await tick();
-  assert.deepEqual(calls[0], { name: "changes", arguments: { set_id: "moves:01JD5Q" } });
+  assert.deepEqual(calls[0], { name: "changes", arguments: { set_id: "local-01jd5q" } });
   assert.match(root.textContent!, /INBOX → Archive[\s\S]*uncertain[\s\S]*created · Work/);
   await click("Undo all");
   assert.deepEqual(calls[1], { name: "act", arguments: { action: "undo", set_id: "moves:01JD5Q" } });
@@ -384,7 +384,7 @@ test("recent sets are said in words with their time, and no set id reaches the s
   assert.match(root.textContent!, /3 mails archived/);
   assert.match(root.textContent!, /Review with Alex added/);
   assert.match(root.textContent!, /Nov 1\d/);
-  assert.doesNotMatch(root.textContent!, /moves:01JD5Q|cal:01JD4A|draft:01JD3Z/);
+  assert.doesNotMatch(root.textContent!, /local-01jd5q|events-01jd4a|matters-01jd3z/);
 });
 
 test("to-dos are their own list: overdue first, done and undone in place, recurring ones read-only", async () => {
@@ -753,7 +753,7 @@ test("a mail opened from the agenda returns there with Back, and acting on it ke
   assert.match(root.textContent!, /Dentist/);
 });
 
-test("an inline confirmation shows the whole item unclamped and takes two taps within three seconds", async (t) => {
+test("an inline confirmation shows the whole item unclamped and takes two taps, standing down only on Cancel", async (t) => {
   inline();
   const data = { ...f.pendingFixture, inline_ok: true };
   show(data);
@@ -764,11 +764,18 @@ test("an inline confirmation shows the whole item unclamped and takes two taps w
   answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "confirmed" } });
   await click("Send");
   assert.equal(calls.length, 0, "the first tap only arms");
-  assert.ok(button("Tap again to send"));
+  // Armed, the two actions are the second tap and Cancel: still two, never a third.
+  assert.deepEqual(buttons().map((b) => b.textContent), ["Tap again to send", "Cancel"]);
   assert.equal(root.querySelector(".notice")!.textContent, "Tap again to send");
   await click("Tap again to send");
   assert.deepEqual(calls[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
   assert.equal(button("Send"), undefined, "a sent message is not offered for sending again");
+  // Disarmed, the second action discards in one tap: the item is still only prepared.
+  show(data);
+  calls = [];
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "discarded" } });
+  await click("Discard");
+  assert.deepEqual(calls[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "discard" } });
   // A real `send` tool response wraps the single pending item inside a ChangeSet envelope:
   // inline mode still renders the item directly with no outer "Changes" heading or 3rd "Refresh" button.
   show({
@@ -782,23 +789,34 @@ test("an inline confirmation shows the whole item unclamped and takes two taps w
   show(f.pendingFixture);
   assert.equal(button("Send"), undefined);
   assert.ok(button("Open"));
-  // The arm lapses after three seconds: a late second tap only arms again. (While the clock is
+  // The arm keeps no clock (WCAG 2.2.1: a confirmation never depends on how fast the person
+  // reacts): it stands down only on Cancel, and a later tap arms again. (While the clock is
   // mocked the test waits with setImmediate, which keeps its own real time.)
   const moment = () => new Promise<void>((r) => setImmediate(r));
   t.mock.timers.enable({ apis: ["setTimeout"] });
   try {
     show(data);
     calls = [];
+    answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "confirmed" } });
     button("Send").click();
     await moment();
-    assert.ok(button("Tap again to send"));
+    assert.ok(button("Tap again to send") && button("Cancel"));
     t.mock.timers.tick(3000);
-    assert.ok(button("Send") && !button("Tap again to send"), "the arm lapsed");
+    t.mock.timers.tick(60000);
+    assert.ok(button("Tap again to send") && !button("Send"), "the arm holds: nothing expires");
+    assert.equal(root.querySelector(".notice")?.textContent, "Tap again to send");
+    button("Cancel").click();
+    await moment();
+    assert.deepEqual(buttons().map((b) => b.textContent), ["Send", "Discard"], "Cancel stands down");
     assert.equal(root.querySelector(".notice")?.textContent ?? "", "", "and the line is clear again");
+    assert.equal(calls.length, 0, "Cancel neither sent nor discarded anything");
     button("Send").click();
     await moment();
     assert.ok(button("Tap again to send"), "a new first tap");
-    assert.equal(calls.length, 0, "nothing was sent by the second, separate tap");
+    assert.equal(calls.length, 0, "nothing was sent by the separate tap");
+    button("Tap again to send").click();
+    await moment();
+    assert.deepEqual(calls[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
   } finally {
     t.mock.timers.reset();
   }
@@ -822,6 +840,45 @@ test("Trash is offered beside Archive in the list", async () => {
   assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "trash", keys: ["<msg-3@example.test>"], folder: "INBOX" } });
   assert.match(root.textContent!, /1 moved to Trash/);
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 7);
+});
+
+test("mail from one folder is filed together, however many are selected; two folders say so", async () => {
+  const rows = Array.from({ length: 25 }, (_, i) => ({ ...f.envelope, key: `<msg-${100 + i}@example.test>`, subject: `Unsorted ${i}`, date: "2026-11-15T09:00:00Z", reason: "", ...(i === 24 ? { folder: "Archive" } : {}) }));
+  show({ ...f.mailFixture, groups: { ...f.mailFixture.groups, pending_classification: f.page(rows) } });
+  await list();
+  const all = [...root.querySelectorAll<HTMLInputElement>("input[type=checkbox]")];
+  assert.equal(all.length, 33, "8 listed + 25 unsorted");
+  // The first eight rows are the other groups; the unsorted ones are Inbox mail but the last, which sits in Archive.
+  for (const box of all.slice(8, 32)) { box.checked = true; box.dispatchEvent(new window.Event("change")); }
+  await tick();
+  assert.ok(!button("Archive").disabled && !button("Trash").disabled, "24 mails of one folder file together");
+  assert.doesNotMatch(root.textContent!, /at most/, "no cap is mentioned; the only remark is about replying to one mail");
+  // One mail from another folder in the selection: the movers stop and the hint says why.
+  all[32].checked = true;
+  all[32].dispatchEvent(new window.Event("change"));
+  await tick();
+  assert.equal(button("Archive").disabled, true);
+  assert.equal(root.querySelector(".hint")!.textContent, "Select mail from one folder.");
+});
+
+test("a continuation page of several rows appends them all and keeps the next page", async () => {
+  show(f.mailFixture);
+  await list();
+  // The first continuation page carries two rows packed together, then names the page after it.
+  answer = (p) => ({ structuredContent: p.arguments._page === "fixture-unsure"
+    ? { view: "rows", values: [{ ...f.envelope, key: "packed-1", subject: "Packed one", reason: "" }, { ...f.envelope, key: "packed-2", subject: "Packed two", reason: "" }],
+      shown: 2, total: 3, truncated: true, next: { tool: "status", args: { _page: "fixture-last" } } }
+    : { view: "row", value: { ...f.envelope, key: "packed-3", subject: "Packed three", reason: "" }, shown: 1, total: 3, truncated: false } });
+  await click("More · unsure");
+  assert.deepEqual(calls.filter((c) => c.name), [{ name: "status", arguments: { _page: "fixture-unsure" } }]);
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 10, "both rows of the page were appended");
+  assert.match(root.textContent!, /Packed one[\s\S]*Packed two/);
+  assert.ok(button("More · unsure"), "the page's own next call continues the list");
+  await click("More · unsure");
+  assert.deepEqual(calls.filter((c) => c.name).at(-1), { name: "status", arguments: { _page: "fixture-last" } });
+  assert.equal(root.querySelectorAll("input[type=checkbox]").length, 11);
+  assert.match(root.textContent!, /Packed three/);
+  assert.equal(button("More · unsure"), undefined);
 });
 
 test("the agenda lists event candidates to review and hands them to the conversation", async () => {

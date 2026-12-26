@@ -8,18 +8,21 @@ export interface Bridge {
   getHostContext(): any;
   requestDisplayMode(p: { mode: "inline" | "fullscreen" }): Promise<any>;
 }
-/** Something the person should read as-is (already translated). Anything else thrown is a transport failure. */
 /** A list on the wire is a page `{items, next}`; `next` is a ready-to-use call `{tool, args}`. */
 export const items = <T = Data>(page: T[] | { items?: T[] } | null | undefined): T[] => [...(Array.isArray(page) ? page : page?.items ?? [])];
+/** Something the person should read as-is (already translated). Anything else thrown is a transport failure. */
 export class Notice extends Error {}
 const bytes = (s: string) => new TextEncoder().encode(s).length;
 /**
  * The one continuation rule. A `fragment` is part of a text that did not fit: follow `next` until all `total` bytes
  * have arrived, then the text is either a whole view (JSON) or plain text such as a mail body. A `row` is one list
- * item delivered after its page. Anything else is already whole. `next` left on the result continues the list.
+ * item delivered after its page; a `rows` is several, packed by the server up to its item budget. Anything else is
+ * already whole. `next` left on the result continues the list.
  */
 export async function whole(bridge: Bridge, data: Data): Promise<Data> {
   if (data.view === "row") return { ...data.value, card_tokens: data.card_tokens, list_next: data.next };
+  // Several packed rows become a list of their own: a mail list when rendered directly, the rows when appended.
+  if (data.view === "rows") return { ...data, items: data.values ?? [], card_tokens: data.card_tokens, list_next: data.next };
   if (data.view !== "fragment") return data;
   let text = data.value ?? "", page = data, guard = 0;
   while (page.next && (page.total === undefined || bytes(text) < page.total)) {
@@ -40,6 +43,8 @@ export async function whole(bridge: Bridge, data: Data): Promise<Data> {
 export async function more(bridge: Bridge, next: Data, field?: string | readonly string[]): Promise<{ rows: Data[]; next?: Data }> {
   const r = await whole(bridge, toolData(await bridge.callServerTool({ name: next.tool, arguments: next.args })));
   if (r.tool_error && !r.view) throw new Notice(typeof r.tool_error === "string" ? r.tool_error : "");
+  // Several rows packed on one continuation page: all of them belong to the list the call continued.
+  if (r.view === "rows") return { rows: Array.isArray(r.values) ? [...r.values] : items(r), next: r.list_next };
   const part = field ? (typeof field === "string" ? [field] : field).reduce((value, key) => value?.[key], r) : r;
   if (Array.isArray(part) || Array.isArray(part?.items))
     return { rows: items(part), next: (Array.isArray(part) ? undefined : part.next) ?? r.list_next };

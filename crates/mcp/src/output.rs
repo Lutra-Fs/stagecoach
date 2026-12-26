@@ -18,15 +18,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Edge budgets: bytes of serialized JSON for one tool result, both channels included.
-pub(crate) const WIRE: usize = 24_000;
-pub(crate) const STATUS_WIRE: usize = 18_000;
+pub(crate) const WIRE: usize = 48_000;
+pub(crate) const STATUS_WIRE: usize = 36_000;
 /// Total bytes for list rows in one result; rows share it and deferred rows continue later.
-pub(crate) const ITEM: usize = 15_000;
-pub(crate) const STATUS_ITEM: usize = 15_000;
+/// Above `PART`, so one whole body part always fits a row page.
+pub(crate) const ITEM: usize = 20_000;
+pub(crate) const STATUS_ITEM: usize = 20_000;
 /// Display text kept inside list rows.
-pub(crate) const DISPLAY: usize = 160;
+pub(crate) const DISPLAY: usize = 360;
 /// One body part; `read` continues with a byte `part` cursor.
-pub(crate) const PART: usize = 6_000;
+pub(crate) const PART: usize = 16_000;
 /// `query`/`run` return value kept on the first page.
 pub(crate) const CODE: usize = 16_000;
 
@@ -265,6 +266,12 @@ pub enum View {
         value: Value,
         #[serde(skip)]
         pending_id: Option<String>,
+    },
+    /// Several deferred rows delivered by one continuation page, packed to the item budget.
+    Rows {
+        values: Vec<Value>,
+        #[serde(skip)]
+        pending_ids: Vec<Option<String>>,
     },
 }
 impl PageInfo {
