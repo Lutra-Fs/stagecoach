@@ -1,14 +1,15 @@
 //! One snapshot of both lists under the same local operation lock as calendar writes.
 use crate::{
-    decide, replies, Context, Decision, KeyKind, LinkedMail, Matter, MatterKey, MatterKind, State,
+    decide, replies, Context, Decision, KeyKind, LinkedMail, Matter, MatterIndex, MatterKey,
+    MatterKind, State,
 };
 use chrono::NaiveDate;
 use stagecoach_types::{
     calendar::*,
     matter::{Answer, Cache, MailRef, Outcome, QuestionKind, Record},
-    MailBackend, Message, OpLockGuard, Store, Verdict,
+    MailBackend, MailKey, Message, OpLockGuard, Store, Verdict,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod adopt;
 pub use adopt::new_record;
@@ -59,6 +60,101 @@ pub struct ListScope<'a> {
     pub groups: &'a ListGroups,
 }
 
+#[derive(Default)]
+struct CreatesIndex {
+    active_by_origin_mail: HashMap<MailKey, Vec<usize>>,
+    active_by_origin_key: HashMap<MatterKey, Vec<usize>>,
+    active_legacy_by_uid: HashMap<String, Vec<usize>>,
+    undone_by_origin_mail: HashSet<MailKey>,
+    undone_legacy_uids: HashSet<String>,
+    latest_verified_by_uid: HashMap<String, usize>,
+}
+
+impl CreatesIndex {
+    fn build(creates: &[CalendarChange]) -> Self {
+        let mut index = Self::default();
+        for (idx, change) in creates.iter().enumerate() {
+            let Some(applied_event) = history::applied(change) else {
+                continue;
+            };
+            if change.undone_by.is_none() {
+                index
+                    .latest_verified_by_uid
+                    .insert(applied_event.uid.clone(), idx);
+            }
+            let Some(proposal) = &change.proposed else {
+                continue;
+            };
+            if change.undone_by.is_some() {
+                match &change.matter_origin {
+                    Some(origin) => {
+                        index.undone_by_origin_mail.insert(origin.mail.clone());
+                    }
+                    None => {
+                        index.undone_legacy_uids.insert(proposal.event.uid.clone());
+                    }
+                }
+                continue;
+            }
+            match &change.matter_origin {
+                Some(origin) => {
+                    index
+                        .active_by_origin_mail
+                        .entry(origin.mail.clone())
+                        .or_default()
+                        .push(idx);
+                    for key in &origin.keys {
+                        index
+                            .active_by_origin_key
+                            .entry(key.clone())
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+                None => {
+                    index
+                        .active_legacy_by_uid
+                        .entry(proposal.event.uid.clone())
+                        .or_default()
+                        .push(idx);
+                }
+            }
+        }
+        index
+    }
+
+    fn has_undone_origin(&self, mail: &MailKey, legacy_uid: &str) -> bool {
+        self.undone_by_origin_mail.contains(mail) || self.undone_legacy_uids.contains(legacy_uid)
+    }
+
+    fn matching_active(
+        &self,
+        mail: &MailKey,
+        keys: &[MatterKey],
+        identities: &BTreeSet<String>,
+    ) -> BTreeSet<usize> {
+        let mut matched = BTreeSet::new();
+        if let Some(indices) = self.active_by_origin_mail.get(mail) {
+            matched.extend(indices.iter().copied());
+        }
+        for key in keys {
+            if let Some(indices) = self.active_by_origin_key.get(key) {
+                matched.extend(indices.iter().copied());
+            }
+        }
+        for uid in identities {
+            if let Some(indices) = self.active_legacy_by_uid.get(uid) {
+                matched.extend(indices.iter().copied());
+            }
+        }
+        matched
+    }
+
+    fn verified_create_index(&self, uid: &str) -> Option<usize> {
+        self.latest_verified_by_uid.get(uid).copied()
+    }
+}
+
 pub struct Session<'a> {
     backend: &'a dyn CalendarBackend,
     store: OpLockGuard<'a>,
@@ -68,6 +164,7 @@ pub struct Session<'a> {
     roles: BTreeMap<String, MatterKind>,
     dry: bool,
     records: BTreeMap<String, Record>,
+    matter_index: MatterIndex,
     unlinked: BTreeMap<String, Event>,
     pub plan: Vec<String>,
     census_complete: bool,
@@ -75,6 +172,7 @@ pub struct Session<'a> {
     outside: Option<(BTreeMap<String, String>, bool)>,
     absent: std::collections::BTreeSet<String>,
     creates: Vec<CalendarChange>,
+    creates_index: CreatesIndex,
     duplicates: std::collections::BTreeSet<String>,
     unresolved: std::collections::BTreeSet<String>,
 }
@@ -82,6 +180,13 @@ pub struct Session<'a> {
 impl<'a> Session<'a> {
     pub fn guard(&self) -> &OpLockGuard<'a> {
         &self.store
+    }
+
+    fn store_record(&mut self, record: Record) {
+        let uid = record.matter.uid.clone();
+        self.matter_index
+            .replace(self.records.get(&uid).map(|r| &r.matter), &record.matter);
+        self.records.insert(uid, record);
     }
 
     fn journal(
@@ -108,7 +213,7 @@ impl<'a> Session<'a> {
                 steps,
             )?;
         }
-        self.records.insert(uid, record);
+        self.store_record(record);
         Ok(())
     }
     fn list(&self, kind: MatterKind) -> String {
@@ -119,9 +224,6 @@ impl<'a> Session<'a> {
     }
     fn in_scope(&self, r: &Record) -> bool {
         self.roles.contains_key(&r.calendar)
-    }
-    fn models(&self) -> Vec<Matter> {
-        self.records.values().map(|r| r.matter.clone()).collect()
     }
     pub fn apply_sent(&mut self, headers: Vec<Message>) -> Result<()> {
         let mut owners = BTreeMap::new();

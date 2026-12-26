@@ -3026,3 +3026,175 @@ fn read_sent_handles_mixed_unreadable_service_and_short_batch_errors() {
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn indexed_session_updates_related_domains_on_cancel_and_reopen() {
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+
+    // Create two matters on separate domains: one will be cancelled, one completed then reopened.
+    let mut m_cancel = fixture("cancel-root", None);
+    m_cancel.envelope.from_addr = "alice@cancel.example.test".into();
+    m_cancel.envelope.subject = "Cancel me".into();
+
+    let mut m_reopen = fixture("reopen-root", None);
+    m_reopen.envelope.from_addr = "bob@reopen.example.test".into();
+    m_reopen.envelope.subject = "Reopen me".into();
+
+    {
+        let mut run = session(&b, &s, "seed", false);
+        assert!(intake(&mut run, &m_cancel, Kind::UserAction));
+        assert!(intake(&mut run, &m_reopen, Kind::UserAction));
+    }
+
+    // Mark m_reopen COMPLETED on the calendar so the next session sees it as State::Done.
+    for event in b.events.borrow_mut().iter_mut() {
+        if event.title == "Reopen me" {
+            event.status = Some("COMPLETED".into());
+        }
+    }
+
+    let mut run = session(&b, &s, "live", false);
+
+    // Cancel m_cancel via mail absence reconciliation in this session.
+    run.reconcile_mail_locations(|key| {
+        if key.0 == "cancel-root" {
+            Ok(None)
+        } else {
+            Ok(Some("Inbox".into()))
+        }
+    })
+    .unwrap();
+
+    // New email from cancel.example.test should NOT see the cancelled matter in Possibly related.
+    let mut probe_cancel = fixture("cancel-probe", None);
+    probe_cancel.envelope.from_addr = "carol@cancel.example.test".into();
+    probe_cancel.envelope.subject = "Fresh cancel domain".into();
+    assert!(intake(&mut run, &probe_cancel, Kind::UserAction));
+    let cancel_probe_event = b
+        .events
+        .borrow()
+        .iter()
+        .find(|e| e.title == "Fresh cancel domain")
+        .cloned()
+        .unwrap();
+    assert!(
+        !cancel_probe_event
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("Cancel me"),
+        "cancelled matter should be removed from open_by_domain: {:?}",
+        cancel_probe_event.description
+    );
+
+    // New email from reopen.example.test before reopen should NOT see the Done matter.
+    let mut probe_before = fixture("reopen-probe-before", None);
+    probe_before.envelope.from_addr = "dave@reopen.example.test".into();
+    probe_before.envelope.subject = "Before reopen".into();
+    assert!(intake(&mut run, &probe_before, Kind::UserAction));
+    let before_event = b
+        .events
+        .borrow()
+        .iter()
+        .find(|e| e.title == "Before reopen")
+        .cloned()
+        .unwrap();
+    assert!(
+        !before_event
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("Reopen me"),
+        "done matter should not be in open_by_domain before reopen: {:?}",
+        before_event.description
+    );
+
+    // Reopen m_reopen in the same session via a newer UserAction reply.
+    let mut reply_reopen = fixture("reopen-reply", Some("reopen-root"));
+    reply_reopen.envelope.from_addr = "bob@reopen.example.test".into();
+    reply_reopen.envelope.date = "2026-11-26T10:00:00Z".into();
+    assert!(intake(&mut run, &reply_reopen, Kind::UserAction));
+
+    // Subsequent email from reopen.example.test in the same session MUST see "Reopen me".
+    let mut probe_after = fixture("reopen-probe-after", None);
+    probe_after.envelope.from_addr = "erin@reopen.example.test".into();
+    probe_after.envelope.subject = "After reopen".into();
+    assert!(intake(&mut run, &probe_after, Kind::UserAction));
+    let after_event = b
+        .events
+        .borrow()
+        .iter()
+        .find(|e| e.title == "After reopen")
+        .cloned()
+        .unwrap();
+    assert!(
+        after_event
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .contains("Reopen me"),
+        "reopened matter should be added to open_by_domain: {:?}",
+        after_event.description
+    );
+}
+
+#[test]
+fn batch_intake_scales_with_hundreds_of_matters_and_create_receipts() {
+    let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
+    let existing = 300usize;
+    let incoming = 150usize;
+
+    {
+        let mut seed = session(&b, &s, "seed-batch", false);
+        for i in 0..existing {
+            let mut m = fixture(&format!("seed-{i:04}@example.test"), None);
+            m.envelope.from_addr = format!("sender-{:02}@d{:02}.example.test", i, i % 25);
+            m.envelope.subject = format!("Seed matter {i:04}");
+            assert!(intake(&mut seed, &m, Kind::UserAction));
+        }
+    }
+
+    assert_eq!(s.matters().unwrap().len(), existing);
+    assert_eq!(
+        s.calendar_changes()
+            .unwrap()
+            .iter()
+            .filter(|c| c.operation == "create")
+            .count(),
+        existing
+    );
+
+    let start = std::time::Instant::now();
+    let mut run = session(&b, &s, "bench-batch", false);
+    for i in 0..incoming {
+        let m = match i % 3 {
+            // Link reply to an existing matter
+            0 => {
+                let mut r = fixture(
+                    &format!("reply-{i:04}@example.test"),
+                    Some(&format!("seed-{:04}@example.test", i % existing)),
+                );
+                r.envelope.date = "2026-11-26T10:00:00Z".into();
+                r
+            }
+            // Duplicate of an already linked mail
+            1 => fixture(&format!("seed-{:04}@example.test", i % existing), None),
+            // New matter on a shared domain
+            _ => {
+                let mut n = fixture(&format!("fresh-{i:04}@example.test"), None);
+                n.envelope.from_addr = format!("new-{i:04}@d{:02}.example.test", i % 25);
+                n.envelope.subject = format!("Fresh matter {i:04}");
+                n
+            }
+        };
+        assert!(intake(&mut run, &m, Kind::UserAction));
+    }
+    let elapsed = start.elapsed();
+    drop(run);
+
+    let created = (0..incoming).filter(|i| i % 3 == 2).count();
+    assert_eq!(s.matters().unwrap().len(), existing + created);
+    eprintln!(
+        "batch_intake_scales_with_hundreds_of_matters_and_create_receipts: {existing} existing + {incoming} incoming in {elapsed:?}"
+    );
+}

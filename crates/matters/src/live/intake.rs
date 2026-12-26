@@ -84,7 +84,6 @@ impl Session<'_> {
         explicit_due: Option<EventTime>,
         deliberate: bool,
     ) -> std::result::Result<IntakeOutcome, IntakeError> {
-        let models = self.models();
         let context = Context {
             today,
             quotes_owner,
@@ -105,50 +104,46 @@ impl Session<'_> {
             }
         }
         let keys = crate::keys(message, verdict);
-        for receipt in self
-            .creates
-            .iter()
-            .filter(|c| history::applied(c).is_some())
+        if deliberate
+            && self
+                .creates_index
+                .has_undone_origin(&message.envelope.key, &uid)
         {
-            let Some(proposal) = &receipt.proposed else {
-                continue;
-            };
-            let object = &proposal.event.uid;
-            let origin = receipt.matter_origin.as_ref();
-            let original_mail =
-                origin.map_or_else(|| object == &uid, |o| o.mail == message.envelope.key);
-            if receipt.undone_by.is_some() {
-                if deliberate && original_mail {
-                    uid = format!("stagecoach-matter-{}", id());
+            uid = format!("stagecoach-matter-{}", id());
+        }
+        if !context.platform_mirror {
+            for idx in self
+                .creates_index
+                .matching_active(&message.envelope.key, &keys, &identities)
+            {
+                let receipt = &self.creates[idx];
+                let Some(proposal) = &receipt.proposed else {
+                    continue;
+                };
+                let object = &proposal.event.uid;
+                if self.records.contains_key(object) {
+                    continue;
                 }
-                continue;
-            }
-            let related = origin.map_or_else(
-                || identities.contains(object),
-                |o| original_mail || o.keys.iter().any(|k| keys.contains(k)),
-            );
-            if context.platform_mirror || !related || self.records.contains_key(object) {
-                continue;
-            }
-            if !self.unlinked.contains_key(object) {
-                let (locations, complete) = self.outside.get_or_insert_with(|| {
-                    outside_locations(self.backend, &self.calendars, &self.roles)
-                });
-                if let Some(list) = locations.get(object) {
-                    self.plan.push(format!(
-                        "Parent {object} is outside the configured lists ({list})"
-                    ));
-                    return Ok(IntakeOutcome::Deferred);
+                if !self.unlinked.contains_key(object) {
+                    let (locations, complete) = self.outside.get_or_insert_with(|| {
+                        outside_locations(self.backend, &self.calendars, &self.roles)
+                    });
+                    if let Some(list) = locations.get(object) {
+                        self.plan.push(format!(
+                            "Parent {object} is outside the configured lists ({list})"
+                        ));
+                        return Ok(IntakeOutcome::Deferred);
+                    }
+                    if !*complete || !self.census_complete {
+                        self.plan.push(format!(
+                            "Location unresolved for parent {object}; refresh the calendars"
+                        ));
+                        return Ok(IntakeOutcome::Deferred);
+                    }
+                    continue;
                 }
-                if !*complete || !self.census_complete {
-                    self.plan.push(format!(
-                        "Location unresolved for parent {object}; refresh the calendars"
-                    ));
-                    return Ok(IntakeOutcome::Deferred);
-                }
-                continue;
+                identities.insert(object.clone());
             }
-            identities.insert(object.clone());
         }
         if !context.platform_mirror && identities.iter().any(|id| self.duplicates.contains(id)) {
             self.plan.push(format!(
@@ -162,7 +157,14 @@ impl Session<'_> {
             .filter_map(|uid| self.unlinked.get(uid))
             .filter(|e| e.status.as_deref() != Some("CANCELLED"))
             .collect();
-        let mut decision = decide(&models, message, verdict, &context);
+        let mut decision = crate::decide_indexed(
+            &self.records,
+            &self.matter_index,
+            message,
+            verdict,
+            &context,
+            keys,
+        );
         let mut matches = match &decision {
             Decision::Ambiguous(uids) => uids.clone(),
             Decision::Link(link)
@@ -181,10 +183,7 @@ impl Session<'_> {
         }
         let mut existing = None;
         if let Some(todo) = candidates.first().copied().filter(|_| {
-            !context.platform_mirror
-                && !models
-                    .iter()
-                    .any(|m| m.mails.iter().any(|l| l.key == message.envelope.key))
+            !context.platform_mirror && !self.matter_index.contains_mail_key(&message.envelope.key)
         }) {
             let Some(receipt) = self.verified_create(&todo.uid) else {
                 self.plan.push(format!(
