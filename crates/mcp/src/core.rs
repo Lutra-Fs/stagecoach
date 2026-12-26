@@ -3,7 +3,7 @@ use crate::{confirmation::MailWorkflow, registry::*};
 use serde::Serialize;
 use serde_json::Value;
 use stagecoach_journal::Mover;
-use stagecoach_types::{self as core, calendar::Component, MailBackend, Store};
+use stagecoach_types::{self as core, MailBackend, Store};
 use std::sync::Mutex;
 
 pub(crate) mod undo;
@@ -896,360 +896,276 @@ fn move_item(
     })
 }
 
-/// Working row for the recent-set list: the records kept while the label is composed.
-struct RecentSet {
-    set_id: String,
-    label: Option<String>,
-    at: Option<i64>,
-    records: Vec<core::ChangeRecord>,
-}
 /// What one change set is, said with the typed contents of its records. One function, one place:
 /// every view that names a set reads this label. Never the set id; identities stay whole.
-fn set_label(records: &[core::ChangeRecord], closed: bool) -> Option<String> {
-    let moves = records.iter().filter_map(|r| match r {
-        core::ChangeRecord::Move(m) => Some(m),
-        _ => None,
-    });
-    let outbox = records.iter().filter_map(|r| match r {
-        core::ChangeRecord::Outbox(r) => Some(r),
-        _ => None,
-    });
-    // One mail is named by the oldest label its records kept.
-    fn subject_of(records: &[&core::MoveRecord]) -> Option<String> {
-        let mut by_id = records.to_vec();
-        by_id.sort_by_key(|m| m.id);
-        by_id.iter().find_map(|m| m.label.as_deref()).map(|l| {
-            l.split_once(" — ")
-                .map(|(subject, _)| subject)
-                .unwrap_or(l)
-                .to_owned()
-        })
-    }
-    // Moves are summarized per mail, not per record: a mail archived and then moved on is one
-    // mail that ended up somewhere, and a reversal brings it back. The store returns rows
-    // newest-first, so each mail's history is re-ordered by record id and the last record
-    // that changed anything wins; a rejected record changed nothing and is skipped, and a
-    // record that never finished (intent or unverified) leaves the mail's place unknown —
-    // said, never hidden.
-    enum MailOutcome<'a> {
-        To(&'a str),
-        Back,
-        Uncertain,
-        /// Every attempt was refused: the mail stayed where it was.
-        NotMoved,
-    }
-    let mut per_mail: std::collections::BTreeMap<&str, Vec<&core::MoveRecord>> = Default::default();
-    for m in moves.clone() {
-        per_mail.entry(m.key.0.as_str()).or_default().push(m);
-    }
-    fn outcome_of<'a>(records: &[&'a core::MoveRecord]) -> Option<MailOutcome<'a>> {
-        let mut history: Vec<_> = records
-            .iter()
-            .filter(|m| m.state != core::MoveState::Rejected)
-            .copied()
-            .collect();
-        history.sort_by_key(|m| m.id);
-        if history.is_empty() && !records.is_empty() {
-            return Some(MailOutcome::NotMoved);
-        }
-        history.last().map(|m| match m.state {
-            core::MoveState::Executed if m.reverses.is_some() => MailOutcome::Back,
-            core::MoveState::Executed => MailOutcome::To(&m.to),
-            _ => MailOutcome::Uncertain,
-        })
-    }
-    let outcomes: Vec<_> = per_mail
-        .values()
-        .filter_map(|history| outcome_of(history).map(|outcome| (subject_of(history), outcome)))
-        .collect();
-    if !outcomes.is_empty() {
-        if outcomes.len() == 1 {
-            let (subject, outcome) = &outcomes[0];
-            let name = subject.as_deref();
-            return Some(match outcome {
-                MailOutcome::Back => name
-                    .map(|s| format!("{s} moved back"))
-                    .unwrap_or_else(|| "1 mail moved back".into()),
-                MailOutcome::To(t) if *t == core::ARCHIVE => name
-                    .map(|s| format!("{s} archived"))
-                    .unwrap_or_else(|| "1 mail archived".into()),
-                MailOutcome::To(t) => name
-                    .map(|s| format!("{s} moved to {t}"))
-                    .unwrap_or_else(|| format!("1 mail moved to {t}")),
-                MailOutcome::Uncertain => name
-                    .map(|s| format!("{s} moved, outcome unverified"))
-                    .unwrap_or_else(|| "1 mail moved, outcome unverified".into()),
-                MailOutcome::NotMoved => name
-                    .map(|s| format!("{s} not moved"))
-                    .unwrap_or_else(|| "1 mail not moved".into()),
-            });
-        }
-        let n = outcomes.len();
-        let (mut archived, mut back, mut unverified, mut refused) = (0, 0, 0, 0);
-        let mut folders: std::collections::BTreeMap<&str, usize> = Default::default();
-        for (_, outcome) in &outcomes {
-            match outcome {
-                MailOutcome::Back => back += 1,
-                MailOutcome::Uncertain => unverified += 1,
-                MailOutcome::NotMoved => refused += 1,
-                MailOutcome::To(t) if *t == core::ARCHIVE => archived += 1,
-                MailOutcome::To(t) => *folders.entry(t).or_default() += 1,
-            }
-        }
-        if folders.is_empty() && unverified == 0 && back == 0 && refused == 0 {
-            return Some(format!("{n} mails archived"));
-        }
-        if folders.len() == 1 && archived == 0 && back == 0 && unverified == 0 && refused == 0 {
-            return Some(format!(
-                "{n} mails moved to {}",
-                folders.keys().next().unwrap()
-            ));
-        }
-        if archived == 0 && folders.is_empty() && unverified == 0 && refused == 0 {
-            return Some(format!("{n} mails moved back"));
-        }
-        if archived == 0 && folders.is_empty() && back == 0 && refused == 0 {
-            return Some(format!("{n} mails moved, outcome unverified"));
-        }
-        let mut parts = Vec::new();
-        if archived > 0 {
-            parts.push(format!("{archived} archived"));
-        }
-        for (folder, count) in &folders {
-            parts.push(format!("{count} to {folder}"));
-        }
-        if back > 0 {
-            parts.push(format!("{back} moved back"));
-        }
-        if unverified > 0 {
-            parts.push(format!("{unverified} outcome unverified"));
-        }
-        if refused == n {
-            return Some(format!("{n} mails not moved"));
-        }
-        if refused > 0 {
-            parts.push(format!("{refused} not moved"));
-        }
-        return Some(format!("{n} mails moved: {}", parts.join(", ")));
-    }
-    let claimed = claimed_matter_steps(records);
-    let visible_calendar: Vec<_> = records
-        .iter()
-        .filter_map(|r| match r {
-            core::ChangeRecord::Calendar(c)
-                if !(c.matter_edit && claimed.contains(&c.id) && is_applied_calendar(c)) =>
-            {
-                Some(c)
-            }
-            _ => None,
-        })
-        .collect();
-    if visible_calendar.len() > 1 {
-        let n = visible_calendar.len();
-        let all_todos = visible_calendar.iter().all(|c| {
-            c.operation == "matter"
-                || c.proposed
-                    .as_ref()
-                    .or(c.before.as_ref())
-                    .is_some_and(|s| s.event.component == Component::Todo)
-        });
-        let noun = if all_todos {
-            "to-do changes"
-        } else {
-            "calendar changes"
-        };
-        return Some(format!("{n} {noun}"));
-    }
-    if let Some(c) = visible_calendar.first().copied() {
-        let title = || {
-            c.proposed
-                .as_ref()
-                .or(c.before.as_ref())
-                .map(|s| s.event.title.clone())
-                .or_else(|| match &c.mutation {
-                    Some(core::calendar::CalendarMutation::Applied { event: Some(e), .. }) => {
-                        Some(e.title.clone())
-                    }
-                    _ => None,
+fn set_label(data: &core::RecentSetLabelData, closed: bool, now: i64) -> Option<String> {
+    match data {
+        core::RecentSetLabelData::Moves(moves) => {
+            // One mail is named by the oldest label its records kept.
+            fn subject_of(records: &[&core::MoveLabelRow]) -> Option<String> {
+                let mut by_id = records.to_vec();
+                by_id.sort_by_key(|m| m.id);
+                by_id.iter().find_map(|m| m.label.as_deref()).map(|l| {
+                    l.split_once(" — ")
+                        .map(|(subject, _)| subject)
+                        .unwrap_or(l)
+                        .to_owned()
                 })
-                .unwrap_or_default()
-        };
-        let is_todo = c
-            .proposed
-            .as_ref()
-            .or(c.before.as_ref())
-            .is_some_and(|s| s.event.component == Component::Todo);
-        // The label states the actual outcome, not the intention: an interrupted intent
-        // (`mutation` still unset) never reads as done, and a refused write says so.
-        let what = match c.operation.as_str() {
-            "create" if is_todo => format!("{} added to to-dos", title()),
-            "create" => format!("{} added", title()),
-            "complete" => format!("{} completed", title()),
-            "rsvp" => format!("{} answered", title()),
-            "delete" => format!("{} deleted", title()),
-            "restore_delete" => format!("{} restored", title()),
-            "restore_update" => format!("{} restored", title()),
-            "undo_create" => format!("{} undone", title()),
-            _ => format!("{} changed", title()),
-        };
-        if c.rejected {
-            return Some(format!("{} refused", title()));
-        }
-        if !matches!(
-            c.mutation,
-            Some(stagecoach_types::calendar::CalendarMutation::Applied { .. })
-        ) {
-            return Some(format!("{what}, outcome unverified"));
-        }
-        return Some(what);
-    }
-    if let Some(r) = outbox.clone().next() {
-        // The typed payload is decoded by the module that wrote it, and the label follows
-        // the row's outcome; unreadable payloads fall back to plain words, never an id.
-        let contents = crate::confirmation::sealed_contents(r);
-        let now = chrono::Utc::now().timestamp();
-        let lapsed = r.state == core::OutboxState::Pending && r.expires <= now;
-        let words = |subject: Option<&str>, verb: &str| {
-            subject
-                .filter(|s| !s.is_empty())
-                .map(|s| format!("Reply “{s}” {verb}"))
-                .unwrap_or_else(|| format!("Reply {verb}"))
-        };
-        let event_words = |title: Option<&str>, verb: &str| {
-            title
-                .filter(|t| !t.is_empty())
-                .map(|t| format!("{t} {verb}"))
-                .unwrap_or_else(|| format!("Event {verb}"))
-        };
-        let title = |p: &crate::confirmation::CalendarConfirmation| {
-            p.proposed
-                .as_ref()
-                .or(p.before.as_ref())
-                .map(|e| e.title.clone())
-                .unwrap_or_default()
-        };
-        match r.kind {
-            // A draft saved for the person: named by its own subject.
-            stagecoach_types::OutboxKind::Draft => {
-                let subject = match &contents {
-                    Some(crate::confirmation::Sealed::Draft(d)) => Some(d.subject.clone()),
-                    _ => None,
-                };
-                // An in-progress state (save or delete committed, backend answer never came)
-                // never claims the draft exists — or is gone.
-                return Some(match r.state {
-                    core::OutboxState::Saved => words(subject.as_deref(), "saved"),
-                    core::OutboxState::Deleted => words(subject.as_deref(), "deleted"),
-                    core::OutboxState::Deleting => words(subject.as_deref(), "being deleted"),
-                    core::OutboxState::Saving => words(subject.as_deref(), "being saved"),
-                    _ => words(subject.as_deref(), "saved, outcome unverified"),
+            }
+            // Moves are summarized per mail, not per record: a mail archived and then moved on is one
+            // mail that ended up somewhere, and a reversal brings it back. Each mail's history is
+            // ordered by record id and the last record that changed anything wins; a rejected record
+            // changed nothing and is skipped, and a record that never finished (intent or unverified)
+            // leaves the mail's place unknown — said, never hidden.
+            enum MailOutcome<'a> {
+                To(&'a str),
+                Back,
+                Uncertain,
+                /// Every attempt was refused: the mail stayed where it was.
+                NotMoved,
+            }
+            let mut per_mail: std::collections::BTreeMap<&str, Vec<&core::MoveLabelRow>> =
+                Default::default();
+            for m in moves {
+                per_mail.entry(m.key.0.as_str()).or_default().push(m);
+            }
+            fn outcome_of<'a>(records: &[&'a core::MoveLabelRow]) -> Option<MailOutcome<'a>> {
+                let mut history: Vec<_> = records
+                    .iter()
+                    .filter(|m| m.state != core::MoveState::Rejected)
+                    .copied()
+                    .collect();
+                history.sort_by_key(|m| m.id);
+                if history.is_empty() && !records.is_empty() {
+                    return Some(MailOutcome::NotMoved);
+                }
+                history.last().map(|m| match m.state {
+                    core::MoveState::Executed if m.reverses.is_some() => MailOutcome::Back,
+                    core::MoveState::Executed => MailOutcome::To(&m.to),
+                    _ => MailOutcome::Uncertain,
+                })
+            }
+            let outcomes: Vec<_> = per_mail
+                .values()
+                .filter_map(|history| {
+                    outcome_of(history).map(|outcome| (subject_of(history), outcome))
+                })
+                .collect();
+            if outcomes.is_empty() {
+                return None;
+            }
+            if outcomes.len() == 1 {
+                let (subject, outcome) = &outcomes[0];
+                let name = subject.as_deref();
+                return Some(match outcome {
+                    MailOutcome::Back => name
+                        .map(|s| format!("{s} moved back"))
+                        .unwrap_or_else(|| "1 mail moved back".into()),
+                    MailOutcome::To(t) if *t == core::ARCHIVE => name
+                        .map(|s| format!("{s} archived"))
+                        .unwrap_or_else(|| "1 mail archived".into()),
+                    MailOutcome::To(t) => name
+                        .map(|s| format!("{s} moved to {t}"))
+                        .unwrap_or_else(|| format!("1 mail moved to {t}")),
+                    MailOutcome::Uncertain => name
+                        .map(|s| format!("{s} moved, outcome unverified"))
+                        .unwrap_or_else(|| "1 mail moved, outcome unverified".into()),
+                    MailOutcome::NotMoved => name
+                        .map(|s| format!("{s} not moved"))
+                        .unwrap_or_else(|| "1 mail not moved".into()),
                 });
             }
-            stagecoach_types::OutboxKind::Send => {
-                let subject = match &contents {
-                    Some(crate::confirmation::Sealed::Send(d)) => Some(d.subject.clone()),
-                    _ => None,
-                };
-                let said = match r.state {
-                    core::OutboxState::Confirmed => words(subject.as_deref(), "sent"),
-                    core::OutboxState::Unverified => {
-                        words(subject.as_deref(), "sent, outcome unverified")
-                    }
-                    core::OutboxState::Discarded => words(subject.as_deref(), "discarded"),
-                    core::OutboxState::Rejected => words(subject.as_deref(), "refused"),
-                    core::OutboxState::Sending => words(subject.as_deref(), "sending"),
-                    _ if lapsed => words(subject.as_deref(), "waiting expired"),
-                    _ if closed => words(subject.as_deref(), "closed for confirmation"),
-                    _ => words(subject.as_deref(), "waiting for confirmation"),
-                };
-                return Some(said);
+            let n = outcomes.len();
+            let (mut archived, mut back, mut unverified, mut refused) = (0, 0, 0, 0);
+            let mut folders: std::collections::BTreeMap<&str, usize> = Default::default();
+            for (_, outcome) in &outcomes {
+                match outcome {
+                    MailOutcome::Back => back += 1,
+                    MailOutcome::Uncertain => unverified += 1,
+                    MailOutcome::NotMoved => refused += 1,
+                    MailOutcome::To(t) if *t == core::ARCHIVE => archived += 1,
+                    MailOutcome::To(t) => *folders.entry(t).or_default() += 1,
+                }
             }
-            stagecoach_types::OutboxKind::Event => {
-                let title = match &contents {
-                    Some(crate::confirmation::Sealed::Event(p)) => Some(title(p)),
-                    _ => None,
+            if folders.is_empty() && unverified == 0 && back == 0 && refused == 0 {
+                return Some(format!("{n} mails archived"));
+            }
+            if folders.len() == 1 && archived == 0 && back == 0 && unverified == 0 && refused == 0 {
+                return Some(format!(
+                    "{n} mails moved to {}",
+                    folders.keys().next().unwrap()
+                ));
+            }
+            if archived == 0 && folders.is_empty() && unverified == 0 && refused == 0 {
+                return Some(format!("{n} mails moved back"));
+            }
+            if archived == 0 && folders.is_empty() && back == 0 && refused == 0 {
+                return Some(format!("{n} mails moved, outcome unverified"));
+            }
+            let mut parts = Vec::new();
+            if archived > 0 {
+                parts.push(format!("{archived} archived"));
+            }
+            for (folder, count) in &folders {
+                parts.push(format!("{count} to {folder}"));
+            }
+            if back > 0 {
+                parts.push(format!("{back} moved back"));
+            }
+            if unverified > 0 {
+                parts.push(format!("{unverified} outcome unverified"));
+            }
+            if refused == n {
+                return Some(format!("{n} mails not moved"));
+            }
+            if refused > 0 {
+                parts.push(format!("{refused} not moved"));
+            }
+            Some(format!("{n} mails moved: {}", parts.join(", ")))
+        }
+        core::RecentSetLabelData::Calendar(visible_calendar) => {
+            if visible_calendar.len() > 1 {
+                let n = visible_calendar.len();
+                let all_todos = visible_calendar
+                    .iter()
+                    .all(|c| c.operation == "matter" || c.is_todo);
+                let noun = if all_todos {
+                    "to-do changes"
+                } else {
+                    "calendar changes"
                 };
-                let said = match r.state {
-                    core::OutboxState::Confirmed => event_words(title.as_deref(), "confirmed"),
-                    core::OutboxState::Unverified => {
-                        event_words(title.as_deref(), "confirmed, outcome unverified")
-                    }
-                    core::OutboxState::Discarded => event_words(title.as_deref(), "discarded"),
-                    core::OutboxState::Rejected => event_words(title.as_deref(), "refused"),
-                    core::OutboxState::Sending => event_words(title.as_deref(), "being confirmed"),
-                    _ if lapsed => event_words(title.as_deref(), "waiting expired"),
-                    _ if closed => event_words(title.as_deref(), "closed for confirmation"),
-                    _ => event_words(title.as_deref(), "waiting for confirmation"),
-                };
-                return Some(said);
+                return Some(format!("{n} {noun}"));
+            }
+            let c = visible_calendar.first()?;
+            // The label states the actual outcome, not the intention: an interrupted intent
+            // (`mutation` still unset) never reads as done, and a refused write says so.
+            let what = match c.operation.as_str() {
+                "create" if c.is_todo => format!("{} added to to-dos", c.title),
+                "create" => format!("{} added", c.title),
+                "complete" => format!("{} completed", c.title),
+                "rsvp" => format!("{} answered", c.title),
+                "delete" => format!("{} deleted", c.title),
+                "restore_delete" => format!("{} restored", c.title),
+                "restore_update" => format!("{} restored", c.title),
+                "undo_create" => format!("{} undone", c.title),
+                _ => format!("{} changed", c.title),
+            };
+            if c.rejected {
+                return Some(format!("{} refused", c.title));
+            }
+            if !c.is_applied {
+                return Some(format!("{what}, outcome unverified"));
+            }
+            Some(what)
+        }
+        core::RecentSetLabelData::Outbox(r) => {
+            // The typed payload is decoded by the module that wrote it, and the label follows
+            // the row's outcome; unreadable payloads fall back to plain words, never an id.
+            let contents = crate::confirmation::sealed_payload(r.kind, &r.payload);
+            let lapsed = r.state == core::OutboxState::Pending && r.expires <= now;
+            let words = |subject: Option<&str>, verb: &str| {
+                subject
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("Reply “{s}” {verb}"))
+                    .unwrap_or_else(|| format!("Reply {verb}"))
+            };
+            let event_words = |title: Option<&str>, verb: &str| {
+                title
+                    .filter(|t| !t.is_empty())
+                    .map(|t| format!("{t} {verb}"))
+                    .unwrap_or_else(|| format!("Event {verb}"))
+            };
+            let title = |p: &crate::confirmation::CalendarConfirmation| {
+                p.proposed
+                    .as_ref()
+                    .or(p.before.as_ref())
+                    .map(|e| e.title.clone())
+                    .unwrap_or_default()
+            };
+            match r.kind {
+                // A draft saved for the person: named by its own subject.
+                stagecoach_types::OutboxKind::Draft => {
+                    let subject = match &contents {
+                        Some(crate::confirmation::Sealed::Draft(d)) => Some(d.subject.clone()),
+                        _ => None,
+                    };
+                    // An in-progress state (save or delete committed, backend answer never came)
+                    // never claims the draft exists — or is gone.
+                    Some(match r.state {
+                        core::OutboxState::Saved => words(subject.as_deref(), "saved"),
+                        core::OutboxState::Deleted => words(subject.as_deref(), "deleted"),
+                        core::OutboxState::Deleting => words(subject.as_deref(), "being deleted"),
+                        core::OutboxState::Saving => words(subject.as_deref(), "being saved"),
+                        _ => words(subject.as_deref(), "saved, outcome unverified"),
+                    })
+                }
+                stagecoach_types::OutboxKind::Send => {
+                    let subject = match &contents {
+                        Some(crate::confirmation::Sealed::Send(d)) => Some(d.subject.clone()),
+                        _ => None,
+                    };
+                    let said = match r.state {
+                        core::OutboxState::Confirmed => words(subject.as_deref(), "sent"),
+                        core::OutboxState::Unverified => {
+                            words(subject.as_deref(), "sent, outcome unverified")
+                        }
+                        core::OutboxState::Discarded => words(subject.as_deref(), "discarded"),
+                        core::OutboxState::Rejected => words(subject.as_deref(), "refused"),
+                        core::OutboxState::Sending => words(subject.as_deref(), "sending"),
+                        _ if lapsed => words(subject.as_deref(), "waiting expired"),
+                        _ if closed => words(subject.as_deref(), "closed for confirmation"),
+                        _ => words(subject.as_deref(), "waiting for confirmation"),
+                    };
+                    Some(said)
+                }
+                stagecoach_types::OutboxKind::Event => {
+                    let title = match &contents {
+                        Some(crate::confirmation::Sealed::Event(p)) => Some(title(p)),
+                        _ => None,
+                    };
+                    let said = match r.state {
+                        core::OutboxState::Confirmed => event_words(title.as_deref(), "confirmed"),
+                        core::OutboxState::Unverified => {
+                            event_words(title.as_deref(), "confirmed, outcome unverified")
+                        }
+                        core::OutboxState::Discarded => event_words(title.as_deref(), "discarded"),
+                        core::OutboxState::Rejected => event_words(title.as_deref(), "refused"),
+                        core::OutboxState::Sending => {
+                            event_words(title.as_deref(), "being confirmed")
+                        }
+                        _ if lapsed => event_words(title.as_deref(), "waiting expired"),
+                        _ if closed => event_words(title.as_deref(), "closed for confirmation"),
+                        _ => event_words(title.as_deref(), "waiting for confirmation"),
+                    };
+                    Some(said)
+                }
             }
         }
+        core::RecentSetLabelData::Empty => None,
     }
-    None
 }
 
 fn recent_sets(store: &dyn Store, subject: &str) -> Result<RecentSets, FunctionError> {
-    let rows = failed(store.changes(None, subject))?;
-    let mut outbox = Vec::new();
-    let mut sets: Vec<RecentSet> = Vec::new();
-    for row in rows {
-        let (id, at) = match &row {
-            core::ChangeRecord::Move(m) => (m.set_id.as_deref(), Some(m.at)),
-            core::ChangeRecord::Calendar(c) => (c.set_id.as_deref(), c.at),
-            core::ChangeRecord::Outbox(r) => (Some(r.set_id.as_str()), Some(r.at)),
-        };
-        if let Some(id) = id {
-            if let Some(entry) = sets.iter_mut().find(|s| s.set_id == id) {
-                entry.at = entry.at.max(at);
-                entry.records.push(row.clone());
-            } else if sets.len() < 20 {
-                sets.push(RecentSet {
-                    set_id: id.to_owned(),
-                    label: None,
-                    at,
-                    records: vec![row.clone()],
-                });
-            }
-        }
-        if let core::ChangeRecord::Outbox(row) = row {
-            outbox.push(row);
-        }
-    }
     let now = chrono::Utc::now().timestamp();
-    let mut availability = std::collections::HashMap::new();
-    let mut pending = Vec::new();
-    for row in outbox
-        .iter()
-        .rev()
-        .filter(|r| r.state == core::OutboxState::Pending && r.expires > now)
-    {
-        let closed = match availability.entry(&row.set_id) {
-            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                *entry.insert(failed(store.set_is_closed(&row.set_id))?)
-            }
-        };
-        if !closed {
-            pending.push(PendingRef {
-                pending_id: row.id.clone(),
-                set_id: row.set_id.clone(),
-                expires_at: row.expires,
-            });
-        }
-    }
-    for entry in &mut sets {
-        let closed = availability.get(&entry.set_id).copied().unwrap_or(false);
-        entry.label = set_label(&entry.records, closed);
-    }
+    let summaries = failed(store.recent_set_summaries(subject))?;
+    let pending = failed(store.pending_outbox(None, subject, now))?
+        .into_iter()
+        .map(|row| PendingRef {
+            pending_id: row.id,
+            set_id: row.set_id,
+            expires_at: row.expires,
+        })
+        .collect();
+    let sets = summaries
+        .into_iter()
+        .map(|s| SetRef {
+            set_id: s.set_id,
+            label: set_label(&s.label_data, s.is_closed, now),
+            at: s.at,
+        })
+        .collect();
     Ok(RecentSets {
-        sets: sets
-            .into_iter()
-            .map(|s| SetRef {
-                set_id: s.set_id,
-                label: s.label,
-                at: s.at,
-            })
-            .collect(),
+        sets,
         pending,
         instructions: "Call changes({set_id}) for details or act({action:'undo',set_id}) to undo."
             .into(),

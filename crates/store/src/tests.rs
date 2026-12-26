@@ -1688,6 +1688,12 @@ fn targeted_queries_stay_fast_with_large_history_and_64k_payloads() {
     let full_elapsed = t_full.elapsed();
     assert!(!full_rows.is_empty());
 
+    let t_summaries = std::time::Instant::now();
+    let summaries = store.recent_set_summaries("owner").unwrap();
+    let summaries_elapsed = t_summaries.elapsed();
+    assert_eq!(summaries.len(), 20);
+    assert_eq!(summaries[0].set_id, "active-set");
+
     let t_pending_all = std::time::Instant::now();
     let pending_all = store.pending_outbox(None, "owner", now).unwrap();
     let pending_all_elapsed = t_pending_all.elapsed();
@@ -1713,6 +1719,7 @@ fn targeted_queries_stay_fast_with_large_history_and_64k_payloads() {
 
     eprintln!(
         "benchmark (1500 moves + 250x64KiB outbox): changes(None)={full_elapsed:?}, \
+         recent_set_summaries={summaries_elapsed:?}, \
          pending_outbox(None)={pending_all_elapsed:?}, \
          pending_outbox(Some)={pending_set_elapsed:?}, \
          set_move_status={move_status_elapsed:?}, \
@@ -2956,5 +2963,745 @@ fn benchmark_filtered_calendar_queries_on_large_history() {
         p95(census_times),
         p95(completion_times),
         p95(correction_times),
+    );
+}
+
+#[test]
+fn unscoped_changes_and_recent_set_summaries_use_indexes_and_upgrade_v2() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seq-indexes-v2.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+
+    // Verify all 3-way merge scans use covering sequence indexes with no temp B-tree sort.
+    let move_seq_plan = query_plan(&store, super::RECENT_MOVE_SETS_SQL, []).join("\n");
+    assert!(
+        move_seq_plan.contains("COVERING INDEX move_seq"),
+        "expected covering move_seq index:\n{move_seq_plan}"
+    );
+    assert!(
+        !move_seq_plan.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort on move_seq:\n{move_seq_plan}"
+    );
+
+    let cal_seq_plan = query_plan(&store, super::RECENT_CALENDAR_SETS_SQL, []).join("\n");
+    assert!(
+        cal_seq_plan.contains("COVERING INDEX calendar_seq"),
+        "expected covering calendar_seq index:\n{cal_seq_plan}"
+    );
+    assert!(
+        !cal_seq_plan.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort on calendar_seq:\n{cal_seq_plan}"
+    );
+
+    let outbox_seq_plan = query_plan(
+        &store,
+        super::RECENT_OUTBOX_SETS_SQL,
+        rusqlite::params!["owner"],
+    )
+    .join("\n");
+    assert!(
+        outbox_seq_plan.contains("COVERING INDEX outbox_subject_seq"),
+        "expected covering outbox_subject_seq index:\n{outbox_seq_plan}"
+    );
+    assert!(
+        !outbox_seq_plan.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort on outbox_subject_seq:\n{outbox_seq_plan}"
+    );
+
+    // Verify unscoped pending outbox lookup uses outbox_subject_pending and closed_sets PK index.
+    let pending_plan = query_plan(
+        &store,
+        super::UNSCOPED_PENDING_OUTBOX_SQL,
+        rusqlite::params!["owner"],
+    )
+    .join("\n");
+    assert!(
+        pending_plan.contains("USING INDEX outbox_subject_pending"),
+        "expected outbox_subject_pending index:\n{pending_plan}"
+    );
+    assert!(
+        !pending_plan.contains("SCAN o"),
+        "unexpected full table scan on outbox:\n{pending_plan}"
+    );
+
+    // Verify per-set summary queries use existing set indexes without full table scans.
+    let meta_plan = query_plan(
+        &store,
+        super::RECENT_SET_META_SQL,
+        rusqlite::params!["set-1", "owner"],
+    )
+    .join("\n");
+    assert!(
+        meta_plan.contains("USING INDEX move_set")
+            && meta_plan.contains("USING INDEX calendar_set")
+            && meta_plan.contains("USING INDEX outbox_set"),
+        "expected set indexes in RECENT_SET_META_SQL:\n{meta_plan}"
+    );
+    assert!(
+        !meta_plan.contains("SCAN moves")
+            && !meta_plan.contains("SCAN calendar_changes")
+            && !meta_plan.contains("SCAN outbox"),
+        "unexpected full table scan in RECENT_SET_META_SQL:\n{meta_plan}"
+    );
+
+    let moves_plan = query_plan(
+        &store,
+        super::RECENT_SET_MOVES_SQL,
+        rusqlite::params!["set-1"],
+    )
+    .join("\n");
+    assert!(
+        moves_plan.contains("USING INDEX move_set") && !moves_plan.contains("USE TEMP B-TREE"),
+        "expected move_set index without sort:\n{moves_plan}"
+    );
+
+    let cal_plan = query_plan(
+        &store,
+        super::RECENT_SET_CALENDAR_SQL,
+        rusqlite::params!["set-1"],
+    )
+    .join("\n");
+    assert!(
+        cal_plan.contains("USING INDEX calendar_set") && !cal_plan.contains("USE TEMP B-TREE"),
+        "expected calendar_set index without sort:\n{cal_plan}"
+    );
+
+    let outbox_plan = query_plan(
+        &store,
+        super::RECENT_SET_LATEST_OUTBOX_SQL,
+        rusqlite::params!["set-1", "owner"],
+    )
+    .join("\n");
+    assert!(
+        outbox_plan.contains("USING INDEX outbox_set") && !outbox_plan.contains("SCAN outbox"),
+        "expected outbox_set index:\n{outbox_plan}"
+    );
+
+    // Seed one move and simulate a legacy v2 database before the 3 sequence indexes existed.
+    let id = store
+        .begin_move(
+            MoveIntent {
+                key: &MailKey("legacy@example.test".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "mcp",
+                at: 1_000,
+                set_id: Some("legacy-set"),
+                label: Some("Legacy"),
+            },
+            None,
+        )
+        .unwrap();
+    store.finish_move(id, MoveState::Executed).unwrap();
+
+    store
+        .db()
+        .unwrap()
+        .execute_batch(
+            "DROP INDEX move_seq;
+             DROP INDEX calendar_seq;
+             DROP INDEX outbox_subject_seq;",
+        )
+        .unwrap();
+    drop(store);
+
+    let has_index = |s: &SqliteStore, name: &str| -> bool {
+        s.db()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // Read-only open does not run DDL, yet unscoped changes and recent_set_summaries still work.
+    let ro = SqliteStore::open_read_only(&path).unwrap();
+    assert!(!has_index(&ro, "move_seq"));
+    assert!(!has_index(&ro, "calendar_seq"));
+    assert!(!has_index(&ro, "outbox_subject_seq"));
+    assert_eq!(ro.changes(None, "owner").unwrap().len(), 1);
+    let ro_summaries = ro.recent_set_summaries("owner").unwrap();
+    assert_eq!(ro_summaries.len(), 1);
+    assert_eq!(ro_summaries[0].set_id, "legacy-set");
+    drop(ro);
+
+    // Writable open upgrades in place while keeping user_version == 2.
+    let rw = SqliteStore::open(&path).unwrap();
+    assert!(has_index(&rw, "move_seq"));
+    assert!(has_index(&rw, "calendar_seq"));
+    assert!(has_index(&rw, "outbox_subject_seq"));
+    let version: i64 = rw
+        .db()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn unscoped_changes_and_recent_set_summaries_match_fallback_and_edge_cases() {
+    use stagecoach_types::calendar::*;
+
+    use stagecoach_types::anyhow_free::Result as StoreResult;
+    struct FallbackSummaryStore<'a>(&'a SqliteStore);
+    impl Store for FallbackSummaryStore<'_> {
+        fn changes(&self, set_id: Option<&str>, subject: &str) -> StoreResult<Vec<ChangeRecord>> {
+            self.0.changes(set_id, subject)
+        }
+        fn set_is_closed(&self, set: &str) -> StoreResult<bool> {
+            self.0.set_is_closed(set)
+        }
+        fn matter_deliveries(&self) -> StoreResult<Vec<matter::Delivery>> {
+            unimplemented!()
+        }
+        fn claim_matter_delivery(&self, _: &str, _: &str) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_matter_delivery(
+            &self,
+            _: &matter::Delivery,
+            _: &str,
+            _: &str,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn publish_judgment(&self, _: &Verdict, _: Option<&Message>) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn matter_mail_location(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn matter_inputs(&self) -> StoreResult<Vec<MatterInput>> {
+            unimplemented!()
+        }
+        fn sent_header(&self, _: &MailKey) -> StoreResult<Option<Message>> {
+            unimplemented!()
+        }
+        fn cache_sent_header(&self, _: &Message) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn has_sent_receipt(&self, _: &str, _: &MailKey) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_matter_mail(&self, _: &MailKey) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn commit_matter_changes(
+            &self,
+            _: &str,
+            _: Option<&matter::Record>,
+            _: &CalendarChange,
+            _: &[i64],
+        ) -> StoreResult<CalendarChange> {
+            unimplemented!()
+        }
+        fn matters(&self) -> StoreResult<Vec<matter::Record>> {
+            unimplemented!()
+        }
+        fn matter_census(&self) -> StoreResult<matter::MatterCensus> {
+            unimplemented!()
+        }
+        fn publish_matter_census(
+            &self,
+            _: &[matter::Record],
+            _: &std::collections::BTreeSet<String>,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn close_set(&self, _: &str, _: &str, _: i64) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn insert_outbox(&self, _: &OutboxRecord) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn replace_pending_mail(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: i64,
+            _: &OutboxRecord,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn outbox(&self, _: &str) -> StoreResult<Option<OutboxRecord>> {
+            unimplemented!()
+        }
+        fn list_outbox(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<OutboxRecord>> {
+            unimplemented!()
+        }
+        fn claim_outbox(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: i64,
+            _: OutboxState,
+        ) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_outbox(
+            &self,
+            _: &str,
+            _: OutboxState,
+            _: OutboxState,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn begin_calendar(&self, _: &CalendarChange) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn finish_calendar(&self, _: &CalendarChange) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn confirm_matter_step(&self, _: &CalendarChange) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn calendar_change(&self, _: i64) -> StoreResult<Option<CalendarChange>> {
+            unimplemented!()
+        }
+        fn calendar_changes(&self) -> StoreResult<Vec<CalendarChange>> {
+            unimplemented!()
+        }
+        fn get_setting(&self, _: &str) -> StoreResult<Option<String>> {
+            unimplemented!()
+        }
+        fn put_setting(&self, _: &str, _: &str) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn verdict(&self, _: &MailKey) -> StoreResult<Option<Verdict>> {
+            unimplemented!()
+        }
+        fn put_verdict(&self, _: &Verdict) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn unjudgeable(&self) -> StoreResult<Vec<Verdict>> {
+            unimplemented!()
+        }
+        fn begin_move(&self, _: MoveIntent<'_>, _: Option<i64>) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn finish_move(&self, _: i64, _: MoveState) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn record_rejected(&self, _: MoveIntent<'_>) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn open_intents(&self) -> StoreResult<Vec<MoveRecord>> {
+            unimplemented!()
+        }
+        fn get_move(&self, _: i64) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn last_move(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn recent_moves(&self, _: usize) -> StoreResult<Vec<MoveRecord>> {
+            unimplemented!()
+        }
+        fn set_hands_off(&self, _: &MailKey, _: i64) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn is_hands_off(&self, _: &MailKey) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn recent_corrections(&self, _: usize) -> StoreResult<Vec<Correction>> {
+            unimplemented!()
+        }
+        fn mem_lock(&self) -> StoreResult<Box<dyn Send>> {
+            unimplemented!()
+        }
+        fn lock(&self) -> StoreResult<Box<dyn Send>> {
+            unimplemented!()
+        }
+    }
+
+    let store = SqliteStore::in_memory().unwrap();
+    let far_future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3_600;
+    let far_past = 100;
+
+    // 1. Old pending outbox row in an open set (will fall outside top 20 recent sets, but must
+    //    still be returned by unscoped changes(None, "owner")).
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "old-open-pending".into(),
+            set_id: "set-00-old-pending".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: r#"{"action":{"Mail":{"to":"a@b","subject":"Old","body":"hi"}},"token":"t"}"#
+                .into(),
+            backend_id: None,
+            token_hash: None,
+            expires: far_future,
+            result: None,
+            at: 100,
+        })
+        .unwrap();
+    // 2. Old pending outbox row in a closed set (must NOT appear in unscoped changes).
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "old-closed-pending".into(),
+            set_id: "set-00-old-closed".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: "{}".into(),
+            backend_id: None,
+            token_hash: None,
+            expires: far_future,
+            result: None,
+            at: 101,
+        })
+        .unwrap();
+    store.close_set("set-00-old-closed", "owner", 102).unwrap();
+
+    // 3. Seed 18 normal sets (some with >20 rows so a single large set cannot push older sets out
+    //    of the top 20 distinct set_id list).
+    for s in 1..=18 {
+        let set_id = format!("set-{s:02}");
+        let count = if s == 10 { 25 } else { 1 };
+        for j in 0..count {
+            let mid = store
+                .begin_move(
+                    MoveIntent {
+                        key: &MailKey(format!("m-{s}-{j}@example.test")),
+                        from: INBOX,
+                        to: ARCHIVE,
+                        via: "mcp",
+                        at: 200 + s * 10 + j,
+                        set_id: Some(&set_id),
+                        label: Some("Subject — Sender"),
+                    },
+                    None,
+                )
+                .unwrap();
+            store.finish_move(mid, MoveState::Executed).unwrap();
+        }
+    }
+
+    // 4. Calendar set with claimed matter_edit + matter undo step, plus null body.at fallback.
+    let make_event = |uid: &str, title: &str, comp: Component| Event {
+        id: format!("obj-{uid}"),
+        uid: uid.into(),
+        recurrence_id: None,
+        recurring: false,
+        component: comp,
+        timezone: Some("UTC".into()),
+        organizer: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        calendar: "Tasks".into(),
+        title: title.into(),
+        start: None,
+        end: None,
+        due: None,
+        completed: None,
+        priority: None,
+        location: None,
+        description: None,
+        attendees: vec![],
+        recurrence: None,
+        revision: Some("rev-1".into()),
+        source: None,
+        busy: false,
+    };
+    let mut step = CalendarChange {
+        matter_edit: true,
+        matter_origin: None,
+        transfer_matter: None,
+        restore_origin: None,
+        at: None,
+        set_id: Some("set-19-matter".into()),
+        id: 0,
+        calendar: "Tasks".into(),
+        operation: "create".into(),
+        before: None,
+        proposed: Some(CalendarSnapshot {
+            event: make_event("todo-1", "Hidden step", Component::Todo),
+            source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+        }),
+        mutation: None,
+        undo: None,
+        reverses: None,
+        undone_by: None,
+        rejected: false,
+    };
+    let step_id = store.begin_calendar(&step).unwrap();
+    step.id = step_id;
+    step.mutation = Some(CalendarMutation::Applied {
+        object_id: "obj-todo-1".into(),
+        event: Some(make_event("todo-1", "Hidden step", Component::Todo)),
+    });
+    store.finish_calendar(&step).unwrap();
+
+    let mut matter_row = CalendarChange {
+        matter_edit: false,
+        matter_origin: None,
+        transfer_matter: None,
+        restore_origin: None,
+        at: Some(900),
+        set_id: Some("set-19-matter".into()),
+        id: 0,
+        calendar: "Tasks".into(),
+        operation: "matter".into(),
+        before: None,
+        proposed: Some(CalendarSnapshot {
+            event: make_event("todo-1", "Visible matter", Component::Todo),
+            source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+        }),
+        mutation: None,
+        undo: None,
+        reverses: None,
+        undone_by: None,
+        rejected: false,
+    };
+    let matter_id = store.begin_calendar(&matter_row).unwrap();
+    matter_row.id = matter_id;
+    matter_row.mutation = Some(CalendarMutation::Applied {
+        object_id: "obj-todo-1".into(),
+        event: Some(make_event("todo-1", "Visible matter", Component::Todo)),
+    });
+    matter_row.undo = Some(CalendarUndo::Matter {
+        uid: "todo-1".into(),
+        version: "1".into(),
+        steps: vec![step_id],
+        previous: None,
+    });
+    store.finish_calendar(&matter_row).unwrap();
+
+    // 5. Outbox-only set with multiple rows (newest wins) + stranger row with higher `at` and `seq`
+    //    that must never leak into owner's recent sets or MAX(at).
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "o-older".into(),
+            set_id: "set-20-outbox".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Draft,
+            state: OutboxState::Saved,
+            payload: r#"{"to":"a@b","subject":"Older","body":"1"}"#.into(),
+            backend_id: None,
+            token_hash: None,
+            expires: far_past,
+            result: None,
+            at: 950,
+        })
+        .unwrap();
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "o-newer".into(),
+            set_id: "set-20-outbox".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: r#"{"action":{"Mail":{"to":"a@b","subject":"Newer","body":"2"}},"token":"t"}"#
+                .into(),
+            backend_id: None,
+            token_hash: None,
+            expires: far_future,
+            result: None,
+            at: 960,
+        })
+        .unwrap();
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "o-stranger-same-set".into(),
+            set_id: "set-20-outbox".into(),
+            subject: "stranger".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: "{}".into(),
+            backend_id: None,
+            token_hash: None,
+            expires: far_future,
+            result: None,
+            at: 9_999,
+        })
+        .unwrap();
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "o-stranger-only".into(),
+            set_id: "set-99-stranger-only".into(),
+            subject: "stranger".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: "{}".into(),
+            backend_id: None,
+            token_hash: None,
+            expires: far_future,
+            result: None,
+            at: 9_999,
+        })
+        .unwrap();
+
+    // 6. Tie-break on shared `seq`: insert two moves and one outbox row at the exact same `seq`.
+    {
+        let mut db = store.db().unwrap();
+        let tx = super::write_transaction(&mut db).unwrap();
+        let executed = super::encode(&MoveState::Executed).unwrap();
+        tx.execute(
+            "INSERT INTO moves(key,source,destination,via,state,at,set_id,seq)
+             VALUES('tie-a@test','Inbox','Archive','mcp',?1,1000,'set-tie-a',50000)",
+            rusqlite::params![executed],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO moves(key,source,destination,via,state,at,set_id,seq)
+             VALUES('tie-c@test','Inbox','Archive','mcp',?1,1000,'set-tie-c',50000)",
+            rusqlite::params![executed],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO outbox(id,set_id,subject,kind,state,payload,expires,at,seq)
+             VALUES('tie-b-outbox','set-tie-b','owner','draft','saved','{}',0,1000,50000)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+
+    // Verify exact parity between SqliteStore::recent_set_summaries and default fallback.
+    let direct = store.recent_set_summaries("owner").unwrap();
+    let fallback = FallbackSummaryStore(&store)
+        .recent_set_summaries("owner")
+        .unwrap();
+    assert_eq!(direct, fallback);
+    assert_eq!(direct.len(), 20);
+
+    // Top 3 must be the tied sets in exact `set_id DESC` order.
+    assert_eq!(
+        direct
+            .iter()
+            .take(3)
+            .map(|s| s.set_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["set-tie-c", "set-tie-b", "set-tie-a"]
+    );
+    // Stranger-only set never leaks into owner's summaries, and stranger's `at` does not affect set-20-outbox.
+    assert!(direct.iter().all(|s| s.set_id != "set-99-stranger-only"));
+    let outbox_summary = direct.iter().find(|s| s.set_id == "set-20-outbox").unwrap();
+    assert_eq!(outbox_summary.at, Some(960));
+    match &outbox_summary.label_data {
+        RecentSetLabelData::Outbox(o) => {
+            assert_eq!(o.kind, OutboxKind::Send);
+            assert_eq!(o.state, OutboxState::Pending);
+        }
+        other => panic!("expected newest outbox row, got {other:?}"),
+    }
+    // Claimed matter_edit step was hidden, leaving only the single visible matter row.
+    let matter_summary = direct.iter().find(|s| s.set_id == "set-19-matter").unwrap();
+    match &matter_summary.label_data {
+        RecentSetLabelData::Calendar(rows) => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].title, "Visible matter");
+            assert!(rows[0].is_todo);
+        }
+        other => panic!("expected 1 visible calendar row, got {other:?}"),
+    }
+
+    // Verify unscoped changes(None, "owner") includes old-open-pending without duplicating o-newer,
+    // excludes old-closed-pending and stranger rows, and preserves >20-row set-10.
+    let unscoped = store.changes(None, "owner").unwrap();
+    let outbox_ids: Vec<&str> = unscoped
+        .iter()
+        .filter_map(|r| match r {
+            ChangeRecord::Outbox(o) => Some(o.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(outbox_ids.contains(&"old-open-pending"));
+    assert!(!outbox_ids.contains(&"old-closed-pending"));
+    assert!(!outbox_ids.contains(&"o-stranger-same-set"));
+    assert!(!outbox_ids.contains(&"o-stranger-only"));
+    assert_eq!(
+        outbox_ids.iter().filter(|&&id| id == "o-newer").count(),
+        1,
+        "pending row inside recent 20 sets must not be duplicated"
+    );
+    let set_10_moves = unscoped
+        .iter()
+        .filter(|r| matches!(r, ChangeRecord::Move(m) if m.set_id.as_deref() == Some("set-10")))
+        .count();
+    assert_eq!(set_10_moves, 25);
+}
+
+#[test]
+#[ignore = "manual 50k-row unscoped changes and summary scaling benchmark"]
+fn unscoped_changes_and_summaries_scale_at_50k_rows() {
+    let store = SqliteStore::in_memory().unwrap();
+    let payload = r#"{"action":{"Mail":{"to":"a@b","subject":"Status","body":"ok"}},"token":"t"}"#;
+
+    {
+        let mut db = store.db().unwrap();
+        let tx = super::write_transaction(&mut db).unwrap();
+        let executed = super::encode(&MoveState::Executed).unwrap();
+        let cal_body = r#"{"id":1,"set_id":"cal","calendar":"Tasks","operation":"create","before":null,"proposed":{"event":{"id":"1","uid":"u","recurrence_id":null,"recurring":false,"component":"event","timezone":"UTC","organizer":null,"sequence":0,"status":null,"transparency":null,"calendar":"Tasks","title":"Sync","start":null,"end":null,"location":null,"description":null,"attendees":[],"recurrence":null,"revision":null,"busy":true},"source":"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"},"mutation":{"state":"applied","object_id":"1","event":null},"undo":null,"reverses":null,"undone_by":null,"rejected":false,"at":1000}"#;
+        let mut seq = 1_i64;
+        for i in 0..35_000_i64 {
+            tx.execute(
+                "INSERT INTO moves(key,source,destination,via,state,at,set_id,label,seq)
+                 VALUES(?1,'Inbox','Archive','sync',?2,1000,?3,'Notice — Bot',?4)",
+                rusqlite::params![
+                    format!("m-{i}@example.test"),
+                    executed,
+                    format!("m-set-{}", i / 5),
+                    seq
+                ],
+            )
+            .unwrap();
+            seq += 1;
+        }
+        for i in 0..10_000_i64 {
+            tx.execute(
+                "INSERT INTO calendar_changes(body,finished,set_id,at,seq)
+                 VALUES(?1,1,?2,1000,?3)",
+                rusqlite::params![cal_body, format!("c-set-{}", i / 2), seq],
+            )
+            .unwrap();
+            seq += 1;
+        }
+        for i in 0..5_000_i64 {
+            tx.execute(
+                "INSERT INTO outbox(id,set_id,subject,kind,state,payload,expires,at,seq)
+                 VALUES(?1,?2,'owner','send','confirmed',?3,1500,1000,?4)",
+                rusqlite::params![format!("o-{i}"), format!("o-set-{i}"), payload, seq],
+            )
+            .unwrap();
+            seq += 1;
+        }
+        tx.execute("UPDATE change_seq SET next=?1 WHERE slot=0", [seq])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let median = |mut v: Vec<std::time::Duration>| {
+        v.sort();
+        v[v.len() / 2]
+    };
+    let mut changes_times = Vec::with_capacity(5);
+    let mut summary_times = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t = std::time::Instant::now();
+        let rows = store.changes(None, "owner").unwrap();
+        changes_times.push(t.elapsed());
+        assert_eq!(rows.len(), 20);
+
+        let t = std::time::Instant::now();
+        let summaries = store.recent_set_summaries("owner").unwrap();
+        summary_times.push(t.elapsed());
+        assert_eq!(summaries.len(), 20);
+    }
+    eprintln!(
+        "50k-row benchmark (5-run median): changes(None)={:?}, recent_set_summaries={:?}",
+        median(changes_times),
+        median(summary_times),
     );
 }

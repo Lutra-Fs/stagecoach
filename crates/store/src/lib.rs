@@ -461,6 +461,74 @@ const SINGLE_SET_CHANGES_SQL: &str = "SELECT kind, at, body FROM (
   FROM outbox WHERE set_id=?1 AND subject=?2
 ) ORDER BY seq DESC";
 
+const RECENT_MOVE_SETS_SQL: &str = "SELECT seq, set_id FROM moves ORDER BY seq DESC";
+
+const RECENT_CALENDAR_SETS_SQL: &str =
+    "SELECT seq, set_id FROM calendar_changes WHERE set_id IS NOT NULL ORDER BY seq DESC";
+
+const RECENT_OUTBOX_SETS_SQL: &str =
+    "SELECT seq, set_id FROM outbox WHERE subject = ?1 ORDER BY seq DESC";
+
+const UNSCOPED_PENDING_OUTBOX_SQL: &str = "SELECT o.id, o.set_id, o.at, o.seq,
+  json_object('id',o.id,'set_id',o.set_id,'subject',o.subject,'kind',o.kind,'state',o.state,'payload',o.payload,'backend_id',o.backend_id,'token_hash',NULL,'expires',o.expires,'result',o.result,'at',o.at) AS body
+FROM outbox o
+WHERE o.subject = ?1
+  AND o.state = 'pending'
+  AND o.expires > unixepoch()
+  AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id = o.set_id)
+ORDER BY o.at DESC, o.id DESC
+LIMIT 20";
+
+const RECENT_SET_META_SQL: &str = "SELECT
+  (SELECT MAX(v) FROM (
+    SELECT MAX(at) AS v FROM moves WHERE set_id = ?1
+    UNION ALL
+    SELECT MAX(COALESCE(json_extract(body, '$.at'), at)) AS v FROM calendar_changes WHERE set_id = ?1
+    UNION ALL
+    SELECT MAX(at) AS v FROM outbox WHERE set_id = ?1 AND subject = ?2
+  )),
+  EXISTS(SELECT 1 FROM closed_sets WHERE set_id = ?1)";
+
+const RECENT_SET_MOVES_SQL: &str = "SELECT id, key, destination, state, reverses, label
+FROM moves
+WHERE set_id = ?1
+ORDER BY id ASC";
+
+const RECENT_SET_CALENDAR_SQL: &str = "SELECT
+  id,
+  COALESCE(json_extract(body, '$.operation'), ''),
+  COALESCE(
+    CASE WHEN json_extract(body, '$.proposed') IS NOT NULL
+         THEN json_extract(body, '$.proposed.event.title')
+         ELSE json_extract(body, '$.before.event.title')
+    END,
+    CASE WHEN json_extract(body, '$.mutation.state') = 'applied'
+         THEN json_extract(body, '$.mutation.event.title')
+    END,
+    ''
+  ),
+  COALESCE(
+    CASE WHEN json_extract(body, '$.proposed') IS NOT NULL
+         THEN json_extract(body, '$.proposed.event.component')
+         ELSE json_extract(body, '$.before.event.component')
+    END = 'todo',
+    0
+  ),
+  COALESCE(json_extract(body, '$.rejected'), 0) != 0,
+  COALESCE(json_extract(body, '$.mutation.state') = 'applied', 0),
+  COALESCE(json_extract(body, '$.matter_edit'), 0) != 0,
+  json_extract(body, '$.undo.Matter.steps')
+FROM calendar_changes
+WHERE set_id = ?1
+ORDER BY id DESC";
+
+// `ORDER BY +seq DESC` intentionally prevents SQLite from choosing `outbox_subject_seq` over `outbox_set`.
+const RECENT_SET_LATEST_OUTBOX_SQL: &str = "SELECT kind, state, expires, payload
+FROM outbox
+WHERE set_id = ?1 AND subject = ?2
+ORDER BY +seq DESC
+LIMIT 1";
+
 const PENDING_OUTBOX_SET_SQL: &str = "SELECT o.id, o.set_id, o.expires
 FROM outbox o
 WHERE o.set_id=?1 AND o.subject=?2 AND o.state='pending' AND o.expires>?3
@@ -517,6 +585,89 @@ fn placeholders(count: usize) -> String {
         s.push('?');
     }
     s
+}
+
+struct SeqCursor<'stmt> {
+    rows: rusqlite::Rows<'stmt>,
+    head: Option<(i64, String)>,
+}
+
+impl<'stmt> SeqCursor<'stmt> {
+    fn new(mut rows: rusqlite::Rows<'stmt>) -> Result<Self> {
+        let head = Self::read_next(&mut rows)?;
+        Ok(Self { rows, head })
+    }
+
+    fn read_next(rows: &mut rusqlite::Rows<'stmt>) -> Result<Option<(i64, String)>> {
+        match rows.next().map_err(err)? {
+            Some(row) => Ok(Some((
+                row.get::<_, i64>(0).map_err(err)?,
+                row.get::<_, String>(1).map_err(err)?,
+            ))),
+            None => Ok(None),
+        }
+    }
+
+    fn peek_seq(&self) -> Option<i64> {
+        self.head.as_ref().map(|(seq, _)| *seq)
+    }
+
+    fn take_while_seq(&mut self, target_seq: i64, out: &mut Vec<String>) -> Result<()> {
+        while let Some((seq, _)) = self.head {
+            if seq != target_seq {
+                break;
+            }
+            let (_, set_id) = self.head.take().expect("head checked above");
+            out.push(set_id);
+            self.head = Self::read_next(&mut self.rows)?;
+        }
+        Ok(())
+    }
+}
+
+/// 3-way merge over the covering sequence indexes to collect up to `limit` distinct `set_id`
+/// values ordered by `MAX(seq) DESC, set_id DESC` without scanning full history.
+fn recent_set_ids(conn: &Connection, subject: &str, limit: usize) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut move_stmt = conn.prepare(RECENT_MOVE_SETS_SQL).map_err(err)?;
+    let mut cal_stmt = conn.prepare(RECENT_CALENDAR_SETS_SQL).map_err(err)?;
+    let mut outbox_stmt = conn.prepare(RECENT_OUTBOX_SETS_SQL).map_err(err)?;
+
+    let mut c_moves = SeqCursor::new(move_stmt.query([]).map_err(err)?)?;
+    let mut c_cal = SeqCursor::new(cal_stmt.query([]).map_err(err)?)?;
+    let mut c_outbox = SeqCursor::new(outbox_stmt.query([subject]).map_err(err)?)?;
+
+    let mut seen = std::collections::HashSet::with_capacity(limit);
+    let mut recent = Vec::with_capacity(limit);
+    let mut batch = Vec::new();
+
+    while recent.len() < limit {
+        let Some(max_seq) = [c_moves.peek_seq(), c_cal.peek_seq(), c_outbox.peek_seq()]
+            .into_iter()
+            .flatten()
+            .max()
+        else {
+            break;
+        };
+        batch.clear();
+        c_moves.take_while_seq(max_seq, &mut batch)?;
+        c_cal.take_while_seq(max_seq, &mut batch)?;
+        c_outbox.take_while_seq(max_seq, &mut batch)?;
+        if batch.len() > 1 {
+            batch.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        for set_id in batch.drain(..) {
+            if seen.insert(set_id.clone()) {
+                recent.push(set_id);
+                if recent.len() == limit {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(recent)
 }
 
 impl Store for SqliteStore {
@@ -648,17 +799,12 @@ impl Store for SqliteStore {
         matter_store::publish_census(&mut *self.db()?, records, calendars)
     }
     fn changes(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<ChangeRecord>> {
-        let db = self.db()?;
+        let mut db = self.db()?;
         let decode_row = |row: rusqlite::Result<(String, i64, String)>| {
             let (kind, at, body) = row.map_err(err)?;
             match kind.as_str() {
                 "move" => decode(body).map(ChangeRecord::Move),
-                "calendar" => decode::<calendar::CalendarChange>(body).map(|mut c| {
-                    if c.at.is_none() {
-                        c.at = Some(at);
-                    }
-                    ChangeRecord::Calendar(c)
-                }),
+                "calendar" => decode_calendar_row(body, at).map(ChangeRecord::Calendar),
                 _ => decode(body).map(ChangeRecord::Outbox),
             }
         };
@@ -675,24 +821,262 @@ impl Store for SqliteStore {
                 .map_err(err)?;
             return rows.map(decode_row).collect();
         }
-        let mut stmt = db.prepare("WITH records(kind,set_id,at,seq,id,body) AS (
-          SELECT 'move',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'label',label,'key',key,'from',source,'to',destination,'via',via,'state',json(state),'undone_by',undone_by,'reverses',reverses,'at',at) FROM moves WHERE set_id IS NOT NULL
-          UNION ALL SELECT 'calendar',set_id,at,seq,id,body FROM calendar_changes WHERE set_id IS NOT NULL
-          UNION ALL SELECT 'outbox',set_id,at,seq,id,json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) FROM outbox WHERE subject=?1
-        ), recent AS (SELECT set_id FROM records GROUP BY set_id ORDER BY MAX(seq) DESC, set_id DESC LIMIT 20)
-        SELECT kind,at,body FROM records WHERE set_id IN (SELECT set_id FROM recent) OR (kind='outbox' AND id IN (SELECT id FROM records WHERE kind='outbox' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.expires')>unixepoch()
-          AND NOT EXISTS (SELECT 1 FROM closed_sets closed WHERE closed.set_id=records.set_id)
-          ORDER BY at DESC,id DESC LIMIT 20)) ORDER BY seq DESC").map_err(err)?;
-        let rows = stmt
-            .query_map(params![subject], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
             .map_err(err)?;
-        rows.map(decode_row).collect()
+        let recent = recent_set_ids(&tx, subject, 20)?;
+        if recent.is_empty() {
+            tx.commit().map_err(err)?;
+            return Ok(Vec::new());
+        }
+        let in_clause = placeholders(recent.len());
+        let mut raw_rows: Vec<(i64, String, &'static str, i64, String)> = Vec::new();
+        {
+            let sql = format!(
+                "SELECT set_id, at, seq, json_object('id',id,'set_id',set_id,'label',label,'key',key,'from',source,'to',destination,'via',via,'state',json(state),'undone_by',undone_by,'reverses',reverses,'at',at) \
+                 FROM moves WHERE set_id IN ({in_clause})"
+            );
+            let mut stmt = tx.prepare(&sql).map_err(err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(recent.iter()), |r| {
+                    Ok((
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(0)?,
+                        "move",
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                raw_rows.push(row.map_err(err)?);
+            }
+        }
+        {
+            let sql = format!(
+                "SELECT set_id, at, seq, body FROM calendar_changes WHERE set_id IN ({in_clause})"
+            );
+            let mut stmt = tx.prepare(&sql).map_err(err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(recent.iter()), |r| {
+                    Ok((
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(0)?,
+                        "calendar",
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                raw_rows.push(row.map_err(err)?);
+            }
+        }
+        let mut seen_outbox_ids = std::collections::HashSet::new();
+        {
+            let sql = format!(
+                "SELECT id, set_id, at, seq, json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) \
+                 FROM outbox WHERE set_id IN ({in_clause}) AND subject = ?"
+            );
+            let mut stmt = tx.prepare(&sql).map_err(err)?;
+            let params_iter = recent
+                .iter()
+                .map(String::as_str)
+                .chain(std::iter::once(subject));
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params_iter), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (id, seq, set_id, at, body) = row.map_err(err)?;
+                seen_outbox_ids.insert(id);
+                raw_rows.push((seq, set_id, "outbox", at, body));
+            }
+        }
+        {
+            let mut stmt = tx.prepare(UNSCOPED_PENDING_OUTBOX_SQL).map_err(err)?;
+            let rows = stmt
+                .query_map(params![subject], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (id, set_id, at, seq, body) = row.map_err(err)?;
+                if seen_outbox_ids.insert(id) {
+                    raw_rows.push((seq, set_id, "outbox", at, body));
+                }
+            }
+        }
+        tx.commit().map_err(err)?;
+        raw_rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        raw_rows
+            .into_iter()
+            .map(|(_, _, kind, at, body)| match kind {
+                "move" => decode(body).map(ChangeRecord::Move),
+                "calendar" => decode_calendar_row(body, at).map(ChangeRecord::Calendar),
+                _ => decode(body).map(ChangeRecord::Outbox),
+            })
+            .collect()
+    }
+    fn recent_set_summaries(&self, subject: &str) -> Result<Vec<RecentSetSummary>> {
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(err)?;
+        let recent = recent_set_ids(&tx, subject, 20)?;
+        if recent.is_empty() {
+            tx.commit().map_err(err)?;
+            return Ok(Vec::new());
+        }
+        let mut meta_stmt = tx.prepare(RECENT_SET_META_SQL).map_err(err)?;
+        let mut moves_stmt = tx.prepare(RECENT_SET_MOVES_SQL).map_err(err)?;
+        let mut cal_stmt = tx.prepare(RECENT_SET_CALENDAR_SQL).map_err(err)?;
+        let mut outbox_stmt = tx.prepare(RECENT_SET_LATEST_OUTBOX_SQL).map_err(err)?;
+
+        let mut summaries = Vec::with_capacity(recent.len());
+        for set_id in recent {
+            let (at, is_closed): (Option<i64>, bool) = meta_stmt
+                .query_row(params![&set_id, subject], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(err)?;
+
+            let move_rows = moves_stmt
+                .query_map(params![&set_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
+                })
+                .map_err(err)?;
+            let mut moves = Vec::new();
+            for row in move_rows {
+                let (id, key, to, state_json, reverses, label) = row.map_err(err)?;
+                moves.push(MoveLabelRow {
+                    id,
+                    key: MailKey(key),
+                    to,
+                    state: decode(state_json)?,
+                    reverses,
+                    label,
+                });
+            }
+            if !moves.is_empty() {
+                summaries.push(RecentSetSummary {
+                    set_id,
+                    at,
+                    is_closed,
+                    label_data: RecentSetLabelData::Moves(moves),
+                });
+                continue;
+            }
+
+            let cal_rows = cal_stmt
+                .query_map(params![&set_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
+                        r.get::<_, bool>(6)?,
+                        r.get::<_, Option<String>>(7)?,
+                    ))
+                })
+                .map_err(err)?;
+            let mut raw_cal = Vec::new();
+            let mut claimed = std::collections::HashSet::new();
+            for row in cal_rows {
+                let (id, operation, title, is_todo, rejected, is_applied, matter_edit, steps_json) =
+                    row.map_err(err)?;
+                if let Some(steps_json) = steps_json {
+                    let steps: Vec<i64> = decode(steps_json)?;
+                    claimed.extend(steps);
+                }
+                raw_cal.push((
+                    id,
+                    matter_edit,
+                    CalendarLabelRow {
+                        operation,
+                        title,
+                        is_todo,
+                        rejected,
+                        is_applied,
+                    },
+                ));
+            }
+            let visible_cal: Vec<CalendarLabelRow> = raw_cal
+                .into_iter()
+                .filter(|(id, matter_edit, row)| {
+                    !(*matter_edit && claimed.contains(id) && !row.rejected && row.is_applied)
+                })
+                .map(|(_, _, row)| row)
+                .collect();
+            if !visible_cal.is_empty() {
+                summaries.push(RecentSetSummary {
+                    set_id,
+                    at,
+                    is_closed,
+                    label_data: RecentSetLabelData::Calendar(visible_cal),
+                });
+                continue;
+            }
+
+            let latest_outbox = outbox_stmt
+                .query_row(params![&set_id, subject], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .optional()
+                .map_err(err)?;
+            let label_data = match latest_outbox {
+                Some((kind_str, state_str, expires, payload)) => {
+                    let kind = OutboxKind::parse(&kind_str)
+                        .ok_or_else(|| err(format!("unknown outbox kind {kind_str}")))?;
+                    let state = OutboxState::parse(&state_str)
+                        .ok_or_else(|| err(format!("unknown outbox state {state_str}")))?;
+                    RecentSetLabelData::Outbox(OutboxLabelRow {
+                        kind,
+                        state,
+                        expires,
+                        payload,
+                    })
+                }
+                None => RecentSetLabelData::Empty,
+            };
+            summaries.push(RecentSetSummary {
+                set_id,
+                at,
+                is_closed,
+                label_data,
+            });
+        }
+        drop(meta_stmt);
+        drop(moves_stmt);
+        drop(cal_stmt);
+        drop(outbox_stmt);
+        tx.commit().map_err(err)?;
+        Ok(summaries)
     }
     fn pending_outbox(
         &self,

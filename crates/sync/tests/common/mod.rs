@@ -162,6 +162,12 @@ impl Store for Mem {
     ) -> stagecoach_types::anyhow_free::Result<Vec<stagecoach_types::PendingOutbox>> {
         self.inner.pending_outbox(set_id, subject, now)
     }
+    fn recent_set_summaries(
+        &self,
+        subject: &str,
+    ) -> stagecoach_types::anyhow_free::Result<Vec<stagecoach_types::RecentSetSummary>> {
+        self.inner.recent_set_summaries(subject)
+    }
     fn set_move_status(
         &self,
         set_id: &str,
