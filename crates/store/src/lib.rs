@@ -620,7 +620,22 @@ impl Store for SqliteStore {
         Ok(())
     }
     fn matters(&self) -> Result<Vec<matter::Record>> {
-        matter_store::read(&*self.db()?)
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(err)?;
+        let records = matter_store::read(&tx)?;
+        tx.commit().map_err(err)?;
+        Ok(records)
+    }
+    fn matter(&self, uid: &str) -> Result<Option<matter::Record>> {
+        let mut db = self.db()?;
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+            .map_err(err)?;
+        let record = matter_store::read_one(&tx, uid)?;
+        tx.commit().map_err(err)?;
+        Ok(record)
     }
     fn matter_census(&self) -> Result<matter::MatterCensus> {
         matter_store::census(&mut *self.db()?)

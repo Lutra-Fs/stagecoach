@@ -125,6 +125,9 @@ impl Store for Mem {
     fn matters(&self) -> stagecoach_types::anyhow_free::Result<Vec<matter::Record>> {
         self.inner.matters()
     }
+    fn matter(&self, uid: &str) -> stagecoach_types::anyhow_free::Result<Option<matter::Record>> {
+        self.inner.matter(uid)
+    }
     fn matter_census(&self) -> stagecoach_types::anyhow_free::Result<matter::MatterCensus> {
         self.inner.matter_census()
     }
