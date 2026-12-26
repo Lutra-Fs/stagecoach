@@ -557,21 +557,36 @@ fn mail_source(envelope: &core_types::Envelope, lists: &Lists) -> String {
     description
 }
 
+pub(crate) struct MailServices<'a> {
+    pub calendar: Option<&'a Backend>,
+    pub mail: &'a Mutex<Box<dyn core_types::MailBackend + Send>>,
+    pub store: &'a dyn Store,
+}
+
 pub(crate) fn mail_event(
-    backend: Option<&Backend>,
-    workflow: &crate::confirmation::MailWorkflow<'_>,
+    services: MailServices<'_>,
     input: MailEvent,
     lists: &Lists,
     zone: &str,
     ctx: &crate::core::Ctx,
 ) -> Result<bool, FunctionError> {
-    let b = backend
-        .ok_or(FunctionError::CalendarUnavailable)?
-        .lock()
-        .map_err(|_| FunctionError::CalendarFailed)?;
+    let MailServices {
+        calendar: backend,
+        mail,
+        store,
+    } = services;
+    let backend = backend.ok_or(FunctionError::CalendarUnavailable)?;
     let destination = lists.event_calendar.as_deref().ok_or_else(|| {
         FunctionError::CalendarRefused("configure [calendar] event_calendar".into())
     })?;
+    let key = core_types::MailKey(input.key);
+    let message = {
+        let mail = mail.lock().map_err(|_| FunctionError::OperationFailed)?;
+        read_source_mail(&**mail, &input.folder, &key)?
+    };
+    let (start, end) = core_types::mail_event::event_times(&input.start, input.end.as_deref())
+        .ok_or(FunctionError::InvalidArguments)?;
+    let b = backend.lock().map_err(|_| FunctionError::CalendarFailed)?;
     let calendars = b.calendars().map_err(calendar_error)?;
     let calendar = stagecoach_matters::live::resolve_list(&calendars, destination)
         .map_err(FunctionError::CalendarRefused)?;
@@ -583,10 +598,6 @@ pub(crate) fn mail_event(
             "configured calendar does not accept events".into(),
         ));
     }
-    let key = core_types::MailKey(input.key);
-    let message = read_source_mail(workflow.writer, &input.folder, &key)?;
-    let (start, end) = core_types::mail_event::event_times(&input.start, input.end.as_deref())
-        .ok_or(FunctionError::InvalidArguments)?;
     let uid = format!("stagecoach-mail-event-{}", key.0);
     let source = mail_source(&message.envelope, lists);
     let description = match input.description {
@@ -619,35 +630,41 @@ pub(crate) fn mail_event(
         revision: None,
         source: None,
     };
-    let guard = core_types::OpLockGuard::acquire(workflow.store)
-        .map_err(|_| FunctionError::CalendarFailed)?;
+    let guard =
+        core_types::OpLockGuard::acquire(store).map_err(|_| FunctionError::CalendarFailed)?;
     if b.has_event_uid(&event.calendar, &event.uid)
         .map_err(calendar_error)?
     {
         return Ok(false);
     }
-    Ok(write_locked(&**b, &guard, Write::Create(event), workflow.writer, ctx)?.incomplete())
+    Ok(write_locked(&**b, &guard, Write::Create(event), ctx)?.incomplete())
 }
 
 /// Mail → to-do: one `act` action that reads the mail by durable key and creates a to-do in
 /// the configured list. A calendar change in the call's set, so undo_walk reverses it with
 /// every other calendar change.
 pub(crate) fn mail_todo(
-    backend: Option<&Backend>,
-    workflow: &crate::confirmation::MailWorkflow<'_>,
+    services: MailServices<'_>,
     input: MailTodo,
     lists: &Lists,
     matter_owners: Option<&[String]>,
     zone: &str,
     ctx: &crate::core::Ctx,
 ) -> Result<bool, FunctionError> {
+    let MailServices {
+        calendar: backend,
+        mail,
+        store,
+    } = services;
     let Some(backend) = backend else {
         return Err(FunctionError::CalendarUnavailable);
     };
-    let (mail, store) = (workflow.writer, workflow.store);
-    let b = backend.lock().map_err(|_| FunctionError::CalendarFailed)?;
     let key = stagecoach_types::MailKey(input.key);
-    let message = read_source_mail(mail, &input.folder, &key)?;
+    let message = {
+        let mail = mail.lock().map_err(|_| FunctionError::OperationFailed)?;
+        read_source_mail(&**mail, &input.folder, &key)?
+    };
+    let b = backend.lock().map_err(|_| FunctionError::CalendarFailed)?;
     // Waiting mail goes to the waiting list when one is configured and the mail's own
     // verdict says someone else owes the person something; everything else uses todo_list.
     let waiting = store
@@ -771,7 +788,7 @@ pub(crate) fn mail_todo(
         description,
         due,
     );
-    let result = write(&**b, Write::Create(todo), workflow, ctx)?;
+    let result = write(&**b, Write::Create(todo), store, ctx)?;
     Ok(result.incomplete())
 }
 
@@ -949,14 +966,14 @@ pub(crate) fn read(
 pub(crate) fn mutate(
     backend: Option<&Backend>,
     request: Write,
-    workflow: &crate::confirmation::MailWorkflow<'_>,
+    store: &dyn Store,
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
     let b = backend
         .ok_or(FunctionError::CalendarUnavailable)?
         .lock()
         .map_err(|_| FunctionError::CalendarFailed)?;
-    write(&**b, request, workflow, ctx)
+    write(&**b, request, store, ctx)
 }
 /// Complete (or reopen) a to-do: the `act` action the card issues. Reads the object at
 /// the revision the card's row carries — the same strong ETag the update path demands —
@@ -966,7 +983,6 @@ pub(crate) fn complete_locked(
     backend: &dyn CalendarBackend,
     guard: &core_types::OpLockGuard<'_>,
     input: TodoRevision,
-    mail: &dyn core_types::MailBackend,
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
     valid_name(&input.calendar)?;
@@ -1002,7 +1018,6 @@ pub(crate) fn complete_locked(
             event: todo,
             revision: input.expected_revision,
         },
-        mail,
         ctx,
     )
 }
@@ -1010,40 +1025,36 @@ pub(crate) fn complete_locked(
 pub(crate) fn undo(
     backend: Option<&Backend>,
     id: i64,
-    workflow: &crate::confirmation::MailWorkflow<'_>,
+    store: &dyn Store,
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
     let b = backend
         .ok_or(FunctionError::CalendarUnavailable)?
         .lock()
         .map_err(|_| FunctionError::CalendarFailed)?;
-    write(&**b, Write::Undo(id), workflow, ctx)
+    write(&**b, Write::Undo(id), store, ctx)
 }
 fn write(
     backend: &dyn CalendarBackend,
     write: Write,
-    workflow: &crate::confirmation::MailWorkflow<'_>,
+    store: &dyn Store,
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
-    let guard = core_types::OpLockGuard::acquire(workflow.store)
-        .map_err(|_| FunctionError::CalendarFailed)?;
-    write_locked(backend, &guard, write, workflow.writer, ctx)
+    let guard =
+        core_types::OpLockGuard::acquire(store).map_err(|_| FunctionError::CalendarFailed)?;
+    write_locked(backend, &guard, write, ctx)
 }
 
 fn write_locked(
     backend: &dyn CalendarBackend,
     guard: &core_types::OpLockGuard<'_>,
     write: Write,
-    mail: &dyn core_types::MailBackend,
     ctx: &crate::core::Ctx,
 ) -> Result<CalendarWriteOutput, FunctionError> {
     let preview = writes::preview_locked(backend, guard, write.clone()).map_err(calendar_error)?;
     if preview.involves_attendees() {
-        return crate::confirmation::MailWorkflow {
-            store: &**guard,
-            writer: mail,
-        }
-        .pending_calendar(
+        return crate::confirmation::pending_calendar(
+            &**guard,
             &ctx.subject,
             &ctx.set_id,
             crate::confirmation::CalendarConfirmation {

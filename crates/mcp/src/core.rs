@@ -44,7 +44,8 @@ impl Ctx {
 }
 pub struct Core {
     output_scope: String,
-    state: Mutex<(Box<dyn MailBackend + Send>, Box<dyn Store + Send>)>,
+    mail: Mutex<Box<dyn MailBackend + Send>>,
+    store: Box<dyn Store + Send + Sync>,
     folders: Vec<String>,
     calendar: Option<crate::calendar::Backend>,
     calendar_timezone: String,
@@ -75,12 +76,13 @@ fn check_reconciliation(
 impl Core {
     pub fn new(
         mail: impl MailBackend + Send + 'static,
-        store: impl Store + Send + 'static,
+        store: impl Store + Send + Sync + 'static,
         folders: Vec<String>,
     ) -> Self {
         Self {
             output_scope: crate::confirmation::new_id(),
-            state: Mutex::new((Box::new(mail), Box::new(store))),
+            mail: Mutex::new(Box::new(mail)),
+            store: Box::new(store),
             folders,
             calendar: None,
             calendar_timezone: "UTC".into(),
@@ -146,13 +148,34 @@ impl Core {
         self.lists.mail_link = mail_link.filter(|t| !t.trim().is_empty());
         self
     }
+    /// Reconcile open mail move intents only when SQLite actually holds any,
+    /// releasing `Core::mail` immediately afterwards.
+    fn reconcile_open_intents(&self) -> Result<(), FunctionError> {
+        if failed(self.store.open_intents())?.is_empty() {
+            return Ok(());
+        }
+        let mail = failed(self.mail.lock())?;
+        check_reconciliation(
+            Mover::new(&**mail, &*self.store, self.folders.iter().cloned()).reconcile(),
+        )
+    }
     /// One call answers "what needs my decision?": `needs_you` and `decisions` count it, the
     /// groups list it newest first. `group` and `limit` narrow what is listed, never the counts.
     pub fn status(&self, input: StatusInput, ctx: &Ctx) -> Result<StatusOutput, FunctionError> {
-        let state = failed(self.state.lock())?;
+        if input
+            .group
+            .as_deref()
+            .is_some_and(|group| !GROUPS.contains(&group))
+        {
+            return Err(FunctionError::InvalidArguments);
+        }
+        let inbox = {
+            let mail = failed(self.mail.lock())?;
+            failed(mail.list(core::INBOX, usize::MAX))?
+        };
         status(
-            &*state.0,
-            &*state.1,
+            inbox,
+            &*self.store,
             &StatusScope {
                 auto_move: &self.auto_move,
                 scorer_enabled: self.scorer_enabled,
@@ -172,8 +195,10 @@ impl Core {
             .checked_add(input.limit + 1)
             .filter(|n| *n <= 10000)
             .ok_or(FunctionError::InvalidArguments)?;
-        let state = failed(self.state.lock())?;
-        let rows = failed(state.0.search(&input.folder, &input.query, count))?;
+        let rows = {
+            let mail = failed(self.mail.lock())?;
+            failed(mail.search(&input.folder, &input.query, count))?
+        };
         let more = rows.len() > offset + input.limit;
         let output = SearchOutput {
             envelopes: rows.into_iter().skip(offset).take(input.limit).collect(),
@@ -184,11 +209,14 @@ impl Core {
     }
     pub fn read(&self, input: ReadInput) -> Result<MailOutput, FunctionError> {
         let part = offset(input.part.as_deref())?;
-        let state = failed(self.state.lock())?;
         let key = core::MailKey(input.key);
-        let at =
-            failed(state.0.find(&input.folder, &key))?.ok_or(FunctionError::OperationFailed)?;
-        let message = failed(state.0.read(&at))?;
+        let (at, message) = {
+            let mail = failed(self.mail.lock())?;
+            let at =
+                failed(mail.find(&input.folder, &key))?.ok_or(FunctionError::OperationFailed)?;
+            let message = failed(mail.read(&at))?;
+            (at, message)
+        };
         if message.envelope.key != key || message.envelope.at != at {
             return Err(FunctionError::OperationFailed);
         }
@@ -213,20 +241,19 @@ impl Core {
         })
     }
     pub fn folders(&self) -> Result<FoldersOutput, FunctionError> {
-        let s = failed(self.state.lock())?;
+        let mail = failed(self.mail.lock())?;
         Ok(FoldersOutput {
-            folders: failed(s.0.folders())?,
+            folders: failed(mail.folders())?,
         })
     }
     pub fn calendar_read(
         &self,
         request: crate::calendar::ReadRequest,
     ) -> Result<crate::registry::CallResult, FunctionError> {
-        let s = failed(self.state.lock())?;
         crate::calendar::read(
             self.calendar.as_ref(),
             &self.calendar_timezone,
-            &*s.1,
+            &*self.store,
             request,
             self.matters.is_some(),
             &self.lists,
@@ -237,12 +264,7 @@ impl Core {
         request: stagecoach_journal::calendar::Write,
         ctx: &Ctx,
     ) -> Result<crate::calendar::CalendarWriteOutput, FunctionError> {
-        let s = failed(self.state.lock())?;
-        let workflow = MailWorkflow {
-            store: &*s.1,
-            writer: &*s.0,
-        };
-        crate::calendar::mutate(self.calendar.as_ref(), request, &workflow, ctx)
+        crate::calendar::mutate(self.calendar.as_ref(), request, &*self.store, ctx)
     }
     pub fn draft(&self, args: Value, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.draft_receipt(args, ctx).and_then(value)
@@ -255,12 +277,13 @@ impl Core {
         if ctx.subject.is_empty() {
             return Err(FunctionError::Unavailable);
         }
-        let s = failed(self.state.lock())?;
+        let draft = parse(args)?;
+        let mail = failed(self.mail.lock())?;
         MailWorkflow {
-            store: &*s.1,
-            writer: &*s.0,
+            store: &*self.store,
+            writer: &**mail,
         }
-        .draft(&ctx.subject, &ctx.set_id, parse(args)?)
+        .draft(&ctx.subject, &ctx.set_id, draft)
     }
     pub fn send(&self, args: Value, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.send_receipt(args, ctx).and_then(value)
@@ -270,15 +293,19 @@ impl Core {
         args: Value,
         ctx: &Ctx,
     ) -> Result<PendingOutput, FunctionError> {
-        let s = failed(self.state.lock())?;
-        MailWorkflow {
-            store: &*s.1,
-            writer: &*s.0,
-        }
-        .pending(
+        let draft: crate::confirmation::MailDraft = parse(args)?;
+        let draft = if draft.reply_key.is_some() && draft.reply_folder.is_some() {
+            let mail = failed(self.mail.lock())?;
+            crate::confirmation::authoritative_draft(&**mail, draft)?
+        } else {
+            draft.validate()?;
+            draft
+        };
+        crate::confirmation::pending_action(
+            &*self.store,
             &ctx.subject,
             &ctx.set_id,
-            parse(args)?,
+            crate::confirmation::PendingAction::Mail(draft),
             chrono::Utc::now().timestamp(),
         )
     }
@@ -287,12 +314,12 @@ impl Core {
         subject: &str,
         id: &str,
     ) -> Result<(Value, String), FunctionError> {
-        let s = failed(self.state.lock())?;
-        MailWorkflow {
-            store: &*s.1,
-            writer: &*s.0,
-        }
-        .confirmation_preview(subject, id, chrono::Utc::now().timestamp())
+        crate::confirmation::confirmation_preview(
+            &*self.store,
+            subject,
+            id,
+            chrono::Utc::now().timestamp(),
+        )
     }
     pub fn apply(&self, args: Value, ctx: &Ctx) -> Result<Value, FunctionError> {
         self.apply_receipt(args, ctx).and_then(value)
@@ -302,16 +329,13 @@ impl Core {
         args: Value,
         ctx: &Ctx,
     ) -> Result<PendingOutput, FunctionError> {
-        let s = failed(self.state.lock())?;
-        MailWorkflow {
-            store: &*s.1,
-            writer: &*s.0,
-        }
-        .apply(
+        crate::confirmation::apply_with(
+            &*self.store,
             &ctx.subject,
             parse(args)?,
             || chrono::Utc::now().timestamp(),
             self.calendar.as_ref(),
+            crate::confirmation::MailAccess::Lazy(&self.mail),
         )
     }
     pub fn changes(&self, input: ChangesInput, ctx: &Ctx) -> Result<Value, FunctionError> {
@@ -322,14 +346,13 @@ impl Core {
         input: ChangesInput,
         ctx: &Ctx,
     ) -> Result<ChangesOutput, FunctionError> {
-        let s = failed(self.state.lock())?;
         if let Some(id) = input.pending_id {
-            let row = failed(s.1.outbox(&id))?
+            let row = failed(self.store.outbox(&id))?
                 .filter(|r| {
                     r.subject == ctx.subject && Some(r.set_id.as_str()) == input.set_id.as_deref()
                 })
                 .ok_or(FunctionError::InvalidArguments)?;
-            let closed = failed(s.1.set_is_closed(&row.set_id))?;
+            let closed = failed(self.store.set_is_closed(&row.set_id))?;
             let item = MailWorkflow::show_record(&row, chrono::Utc::now().timestamp(), closed)?;
             return Ok(ChangesOutput::Set(ChangeSet {
                 set_id: row.set_id,
@@ -344,8 +367,10 @@ impl Core {
             }));
         }
         match input.set_id {
-            Some(id) => change_set(&*s.0, &*s.1, &id, &ctx.subject).map(ChangesOutput::Set),
-            None => recent_sets(&*s.1, &ctx.subject).map(ChangesOutput::Recent),
+            Some(id) => {
+                change_set(&self.mail, &*self.store, &id, &ctx.subject).map(ChangesOutput::Set)
+            }
+            None => recent_sets(&*self.store, &ctx.subject).map(ChangesOutput::Recent),
         }
     }
     /// Prepared items of one set that still wait for this subject's confirmation.
@@ -354,12 +379,11 @@ impl Core {
         set_id: &str,
         subject: &str,
     ) -> Result<Vec<PendingRef>, FunctionError> {
-        let state = failed(self.state.lock())?;
-        Ok(failed(
-            state
-                .1
-                .pending_outbox(Some(set_id), subject, chrono::Utc::now().timestamp()),
-        )?
+        Ok(failed(self.store.pending_outbox(
+            Some(set_id),
+            subject,
+            chrono::Utc::now().timestamp(),
+        ))?
         .into_iter()
         .map(|row| PendingRef {
             pending_id: row.id,
@@ -369,15 +393,16 @@ impl Core {
         .collect())
     }
     pub(crate) fn ensure_run_settled(&self, ctx: &Ctx) -> Result<(), FunctionError> {
-        let state = failed(self.state.lock())?;
-        let mut status = failed(state.1.set_move_status(&ctx.set_id))?;
+        let mut status = failed(self.store.set_move_status(&ctx.set_id))?;
         // A lost move reply may already have changed the mailbox. Resolve the intent
         // before the next write proceeds.
         if status.has_intent_move {
+            let mail = failed(self.mail.lock())?;
             check_reconciliation(
-                Mover::new(&*state.0, &*state.1, self.folders.iter().cloned()).reconcile(),
+                Mover::new(&**mail, &*self.store, self.folders.iter().cloned()).reconcile(),
             )?;
-            status = failed(state.1.set_move_status(&ctx.set_id))?;
+            drop(mail);
+            status = failed(self.store.set_move_status(&ctx.set_id))?;
         }
         // An ambiguous move in this run's set halts the run, also after a caught error.
         if status.has_unverified_move {
@@ -390,13 +415,13 @@ impl Core {
     }
     /// Complete the unique open copy of a matter and retain its operation lock through the receipt.
     pub fn complete_matter_uid(&self, uid: &str, ctx: &Ctx) -> Result<ChangeSet, String> {
-        let state = failed(self.state.lock()).map_err(|e| e.to_string())?;
-        let (mail, store) = (&*state.0, &*state.1);
         let backend = self
             .calendar
             .as_ref()
             .ok_or(FunctionError::CalendarUnavailable.to_string())?;
-        // Match calendar confirmations' lock order when resolving and acting on a UID.
+        // Follow the global lock order: Core::mail -> Core::calendar -> OpLockGuard -> SqliteStore::db.
+        let mail = failed(self.mail.lock()).map_err(|e| e.to_string())?;
+        let store = &*self.store;
         let backend = backend
             .lock()
             .map_err(|_| FunctionError::CalendarFailed.to_string())?;
@@ -416,22 +441,20 @@ impl Core {
                 .revision
                 .ok_or("missing revision; refresh the to-do")?,
         };
-        check_reconciliation(Mover::reconcile_locked(mail, &guard)).map_err(|e| e.to_string())?;
-        let output = crate::calendar::complete_locked(&**backend, &guard, input, mail, ctx)
+        check_reconciliation(Mover::reconcile_locked(&**mail, &guard))
+            .map_err(|e| e.to_string())?;
+        drop(mail);
+        let output = crate::calendar::complete_locked(&**backend, &guard, input, ctx)
             .map_err(|e| e.to_string())?;
         drop(guard);
         drop(backend);
         let mut receipt =
-            change_set(mail, store, &ctx.set_id, &ctx.subject).map_err(|e| e.to_string())?;
+            change_set(&self.mail, store, &ctx.set_id, &ctx.subject).map_err(|e| e.to_string())?;
         receipt.incomplete |= output.incomplete();
         Ok(receipt)
     }
     pub fn act_receipt(&self, input: ActInput, ctx: &Ctx) -> Result<ChangeSet, FunctionError> {
-        let s = failed(self.state.lock())?;
-        let (mail, store) = (&*s.0, &*s.1);
-        let mover =
-            Mover::new(mail, store, self.folders.iter().cloned()).with_set(Some(&ctx.set_id), None);
-        check_reconciliation(mover.reconcile())?;
+        let store = &*self.store;
         let mut incomplete = false;
         let mut memory_pending = false;
         let mut reasons = std::collections::BTreeMap::new();
@@ -451,12 +474,14 @@ impl Core {
                 folder,
                 to: _,
             } if keys.is_empty() || folder.trim().is_empty() => {
-                return Err(FunctionError::InvalidArguments)
+                self.reconcile_open_intents()?;
+                return Err(FunctionError::InvalidArguments);
             }
             ActInput::Todo { key, folder, .. }
                 if key.trim().is_empty() || folder.trim().is_empty() =>
             {
-                return Err(FunctionError::InvalidArguments)
+                self.reconcile_open_intents()?;
+                return Err(FunctionError::InvalidArguments);
             }
             ActInput::CompleteTodo {
                 calendar,
@@ -467,12 +492,19 @@ impl Core {
                 || id.trim().is_empty()
                 || expected_revision.trim().is_empty() =>
             {
-                return Err(FunctionError::InvalidArguments)
+                self.reconcile_open_intents()?;
+                return Err(FunctionError::InvalidArguments);
             }
             ActInput::Archive { keys, folder } => {
+                let mail = failed(self.mail.lock())?;
+                check_reconciliation(
+                    Mover::new(&**mail, store, self.folders.iter().cloned())
+                        .with_set(Some(&ctx.set_id), None)
+                        .reconcile(),
+                )?;
                 incomplete = move_batch(
                     MoveBatch {
-                        mail,
+                        mail: &**mail,
                         store,
                         folders: &self.folders,
                         ctx,
@@ -486,9 +518,15 @@ impl Core {
             // Trash is a move like any other: flagged mail and mail that is not where the
             // caller said are refused, and the move is undoable while the mailbox keeps it.
             ActInput::Trash { keys, folder } => {
+                let mail = failed(self.mail.lock())?;
+                check_reconciliation(
+                    Mover::new(&**mail, store, self.folders.iter().cloned())
+                        .with_set(Some(&ctx.set_id), None)
+                        .reconcile(),
+                )?;
                 incomplete = move_batch(
                     MoveBatch {
-                        mail,
+                        mail: &**mail,
                         store,
                         folders: &self.folders,
                         ctx,
@@ -500,9 +538,15 @@ impl Core {
                 )?;
             }
             ActInput::Move { keys, folder, to } => {
+                let mail = failed(self.mail.lock())?;
+                check_reconciliation(
+                    Mover::new(&**mail, store, self.folders.iter().cloned())
+                        .with_set(Some(&ctx.set_id), None)
+                        .reconcile(),
+                )?;
                 incomplete = move_batch(
                     MoveBatch {
-                        mail,
+                        mail: &**mail,
                         store,
                         folders: &self.folders,
                         ctx,
@@ -518,6 +562,7 @@ impl Core {
                 question_id,
                 answer,
             } => {
+                self.reconcile_open_intents()?;
                 let mem = self
                     .matters
                     .as_ref()
@@ -548,16 +593,17 @@ impl Core {
                 memory_pending = mem.nmem.is_some();
             }
             ActInput::Event(input) => {
+                self.reconcile_open_intents()?;
                 if input.key.trim().is_empty() || input.folder.trim().is_empty() {
                     return Err(FunctionError::InvalidArguments);
                 }
                 // The event exists (written now, or already there): the review is answered.
                 event_created = Some(core::MailKey(input.key.clone()));
                 incomplete = crate::calendar::mail_event(
-                    self.calendar.as_ref(),
-                    &MailWorkflow {
+                    crate::calendar::MailServices {
+                        calendar: self.calendar.as_ref(),
+                        mail: &self.mail,
                         store,
-                        writer: mail,
                     },
                     input,
                     &self.lists,
@@ -566,11 +612,12 @@ impl Core {
                 )?;
             }
             ActInput::Todo { key, folder, due } => {
+                self.reconcile_open_intents()?;
                 let created = crate::calendar::mail_todo(
-                    self.calendar.as_ref(),
-                    &MailWorkflow {
+                    crate::calendar::MailServices {
+                        calendar: self.calendar.as_ref(),
+                        mail: &self.mail,
                         store,
-                        writer: mail,
                     },
                     crate::calendar::MailTodo { key, folder, due },
                     &self.lists,
@@ -592,6 +639,7 @@ impl Core {
                 id,
                 expected_revision,
             } => {
+                self.reconcile_open_intents()?;
                 let backend = self
                     .calendar
                     .as_ref()
@@ -607,19 +655,17 @@ impl Core {
                         id,
                         expected_revision,
                     },
-                    mail,
                     ctx,
                 )?;
                 incomplete |= result.incomplete();
             }
             ActInput::Undo { set_id } => {
+                self.reconcile_open_intents()?;
                 let walked = undo::walk(
                     self.calendar.as_ref(),
                     &self.lists,
-                    &MailWorkflow {
-                        store,
-                        writer: mail,
-                    },
+                    &self.mail,
+                    store,
                     &self.folders,
                     &set_id,
                     ctx,
@@ -637,6 +683,7 @@ impl Core {
                 change_id,
                 pending_id,
             } => {
+                self.reconcile_open_intents()?;
                 let target = match (move_id, change_id, pending_id) {
                     (Some(id), None, None) => undo::SingleTarget::Move(id),
                     (None, Some(id), None) => undo::SingleTarget::Change(id),
@@ -646,10 +693,8 @@ impl Core {
                 let outcome = undo::single(
                     self.calendar.as_ref(),
                     &self.lists,
-                    &MailWorkflow {
-                        store,
-                        writer: mail,
-                    },
+                    &self.mail,
+                    store,
                     &self.folders,
                     target,
                     ctx,
@@ -673,7 +718,7 @@ impl Core {
             undo_note = parts.join("; ");
             undo_stop = stops.first().map(|(_, set)| set.clone());
         }
-        let mut result = change_set(mail, store, &ctx.set_id, &ctx.subject)?;
+        let mut result = change_set(&self.mail, store, &ctx.set_id, &ctx.subject)?;
         result.memory_pending = memory_pending.then_some(true);
         result.incomplete |= incomplete;
         for item in &mut result.changes {
@@ -1230,29 +1275,64 @@ fn claimed_matter_steps(rows: &[core::ChangeRecord]) -> std::collections::HashSe
 }
 
 fn change_set(
-    mail: &dyn MailBackend,
+    mail: &Mutex<Box<dyn MailBackend + Send>>,
     store: &dyn Store,
     set: &str,
     subject: &str,
 ) -> Result<ChangeSet, FunctionError> {
     let all_rows = failed(store.changes(Some(set), subject))?;
     let claimed = claimed_matter_steps(&all_rows);
+    let needs_mail = all_rows.iter().any(|row| {
+        matches!(
+            row,
+            core::ChangeRecord::Move(m)
+                if m.set_id.as_deref() == Some(set) && m.state == MoveState::Rejected
+        )
+    });
     let mut records = Vec::new();
     let mut calendar = Vec::new();
     let mut outbox = Vec::new();
-    for row in all_rows {
-        match row {
-            core::ChangeRecord::Move(m) if m.set_id.as_deref() == Some(set) => {
-                records.push(move_item(mail, m)?)
-            }
-            core::ChangeRecord::Calendar(c) if c.set_id.as_deref() == Some(set) => {
-                if c.matter_edit && claimed.contains(&c.id) && is_applied_calendar(&c) {
-                    continue;
+    if needs_mail {
+        let mail = failed(mail.lock())?;
+        for row in all_rows {
+            match row {
+                core::ChangeRecord::Move(m) if m.set_id.as_deref() == Some(set) => {
+                    records.push(move_item(&**mail, m)?)
                 }
-                calendar.push(crate::calendar::public_change(c))
+                core::ChangeRecord::Calendar(c) if c.set_id.as_deref() == Some(set) => {
+                    if c.matter_edit && claimed.contains(&c.id) && is_applied_calendar(&c) {
+                        continue;
+                    }
+                    calendar.push(crate::calendar::public_change(c))
+                }
+                core::ChangeRecord::Outbox(r) => outbox.push(r),
+                _ => (),
             }
-            core::ChangeRecord::Outbox(r) => outbox.push(r),
-            _ => (),
+        }
+    } else {
+        for row in all_rows {
+            match row {
+                core::ChangeRecord::Move(m) if m.set_id.as_deref() == Some(set) => {
+                    let outcome = match m.state {
+                        MoveState::Executed => ItemState::Done,
+                        MoveState::Intent | MoveState::Unverified => ItemState::Uncertain,
+                        MoveState::Rejected => unreachable!("handled in needs_mail branch"),
+                    };
+                    records.push(MoveItem {
+                        record: m,
+                        outcome,
+                        reason: None,
+                    });
+                }
+                core::ChangeRecord::Calendar(c) if c.set_id.as_deref() == Some(set) => {
+                    if c.matter_edit && claimed.contains(&c.id) && is_applied_calendar(&c) {
+                        continue;
+                    }
+                    calendar.push(crate::calendar::public_change(c))
+                }
+                core::ChangeRecord::Outbox(r) => outbox.push(r),
+                _ => (),
+            }
         }
     }
     // Judge expiry after the mail lookups, so a slow lookup cannot show an expired send as pending.
@@ -1393,7 +1473,7 @@ struct StatusScope<'a> {
 }
 
 fn status(
-    mail: &dyn MailBackend,
+    inbox: Vec<core::Envelope>,
     store: &dyn Store,
     scope: &StatusScope<'_>,
     input: &StatusInput,
@@ -1410,7 +1490,6 @@ fn status(
         return Err(FunctionError::InvalidArguments);
     }
     let limit = input.limit.unwrap_or(usize::MAX);
-    let inbox = failed(mail.list(core::INBOX, usize::MAX))?;
     let mut reviews: std::collections::BTreeMap<core::MailKey, Vec<core::mail_event::EventReview>> =
         Default::default();
     for review in failed(stagecoach_store::event_reviews(store))? {
@@ -1574,3 +1653,7 @@ fn status(
 #[cfg(test)]
 #[path = "../tests/unit/matter_correction.rs"]
 mod matter_correction_tests;
+
+#[cfg(test)]
+#[path = "../tests/unit/concurrency.rs"]
+mod concurrency_tests;

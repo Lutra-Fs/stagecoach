@@ -1,7 +1,8 @@
 use super::{failed, Ctx};
 use crate::{confirmation::MailWorkflow, registry::FunctionError};
 use stagecoach_journal::Mover;
-use stagecoach_types::{self as core, calendar::Component};
+use stagecoach_types::{self as core, calendar::Component, MailBackend, Store};
+use std::sync::Mutex;
 
 /// One undo walk. The set's records are replayed backwards: whatever was done is reversed,
 /// what is still pending is discarded, what is already undone is skipped, and the first item
@@ -70,13 +71,12 @@ fn resolve_undo_scope(
 pub(super) fn walk(
     calendar: Option<&crate::calendar::Backend>,
     lists: &crate::calendar::Lists,
-    workflow: &MailWorkflow<'_>,
+    mail: &Mutex<Box<dyn MailBackend + Send>>,
+    store: &dyn Store,
     folders: &[String],
     set_id: &str,
     ctx: &Ctx,
 ) -> Result<Walk, FunctionError> {
-    let store = workflow.store;
-    let mail = workflow.writer;
     let roles = lists
         .todo
         .as_deref()
@@ -144,7 +144,8 @@ pub(super) fn walk(
                         &m.key.0,
                     ))
                 } else {
-                    let mover = Mover::new(mail, store, folders.iter().cloned())
+                    let mail = failed(mail.lock())?;
+                    let mover = Mover::new(&**mail, store, folders.iter().cloned())
                         .with_set(Some(&ctx.set_id), None);
                     match mover.undo(m.id, ctx.via()) {
                         Ok(o) if o.state == core::MoveState::Executed => Ok(()),
@@ -191,7 +192,7 @@ pub(super) fn walk(
                 } else if c.transfer_matter.is_some() {
                     Err("transfer is unfinished; inspect both to-do lists".into())
                 } else if c.undo.is_some() {
-                    match crate::calendar::undo(calendar, c.id, workflow, ctx) {
+                    match crate::calendar::undo(calendar, c.id, store, ctx) {
                         // A reversal that itself needs confirmation (attendees appeared on
                         // the restored event) did not happen yet: never record success.
                         Ok(crate::calendar::CalendarWriteOutput::Pending(_)) => Err(format!(
@@ -237,12 +238,20 @@ pub(super) fn walk(
                 let attempt = match state {
                     // Prepared but not done: discarding it is the reversal.
                     stagecoach_types::OutboxState::Pending => {
-                        Some(workflow.discard_pending(ctx, &r.id).is_ok())
+                        Some(crate::confirmation::discard_pending(store, ctx, &r.id).is_ok())
                     }
                     stagecoach_types::OutboxState::Saved
                         if r.kind == stagecoach_types::OutboxKind::Draft =>
                     {
-                        Some(workflow.undo_draft(ctx, &r.id).is_ok())
+                        let mail = failed(mail.lock())?;
+                        Some(
+                            MailWorkflow {
+                                store,
+                                writer: &**mail,
+                            }
+                            .undo_draft(ctx, &r.id)
+                            .is_ok(),
+                        )
                     }
                     _ => None,
                 };
@@ -286,13 +295,12 @@ pub(super) enum SingleTarget {
 pub(super) fn single(
     calendar: Option<&crate::calendar::Backend>,
     lists: &crate::calendar::Lists,
-    workflow: &MailWorkflow<'_>,
+    mail: &Mutex<Box<dyn MailBackend + Send>>,
+    store: &dyn Store,
     folders: &[String],
     target: SingleTarget,
     ctx: &Ctx,
 ) -> Result<SingleOutcome, FunctionError> {
-    let store = workflow.store;
-    let mail = workflow.writer;
     let roles = lists
         .todo
         .as_deref()
@@ -326,7 +334,8 @@ pub(super) fn single(
                     &m.key.0,
                 ))
             } else {
-                let mover = Mover::new(mail, store, folders.iter().cloned())
+                let mail = failed(mail.lock())?;
+                let mover = Mover::new(&**mail, store, folders.iter().cloned())
                     .with_set(Some(&ctx.set_id), None);
                 match mover.undo(m.id, ctx.via()) {
                     Ok(o) if o.state == core::MoveState::Executed => None,
@@ -412,7 +421,7 @@ pub(super) fn single(
                 } else if c.transfer_matter.is_some() {
                     Some("transfer is unfinished; inspect both to-do lists".into())
                 } else if c.undo.is_some() {
-                    match crate::calendar::undo(calendar, c.id, workflow, ctx) {
+                    match crate::calendar::undo(calendar, c.id, store, ctx) {
                         Ok(crate::calendar::CalendarWriteOutput::Pending(_)) => Some(format!(
                             "the calendar change to {} now waits for your confirmation before it can be undone",
                             identity(&row)
@@ -461,12 +470,20 @@ pub(super) fn single(
             let state = r.state;
             let attempt = match state {
                 stagecoach_types::OutboxState::Pending => {
-                    Some(workflow.discard_pending(ctx, &r.id).is_ok())
+                    Some(crate::confirmation::discard_pending(store, ctx, &r.id).is_ok())
                 }
                 stagecoach_types::OutboxState::Saved
                     if r.kind == stagecoach_types::OutboxKind::Draft =>
                 {
-                    Some(workflow.undo_draft(ctx, &r.id).is_ok())
+                    let mail = failed(mail.lock())?;
+                    Some(
+                        MailWorkflow {
+                            store,
+                            writer: &**mail,
+                        }
+                        .undo_draft(ctx, &r.id)
+                        .is_ok(),
+                    )
                 }
                 _ => None,
             };
