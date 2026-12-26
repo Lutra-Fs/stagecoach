@@ -1,25 +1,42 @@
 use super::*;
 use std::collections::HashMap;
 
-/// Keep only requested keys. None denotes conflicting identities for a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchOutcome {
+    pub outcomes: Vec<MoveOutcome>,
+    /// All keys present in `from` from the final folder snapshot, when `from` was scanned.
+    pub source_keys: Option<HashSet<MailKey>>,
+    /// All keys present in `to` from the final folder snapshot, when `to` was scanned.
+    pub destination_keys: Option<HashSet<MailKey>>,
+}
+
+struct FolderSnapshot {
+    /// Keep only requested keys. None denotes conflicting identities for a key.
+    wanted: HashMap<MailKey, Option<Envelope>>,
+    present: HashSet<MailKey>,
+}
+
 fn snapshot(
     mail: &dyn MailBackend,
     folder: &str,
     keys: &HashSet<&MailKey>,
-) -> Result<HashMap<MailKey, Option<Envelope>>, BackendError> {
-    let mut rows = HashMap::new();
+) -> Result<FolderSnapshot, BackendError> {
+    let mut wanted = HashMap::new();
+    let mut present = HashSet::new();
     for e in mail.list(folder, usize::MAX)? {
         if keys.contains(&e.key) {
-            rows.entry(e.key.clone())
+            wanted
+                .entry(e.key.clone())
                 .and_modify(|prior: &mut Option<Envelope>| {
                     if prior.as_ref() != Some(&e) {
                         *prior = None;
                     }
                 })
-                .or_insert(Some(e));
+                .or_insert(Some(e.clone()));
         }
+        present.insert(e.key);
     }
-    Ok(rows)
+    Ok(FolderSnapshot { wanted, present })
 }
 
 impl Mover<'_> {
@@ -31,37 +48,97 @@ impl Mover<'_> {
         from: &str,
         to: &str,
         via: &str,
-        mut authorize: impl FnMut(&Envelope) -> Result<(), MoveError>,
+        authorize: impl FnMut(&Envelope) -> Result<(), MoveError>,
     ) -> Result<Vec<MoveOutcome>, MoveError> {
+        self.move_batch_labeled(keys, from, to, via, |_| None, authorize)
+            .map(|batch| batch.outcomes)
+    }
+
+    /// Like [`Self::move_batch`], but derives an optional per-item journal label from the
+    /// pre-move source snapshot (falling back to `self.label`) and returns the final folder
+    /// key snapshots for receipt classification without extra scans.
+    pub fn move_batch_labeled(
+        &self,
+        keys: &[MailKey],
+        from: &str,
+        to: &str,
+        via: &str,
+        mut label_for: impl FnMut(&Envelope) -> Option<String>,
+        mut authorize: impl FnMut(&Envelope) -> Result<(), MoveError>,
+    ) -> Result<BatchOutcome, MoveError> {
         let guard = OpLockGuard::acquire(self.store)?;
         Self::require_reconciled(&guard)?;
         let wanted: HashSet<_> = keys.iter().collect();
         if wanted.len() != keys.len() {
             return Err(BackendError::Other("duplicate move request".into()).into());
         }
-        if !self.allowed.contains(from) || !self.allowed.contains(to) || from == to {
-            return keys
+        if !self.allowed.contains(from) || !self.allowed.contains(to) {
+            let outcomes = keys
                 .iter()
-                .map(|key| self.reject(&guard, key, from, to, via, "invalid move folders"))
-                .collect();
+                .map(|key| {
+                    self.reject(
+                        &guard,
+                        key,
+                        from,
+                        to,
+                        via,
+                        "folder is not allowed; configure it before moving mail",
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(BatchOutcome {
+                outcomes,
+                source_keys: None,
+                destination_keys: None,
+            });
+        }
+        if from == to {
+            let outcomes = keys
+                .iter()
+                .map(|key| {
+                    self.reject(
+                        &guard,
+                        key,
+                        from,
+                        to,
+                        via,
+                        "source and destination are the same",
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(BatchOutcome {
+                outcomes,
+                source_keys: None,
+                destination_keys: None,
+            });
         }
         let source = snapshot(self.mail, from, &wanted)?;
         let destination = snapshot(self.mail, to, &wanted)?;
         let mut outcomes = HashMap::new();
         let mut ready = Vec::new();
         for key in keys {
-            let reason = match source.get(key).and_then(Option::as_ref) {
-                None => "mail missing or duplicated; rerun sync".into(),
-                Some(e) if e.at.folder != from || e.at.id.is_empty() => {
-                    "invalid source identity".into()
+            let item_label = source
+                .wanted
+                .get(key)
+                .and_then(Option::as_ref)
+                .and_then(&mut label_for);
+            let reason = match source.wanted.get(key) {
+                None => "mail is absent from the planned source; refresh the plan".into(),
+                Some(None) => {
+                    "multiple messages have this MailKey; inspect duplicates before moving".into()
                 }
-                Some(e) if from == INBOX && e.flagged => "flagged mail must stay in Inbox".into(),
-                Some(_) if destination.contains_key(key) => {
-                    "mail key already exists in destination".into()
+                Some(Some(e)) if e.at.folder != from || e.at.id.is_empty() => {
+                    "mail location changed during authorization; refresh the plan".into()
                 }
-                Some(e) => match authorize(e) {
+                Some(Some(e)) if from.eq_ignore_ascii_case(INBOX) && e.flagged => {
+                    "flagged mail must stay in Inbox".into()
+                }
+                Some(Some(_)) if destination.wanted.contains_key(key) => {
+                    "mail key already exists in destination; resolve the duplicate first".into()
+                }
+                Some(Some(e)) => match authorize(e) {
                     Ok(()) => {
-                        ready.push((key, e.at.id.clone()));
+                        ready.push((key, e.at.id.clone(), item_label));
                         continue;
                     }
                     Err(MoveError::Backend(
@@ -72,12 +149,27 @@ impl Mover<'_> {
                     Err(error) => return Err(error),
                 },
             };
-            outcomes.insert(key, self.reject(&guard, key, from, to, via, &reason)?);
+            outcomes.insert(
+                key,
+                Self::reject_intent(
+                    &guard,
+                    MoveIntent {
+                        key,
+                        from,
+                        to,
+                        via,
+                        at: now(),
+                        set_id: self.set_id,
+                        label: item_label.as_deref().or(self.label),
+                    },
+                    &reason,
+                )?,
+            );
         }
-        if !ready.is_empty() {
+        let (source_keys, destination_keys) = if !ready.is_empty() {
             let mut intents = Vec::new();
             let mut ids = Vec::new();
-            for (key, id) in ready {
+            for (key, id, item_label) in ready {
                 let intent = MoveIntent {
                     key,
                     from,
@@ -85,7 +177,7 @@ impl Mover<'_> {
                     via,
                     at: now(),
                     set_id: self.set_id,
-                    label: self.label,
+                    label: item_label.as_deref().or(self.label),
                 };
                 intents.push((key, guard.begin_move(intent, None)?));
                 ids.push(id);
@@ -94,10 +186,10 @@ impl Mover<'_> {
                 Err(e @ BackendError::Service(_)) => return Err(e.into()),
                 result => result.err().map(|e| e.to_string()),
             };
-            let source = snapshot(self.mail, from, &wanted)?;
-            let dest = snapshot(self.mail, to, &wanted)?;
+            let post_source = snapshot(self.mail, from, &wanted)?;
+            let post_dest = snapshot(self.mail, to, &wanted)?;
             for (key, id) in intents {
-                let state = match (source.get(key), dest.get(key)) {
+                let state = match (post_source.wanted.get(key), post_dest.wanted.get(key)) {
                     (None, Some(Some(_))) => MoveState::Executed,
                     (Some(Some(_)), None) => MoveState::Rejected,
                     _ => MoveState::Unverified,
@@ -108,14 +200,29 @@ impl Mover<'_> {
                     MoveOutcome {
                         move_id: Some(id),
                         state,
-                        reason: reason.clone(),
+                        reason: reason.clone().or_else(|| match state {
+                            MoveState::Rejected => Some(
+                                "mail remains in source; refresh the plan before retrying".into(),
+                            ),
+                            MoveState::Unverified => Some(
+                                "mail is in both folders or neither; inspect the mailbox".into(),
+                            ),
+                            _ => None,
+                        }),
                     },
                 );
             }
-        }
-        Ok(keys
-            .iter()
-            .map(|key| outcomes.remove(key).expect("each key was journaled"))
-            .collect())
+            (Some(post_source.present), Some(post_dest.present))
+        } else {
+            (Some(source.present), Some(destination.present))
+        };
+        Ok(BatchOutcome {
+            outcomes: keys
+                .iter()
+                .map(|key| outcomes.remove(key).expect("each key was journaled"))
+                .collect(),
+            source_keys,
+            destination_keys,
+        })
     }
 }

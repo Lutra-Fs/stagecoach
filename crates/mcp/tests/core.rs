@@ -2272,3 +2272,356 @@ fn read_only_run_and_status_report_pending_confirmations_via_targeted_queries() 
     assert!(ro_closed.error.is_none());
     assert!(ro_closed.pending.is_empty());
 }
+
+#[test]
+fn mcp_move_batch_uses_constant_folder_scans_zero_reads_and_one_batch_move() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Counts {
+        list: AtomicUsize,
+        find: AtomicUsize,
+        find_envelope: AtomicUsize,
+        read: AtomicUsize,
+        move_mails: AtomicUsize,
+    }
+    impl Counts {
+        fn reset(&self) {
+            self.list.store(0, Ordering::SeqCst);
+            self.find.store(0, Ordering::SeqCst);
+            self.find_envelope.store(0, Ordering::SeqCst);
+            self.read.store(0, Ordering::SeqCst);
+            self.move_mails.store(0, Ordering::SeqCst);
+        }
+        fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
+            (
+                self.list.load(Ordering::SeqCst),
+                self.find.load(Ordering::SeqCst),
+                self.find_envelope.load(Ordering::SeqCst),
+                self.read.load(Ordering::SeqCst),
+                self.move_mails.load(Ordering::SeqCst),
+            )
+        }
+    }
+    struct CountingMail {
+        inner: Arc<FakeMail>,
+        counts: Arc<Counts>,
+    }
+    impl MailBackend for CountingMail {
+        fn list(&self, folder: &str, limit: usize) -> Result<Vec<Envelope>, BackendError> {
+            self.counts.list.fetch_add(1, Ordering::SeqCst);
+            self.inner.list(folder, limit)
+        }
+        fn read(&self, at: &Location) -> Result<Message, BackendError> {
+            self.counts.read.fetch_add(1, Ordering::SeqCst);
+            self.inner.read(at)
+        }
+        fn find(&self, folder: &str, key: &MailKey) -> Result<Option<Location>, BackendError> {
+            self.counts.find.fetch_add(1, Ordering::SeqCst);
+            self.inner.find(folder, key)
+        }
+        fn find_envelope(
+            &self,
+            folder: &str,
+            key: &MailKey,
+        ) -> Result<Option<Envelope>, BackendError> {
+            self.counts.find_envelope.fetch_add(1, Ordering::SeqCst);
+            self.inner.find_envelope(folder, key)
+        }
+        fn move_mails(&self, from: &str, ids: &[String], to: &str) -> Result<(), BackendError> {
+            self.counts.move_mails.fetch_add(1, Ordering::SeqCst);
+            self.inner.move_mails(from, ids, to)
+        }
+        fn move_mail(&self, at: &Location, to: &str) -> Result<(), BackendError> {
+            self.inner.move_mail(at, to)
+        }
+        fn folders(&self) -> Result<Vec<String>, BackendError> {
+            self.inner.folders()
+        }
+        fn search(
+            &self,
+            folder: &str,
+            query: &str,
+            limit: usize,
+        ) -> Result<Vec<Envelope>, BackendError> {
+            self.inner.search(folder, query, limit)
+        }
+        fn send(&self, mail: &MailComposition) -> Result<(), BackendError> {
+            self.inner.send(mail)
+        }
+        fn save_draft(&self, mail: &MailComposition) -> Result<SavedDraft, BackendError> {
+            self.inner.save_draft(mail)
+        }
+        fn delete_draft(&self, draft: &SavedDraft) -> Result<(), BackendError> {
+            self.inner.delete_draft(draft)
+        }
+    }
+
+    // 1. N=25 authorized moves via Archive, Move, and Trash: 4 scans, 0 finds, 0 reads, 1 move_mails.
+    {
+        let inner = Arc::new(FakeMail::new((0..25).map(message)));
+        let counts = Arc::new(Counts::default());
+        let core = Core::new(
+            CountingMail {
+                inner: inner.clone(),
+                counts: counts.clone(),
+            },
+            SqliteStore::in_memory().unwrap(),
+            vec!["Projects".into()],
+        );
+        let keys: Vec<String> = (0..25).map(|i| format!("{i}@fixture")).collect();
+
+        counts.reset();
+        let archived = core
+            .act(
+                ActInput::Archive {
+                    keys: keys.clone(),
+                    folder: "Inbox".into(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(archived["incomplete"], false);
+        assert_eq!(counts.snapshot(), (4, 0, 0, 0, 1));
+
+        counts.reset();
+        let moved = core
+            .act(
+                ActInput::Move {
+                    keys: keys.clone(),
+                    folder: "Archive".into(),
+                    to: "Projects".into(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(moved["incomplete"], false);
+        assert_eq!(counts.snapshot(), (4, 0, 0, 0, 1));
+
+        counts.reset();
+        let trashed = core
+            .act(
+                ActInput::Trash {
+                    keys,
+                    folder: "Projects".into(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(trashed["incomplete"], false);
+        assert_eq!(counts.snapshot(), (4, 0, 0, 0, 1));
+    }
+
+    // 2. Mixed batch of 25 keys (21 valid, 1 flagged, 1 destination duplicate, 1 already in Archive, 1 missing):
+    //    4 scans, 0 finds, 0 reads, 1 move_mails; exact outcomes, reasons, and labels.
+    {
+        let mut msgs: Vec<Message> = (0..21).map(message).collect();
+        let mut flagged = message(21);
+        flagged.envelope.flagged = true;
+        flagged.envelope.subject = "Flagged Item".into();
+        msgs.push(flagged);
+
+        let mut dup_src = message(22);
+        dup_src.envelope.subject = "Duplicate Item".into();
+        let mut dup_dst = dup_src.clone();
+        dup_dst.envelope.at.folder = "Archive".into();
+        dup_dst.envelope.at.id = "dup-dst".into();
+        msgs.push(dup_src);
+        msgs.push(dup_dst);
+
+        let mut already_moved = message(23);
+        already_moved.envelope.at.folder = "Archive".into();
+        msgs.push(already_moved);
+
+        let inner = Arc::new(FakeMail::new(msgs));
+        let counts = Arc::new(Counts::default());
+        let core = Core::new(
+            CountingMail {
+                inner: inner.clone(),
+                counts: counts.clone(),
+            },
+            SqliteStore::in_memory().unwrap(),
+            vec![],
+        );
+        let mut keys: Vec<String> = (0..24).map(|i| format!("{i}@fixture")).collect();
+        keys.push("24@fixture".into()); // missing from both folders
+
+        let set = ctx();
+        counts.reset();
+        let receipt = core
+            .act(
+                ActInput::Archive {
+                    keys,
+                    folder: "Inbox".into(),
+                },
+                &set,
+            )
+            .unwrap();
+        assert_eq!(receipt["incomplete"], true);
+        assert_eq!(counts.snapshot(), (4, 0, 0, 0, 1));
+
+        let changes = receipt["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 25);
+        let row = |k: &str| changes.iter().find(|c| c["key"] == k).unwrap();
+        assert_eq!(row("0@fixture")["state"], "executed");
+        assert_eq!(row("0@fixture")["outcome"], "done");
+        assert_eq!(
+            row("0@fixture")["label"],
+            "Subject — Sender <sender@example.test>"
+        );
+        assert_eq!(row("21@fixture")["state"], "rejected");
+        assert_eq!(row("21@fixture")["outcome"], "refused");
+        assert_eq!(
+            row("21@fixture")["reason"],
+            "flagged mail must stay in Inbox"
+        );
+        assert_eq!(
+            row("21@fixture")["label"],
+            "Flagged Item — Sender <sender@example.test>"
+        );
+        assert_eq!(row("22@fixture")["state"], "rejected");
+        assert_eq!(row("22@fixture")["outcome"], "refused");
+        assert_eq!(
+            row("22@fixture")["reason"],
+            "mail key already exists in destination; resolve the duplicate first"
+        );
+        assert_eq!(
+            row("22@fixture")["label"],
+            "Duplicate Item — Sender <sender@example.test>"
+        );
+        assert_eq!(row("23@fixture")["state"], "rejected");
+        assert_eq!(row("23@fixture")["outcome"], "done");
+        assert_eq!(
+            row("23@fixture")["reason"],
+            "mail is absent from the planned source; refresh the plan"
+        );
+        assert_eq!(row("24@fixture")["state"], "rejected");
+        assert_eq!(row("24@fixture")["outcome"], "skipped");
+        assert_eq!(
+            row("24@fixture")["reason"],
+            "mail is absent from the planned source; refresh the plan"
+        );
+
+        // Standalone changes({set_id}) classifies all 4 rejected rows with <=1 scan per folder and 0 finds.
+        counts.reset();
+        let inspected = core
+            .changes(
+                ChangesInput {
+                    set_id: Some(set.set_id),
+                    pending_id: None,
+                },
+                &ctx(),
+            )
+            .unwrap();
+        let (lists, finds, find_envelopes, reads, moves) = counts.snapshot();
+        assert!(lists <= 2, "expected <= 2 folder scans, got {lists}");
+        assert_eq!((finds, find_envelopes, reads, moves), (0, 0, 0, 0));
+        let inspected_changes = inspected["changes"].as_array().unwrap();
+        let irow = |k: &str| inspected_changes.iter().find(|c| c["key"] == k).unwrap();
+        assert_eq!(irow("21@fixture")["outcome"], "refused");
+        assert_eq!(irow("22@fixture")["outcome"], "refused");
+        assert_eq!(irow("23@fixture")["outcome"], "done");
+        assert_eq!(irow("24@fixture")["outcome"], "skipped");
+    }
+
+    // 3. All-rejected batch (including case-insensitive "INBOX" flagged mail):
+    //    2 pre-move scans, 0 finds, 0 reads, 0 move_mails.
+    {
+        let mut flagged = message(1);
+        flagged.envelope.at.folder = "INBOX".into();
+        flagged.envelope.flagged = true;
+        flagged.envelope.subject = "Upper Inbox Flagged".into();
+        let inner = Arc::new(FakeMail::new([flagged]));
+        let counts = Arc::new(Counts::default());
+        let core = Core::new(
+            CountingMail {
+                inner,
+                counts: counts.clone(),
+            },
+            SqliteStore::in_memory().unwrap(),
+            vec!["INBOX".into()],
+        );
+        counts.reset();
+        let receipt = core
+            .act(
+                ActInput::Archive {
+                    keys: vec!["1@fixture".into(), "missing@fixture".into()],
+                    folder: "INBOX".into(),
+                },
+                &ctx(),
+            )
+            .unwrap();
+        assert_eq!(receipt["incomplete"], true);
+        assert_eq!(counts.snapshot(), (2, 0, 0, 0, 0));
+        let changes = receipt["changes"].as_array().unwrap();
+        let row = |k: &str| changes.iter().find(|c| c["key"] == k).unwrap();
+        assert_eq!(row("1@fixture")["outcome"], "refused");
+        assert_eq!(
+            row("1@fixture")["reason"],
+            "flagged mail must stay in Inbox"
+        );
+        assert_eq!(
+            row("1@fixture")["label"],
+            "Upper Inbox Flagged — Sender <sender@example.test>"
+        );
+        assert_eq!(row("missing@fixture")["outcome"], "skipped");
+    }
+
+    // 4. Simulated MoveFault::ServiceAfter leaves open intents with set_id and per-email labels,
+    //    returns incomplete: true, and reconciles cleanly on ActInput::Undo.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let msgs: Vec<Message> = (0..5)
+            .map(|i| {
+                let mut m = message(i);
+                m.envelope.subject = format!("Batch Subject {i}");
+                m
+            })
+            .collect();
+        let inner = Arc::new(FakeMail::new(msgs));
+        inner.script(MoveFault::ServiceAfter);
+        let counts = Arc::new(Counts::default());
+        let set = ctx();
+        {
+            let core = Core::new(
+                CountingMail {
+                    inner: inner.clone(),
+                    counts: counts.clone(),
+                },
+                SqliteStore::open(&db).unwrap(),
+                vec![],
+            );
+            let keys: Vec<String> = (0..5).map(|i| format!("{i}@fixture")).collect();
+            let receipt = core
+                .act(
+                    ActInput::Archive {
+                        keys,
+                        folder: "Inbox".into(),
+                    },
+                    &set,
+                )
+                .unwrap();
+            assert_eq!(receipt["incomplete"], true);
+            assert_eq!(counts.move_mails.load(Ordering::SeqCst), 1);
+            assert_eq!(counts.read.load(Ordering::SeqCst), 0);
+        }
+        let store = SqliteStore::open(&db).unwrap();
+        let intents = store.open_intents().unwrap();
+        assert_eq!(intents.len(), 5);
+        for (i, intent) in intents.iter().enumerate() {
+            assert_eq!(intent.set_id.as_deref(), Some(set.set_id.as_str()));
+            assert_eq!(
+                intent.label.as_deref(),
+                Some(format!("Batch Subject {i} — Sender <sender@example.test>").as_str())
+            );
+        }
+        let core = Core::new(Mail(inner.clone()), store, vec![]);
+        let undo = core
+            .act(ActInput::Undo { set_id: set.set_id }, &ctx())
+            .unwrap();
+        assert_eq!(undo["incomplete"], false, "{undo}");
+        assert_eq!(inner.list("Inbox", usize::MAX).unwrap().len(), 5);
+        assert!(inner.list("Archive", usize::MAX).unwrap().is_empty());
+    }
+}
