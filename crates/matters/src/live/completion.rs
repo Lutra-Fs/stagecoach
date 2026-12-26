@@ -62,14 +62,13 @@ pub fn completion_target(
         .into_iter()
         .filter(|e| e.uid == bound)
         .collect();
-    let history = History::read(guard, &read, &roles, true).map_err(|e| e.to_string())?;
-    if history.copies.get(uid).is_some_and(|copies| {
+    let copies = History::transfer_copies(guard, &read, &roles).map_err(|e| e.to_string())?;
+    if copies.get(uid).is_some_and(|copies| {
         copies.iter().any(|copy| {
             copy != bound
                 && (read.duplicates.contains(copy) || read.todos.get(copy).is_none_or(open))
         })
-    }) || history
-        .copies
+    }) || copies
         .iter()
         .any(|(owner, copies)| owner != uid && copies.contains(bound))
     {
