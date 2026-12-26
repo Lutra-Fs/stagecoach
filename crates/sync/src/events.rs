@@ -2,22 +2,42 @@
 use stagecoach_journal::calendar::{execute_locked, preview_locked, Write, WriteIntent};
 use stagecoach_matters::live::{resolve_list, IntakeOutcome};
 use stagecoach_types::{calendar::*, OpLockGuard, Verdict, VerdictBody};
+use std::collections::HashSet;
 
 pub(crate) struct EventIntake<'a> {
-    pub backend: &'a dyn CalendarBackend,
-    pub guard: &'a OpLockGuard<'a>,
-    pub destination: &'a str,
-    pub zone: &'a str,
-    pub set: &'a str,
-    pub dry: bool,
+    backend: &'a dyn CalendarBackend,
+    destination: &'a str,
+    zone: &'a str,
+    dry: bool,
+    target: Option<String>,
+    existing_uids: Option<HashSet<String>>,
 }
-impl EventIntake<'_> {
+impl<'a> EventIntake<'a> {
+    pub fn new(
+        backend: &'a dyn CalendarBackend,
+        destination: &'a str,
+        zone: &'a str,
+        dry: bool,
+    ) -> Self {
+        Self {
+            backend,
+            destination,
+            zone,
+            dry,
+            target: None,
+            existing_uids: None,
+        }
+    }
     // A verified previous create (including an undone one) satisfies this
     // automatic input. For delayed writes, verify the exact original proposal
     // before finishing intake so undo always has a conditional revision.
-    fn already_recorded(&self, calendar: &str, uid: &str) -> Result<bool, String> {
-        let Some(mut receipt) = self
-            .guard
+    fn already_recorded(
+        &self,
+        guard: &OpLockGuard<'_>,
+        calendar: &str,
+        uid: &str,
+    ) -> Result<bool, String> {
+        let Some(mut receipt) = guard
             .latest_calendar_create(calendar, uid)
             .map_err(|e| e.to_string())?
         else {
@@ -41,14 +61,16 @@ impl EventIntake<'_> {
             return Err(receipt.unverified_error().to_string());
         }
         if !self.dry {
-            self.guard
+            guard
                 .confirm_matter_step(&receipt)
                 .map_err(|e| e.to_string())?;
         }
         Ok(true)
     }
     pub fn apply(
-        &self,
+        &mut self,
+        guard: &OpLockGuard<'_>,
+        set: &str,
         verdict: &Verdict,
         plan: &mut Vec<String>,
     ) -> Result<IntakeOutcome, String> {
@@ -58,7 +80,6 @@ impl EventIntake<'_> {
         if events.is_empty() {
             return Ok(IntakeOutcome::Applied);
         }
-        let mut target = None;
         for (idx, candidate) in events.iter().enumerate() {
             let key = &verdict.key.0;
             let times = candidate.times();
@@ -77,7 +98,7 @@ impl EventIntake<'_> {
                 continue;
             }
             let (start, end) = times.expect("validated event times");
-            if target.is_none() {
+            if self.target.is_none() {
                 let calendars = self.backend.calendars().map_err(|e| e.to_string())?;
                 let id = resolve_list(&calendars, self.destination)?;
                 if !calendars
@@ -86,28 +107,31 @@ impl EventIntake<'_> {
                 {
                     return Err("configured event calendar does not accept VEVENT".into());
                 }
-                target = Some(id);
+                self.target = Some(id);
             }
-            let calendar = target.as_ref().unwrap();
+            let calendar = self.target.as_ref().unwrap().clone();
             let uid = if idx == 0 {
                 format!("stagecoach-mail-event-{key}")
             } else {
                 format!("stagecoach-mail-event-{key}-{idx}")
             };
-            if self.already_recorded(calendar, &uid)? {
+            if self.already_recorded(guard, &calendar, &uid)? {
                 continue;
             }
-            if self
-                .backend
-                .has_event_uid(calendar, &uid)
-                .map_err(|e| e.to_string())?
-            {
+            if self.existing_uids.is_none() {
+                let uids = self
+                    .backend
+                    .event_uids(&calendar)
+                    .map_err(|e| e.to_string())?;
+                self.existing_uids = Some(uids);
+            }
+            if self.existing_uids.as_ref().unwrap().contains(&uid) {
                 continue;
             }
             let event = Event {
-                uid,
+                uid: uid.clone(),
                 id: String::new(),
-                calendar: calendar.clone(),
+                calendar,
                 component: Component::Event,
                 title: candidate.title.clone(),
                 start: Some(start),
@@ -132,19 +156,20 @@ impl EventIntake<'_> {
             };
             let write = Write::Create(event);
             if self.dry {
-                preview_locked(self.backend, self.guard, write).map_err(|e| e.to_string())?;
+                preview_locked(self.backend, guard, write).map_err(|e| e.to_string())?;
             } else {
                 let receipt = execute_locked(
                     self.backend,
-                    self.guard,
+                    guard,
                     write,
-                    WriteIntent::Direct {
-                        set_id: Some(self.set),
-                    },
+                    WriteIntent::Direct { set_id: Some(set) },
                 )
                 .map_err(|e| e.to_string())?;
                 if !matches!(receipt.mutation, Some(CalendarMutation::Applied { .. })) {
                     return Err(receipt.unverified_error().to_string());
+                }
+                if let Some(existing) = &mut self.existing_uids {
+                    existing.insert(uid);
                 }
             }
             plan.push(format!(

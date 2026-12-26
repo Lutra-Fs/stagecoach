@@ -1,6 +1,7 @@
 //! Shared in-memory calendar fixture backend. No processes or network services.
 use crate::time;
 use stagecoach_types::calendar::*;
+use std::collections::HashSet;
 
 pub type CalendarHook = Box<dyn FnOnce(&FakeCalendar) + Send>;
 
@@ -17,6 +18,8 @@ pub struct FakeCalendar {
     pub before_delete: std::cell::RefCell<Option<CalendarHook>>,
     pub after_todo_read: std::cell::RefCell<Option<CalendarHook>>,
     pub todo_reads: std::cell::RefCell<Vec<String>>,
+    pub calendar_reads: std::cell::Cell<usize>,
+    pub event_uid_reads: std::cell::RefCell<Vec<String>>,
 }
 impl FakeCalendar {
     pub fn new(calendars: Vec<Calendar>, events: Vec<Event>) -> Self {
@@ -32,6 +35,8 @@ impl FakeCalendar {
             before_delete: Default::default(),
             after_todo_read: Default::default(),
             todo_reads: Default::default(),
+            calendar_reads: Default::default(),
+            event_uid_reads: Default::default(),
         }
     }
     fn check(&self) -> Result<(), CalendarError> {
@@ -44,6 +49,7 @@ impl FakeCalendar {
 }
 impl CalendarBackend for FakeCalendar {
     fn calendars(&self) -> Result<Vec<Calendar>, CalendarError> {
+        self.calendar_reads.set(self.calendar_reads.get() + 1);
         self.check()?;
         Ok(self.calendars.clone())
     }
@@ -54,6 +60,17 @@ impl CalendarBackend for FakeCalendar {
             .borrow()
             .iter()
             .any(|e| e.calendar == calendar && e.uid == uid && e.component == Component::Event))
+    }
+    fn event_uids(&self, calendar: &str) -> Result<HashSet<String>, CalendarError> {
+        self.event_uid_reads.borrow_mut().push(calendar.to_owned());
+        self.check()?;
+        Ok(self
+            .events
+            .borrow()
+            .iter()
+            .filter(|e| e.calendar == calendar && e.component == Component::Event)
+            .map(|e| e.uid.clone())
+            .collect())
     }
     fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Event>, CalendarError> {
         self.check()?;

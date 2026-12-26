@@ -1561,3 +1561,37 @@ fn mail_event_uid_lookup_reads_whole_objects_and_refuses_incomplete_results() {
     runner.reply(json!({"items":[{"id":"broken"}],"nextPage":null}));
     assert!(backend.has_event_uid("cal", uid).is_err());
 }
+
+#[test]
+fn event_uids_collects_unescaped_vevent_uids_and_fails_closed() {
+    let (backend, runner) = adapter();
+    let uid_one = "stagecoach-mail-event-one,flight@example.test";
+    let uid_two = "stagecoach-mail-event-two;hotel@example.test";
+    let mut first = own(&backend, &runner);
+    first.uid = uid_one.into();
+    let mut second = own(&backend, &runner);
+    second.uid = uid_two.into();
+    let raw_one = stagecoach_calendula::source::render(&first, None).unwrap();
+    let raw_two = stagecoach_calendula::source::render(&second, None).unwrap();
+    let raw_todo = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VTODO\r\nUID:todo-ignored@example.test\r\nDTSTAMP:20261115T000000Z\r\nSUMMARY:Ignored todo\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+
+    runner.reply(json!({
+        "items": [
+            {"id": "obj-1", "contents": raw_one.as_bytes()},
+            {"id": "obj-2", "contents": raw_two.as_bytes()},
+            {"id": "obj-3", "contents": raw_todo.as_bytes()}
+        ],
+        "nextPage": null
+    }));
+    let uids = backend.event_uids("cal").unwrap();
+    assert_eq!(uids.len(), 2);
+    assert!(uids.contains(uid_one));
+    assert!(uids.contains(uid_two));
+    assert!(!uids.contains("todo-ignored@example.test"));
+
+    runner.reply(json!({"items": [], "nextPage": "more"}));
+    assert!(backend.event_uids("cal").is_err());
+
+    runner.reply(json!({"items": [{"id": "broken"}], "nextPage": null}));
+    assert!(backend.event_uids("cal").is_err());
+}
