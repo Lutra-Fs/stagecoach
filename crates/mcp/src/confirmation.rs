@@ -9,6 +9,12 @@ use sha2::{Digest, Sha256};
 use stagecoach_journal::calendar::{self as writes, Write, WriteIntent};
 use stagecoach_types::{calendar::CalendarBackend, OpLockGuard, OutboxState};
 use stagecoach_types::{MailBackend, MailComposition, OutboxRecord, SavedDraft, Store};
+use std::sync::Mutex;
+
+pub(crate) enum MailAccess<'a> {
+    Locked(&'a dyn MailBackend),
+    Lazy(&'a Mutex<Box<dyn MailBackend + Send>>),
+}
 
 pub(crate) fn write_direct(
     backend: &dyn CalendarBackend,
@@ -184,88 +190,341 @@ pub(crate) fn sealed_contents(row: &OutboxRecord) -> Option<Sealed> {
     }
 }
 
+fn row(
+    subject: &str,
+    set_id: &str,
+    kind: stagecoach_types::OutboxKind,
+    state: OutboxState,
+    payload: String,
+) -> OutboxRecord {
+    OutboxRecord {
+        id: new_id(),
+        set_id: set_id.into(),
+        subject: subject.into(),
+        kind,
+        state,
+        payload,
+        backend_id: None,
+        token_hash: None,
+        expires: 0,
+        result: None,
+        at: chrono::Utc::now().timestamp(),
+    }
+}
+
+fn get(store: &dyn Store, subject: &str, id: &str) -> Result<OutboxRecord, FunctionError> {
+    db(store.outbox(id))?
+        .filter(|r| r.subject == subject && !subject.is_empty())
+        .ok_or(FunctionError::OperationFailed)
+}
+
+fn pending_row(
+    subject: &str,
+    set_id: &str,
+    action: PendingAction,
+    now: i64,
+) -> Result<OutboxRecord, FunctionError> {
+    if subject.is_empty() {
+        return Err(FunctionError::Unavailable);
+    }
+    let token = new_id();
+    let kind = if matches!(action, PendingAction::Mail(_)) {
+        stagecoach_types::OutboxKind::Send
+    } else {
+        stagecoach_types::OutboxKind::Event
+    };
+    let mut record = row(
+        subject,
+        set_id,
+        kind,
+        OutboxState::Pending,
+        db(serde_json::to_string(&SealedAction {
+            action,
+            token: token.clone(),
+        }))?,
+    );
+    record.token_hash = Some(hash(&token));
+    record.expires = now + 900;
+    record.at = now;
+    Ok(record)
+}
+
+pub(crate) fn pending_action(
+    store: &dyn Store,
+    subject: &str,
+    set_id: &str,
+    action: PendingAction,
+    now: i64,
+) -> Result<PendingOutput, FunctionError> {
+    let record = pending_row(subject, set_id, action, now)?;
+    db_said(store.insert_outbox(&record))?;
+    show(store, subject, &record.id, now)
+}
+
+pub(crate) fn pending_calendar(
+    store: &dyn Store,
+    subject: &str,
+    set_id: &str,
+    proposal: CalendarConfirmation,
+    now: i64,
+) -> Result<PendingOutput, FunctionError> {
+    pending_action(
+        store,
+        subject,
+        set_id,
+        PendingAction::Calendar(proposal),
+        now,
+    )
+}
+
+pub(crate) fn show(
+    store: &dyn Store,
+    subject: &str,
+    id: &str,
+    now: i64,
+) -> Result<PendingOutput, FunctionError> {
+    let record = get(store, subject, id)?;
+    MailWorkflow::show_record(&record, now, db(store.set_is_closed(&record.set_id))?)
+}
+
+pub(crate) fn confirmation_preview(
+    store: &dyn Store,
+    subject: &str,
+    id: &str,
+    now: i64,
+) -> Result<(Value, String), FunctionError> {
+    let record = get(store, subject, id)?;
+    if record.state != OutboxState::Pending || record.expires <= now {
+        return Err(FunctionError::OperationFailed);
+    }
+    let sealed: SealedAction = db(serde_json::from_str(&record.payload))?;
+    Ok((
+        db(serde_json::to_value(show(store, subject, id, now)?))?,
+        sealed.token,
+    ))
+}
+
+pub(crate) fn discard_pending(
+    store: &dyn Store,
+    ctx: &crate::core::Ctx,
+    id: &str,
+) -> Result<(), FunctionError> {
+    let _lock = db(store.lock())?;
+    let record = get(store, &ctx.subject, id)?;
+    if record.state != OutboxState::Pending {
+        return Err(FunctionError::OperationFailed);
+    }
+    db(store.finish_outbox(id, OutboxState::Pending, OutboxState::Discarded, None, None))?;
+    Ok(())
+}
+
+pub(crate) fn authoritative_draft(
+    writer: &dyn MailBackend,
+    mut draft: MailDraft,
+) -> Result<MailDraft, FunctionError> {
+    if let (Some(key), Some(folder)) = (&draft.reply_key, &draft.reply_folder) {
+        let key = stagecoach_types::MailKey(key.clone());
+        let at = db(writer.find(folder, &key))?.ok_or(FunctionError::OperationFailed)?;
+        let message = db(writer.read(&at))?;
+        if message.envelope.key != key || message.envelope.at != at {
+            return Err(FunctionError::OperationFailed);
+        }
+        draft.to = message.envelope.from_addr;
+        let subject = message.envelope.subject;
+        draft.subject = if subject
+            .get(..3)
+            .is_some_and(|s| s.eq_ignore_ascii_case("re:"))
+        {
+            subject
+        } else {
+            format!("Re: {subject}")
+        };
+    }
+    draft.validate()?;
+    Ok(draft)
+}
+
+pub(crate) fn apply_with(
+    store: &dyn Store,
+    subject: &str,
+    input: ApplyInput,
+    clock: impl Fn() -> i64,
+    calendar: Option<&crate::calendar::Backend>,
+    mail: MailAccess<'_>,
+) -> Result<PendingOutput, FunctionError> {
+    if input.body.as_ref().is_some_and(|b| b.len() > 65536)
+        || (!matches!(input.action, ApplyAction::Edit) && input.body.is_some())
+    {
+        return Err(FunctionError::InvalidArguments);
+    }
+    let record = get(store, subject, &input.pending_id)?;
+    let mut sealed: SealedAction = db(serde_json::from_str(&record.payload))?;
+    if matches!(input.action, ApplyAction::Edit) {
+        match &mut sealed.action {
+            PendingAction::Mail(d) => {
+                d.body = input.body.ok_or(FunctionError::InvalidArguments)?;
+                d.validate()?;
+            }
+            _ => {
+                return Err(FunctionError::CalendarRefused(
+                    "discard and prepare the edited event again".into(),
+                ))
+            }
+        }
+        let now = clock();
+        let replacement = pending_row(subject, &record.set_id, sealed.action, now)?;
+        db_said(store.replace_pending_mail(
+            &record.id,
+            &hash(&input.card_token),
+            now,
+            &replacement,
+        ))?;
+        return show(store, subject, &replacement.id, now);
+    }
+    // Acquire the backend before the operation guard, preserving the global lock order:
+    // Core::mail -> Core::calendar -> OpLockGuard -> SqliteStore::db.
+    // Keep the guard from the durable claim through the external call and its receipt.
+    let confirming = matches!(input.action, ApplyAction::Confirm);
+    let mail_guard = if confirming && matches!(sealed.action, PendingAction::Mail(_)) {
+        match mail {
+            MailAccess::Locked(_) => None,
+            MailAccess::Lazy(m) => Some(db(m.lock())?),
+        }
+    } else {
+        None
+    };
+    let backend = if confirming && matches!(sealed.action, PendingAction::Calendar(_)) {
+        Some(
+            calendar
+                .ok_or(FunctionError::CalendarUnavailable)?
+                .lock()
+                .map_err(|_| FunctionError::CalendarFailed)?,
+        )
+    } else {
+        None
+    };
+    let guard = confirming
+        .then(|| db(stagecoach_types::OpLockGuard::acquire(store)))
+        .transpose()?;
+    let now = clock();
+    let claim = if confirming {
+        OutboxState::Sending
+    } else {
+        OutboxState::Discarded
+    };
+    if !db(store.claim_outbox(&record.id, subject, &hash(&input.card_token), now, claim))? {
+        return Err(FunctionError::OperationFailed);
+    }
+    let mut immediate_result = None;
+    if let Some(guard) = guard {
+        // The committed claim precedes every remote submission. A crash cannot replay it.
+        let (state, durable_result) = match sealed.action {
+            PendingAction::Mail(d) => {
+                let writer: &dyn MailBackend = match (&mail_guard, mail) {
+                    (Some(g), _) => &***g,
+                    (None, MailAccess::Locked(w)) => w,
+                    (None, MailAccess::Lazy(_)) => unreachable!("mail lock acquired above"),
+                };
+                (
+                    if writer.send(&MailComposition::from(&d)).is_ok() {
+                        OutboxState::Confirmed
+                    } else {
+                        OutboxState::Unverified
+                    },
+                    None,
+                )
+            }
+            PendingAction::Calendar(c) => match execute_calendar(
+                backend
+                    .as_deref()
+                    .ok_or(FunctionError::CalendarUnavailable)?
+                    .as_ref(),
+                &guard,
+                c.calendar_write,
+                WriteIntent::Confirmed {
+                    set_id: &record.set_id,
+                },
+            ) {
+                Ok(v) => (
+                    if v.incomplete {
+                        OutboxState::Unverified
+                    } else {
+                        OutboxState::Confirmed
+                    },
+                    Some(db(serde_json::to_value(v))?),
+                ),
+                Err(e) => {
+                    immediate_result = Some(json!({"error":e.to_string()}));
+                    (
+                        if matches!(
+                            e,
+                            FunctionError::CalendarConflict | FunctionError::CalendarRefused(_)
+                        ) {
+                            OutboxState::Rejected
+                        } else {
+                            OutboxState::Unverified
+                        },
+                        None,
+                    )
+                }
+            },
+        };
+        let result = durable_result.map(|v| v.to_string());
+        db(store.finish_outbox(
+            &record.id,
+            OutboxState::Sending,
+            state,
+            None,
+            result.as_deref(),
+        ))?;
+    }
+    drop(backend);
+    drop(mail_guard);
+    let mut output = show(store, subject, &record.id, now)?;
+    if let Some(result) = immediate_result {
+        output.result = Some(result);
+    }
+    Ok(output)
+}
+
 /// Uses the Core's store connection. Tokens and payloads never enter public responses.
 pub struct MailWorkflow<'a> {
     pub store: &'a dyn Store,
     pub writer: &'a dyn MailBackend,
 }
 impl MailWorkflow<'_> {
-    fn authoritative(&self, mut draft: MailDraft) -> Result<MailDraft, FunctionError> {
-        if let (Some(key), Some(folder)) = (&draft.reply_key, &draft.reply_folder) {
-            let key = stagecoach_types::MailKey(key.clone());
-            let at = db(self.writer.find(folder, &key))?.ok_or(FunctionError::OperationFailed)?;
-            let message = db(self.writer.read(&at))?;
-            if message.envelope.key != key || message.envelope.at != at {
-                return Err(FunctionError::OperationFailed);
-            }
-            draft.to = message.envelope.from_addr;
-            let subject = message.envelope.subject;
-            draft.subject = if subject
-                .get(..3)
-                .is_some_and(|s| s.eq_ignore_ascii_case("re:"))
-            {
-                subject
-            } else {
-                format!("Re: {subject}")
-            };
-        }
-        draft.validate()?;
-        Ok(draft)
-    }
     pub fn draft(
         &self,
         subject: &str,
         set_id: &str,
         draft: MailDraft,
     ) -> Result<PendingOutput, FunctionError> {
-        let draft = self.authoritative(draft)?;
+        let draft = authoritative_draft(self.writer, draft)?;
         let _lock = db(self.store.lock())?;
-        let row = self.row(
+        let record = row(
             subject,
             set_id,
             stagecoach_types::OutboxKind::Draft,
             OutboxState::Saving,
             serde_json::to_string(&draft).unwrap(),
         );
-        db_said(self.store.insert_outbox(&row))?;
+        db_said(self.store.insert_outbox(&record))?;
         if let Ok(saved) = self.writer.save_draft(&MailComposition::from(&draft)) {
             let backend = db(serde_json::to_string(&saved))?;
             db(self.store.finish_outbox(
-                &row.id,
+                &record.id,
                 OutboxState::Saving,
                 OutboxState::Saved,
                 Some(&backend),
                 None,
             ))?;
         }
-        self.show(subject, &row.id, chrono::Utc::now().timestamp())
-    }
-    fn row(
-        &self,
-        subject: &str,
-        set_id: &str,
-        kind: stagecoach_types::OutboxKind,
-        state: OutboxState,
-        payload: String,
-    ) -> OutboxRecord {
-        OutboxRecord {
-            id: new_id(),
-            set_id: set_id.into(),
-            subject: subject.into(),
-            kind,
-            state,
-            payload,
-            backend_id: None,
-            token_hash: None,
-            expires: 0,
-            result: None,
-            at: chrono::Utc::now().timestamp(),
-        }
-    }
-    fn get(&self, subject: &str, id: &str) -> Result<OutboxRecord, FunctionError> {
-        db(self.store.outbox(id))?
-            .filter(|r| r.subject == subject && !subject.is_empty())
-            .ok_or(FunctionError::OperationFailed)
+        show(
+            self.store,
+            subject,
+            &record.id,
+            chrono::Utc::now().timestamp(),
+        )
     }
     pub(crate) fn undo_draft(
         &self,
@@ -273,19 +532,20 @@ impl MailWorkflow<'_> {
         id: &str,
     ) -> Result<PendingOutput, FunctionError> {
         let _lock = db(self.store.lock())?;
-        let row = self.get(&ctx.subject, id)?;
-        if row.kind != stagecoach_types::OutboxKind::Draft {
+        let record = get(self.store, &ctx.subject, id)?;
+        if record.kind != stagecoach_types::OutboxKind::Draft {
             return Err(FunctionError::OperationFailed);
         }
         // Already deleted is a no-op undo, not a failure.
-        if row.state == OutboxState::Deleted {
-            return self.show(&ctx.subject, id, chrono::Utc::now().timestamp());
+        if record.state == OutboxState::Deleted {
+            return show(self.store, &ctx.subject, id, chrono::Utc::now().timestamp());
         }
-        if row.state != OutboxState::Saved {
+        if record.state != OutboxState::Saved {
             return Err(FunctionError::OperationFailed);
         }
         let saved: SavedDraft = db(serde_json::from_str(
-            row.backend_id
+            record
+                .backend_id
                 .as_deref()
                 .ok_or(FunctionError::OperationFailed)?,
         ))?;
@@ -296,26 +556,7 @@ impl MailWorkflow<'_> {
         db(self
             .store
             .finish_outbox(id, OutboxState::Deleting, OutboxState::Deleted, None, None))?;
-        self.show(&ctx.subject, id, chrono::Utc::now().timestamp())
-    }
-    /// Discard a still-pending row because its set is being undone: what was prepared is
-    /// not done, so removing it *is* the reversal. No token is needed (this is the owner's
-    /// undo, not a confirmation); a row whose confirmation already left is not pending and
-    /// is refused by the compare-and-set.
-    pub(crate) fn discard_pending(
-        &self,
-        ctx: &crate::core::Ctx,
-        id: &str,
-    ) -> Result<(), FunctionError> {
-        let _lock = db(self.store.lock())?;
-        let row = self.get(&ctx.subject, id)?;
-        if row.state != OutboxState::Pending {
-            return Err(FunctionError::OperationFailed);
-        }
-        db(self
-            .store
-            .finish_outbox(id, OutboxState::Pending, OutboxState::Discarded, None, None))?;
-        Ok(())
+        show(self.store, &ctx.subject, id, chrono::Utc::now().timestamp())
     }
     pub fn pending(
         &self,
@@ -324,8 +565,8 @@ impl MailWorkflow<'_> {
         draft: MailDraft,
         now: i64,
     ) -> Result<PendingOutput, FunctionError> {
-        let draft = self.authoritative(draft)?;
-        self.pending_action(subject, set_id, PendingAction::Mail(draft), now)
+        let draft = authoritative_draft(self.writer, draft)?;
+        pending_action(self.store, subject, set_id, PendingAction::Mail(draft), now)
     }
     pub fn pending_calendar(
         &self,
@@ -334,53 +575,10 @@ impl MailWorkflow<'_> {
         proposal: CalendarConfirmation,
         now: i64,
     ) -> Result<PendingOutput, FunctionError> {
-        self.pending_action(subject, set_id, PendingAction::Calendar(proposal), now)
-    }
-    fn pending_action(
-        &self,
-        subject: &str,
-        set_id: &str,
-        action: PendingAction,
-        now: i64,
-    ) -> Result<PendingOutput, FunctionError> {
-        let row = self.pending_row(subject, set_id, action, now)?;
-        db_said(self.store.insert_outbox(&row))?;
-        self.show(subject, &row.id, now)
-    }
-    fn pending_row(
-        &self,
-        subject: &str,
-        set_id: &str,
-        action: PendingAction,
-        now: i64,
-    ) -> Result<OutboxRecord, FunctionError> {
-        if subject.is_empty() {
-            return Err(FunctionError::Unavailable);
-        }
-        let token = new_id();
-        let kind = if matches!(action, PendingAction::Mail(_)) {
-            stagecoach_types::OutboxKind::Send
-        } else {
-            stagecoach_types::OutboxKind::Event
-        };
-        let mut row = self.row(
-            subject,
-            set_id,
-            kind,
-            OutboxState::Pending,
-            db(serde_json::to_string(&SealedAction {
-                action,
-                token: token.clone(),
-            }))?,
-        );
-        row.token_hash = Some(hash(&token));
-        row.expires = now + 900;
-        row.at = now;
-        Ok(row)
+        pending_calendar(self.store, subject, set_id, proposal, now)
     }
     pub fn show(&self, subject: &str, id: &str, now: i64) -> Result<PendingOutput, FunctionError> {
-        let row = self.get(subject, id)?;
-        Self::show_record(&row, now, db(self.store.set_is_closed(&row.set_id))?)
+        show(self.store, subject, id, now)
     }
     pub(crate) fn show_record(
         row: &OutboxRecord,
@@ -459,15 +657,7 @@ impl MailWorkflow<'_> {
         id: &str,
         now: i64,
     ) -> Result<(Value, String), FunctionError> {
-        let row = self.get(subject, id)?;
-        if row.state != OutboxState::Pending || row.expires <= now {
-            return Err(FunctionError::OperationFailed);
-        }
-        let sealed: SealedAction = db(serde_json::from_str(&row.payload))?;
-        Ok((
-            db(serde_json::to_value(self.show(subject, id, now)?))?,
-            sealed.token,
-        ))
+        confirmation_preview(self.store, subject, id, now)
     }
     pub fn apply(
         &self,
@@ -476,123 +666,13 @@ impl MailWorkflow<'_> {
         clock: impl Fn() -> i64,
         calendar: Option<&crate::calendar::Backend>,
     ) -> Result<PendingOutput, FunctionError> {
-        if input.body.as_ref().is_some_and(|b| b.len() > 65536)
-            || (!matches!(input.action, ApplyAction::Edit) && input.body.is_some())
-        {
-            return Err(FunctionError::InvalidArguments);
-        }
-        let row = self.get(subject, &input.pending_id)?;
-        let mut sealed: SealedAction = db(serde_json::from_str(&row.payload))?;
-        if matches!(input.action, ApplyAction::Edit) {
-            match &mut sealed.action {
-                PendingAction::Mail(d) => {
-                    d.body = input.body.ok_or(FunctionError::InvalidArguments)?;
-                    d.validate()?;
-                }
-                _ => {
-                    return Err(FunctionError::CalendarRefused(
-                        "discard and prepare the edited event again".into(),
-                    ))
-                }
-            }
-            let now = clock();
-            let replacement = self.pending_row(subject, &row.set_id, sealed.action, now)?;
-            db_said(self.store.replace_pending_mail(
-                &row.id,
-                &hash(&input.card_token),
-                now,
-                &replacement,
-            ))?;
-            return self.show(subject, &replacement.id, now);
-        }
-        // Acquire the backend before the operation guard, as for other calendar writes.
-        // Keep the guard from the durable claim through the external call and its receipt.
-        let confirming = matches!(input.action, ApplyAction::Confirm);
-        let backend = if confirming && matches!(sealed.action, PendingAction::Calendar(_)) {
-            Some(
-                calendar
-                    .ok_or(FunctionError::CalendarUnavailable)?
-                    .lock()
-                    .map_err(|_| FunctionError::CalendarFailed)?,
-            )
-        } else {
-            None
-        };
-        let guard = confirming
-            .then(|| db(stagecoach_types::OpLockGuard::acquire(self.store)))
-            .transpose()?;
-        let now = clock();
-        let claim = if confirming {
-            OutboxState::Sending
-        } else {
-            OutboxState::Discarded
-        };
-        if !db(self
-            .store
-            .claim_outbox(&row.id, subject, &hash(&input.card_token), now, claim))?
-        {
-            return Err(FunctionError::OperationFailed);
-        }
-        let mut immediate_result = None;
-        if let Some(guard) = guard {
-            // The committed claim precedes every remote submission. A crash cannot replay it.
-            let (state, durable_result) = match sealed.action {
-                PendingAction::Mail(d) => (
-                    if self.writer.send(&MailComposition::from(&d)).is_ok() {
-                        OutboxState::Confirmed
-                    } else {
-                        OutboxState::Unverified
-                    },
-                    None,
-                ),
-                PendingAction::Calendar(c) => match execute_calendar(
-                    backend
-                        .as_deref()
-                        .ok_or(FunctionError::CalendarUnavailable)?
-                        .as_ref(),
-                    &guard,
-                    c.calendar_write,
-                    WriteIntent::Confirmed {
-                        set_id: &row.set_id,
-                    },
-                ) {
-                    Ok(v) => (
-                        if v.incomplete {
-                            OutboxState::Unverified
-                        } else {
-                            OutboxState::Confirmed
-                        },
-                        Some(db(serde_json::to_value(v))?),
-                    ),
-                    Err(e) => {
-                        immediate_result = Some(json!({"error":e.to_string()}));
-                        (
-                            if matches!(
-                                e,
-                                FunctionError::CalendarConflict | FunctionError::CalendarRefused(_)
-                            ) {
-                                OutboxState::Rejected
-                            } else {
-                                OutboxState::Unverified
-                            },
-                            None,
-                        )
-                    }
-                },
-            };
-            let result = durable_result.map(|v| v.to_string());
-            db(self.store.finish_outbox(
-                &row.id,
-                OutboxState::Sending,
-                state,
-                None,
-                result.as_deref(),
-            ))?;
-        }
-        let mut output = self.show(subject, &row.id, now)?;
-        if let Some(result) = immediate_result {
-            output.result = Some(result);
-        }
-        Ok(output)
+        apply_with(
+            self.store,
+            subject,
+            input,
+            clock,
+            calendar,
+            MailAccess::Locked(self.writer),
+        )
     }
 }

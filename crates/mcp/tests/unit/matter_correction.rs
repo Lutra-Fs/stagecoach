@@ -110,8 +110,7 @@ fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
         let core = core(b, s);
         let result = undo(&core, set);
         assert_eq!(result["incomplete"], true);
-        let state = core.state.lock().unwrap();
-        let matters = state.1.matters().unwrap();
+        let matters = core.store.matters().unwrap();
         assert_eq!(matters.len(), 1);
         assert_eq!(matters[0].matter.mails.len(), 1);
         assert_eq!(matters[0].matter.mails[0].key, first.envelope.key);
@@ -129,7 +128,7 @@ fn undo_corrects_interleaved_matter_histories_in_reverse_order() {
     }
     let core = core(backend, store);
     assert_eq!(undo(&core, "one-set")["incomplete"], false);
-    assert!(core.state.lock().unwrap().1.matters().unwrap().is_empty());
+    assert!(core.store.matters().unwrap().is_empty());
 }
 
 #[test]
@@ -161,7 +160,7 @@ fn newer_uncertain_move_stops_undo_before_an_older_calendar_requires_configurati
     let result = undo(&core, set);
     assert_eq!(result["incomplete"], true);
     assert!(result["undo_note"].as_str().unwrap().contains("newer"));
-    assert_eq!(core.state.lock().unwrap().1.matters().unwrap().len(), 1);
+    assert_eq!(core.store.matters().unwrap().len(), 1);
 }
 
 #[test]
@@ -204,14 +203,12 @@ fn an_interrupted_older_receipt_preserves_the_reversal_of_a_complete_later_edit(
     let result = undo(&core, set);
     assert_eq!(result["incomplete"], true);
     assert!(result["undo_note"].as_str().unwrap().contains("intervened"));
-    let state = core.state.lock().unwrap();
-    let remaining = state.1.matters().unwrap();
+    let remaining = core.store.matters().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].matter.mails.len(), 1);
     assert_eq!(remaining[0].matter.mails[0].key.0, "1");
     assert_eq!(
-        state
-            .1
+        core.store
             .outbox(pending["pending_id"].as_str().unwrap())
             .unwrap()
             .unwrap()
@@ -255,16 +252,7 @@ fn public_transfer_correction_refuses_phone_move_or_edit_before_writing() {
                     .collect::<Vec<_>>()
             );
         }
-        assert_eq!(
-            core.state
-                .lock()
-                .unwrap()
-                .1
-                .calendar_changes()
-                .unwrap()
-                .len(),
-            5
-        );
+        assert_eq!(core.store.calendar_changes().unwrap().len(), 5);
     }
 }
 #[test]
@@ -317,8 +305,7 @@ fn public_restore_correction_keeps_deletion_question_until_owner_restores_again(
     let core = core(b, s);
     assert_eq!(undo(&core, "restore")["incomplete"], false);
     let b = core.calendar.as_ref().unwrap().lock().unwrap();
-    let guard = core.state.lock().unwrap();
-    let s = &*guard.1;
+    let s = &*core.store;
     sync(&**b, s, "after-undo");
     let (reply, v) = mail(2, Some(1), Kind::UserAction);
     s.publish_matter_mail(&reply, &v).unwrap();
@@ -385,8 +372,7 @@ fn public_adoption_transfer_undo_keeps_the_parent_for_the_next_reply() {
     let core = core(b, s);
     assert_eq!(undo(&core, "adopt")["incomplete"], false);
     let b = core.calendar.as_ref().unwrap().lock().unwrap();
-    let guard = core.state.lock().unwrap();
-    let s = &*guard.1;
+    let s = &*core.store;
     let active = || {
         b.calendars()
             .unwrap()
