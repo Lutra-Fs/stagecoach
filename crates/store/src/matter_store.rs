@@ -5,7 +5,6 @@ use std::collections::HashMap;
 
 pub(super) const SELECT_MATTER_KEYS_BY_UID_SQL: &str =
     "SELECT key FROM matter_keys WHERE uid=? ORDER BY rowid";
-#[cfg(test)]
 pub(super) const DELETE_MATTER_KEYS_BY_UID_SQL: &str = "DELETE FROM matter_keys WHERE uid=?";
 
 fn token(v: &impl serde::Serialize) -> Result<String> {
@@ -306,9 +305,12 @@ pub(super) fn commit(
             .map_err(err)?;
         }
         // Replacing a snapshot also releases the keys introduced by this mail.
-        for table in ["matter_mails", "matter_keys", "matters"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE uid=?"), [uid])
-                .map_err(err)?;
+        for sql in [
+            "DELETE FROM matter_mails WHERE uid=?",
+            DELETE_MATTER_KEYS_BY_UID_SQL,
+            "DELETE FROM matters WHERE uid=?",
+        ] {
+            tx.execute(sql, [uid]).map_err(err)?;
         }
         if let Some(r) = record {
             save_in(&tx, r)?;

@@ -1850,6 +1850,10 @@ fn matter_keys_index_plan_and_legacy_v2_reopen() {
         !select_plan.contains("SCAN matter_keys"),
         "unexpected full table scan on matter_keys for SELECT:\n{select_plan}"
     );
+    assert!(
+        !select_plan.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort on matter_keys for SELECT:\n{select_plan}"
+    );
 
     let delete_plan = query_plan(
         &store,
