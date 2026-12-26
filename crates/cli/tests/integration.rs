@@ -2309,6 +2309,353 @@ fn event_only_sync_creates_all_events_in_one_dedicated_event_set() {
 }
 
 #[test]
+fn event_intake_caches_calendar_and_uids_across_pending_mails() {
+    let mails: Vec<_> = (1..=3).map(message).collect();
+    let mail = FakeMail::new(mails.clone());
+    let store = SqliteStore::in_memory().unwrap();
+    let cal = matter_calendar();
+    let existing_uid = format!("stagecoach-mail-event-{}", mails[1].envelope.key.0);
+    cal.events.borrow_mut().push(calendar::Event {
+        uid: existing_uid.clone(),
+        id: "existing-remote.ics".into(),
+        calendar: "Tasks".into(),
+        component: calendar::Component::Event,
+        title: "Already on server".into(),
+        start: Some(calendar::EventTime::DateTime("2026-12-11T10:00:00Z".into())),
+        end: Some(calendar::EventTime::DateTime("2026-12-11T10:30:00Z".into())),
+        timezone: Some("UTC".into()),
+        location: None,
+        description: None,
+        busy: true,
+        attendees: vec![],
+        organizer: None,
+        recurring: false,
+        recurrence: None,
+        recurrence_id: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        due: None,
+        completed: None,
+        priority: None,
+        revision: Some("\"r0\"".into()),
+        source: None,
+    });
+    for (idx, m) in mails.iter().enumerate() {
+        let mut b = body(Kind::Reference, None);
+        let VerdictBody::Judged { events, .. } = &mut b else {
+            panic!()
+        };
+        for c in 0..2 {
+            events.push(MailEventCandidate {
+                title: format!("Mail {} Event {c}", idx + 1),
+                start: "2026-12-11T10:00:00Z".into(),
+                end: Some("2026-12-11T10:30:00Z".into()),
+                location: None,
+                confirmed: true,
+                has_attendees: false,
+                change_kind: EventChangeKind::Create,
+            });
+        }
+        let v = Verdict {
+            key: m.envelope.key.clone(),
+            body: b,
+            model: "fixture".into(),
+            policy: String::new(),
+            at: 1794700800,
+            score: None,
+        };
+        store.publish_matter_mail(m, &v).unwrap();
+    }
+    let mut report = stagecoach_sync::run::Report {
+        event_set: Some("events-pass-1".into()),
+        ..Default::default()
+    };
+    stagecoach_sync::matters::apply(
+        &cal,
+        &store,
+        &mail,
+        stagecoach_sync::matters::Config {
+            lists: None,
+            event_calendar: Some("Tasks"),
+            zone: "UTC",
+            owners: &[],
+            mem: &Default::default(),
+        },
+        false,
+        &mut report,
+    )
+    .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(cal.calendar_reads.get(), 1);
+    assert_eq!(cal.event_uid_reads.borrow().as_slice(), ["Tasks"]);
+    // 1 pre-existing remote event + 5 newly created (1 duplicate remote UID skipped).
+    assert_eq!(cal.events.borrow().len(), 6);
+    assert_eq!(report.matter_plan.len(), 5);
+    assert!(store.matter_inputs().unwrap().is_empty());
+
+    // Re-publish mail 1 whose events are already recorded in the store:
+    // calendars() resolves once, but event_uids() must not be called.
+    let mut recorded_body = body(Kind::Reference, None);
+    if let VerdictBody::Judged { events, .. } = &mut recorded_body {
+        for c in 0..2 {
+            events.push(MailEventCandidate {
+                title: format!("Mail 1 Event {c}"),
+                start: "2026-12-11T10:00:00Z".into(),
+                end: Some("2026-12-11T10:30:00Z".into()),
+                location: None,
+                confirmed: true,
+                has_attendees: false,
+                change_kind: EventChangeKind::Create,
+            });
+        }
+    }
+    store
+        .publish_matter_mail(
+            &mails[0],
+            &Verdict {
+                key: mails[0].envelope.key.clone(),
+                body: recorded_body,
+                model: "fixture".into(),
+                policy: String::new(),
+                at: 1794700800,
+                score: None,
+            },
+        )
+        .unwrap();
+    cal.calendar_reads.set(0);
+    cal.event_uid_reads.borrow_mut().clear();
+    let mut again = stagecoach_sync::run::Report {
+        event_set: Some("events-pass-2".into()),
+        ..Default::default()
+    };
+    stagecoach_sync::matters::apply(
+        &cal,
+        &store,
+        &mail,
+        stagecoach_sync::matters::Config {
+            lists: None,
+            event_calendar: Some("Tasks"),
+            zone: "UTC",
+            owners: &[],
+            mem: &Default::default(),
+        },
+        false,
+        &mut again,
+    )
+    .unwrap();
+    assert!(again.errors.is_empty(), "{:?}", again.errors);
+    assert_eq!(cal.calendar_reads.get(), 1);
+    assert!(cal.event_uid_reads.borrow().is_empty());
+}
+
+#[test]
+fn event_intake_skips_backend_without_valid_candidates_and_retries_transient_errors() {
+    let mails: Vec<_> = (1..=3).map(message).collect();
+    let mail = FakeMail::new(mails.clone());
+    let store = SqliteStore::in_memory().unwrap();
+    let cal = matter_calendar();
+
+    // Mail with only a review-required candidate should never call calendars() or event_uids().
+    let mut review_only = body(Kind::Reference, None);
+    if let VerdictBody::Judged { events, .. } = &mut review_only {
+        events.push(MailEventCandidate {
+            title: "Tentative".into(),
+            start: "2026-12-11T10:00:00Z".into(),
+            end: Some("2026-12-11T10:30:00Z".into()),
+            location: None,
+            confirmed: false,
+            has_attendees: false,
+            change_kind: EventChangeKind::Create,
+        });
+    }
+    store
+        .publish_matter_mail(
+            &mails[0],
+            &Verdict {
+                key: mails[0].envelope.key.clone(),
+                body: review_only,
+                model: "fixture".into(),
+                policy: String::new(),
+                at: 1794700800,
+                score: None,
+            },
+        )
+        .unwrap();
+    let mut report = stagecoach_sync::run::Report {
+        event_set: Some("events-review".into()),
+        ..Default::default()
+    };
+    stagecoach_sync::matters::apply(
+        &cal,
+        &store,
+        &mail,
+        stagecoach_sync::matters::Config {
+            lists: None,
+            event_calendar: Some("Tasks"),
+            zone: "UTC",
+            owners: &[],
+            mem: &Default::default(),
+        },
+        false,
+        &mut report,
+    )
+    .unwrap();
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(cal.calendar_reads.get(), 0);
+    assert!(cal.event_uid_reads.borrow().is_empty());
+
+    // Transient errors on calendars() or event_uids() must not be cached across mails.
+    struct FlakyCalendar {
+        inner: stagecoach_calendula::testing::FakeCalendar,
+        fail_first_calendars: Cell<bool>,
+        fail_first_uids: Cell<bool>,
+    }
+    impl calendar::CalendarBackend for FlakyCalendar {
+        fn calendars(&self) -> Result<Vec<calendar::Calendar>, calendar::CalendarError> {
+            if self.fail_first_calendars.replace(false) {
+                return Err(calendar::CalendarError::Service(
+                    "transient calendars".into(),
+                ));
+            }
+            self.inner.calendars()
+        }
+        fn has_event_uid(
+            &self,
+            calendar: &str,
+            uid: &str,
+        ) -> Result<bool, calendar::CalendarError> {
+            self.inner.has_event_uid(calendar, uid)
+        }
+        fn event_uids(
+            &self,
+            calendar: &str,
+        ) -> Result<std::collections::HashSet<String>, calendar::CalendarError> {
+            if self.fail_first_uids.replace(false) {
+                return Err(calendar::CalendarError::Service("transient uids".into()));
+            }
+            self.inner.event_uids(calendar)
+        }
+        fn events(
+            &self,
+            calendar: &str,
+            from: &str,
+            to: &str,
+        ) -> Result<Vec<calendar::Event>, calendar::CalendarError> {
+            self.inner.events(calendar, from, to)
+        }
+        fn todos(&self, calendar: &str) -> Result<calendar::Census, calendar::CalendarError> {
+            self.inner.todos(calendar)
+        }
+        fn get(
+            &self,
+            calendar: &str,
+            id: &str,
+        ) -> Result<calendar::Event, calendar::CalendarError> {
+            self.inner.get(calendar, id)
+        }
+        fn get_object(
+            &self,
+            calendar: &str,
+            id: &str,
+        ) -> Result<calendar::CalendarObject, calendar::CalendarError> {
+            self.inner.get_object(calendar, id)
+        }
+        fn create(
+            &self,
+            event: &calendar::Event,
+            confirmed: bool,
+        ) -> Result<calendar::CalendarMutation, calendar::CalendarError> {
+            self.inner.create(event, confirmed)
+        }
+        fn update(
+            &self,
+            event: &calendar::Event,
+            expected_revision: &str,
+            confirmed: bool,
+        ) -> Result<calendar::CalendarMutation, calendar::CalendarError> {
+            self.inner.update(event, expected_revision, confirmed)
+        }
+        fn delete(
+            &self,
+            calendar: &str,
+            id: &str,
+            expected_revision: &str,
+            confirmed: bool,
+        ) -> Result<calendar::CalendarMutation, calendar::CalendarError> {
+            self.inner
+                .delete(calendar, id, expected_revision, confirmed)
+        }
+        fn free_busy(
+            &self,
+            from: &str,
+            to: &str,
+        ) -> Result<Vec<calendar::BusyInterval>, calendar::CalendarError> {
+            self.inner.free_busy(from, to)
+        }
+    }
+
+    for (idx, m) in mails.iter().enumerate() {
+        let mut b = body(Kind::Reference, None);
+        if let VerdictBody::Judged { events, .. } = &mut b {
+            events.push(MailEventCandidate {
+                title: format!("Flaky Event {}", idx + 1),
+                start: "2026-12-11T10:00:00Z".into(),
+                end: Some("2026-12-11T10:30:00Z".into()),
+                location: None,
+                confirmed: true,
+                has_attendees: false,
+                change_kind: EventChangeKind::Create,
+            });
+        }
+        store
+            .publish_matter_mail(
+                m,
+                &Verdict {
+                    key: m.envelope.key.clone(),
+                    body: b,
+                    model: "fixture".into(),
+                    policy: String::new(),
+                    at: 1794700800,
+                    score: None,
+                },
+            )
+            .unwrap();
+    }
+    let flaky = FlakyCalendar {
+        inner: matter_calendar(),
+        fail_first_calendars: Cell::new(true),
+        fail_first_uids: Cell::new(true),
+    };
+    let mut flaky_report = stagecoach_sync::run::Report {
+        event_set: Some("events-flaky".into()),
+        ..Default::default()
+    };
+    stagecoach_sync::matters::apply(
+        &flaky,
+        &store,
+        &mail,
+        stagecoach_sync::matters::Config {
+            lists: None,
+            event_calendar: Some("Tasks"),
+            zone: "UTC",
+            owners: &[],
+            mem: &Default::default(),
+        },
+        false,
+        &mut flaky_report,
+    )
+    .unwrap();
+    // Mail 1 deferred on transient calendars(), mail 2 deferred on transient event_uids(),
+    // mail 3 succeeded after retrying and caching both.
+    assert_eq!(flaky_report.errors.len(), 2);
+    assert_eq!(flaky.inner.events.borrow().len(), 1);
+    assert_eq!(flaky.inner.calendar_reads.get(), 1);
+    assert_eq!(flaky.inner.event_uid_reads.borrow().as_slice(), ["Tasks"]);
+    assert_eq!(store.matter_inputs().unwrap().len(), 2);
+}
+
+#[test]
 fn queued_event_requires_exact_readback_before_finishing_or_enabling_undo() {
     let m = message(1);
     let mail = FakeMail::new([m.clone()]);

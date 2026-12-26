@@ -311,7 +311,8 @@ impl<R: CommandRunner> MailBackend for Himalaya<R> {
         if limit == 0 {
             return Ok((vec![], 0));
         }
-        let page = self.envelope_page("Sent", limit.min(60), true)?;
+        // The caller's limit is respected as given (capped like `list` inside the page request).
+        let page = self.envelope_page("Sent", limit, true)?;
         self.remember("Sent", &page.rows);
         Ok((page.rows, page.unreadable))
     }

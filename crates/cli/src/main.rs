@@ -10,7 +10,9 @@ stagecoach matters --json [--config PATH]
 stagecoach matters complete <uid> [--json] [--config PATH]
 stagecoach matters answer <uid> <question-id> <answer> [--json] [--config PATH]
 stagecoach status [--json] [--config PATH]
-stagecoach undo <move-id|set-id> [--json] [--config PATH]";
+stagecoach undo <move-id|move:<id>|change:<id>|set-id> [--json] [--config PATH]
+  A move id (or move:<id>) undoes one mail move; change:<id> undoes one calendar or matter
+  change (the same undo_item act offers); a set id reverses the whole set, newest first.";
 
 fn execute() -> Result<i32, String> {
     let mut args = std::env::args_os().skip(1);
@@ -63,7 +65,7 @@ fn execute() -> Result<i32, String> {
         } else if command == "undo" && id.is_none() {
             id = Some(
                 arg.to_str()
-                    .ok_or("undo requires a positive move id or set id")?
+                    .ok_or("undo requires a positive move id, change:<id>, or set id")?
                     .parse::<undo::Target>()?,
             );
         } else {
@@ -71,7 +73,7 @@ fn execute() -> Result<i32, String> {
         }
     }
     if command == "undo" && id.is_none() {
-        return Err("undo requires a positive move id or set id".into());
+        return Err("undo requires a positive move id, change:<id>, or set id".into());
     }
     let cfg = Config::load(path.as_deref())?;
     if let Some(action) = action {

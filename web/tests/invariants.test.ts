@@ -241,11 +241,12 @@ test("a missing optional or blank display field leaves no empty placeholder on s
   assert.ok(checked >= 150, `the sweep covered only ${checked} field variants`);
 });
 
-test("built card.html enforces strict CSP and < 60 KiB size budget", () => {
+test("built card.html enforces strict CSP and < 128 KiB size budget", () => {
   const distPath = new URL("../dist/card.html", import.meta.url);
   if (!existsSync(distPath)) return;
   const html = readFileSync(distPath, "utf8");
-  assert.ok(Buffer.byteLength(html) < 60 * 1024, "dist/card.html exceeds 60 KiB");
+  // The same ceiling web/build.mjs enforces and crates/mcp/tests/registry.rs mirrors.
+  assert.ok(Buffer.byteLength(html) < 128 * 1024, "dist/card.html exceeds 128 KiB");
   assert.match(html, /default-src 'none'/);
   assert.match(html, /connect-src 'none'/);
   assert.match(html, /font-src 'none'/);

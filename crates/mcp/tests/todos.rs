@@ -686,14 +686,16 @@ fn the_todo_continuation_is_walked_to_the_last_row() {
             )
             .unwrap();
             match page["view"].as_str() {
-                Some("row") => {
-                    let row = &page["value"];
-                    ids.push(row["id"].as_str().unwrap().to_owned());
-                    if list == "todos" {
-                        assert!(
-                            row["revision"].is_string() || row["completable"] == false,
-                            "a deferred to-do row keeps its completion identity: {row}"
-                        );
+                // A deferred page: one row, or several packed to the item budget.
+                Some("row") | Some("rows") => {
+                    for row in rows_of(&page) {
+                        ids.push(row["id"].as_str().unwrap().to_owned());
+                        if list == "todos" {
+                            assert!(
+                                row["revision"].is_string() || row["completable"] == false,
+                                "a deferred to-do row keeps its completion identity: {row}"
+                            );
+                        }
                     }
                     next = page.get("next").cloned();
                 }
@@ -813,9 +815,10 @@ fn the_todo_continuation_is_walked_to_the_last_row() {
             )
             .unwrap();
             match page["view"].as_str() {
-                Some("row") => {
-                    let row = &page["value"];
-                    ids.push(row["id"].as_str().unwrap().to_owned());
+                Some("row") | Some("rows") => {
+                    for row in rows_of(&page) {
+                        ids.push(row["id"].as_str().unwrap().to_owned());
+                    }
                     next = page.get("next").cloned();
                 }
                 _ => {

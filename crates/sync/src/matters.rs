@@ -168,6 +168,8 @@ pub fn apply(
             )
             .collect(),
     });
+    let mut event_intake = event_calendar
+        .map(|destination| crate::events::EventIntake::new(calendar, destination, zone, dry));
     for row in pending {
         let (mut message, verdict) = row.map_err(|e| e.to_string())?;
         if report.matter_inbox.is_none() && report.service_failure.is_some() {
@@ -237,21 +239,18 @@ pub fn apply(
         } else {
             IntakeOutcome::Applied
         };
-        if let Some(destination) = event_calendar {
+        if let Some(intake) = &mut event_intake {
             let guard = session
                 .as_ref()
                 .map(|s| s.guard())
                 .or(event_lock.as_ref())
                 .expect("intake lock");
-            let intake = crate::events::EventIntake {
-                backend: calendar,
+            if let Err(error) = intake.apply(
                 guard,
-                destination,
-                zone,
-                set: event_set.expect("checked event_set"),
-                dry,
-            };
-            if let Err(error) = intake.apply(&verdict, &mut plan) {
+                event_set.expect("checked event_set"),
+                &verdict,
+                &mut plan,
+            ) {
                 report
                     .errors
                     .push(format!("Defer events from {}: {error}", verdict.key.0));

@@ -119,7 +119,8 @@ fn legacy_rules_table() {
             false,
             false,
             false,
-            stay(UnreadOptional),
+            // Unread optional reading files like any other mail once `require_seen` is false.
+            archive.clone(),
         ),
         (
             Some(OptionalReading),
@@ -187,6 +188,56 @@ fn legacy_rules_table() {
             "legacy row {index}"
         );
     }
+}
+#[test]
+fn unread_optional_reading_stays_only_while_seen_mail_is_required() {
+    let body = verdict(Kind::OptionalReading, Some("Finance"), false);
+    let decide_unseen = |auto_move: &AutoMove| {
+        decide(Input {
+            flagged: false,
+            hands_off: false,
+            event_review: false,
+            seen: false,
+            verdict: Some(&body),
+            score: Score::Disabled,
+            auto_move,
+        })
+    };
+    // The default scope requires seen mail: unread optional reading stays, named as such.
+    let strict = AutoMove {
+        classes: vec!["voucher".into()],
+        folders: vec!["Finance".into()],
+        ..AutoMove::default()
+    };
+    assert_eq!(
+        decide_unseen(&strict),
+        Decision::Stay {
+            reason: StayReason::UnreadOptional
+        }
+    );
+    // `require_seen = false` is explicit: the class scope alone decides, and a configured
+    // folder is honored for unread optional reading exactly as for seen mail.
+    let relaxed = AutoMove {
+        require_seen: false,
+        ..strict.clone()
+    };
+    assert_eq!(
+        decide_unseen(&relaxed),
+        Decision::Move {
+            to: "Finance".into()
+        }
+    );
+    // …but the class scope still applies: out of scope stays out of scope.
+    let out_of_scope = AutoMove {
+        classes: vec!["receipt".into()],
+        ..relaxed.clone()
+    };
+    assert_eq!(
+        decide_unseen(&out_of_scope),
+        Decision::Stay {
+            reason: StayReason::OutOfScope
+        }
+    );
 }
 #[test]
 fn new_safety_rules_and_precedence() {

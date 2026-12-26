@@ -124,8 +124,9 @@ impl<R: CommandRunner> Calendula<R> {
                 )));
             }
             // A dated to-do's DUE is a floating date: the server reads it in the calendar's
-            // own zone, which for this adapter is the configured one. No per-item zone is
-            // carried (todo reads set none), so there is nothing further to check.
+            // own zone, which for this adapter is the configured one, and the to-do reader
+            // records exactly that zone on the item (`timezone`). A to-do carries no date-only
+            // `start`, so the check above never reaches it and nothing further is needed here.
         }
         crate::nonempty(&event.calendar)?;
         source::allowed_with(event, confirmed)?;

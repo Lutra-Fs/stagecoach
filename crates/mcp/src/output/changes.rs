@@ -1,4 +1,4 @@
-//! `changes`/`act`/`apply`/`draft`: typed item states, reasons only in the producing call.
+//! `changes`/`act`/`apply`/`draft`/`send`: typed item states, reasons only in the producing call.
 use super::*;
 use serde::Serialize;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -138,10 +138,10 @@ pub struct PendingRow {
     pub result: Option<Value>,
 }
 /// The largest body an inline card shows whole: bytes, and lines.
-pub(crate) const INLINE_BODY: usize = 600;
-pub(crate) const INLINE_LINES: usize = 8;
+pub(crate) const INLINE_BODY: usize = 2_400;
+pub(crate) const INLINE_LINES: usize = 24;
 /// The most recipients an inline confirmation may overlook.
-pub(crate) const INLINE_RECIPIENTS: usize = 3;
+pub(crate) const INLINE_RECIPIENTS: usize = 8;
 /// Addresses separated by top-level commas: a comma inside a display name or `<...>` is part of it.
 fn recipients(to: &str) -> usize {
     let (mut depth, mut quoted, mut commas) = (0usize, false, 0usize);

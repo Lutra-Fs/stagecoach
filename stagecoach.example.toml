@@ -93,7 +93,8 @@ timeout_seconds = 5
 # Drafts, pending confirmations and calendar undo also live in database; back it up.
 # Pending mail/calendar actions expire after 15 minutes and require the creating subject.
 # Interrupted sends and draft saves/deletions require inspection; never replay them automatically.
-# Aggregate undo reverses mail moves before saved drafts; calendar undo is a separate action.
+# Undo reverses a whole set newest first by change sequence, mail moves, saved drafts and
+# calendar changes together; one item is undone by move, change or pending id.
 # Supply an existing owner-authenticating OAuth server: Stagecoach does not issue tokens.
 # Use a TLS proxy preserving Host. Public URLs must be HTTPS (loopback HTTP is allowed).
 # [mcp]

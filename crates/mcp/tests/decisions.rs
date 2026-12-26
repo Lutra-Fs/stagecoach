@@ -396,7 +396,8 @@ fn group_and_limit_narrow_the_rows_and_never_the_counts() {
 /// inside the wire budget, with progress in every group.
 #[test]
 fn a_full_status_is_one_typed_view_inside_its_wire_budget() {
-    let long = "x".repeat(300);
+    // Longer than the display budget (360 bytes), so every long field is clipped with a recovery.
+    let long = "x".repeat(400);
     let mails: Vec<_> = (0..60).map(|id| mail(id, "2026-11-15T08:00:00Z")).collect();
     let store = SqliteStore::in_memory().unwrap();
     for id in 0..60 {
@@ -448,8 +449,8 @@ fn a_full_status_is_one_typed_view_inside_its_wire_budget() {
         shown.view,
         stagecoach_mcp::output::View::Status { .. }
     ));
-    assert!(shown.wire_bytes("status") <= 18_000);
-    assert!(serde_json::to_value(&shown).unwrap().to_string().len() < 18_000);
+    assert!(shown.wire_bytes("status") <= 36_000);
+    assert!(serde_json::to_value(&shown).unwrap().to_string().len() < 36_000);
     let v = serde_json::to_value(&shown).unwrap();
     for (group, count) in [
         ("todos", 10),
@@ -802,55 +803,61 @@ fn inline_ok_only_for_a_whole_short_item_with_what_the_person_must_see() {
     for (name, item, expected) in [
         ("a short reply", raw.clone(), true),
         (
-            "601 bytes",
+            "2,401 bytes",
             {
                 let mut i = raw.clone();
-                i["body"] = json!("x".repeat(601));
+                i["body"] = json!("x".repeat(2401));
                 i
             },
             false,
         ),
         (
-            "600 bytes",
+            "2,400 bytes",
             {
                 let mut i = raw.clone();
-                i["body"] = json!("x".repeat(600));
+                i["body"] = json!("x".repeat(2400));
                 i
             },
             true,
         ),
         (
-            "nine lines",
+            "twenty-five lines",
             {
                 let mut i = raw.clone();
-                i["body"] = json!("l\n".repeat(8) + "l");
+                i["body"] = json!("l\n".repeat(24) + "l");
                 i
             },
             false,
         ),
         (
-            "eight lines",
+            "twenty-four lines",
             {
                 let mut i = raw.clone();
-                i["body"] = json!("l\n".repeat(7) + "l");
+                i["body"] = json!("l\n".repeat(23) + "l");
                 i
             },
             true,
         ),
         (
-            "four recipients",
+            "nine recipients",
             {
                 let mut i = raw.clone();
-                i["to"] = json!("a@example.test, b@example.test, c@example.test, d@example.test");
+                i["to"] = json!((1..=9)
+                    .map(|n| format!("r{n}@example.test"))
+                    .collect::<Vec<_>>()
+                    .join(", "));
                 i
             },
             false,
         ),
         (
-            "three recipients",
+            "eight recipients",
             {
                 let mut i = raw.clone();
-                i["to"] = json!("a@example.test, b@example.test, c@example.test");
+                i["to"] = json!((1..=8)
+                    .map(|n| format!("r{n}@example.test"))
+                    .collect::<Vec<_>>()
+                    .join(", "));
                 i
             },
             true,
@@ -864,11 +871,12 @@ fn inline_ok_only_for_a_whole_short_item_with_what_the_person_must_see() {
             },
             true,
         ),
+        // Longer than the display budget (360 bytes), so the row says it was clipped.
         (
             "a long subject",
             {
                 let mut i = raw.clone();
-                i["subject"] = json!("s".repeat(200));
+                i["subject"] = json!("s".repeat(400));
                 i
             },
             false,
@@ -877,7 +885,7 @@ fn inline_ok_only_for_a_whole_short_item_with_what_the_person_must_see() {
             "a long recipient line",
             {
                 let mut i = raw.clone();
-                i["to"] = json!(format!("{} <{}>", "n".repeat(200), "a@example.test"));
+                i["to"] = json!(format!("{} <{}>", "n".repeat(400), "a@example.test"));
                 i
             },
             false,
@@ -932,9 +940,9 @@ fn inline_ok_only_for_a_whole_short_item_with_what_the_person_must_see() {
             v["items"]["items"][0]
         );
     }
-    // A body too long for one page can never be confirmed from what was shown of it.
+    // A body too long for one page (16,000 bytes) can never be confirmed from what was shown of it.
     let mut long = raw.clone();
-    long["body"] = json!("x".repeat(7_000));
+    long["body"] = json!("x".repeat(20_000));
     let shown = support::render("send", &json!({}), long).unwrap();
     let v = serde_json::to_value(&shown).unwrap();
     assert!(v["items"]["items"][0].get("inline_ok").is_none());

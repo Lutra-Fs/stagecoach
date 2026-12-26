@@ -31,7 +31,7 @@ const zh = {
   "More": "更多",
   "Select mail first.": "先选择邮件。",
   "Select one mail to reply.": "回复需要只选一封邮件。",
-  "Select at most 20 mails from one folder.": "一次最多选同一文件夹的 20 封。",
+  "Select mail from one folder.": "请只选择同一文件夹的邮件。",
   "Asked in the conversation: draft a reply.": "已在对话中请求起草回复。",
   "The request was not accepted. Ask in the conversation instead.":
     "请求未被接受，请直接在对话中说明。",

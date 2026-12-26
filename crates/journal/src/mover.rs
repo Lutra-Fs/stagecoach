@@ -1,4 +1,5 @@
 mod batch;
+pub use batch::BatchOutcome;
 use stagecoach_types::{anyhow_free::StoreError, *};
 use std::{
     collections::HashSet,
@@ -154,15 +155,27 @@ impl<'a> Mover<'a> {
         via: &str,
         reason: &str,
     ) -> Result<MoveOutcome, MoveError> {
-        let id = store.record_rejected(stagecoach_types::MoveIntent {
-            key,
-            from,
-            to,
-            via,
-            at: now(),
-            set_id: self.set_id,
-            label: self.label,
-        })?;
+        Self::reject_intent(
+            store,
+            stagecoach_types::MoveIntent {
+                key,
+                from,
+                to,
+                via,
+                at: now(),
+                set_id: self.set_id,
+                label: self.label,
+            },
+            reason,
+        )
+    }
+
+    fn reject_intent(
+        store: &OpLockGuard<'_>,
+        intent: stagecoach_types::MoveIntent<'_>,
+        reason: &str,
+    ) -> Result<MoveOutcome, MoveError> {
+        let id = store.record_rejected(intent)?;
         Ok(MoveOutcome {
             move_id: Some(id),
             state: MoveState::Rejected,

@@ -68,7 +68,10 @@ pub fn decide(input: Input<'_>) -> Decision {
     {
         return Decision::Move { to: TRASH.into() };
     }
-    if *kind == Kind::OptionalReading && !input.seen {
+    // Unread optional reading stays put only while the standing authorization requires seen
+    // mail: `require_seen = false` is the person's explicit say-so to file unread mail of the
+    // configured classes too, promotions and newsletters included.
+    if *kind == Kind::OptionalReading && !input.seen && input.auto_move.require_seen {
         return stay(UnreadOptional);
     }
     if !in_scope {

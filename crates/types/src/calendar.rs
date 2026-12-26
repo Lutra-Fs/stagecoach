@@ -1,6 +1,7 @@
 #![allow(clippy::large_enum_variant)]
 //! Calendar identities and conditional mutation guarantees shared by adapters and MCP.
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// The iCalendar component one calendar item is. VEVENT and VTODO share storage, identity,
 /// conditional writes and undo; they are viewed separately (agenda never counts a to-do busy).
@@ -308,6 +309,9 @@ pub trait CalendarBackend {
     fn calendars(&self) -> Result<Vec<Calendar>, CalendarError>;
     /// Look up a VEVENT by UID across all dates in one calendar.
     fn has_event_uid(&self, calendar: &str, uid: &str) -> Result<bool, CalendarError>;
+    /// Load every VEVENT UID in one calendar as a complete set, failing closed on incomplete
+    /// pages or unreadable items.
+    fn event_uids(&self, calendar: &str) -> Result<HashSet<String>, CalendarError>;
     /// Complete overlapping VEVENTs in [from,to), RFC 3339 explicit offsets. To-dos are never
     /// returned here; use `todos`. Unsupported recurrence/time semantics must error, never
     /// silently omit busy time.

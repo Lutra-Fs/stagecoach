@@ -72,9 +72,9 @@ export const moveFixture = {
 export const recentFixture = {
   view: "changes", changes: page([]), calendar: page([]), items: page([]),
   sets: page([
-    { set_id: "moves:01JD5Q", label: "3 mails archived", at: 1794800000 },
-    { set_id: "cal:01JD4A", label: "Review with Alex added", at: 1794700000 },
-    { set_id: "draft:01JD3Z", label: null, at: null },
+    { set_id: "local-01jd5q", label: "3 mails archived", at: 1794800000 },
+    { set_id: "events-01jd4a", label: "Review with Alex added", at: 1794700000 },
+    { set_id: "matters-01jd3z", label: null, at: null },
   ]),
   pending: page([{ pending_id: "pending-1", set_id: "draft-1", expires_at: Math.floor(Date.now() / 1000) + 600 }]),
   instructions: "",

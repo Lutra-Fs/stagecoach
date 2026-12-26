@@ -2,7 +2,7 @@
 pub mod calendar;
 mod mover;
 
-pub use mover::{MoveError, MoveOutcome, Mover};
+pub use mover::{BatchOutcome, MoveError, MoveOutcome, Mover};
 
 /// Seal before reading the reverse walk. Preparations committed before closure are
 /// visible to the actor; later preparations and sends are rejected by the store.

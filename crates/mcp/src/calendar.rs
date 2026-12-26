@@ -516,12 +516,11 @@ fn agenda(
     })
 }
 
-/// Resolve a configured to-do list name to a calendar id. Fails closed when the name names
-/// nothing: a to-do must never land in a calendar chosen by guesswork.
-/// Resolve a configured to-do list name to a calendar id. An exact id match wins over
-/// any name; a name must name exactly one calendar, or the action refuses — a display
-/// name shared by two calendars must never pick one by enumeration order, and a
-/// configured id must never be shadowed by another calendar's display name.
+/// Resolve a configured to-do list name to a calendar id. An exact id match wins over any
+/// name; a name must name exactly one calendar, or the action refuses — a display name shared
+/// by two calendars must never pick one by enumeration order, and a configured id must never
+/// be shadowed by another calendar's display name. Fails closed when the name names nothing:
+/// a to-do must never land in a calendar chosen by guesswork.
 fn resolve_list(backend: &dyn CalendarBackend, name: &str) -> Result<String, FunctionError> {
     let calendars = backend.calendars().map_err(calendar_error)?;
     stagecoach_matters::live::resolve_list(&calendars, name).map_err(FunctionError::CalendarRefused)
@@ -975,7 +974,7 @@ pub(crate) fn mutate(
         .map_err(|_| FunctionError::CalendarFailed)?;
     write(&**b, request, store, ctx)
 }
-/// Complete (or reopen) a to-do: the `act` action the card issues. Reads the object at
+/// Complete a to-do: the `act` action the card issues. Reads the object at
 /// the revision the card's row carries — the same strong ETag the update path demands —
 /// and refuses on mismatch, so a stale card conflicts instead of overwriting a newer
 /// write. The change lands in the call's set, so the one undo walk reverses it.

@@ -46,13 +46,13 @@ Set top-level `allow_writes = true` after reviewing classifier quality:
 ```sh
 stagecoach sync --config ~/.config/stagecoach/stagecoach.toml
 stagecoach status --config ~/.config/stagecoach/stagecoach.toml
-stagecoach undo <id-or-set-id> --config ~/.config/stagecoach/stagecoach.toml
+stagecoach undo <move-id|move:<id>|change:<id>|set-id> --config ~/.config/stagecoach/stagecoach.toml
 stagecoach matters --json --config ~/.config/stagecoach/stagecoach.toml
 stagecoach matters complete <uid> --config ~/.config/stagecoach/stagecoach.toml
 stagecoach matters answer <uid> <question-id> <answer> --config ~/.config/stagecoach/stagecoach.toml
 ```
 
-Add `--json` for structured stdout; diagnostics go to stderr.
+Add `--json` for structured stdout; diagnostics go to stderr. A move id undoes one mail move, `change:<id>` undoes one calendar or matter change (the same `act({action:"undo_item", change_id})` offers), and a set id reverses the whole set newest first.
 
 ### Database & migration
 

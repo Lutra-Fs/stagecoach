@@ -413,11 +413,11 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     const refresh = () => {
       // The opened mail may have just been filed: its row above says so, and nothing more is offered on it.
       const filed = !!reading && !!moved && !moved.back;
-      const chosen = targets(), movable = !filed && chosen.length > 0 && chosen.length <= 20 && new Set(chosen.map((e) => e.folder)).size === 1;
+      const chosen = targets(), movable = !filed && chosen.length > 0 && new Set(chosen.map((e) => e.folder)).size === 1;
       movers.forEach((b) => (b.disabled = !movable));
       replyOne.disabled = filed || chosen.length !== 1;
       if (laterOne) laterOne.disabled = filed || chosen.length !== 1;
-      why.textContent = filed ? "" : !chosen.length ? t("Select mail first.") : !movable ? t("Select at most 20 mails from one folder.") : chosen.length > 1 ? t("Select one mail to reply.") : "";
+      why.textContent = filed ? "" : !chosen.length ? t("Select mail first.") : !movable ? t("Select mail from one folder.") : chosen.length > 1 ? t("Select one mail to reply.") : "";
     };
     controls.push(refresh);
     refresh();

@@ -348,8 +348,10 @@ pub fn todo_item(
         recurrence_id,
         recurring,
         component: Component::Todo,
-        // A VTODO has no TRANSP and occupies no time.
-        timezone: None,
+        // A VTODO has no TRANSP and occupies no time. The zone its floating times (a DUE
+        // without TZID) are read in is the calendar's own, recorded so a renderer comparing
+        // an unchanged DUE resolves the original exactly as the reader did.
+        timezone: zone.map(str::to_owned),
         organizer,
         sequence: property("SEQUENCE")
             .and_then(|p| p.value.as_deref())
@@ -372,11 +374,8 @@ pub fn todo_item(
         source: None,
         busy: false,
     };
-    // The zone this item's floating times are read in, so a renderer comparing an
-    // unchanged DUE resolves the original exactly as the reader did.
-    event.timezone = zone.map(str::to_owned);
     // The same canonical spelling writes apply, so a submitted `Z` and a read-back
-    // `+00:00` compare equal (finding 1).
+    // `+00:00` compare equal.
     crate::source::normalize(&mut event);
     crate::source::precision(&event)?;
     Ok(event)

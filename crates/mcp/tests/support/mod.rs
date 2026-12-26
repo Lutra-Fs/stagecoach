@@ -183,3 +183,12 @@ pub fn render(
 ) -> Result<stagecoach_mcp::output::Outcome, stagecoach_mcp::registry::FunctionError> {
     render_scoped(tool, args, data, "")
 }
+/// The rows a continuation page delivers, whichever shape the server packed them in: one
+/// `row`, or several packed into `rows` up to the item budget.
+pub fn rows_of(page: &Value) -> Vec<Value> {
+    match page["view"].as_str() {
+        Some("row") => vec![page["value"].clone()],
+        Some("rows") => page["values"].as_array().cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
