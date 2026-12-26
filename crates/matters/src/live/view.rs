@@ -47,6 +47,53 @@ impl CalendarMatters {
             .remove(list)
             .unwrap_or_else(|| backend.todos(list))
     }
+
+    pub fn take_todos_batch(
+        &mut self,
+        backend: &dyn CalendarBackend,
+        lists: &[&str],
+    ) -> Vec<Result<super::Census, CalendarError>> {
+        let mut results: Vec<Option<Result<super::Census, CalendarError>>> =
+            Vec::with_capacity(lists.len());
+        let mut missing_indices = Vec::new();
+        let mut missing_lists = Vec::new();
+        for (idx, &list) in lists.iter().enumerate() {
+            if let Some(page) = self.pages.remove(list) {
+                results.push(Some(page));
+            } else {
+                results.push(None);
+                missing_indices.push(idx);
+                missing_lists.push(list);
+            }
+        }
+        if !missing_lists.is_empty() {
+            let fetched = backend.todos_batch(&missing_lists);
+            if fetched.len() == missing_lists.len() {
+                for (idx, page) in missing_indices.into_iter().zip(fetched) {
+                    results[idx] = Some(page);
+                }
+            } else {
+                let error = CalendarError::Service(format!(
+                    "calendar backend returned {} to-do pages for {} lists",
+                    fetched.len(),
+                    missing_lists.len()
+                ));
+                for idx in missing_indices {
+                    results[idx] = Some(Err(error.clone()));
+                }
+            }
+        }
+        results
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    Err(CalendarError::Service(
+                        "missing to-do page in batch response".into(),
+                    ))
+                })
+            })
+            .collect()
+    }
 }
 
 pub fn calendar_projection(
@@ -64,17 +111,21 @@ pub fn calendar_projection(
             let roles = groups
                 .resolve(&calendars, action, waiting)
                 .map_err(CalendarError::Other)?;
-            let mut page = |list: &str| {
-                let result = backend.todos(list);
-                snapshot.pages.insert(list.to_owned(), result.clone());
-                result
+            let mut pages = |lists: &[&str]| {
+                let results = backend.todos_batch(lists);
+                if results.len() == lists.len() {
+                    for (list, result) in lists.iter().zip(&results) {
+                        snapshot.pages.insert((*list).to_owned(), result.clone());
+                    }
+                }
+                results
             };
-            let live = ListedTodos::read_with(&roles, &mut page, |_| {})?;
+            let live = ListedTodos::read_with(&roles, &mut pages, |_| {})?;
             let missing = records
                 .iter()
                 .any(|r| !live.todos.contains_key(r.todo_uid()));
             let (outside, readable) = if missing {
-                scan_outside(&calendars, &roles, page)
+                scan_outside(&calendars, &roles, pages)
             } else {
                 (BTreeMap::new(), true)
             };
@@ -123,4 +174,63 @@ pub fn calendar_projection(
         );
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stagecoach_types::calendar::{BusyInterval, Calendar, CalendarMutation, CalendarObject};
+
+    struct ShortBatchBackend;
+
+    impl CalendarBackend for ShortBatchBackend {
+        fn calendars(&self) -> Result<Vec<Calendar>, CalendarError> {
+            Ok(vec![])
+        }
+        fn has_event_uid(&self, _: &str, _: &str) -> Result<bool, CalendarError> {
+            Ok(false)
+        }
+        fn events(&self, _: &str, _: &str, _: &str) -> Result<Vec<Event>, CalendarError> {
+            Ok(vec![])
+        }
+        fn todos(&self, _: &str) -> Result<super::super::Census, CalendarError> {
+            Ok(Default::default())
+        }
+        fn todos_batch(&self, _: &[&str]) -> Vec<Result<super::super::Census, CalendarError>> {
+            vec![]
+        }
+        fn get(&self, _: &str, _: &str) -> Result<Event, CalendarError> {
+            Err(CalendarError::NotFound("unused".into()))
+        }
+        fn get_object(&self, _: &str, _: &str) -> Result<CalendarObject, CalendarError> {
+            Err(CalendarError::NotFound("unused".into()))
+        }
+        fn create(&self, _: &Event, _: bool) -> Result<CalendarMutation, CalendarError> {
+            Err(CalendarError::Service("unused".into()))
+        }
+        fn update(&self, _: &Event, _: &str, _: bool) -> Result<CalendarMutation, CalendarError> {
+            Err(CalendarError::Service("unused".into()))
+        }
+        fn delete(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<CalendarMutation, CalendarError> {
+            Err(CalendarError::Service("unused".into()))
+        }
+        fn free_busy(&self, _: &str, _: &str) -> Result<Vec<BusyInterval>, CalendarError> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn take_todos_batch_returns_service_error_on_short_backend_batch() {
+        let mut matters = CalendarMatters::default();
+        let results = matters.take_todos_batch(&ShortBatchBackend, &["a", "b"]);
+        assert_eq!(results.len(), 2);
+        assert!(matches!(results[0], Err(CalendarError::Service(_))));
+        assert!(matches!(results[1], Err(CalendarError::Service(_))));
+    }
 }

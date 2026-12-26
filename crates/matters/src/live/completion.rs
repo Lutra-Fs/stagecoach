@@ -36,7 +36,7 @@ pub fn completion_target(
     let mut physical_open = Vec::new();
     let read = ListedTodos::read_with(
         &roles,
-        |list| backend.todos(list),
+        |lists| backend.todos_batch(lists),
         |event| {
             if open(event) {
                 physical_open.push(event.clone());

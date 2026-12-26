@@ -35,33 +35,42 @@ impl CommandRunner for ProcessRunner {
     }
 }
 
-#[derive(Default)]
-pub struct SessionRunner(stagecoach_process::JsonSession);
+#[derive(Clone, Default)]
+pub struct SessionRunner(std::sync::Arc<stagecoach_process::JsonSession>);
 impl CommandRunner for SessionRunner {
     fn run(&self, binary: &Path, args: &[String], timeout: Duration) -> io::Result<CommandOutput> {
         let mut command = args.iter().skip_while(|a| a.starts_with("--"));
         let family = command.next().map(String::as_str);
         let verb = command.next().map(String::as_str);
-        if matches!(family, Some("calendar" | "item" | "event"))
+        let is_caldav_list = matches!((family, verb), (Some("caldav"), Some("list")));
+        if (matches!(family, Some("calendar" | "item" | "event")) || is_caldav_list)
             && !args
                 .iter()
                 .any(|a| matches!(a.as_str(), "-" | "-i" | "--interactive"))
         {
             let start = std::time::Instant::now();
-            match self.0.run(binary, args, timeout, 16 * 1024 * 1024) {
-                Ok(Some((success, stdout))) => {
+            let result = self.0.run(binary, args, timeout, 16 * 1024 * 1024);
+            let remaining = timeout.saturating_sub(start.elapsed());
+            match result {
+                Ok(Some((success, stdout)))
+                    if success || !is_caldav_list || remaining.is_zero() =>
+                {
                     return Ok(CommandOutput {
                         success,
                         stdout,
                         stderr: vec![],
                     })
                 }
-                Err(e) if !matches!(verb, Some("list" | "read")) || start.elapsed() >= timeout => {
+                Err(e) if !matches!(verb, Some("list" | "read")) || remaining.is_zero() => {
                     return Err(e)
                 }
-                _ => {
-                    return ProcessRunner.run(binary, args, timeout.saturating_sub(start.elapsed()))
+                _ if remaining.is_zero() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "calendula: timed out",
+                    ))
                 }
+                _ => return ProcessRunner.run(binary, args, remaining),
             }
         }
         ProcessRunner.run(binary, args, timeout)

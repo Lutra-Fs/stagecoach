@@ -56,13 +56,22 @@ impl Config {
         Ok(())
     }
 }
+const READER_POOL_SIZE: usize = 4;
+
 pub struct Calendula<R = SessionRunner> {
     config: Config,
     runner: R,
+    readers: Vec<SessionRunner>,
 }
 impl Calendula<SessionRunner> {
     pub fn new(config: Config) -> Result<Self, CalendarError> {
-        Self::with_runner(config, SessionRunner::default())
+        let runner = SessionRunner::default();
+        let readers = std::iter::once(runner.clone())
+            .chain((1..READER_POOL_SIZE).map(|_| SessionRunner::default()))
+            .collect();
+        let mut calendula = Self::with_runner(config, runner)?;
+        calendula.readers = readers;
+        Ok(calendula)
     }
 }
 #[derive(Deserialize)]
@@ -111,7 +120,47 @@ impl<R: CommandRunner> Calendula<R> {
     }
     pub fn with_runner(config: Config, runner: R) -> Result<Self, CalendarError> {
         config.validate()?;
-        Ok(Self { config, runner })
+        Ok(Self {
+            config,
+            runner,
+            readers: Vec::new(),
+        })
+    }
+    fn read_batch<T: Send>(
+        &self,
+        calendars: &[&str],
+        single: impl Fn(&Self, &str) -> Result<T, CalendarError>,
+        pooled: impl Fn(&Calendula<SessionRunner>, &str) -> Result<T, CalendarError> + Sync,
+    ) -> Vec<Result<T, CalendarError>> {
+        let readers = &self.readers;
+        if calendars.len() < 2 || readers.is_empty() {
+            return calendars
+                .iter()
+                .map(|calendar| single(self, calendar))
+                .collect();
+        }
+        let chunk_size = calendars.len().div_ceil(readers.len());
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (runner, chunk) in readers.iter().zip(calendars.chunks(chunk_size)) {
+                let reader = Calendula {
+                    config: self.config.clone(),
+                    runner: runner.clone(),
+                    readers: Vec::new(),
+                };
+                let pooled = &pooled;
+                workers.push(scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|calendar| pooled(&reader, calendar))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().expect("calendar worker panicked"))
+                .collect()
+        })
     }
     fn command<T: serde::de::DeserializeOwned>(
         &self,
@@ -291,6 +340,18 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
         });
         Ok(events)
     }
+    fn events_batch(
+        &self,
+        calendars: &[&str],
+        from: &str,
+        to: &str,
+    ) -> Vec<Result<Vec<Event>, CalendarError>> {
+        self.read_batch(
+            calendars,
+            |backend, calendar| backend.events(calendar, from, to),
+            |reader, calendar| reader.events(calendar, from, to),
+        )
+    }
     fn get(&self, calendar: &str, id: &str) -> Result<Event, CalendarError> {
         let object = self.get_object(calendar, id)?;
         if object.events.len() != 1 {
@@ -433,6 +494,13 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
         todos.sort_by(|a, b| a.uid.cmp(&b.uid));
         Ok(Census { todos, unreadable })
     }
+    fn todos_batch(&self, calendars: &[&str]) -> Vec<Result<Census, CalendarError>> {
+        self.read_batch(
+            calendars,
+            |backend, calendar| backend.todos(calendar),
+            |reader, calendar| reader.todos(calendar),
+        )
+    }
     fn create(&self, event: &Event, confirmed: bool) -> Result<CalendarMutation, CalendarError> {
         self.mutate_with(event, None, false, confirmed)
     }
@@ -456,13 +524,16 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
     }
     fn free_busy(&self, from: &str, to: &str) -> Result<Vec<BusyInterval>, CalendarError> {
         time::range(from, to)?;
+        let calendars: Vec<_> = self
+            .calendars()?
+            .into_iter()
+            .filter(|calendar| calendar.accepts(Component::Event))
+            .collect();
+        let ids: Vec<_> = calendars.iter().map(|c| c.id.as_str()).collect();
         let mut busy = Vec::new();
-        for calendar in self.calendars()? {
-            if !calendar.accepts(Component::Event) {
-                continue;
-            }
+        for (calendar, rows) in calendars.iter().zip(self.events_batch(&ids, from, to)) {
             busy.extend(time::busy_events(
-                &self.events(&calendar.id, from, to)?,
+                &rows?,
                 calendar.timezone.as_deref(),
                 from,
                 to,

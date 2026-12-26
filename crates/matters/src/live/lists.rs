@@ -56,22 +56,29 @@ pub fn outside_locations(
     calendars: &[Calendar],
     roles: &BTreeMap<String, MatterKind>,
 ) -> (BTreeMap<String, String>, bool) {
-    scan_outside(calendars, roles, |list| backend.todos(list))
+    scan_outside(calendars, roles, |lists| backend.todos_batch(lists))
 }
 
 pub(super) fn scan_outside(
     calendars: &[Calendar],
     roles: &BTreeMap<String, MatterKind>,
-    mut page: impl FnMut(&str) -> Result<Census, CalendarError>,
+    mut pages: impl FnMut(&[&str]) -> Vec<Result<Census, CalendarError>>,
 ) -> (BTreeMap<String, String>, bool) {
+    let lists: Vec<_> = outside_lists(calendars, roles)
+        .map(|list| list.id.as_str())
+        .collect();
+    let results = pages(&lists);
+    if results.len() != lists.len() {
+        return (BTreeMap::new(), false);
+    }
     let mut found = BTreeMap::new();
     let mut complete = true;
-    for list in outside_lists(calendars, roles) {
-        match page(&list.id) {
+    for (list, page) in lists.iter().zip(results) {
+        match page {
             Ok(page) => {
                 complete &= page.unreadable.is_empty();
                 for todo in page.todos {
-                    found.insert(todo.uid, list.id.clone());
+                    found.insert(todo.uid, (*list).to_owned());
                 }
             }
             Err(_) => complete = false,
@@ -112,20 +119,29 @@ impl ListedTodos {
         backend: &dyn CalendarBackend,
         roles: &BTreeMap<String, MatterKind>,
     ) -> Result<Self, CalendarError> {
-        Self::read_with(roles, |list| backend.todos(list), |_| {})
+        Self::read_with(roles, |lists| backend.todos_batch(lists), |_| {})
     }
 
     /// Observe physical copies in the same pass that builds the UID and ambiguity indexes.
     pub(super) fn read_with(
         roles: &BTreeMap<String, MatterKind>,
-        mut page: impl FnMut(&str) -> Result<Census, CalendarError>,
+        mut pages: impl FnMut(&[&str]) -> Vec<Result<Census, CalendarError>>,
         mut observe: impl FnMut(&Event),
     ) -> Result<Self, CalendarError> {
+        let lists: Vec<_> = roles.keys().map(String::as_str).collect();
+        let results = pages(&lists);
+        if results.len() != lists.len() {
+            return Err(CalendarError::Service(format!(
+                "calendar backend returned {} to-do pages for {} lists",
+                results.len(),
+                lists.len()
+            )));
+        }
         let mut todos = BTreeMap::new();
         let mut duplicates = BTreeSet::new();
         let mut complete = true;
-        for list in roles.keys() {
-            let page = page(list)?;
+        for page in results {
+            let page = page?;
             complete &= page.unreadable.is_empty();
             for todo in page.todos {
                 observe(&todo);
@@ -176,5 +192,40 @@ pub fn mail_todo(
         revision: None,
         source: None,
         busy: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn todo_calendar(id: &str) -> Calendar {
+        Calendar {
+            id: id.into(),
+            name: id.into(),
+            timezone: None,
+            components: Some(vec!["VTODO".into()]),
+        }
+    }
+
+    #[test]
+    fn scan_outside_fails_closed_on_mismatched_batch_length() {
+        let calendars = vec![todo_calendar("a"), todo_calendar("b")];
+        let roles = BTreeMap::new();
+        let (found, complete) = scan_outside(&calendars, &roles, |_| vec![Ok(Census::default())]);
+        assert!(found.is_empty());
+        assert!(!complete);
+    }
+
+    #[test]
+    fn listed_todos_read_with_errors_on_mismatched_batch_length() {
+        let roles = BTreeMap::from([
+            ("a".into(), MatterKind::UserAction),
+            ("b".into(), MatterKind::Waiting),
+        ]);
+        let err = ListedTodos::read_with(&roles, |_| vec![Ok(Census::default())], |_| {})
+            .err()
+            .expect("short batch must fail closed");
+        assert!(matches!(err, CalendarError::Service(_)));
     }
 }
