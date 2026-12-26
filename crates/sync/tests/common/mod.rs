@@ -216,6 +216,12 @@ impl Store for Mem {
     ) -> stagecoach_types::anyhow_free::Result<()> {
         self.inner.cache_sent_header(header)
     }
+    fn cache_sent_headers(
+        &self,
+        headers: &[stagecoach_types::Message],
+    ) -> stagecoach_types::anyhow_free::Result<()> {
+        self.inner.cache_sent_headers(headers)
+    }
     fn has_sent_receipt(
         &self,
         uid: &str,

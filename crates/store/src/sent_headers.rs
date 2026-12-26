@@ -26,20 +26,36 @@ pub(super) fn get(store: &SqliteStore, key: &MailKey) -> Result<Option<Message>>
 }
 
 pub(super) fn put(store: &SqliteStore, header: &Message) -> Result<()> {
-    if !header.body_text.is_empty() || !header.attachments.is_empty() {
-        return Err(err(
-            "only envelope and threading metadata belong in the Sent header cache",
-        ));
+    put_batch(store, std::slice::from_ref(header))
+}
+
+pub(super) fn put_batch(store: &SqliteStore, headers: &[Message]) -> Result<()> {
+    if headers.is_empty() {
+        return Ok(());
     }
-    let key = &header.envelope.key.0;
-    let raw = encode(header)?;
+    let mut encoded = Vec::with_capacity(headers.len());
+    for header in headers {
+        if !header.body_text.is_empty() || !header.attachments.is_empty() {
+            return Err(err(
+                "only envelope and threading metadata belong in the Sent header cache",
+            ));
+        }
+        encoded.push((&header.envelope.key.0, encode(header)?));
+    }
     let mut db = store.db()?;
     let tx = write_transaction(&mut db)?;
+    {
+        let mut stmt = tx
+            .prepare("INSERT OR REPLACE INTO sent_headers(mail_key,header) VALUES(?,?)")
+            .map_err(err)?;
+        for (key, raw) in &encoded {
+            stmt.execute(params![key, raw]).map_err(err)?;
+        }
+    }
     tx.execute(
-        "INSERT OR REPLACE INTO sent_headers(mail_key,header) VALUES(?,?)",
-        params![key, raw],
+        "DELETE FROM sent_headers WHERE id <= (SELECT id FROM sent_headers ORDER BY id DESC LIMIT 1 OFFSET ?)",
+        [CAPACITY],
     )
     .map_err(err)?;
-    tx.execute("DELETE FROM sent_headers WHERE id <= (SELECT id FROM sent_headers ORDER BY id DESC LIMIT 1 OFFSET ?)", [CAPACITY]).map_err(err)?;
     tx.commit().map_err(err)
 }

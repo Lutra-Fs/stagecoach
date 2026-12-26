@@ -2749,3 +2749,280 @@ fn mail_reconciliation_skips_unresolved_bindings_and_tracks_a_surviving_link() {
         }
     }
 }
+
+type ReadBatchResponder = Box<dyn Fn(&[Location]) -> Vec<Result<Message, BackendError>>>;
+
+struct SentReadBackend {
+    envelopes: Vec<Envelope>,
+    unreadable_envelopes: usize,
+    read_calls: std::cell::Cell<usize>,
+    read_batch_calls: std::cell::Cell<usize>,
+    batch_locations: std::cell::RefCell<Vec<Vec<Location>>>,
+    responder: ReadBatchResponder,
+}
+
+impl MailBackend for SentReadBackend {
+    fn save_draft(&self, _: &MailComposition) -> Result<SavedDraft, BackendError> {
+        unimplemented!()
+    }
+    fn delete_draft(&self, _: &SavedDraft) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+    fn send(&self, _: &MailComposition) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+    fn list(&self, _: &str, _: usize) -> Result<Vec<Envelope>, BackendError> {
+        unimplemented!()
+    }
+    fn recent_sent(&self, limit: usize) -> Result<(Vec<Envelope>, usize), BackendError> {
+        Ok((
+            self.envelopes.iter().take(limit).cloned().collect(),
+            self.unreadable_envelopes,
+        ))
+    }
+    fn read(&self, _: &Location) -> Result<Message, BackendError> {
+        self.read_calls.set(self.read_calls.get() + 1);
+        panic!("read_sent should use read_batch, not sequential read");
+    }
+    fn read_batch(&self, locations: &[Location]) -> Vec<Result<Message, BackendError>> {
+        self.read_batch_calls.set(self.read_batch_calls.get() + 1);
+        self.batch_locations.borrow_mut().push(locations.to_vec());
+        (self.responder)(locations)
+    }
+    fn find(&self, _: &str, _: &MailKey) -> Result<Option<Location>, BackendError> {
+        unimplemented!()
+    }
+    fn move_mail(&self, _: &Location, _: &str) -> Result<(), BackendError> {
+        unimplemented!()
+    }
+    fn folders(&self) -> Result<Vec<String>, BackendError> {
+        unimplemented!()
+    }
+    fn search(&self, _: &str, _: &str, _: usize) -> Result<Vec<Envelope>, BackendError> {
+        unimplemented!()
+    }
+}
+
+#[test]
+fn read_sent_batches_misses_preserves_order_and_skips_dry_writes() {
+    let make_sent = |key: &str| {
+        let mut msg = sent_mail(key, "root");
+        msg.body_text = format!("private body {key}");
+        msg.attachments.push(Attachment {
+            filename: "secret.txt".into(),
+            content_type: "text/plain".into(),
+            text: Some("secret".into()),
+        });
+        msg
+    };
+    // 35 messages newest-first from recent_sent: s34 down to s0.
+    let messages: Vec<Message> = (0..35).rev().map(|i| make_sent(&format!("s{i}"))).collect();
+    let envelopes: Vec<Envelope> = messages.iter().map(|m| m.envelope.clone()).collect();
+    let by_loc: std::collections::HashMap<(String, String), Message> = messages
+        .iter()
+        .map(|m| {
+            (
+                (m.envelope.at.folder.clone(), m.envelope.at.id.clone()),
+                m.clone(),
+            )
+        })
+        .collect();
+
+    let store = SqliteStore::in_memory().unwrap();
+    // Pre-cache s1 and s20 (already stripped), leaving 33 misses -> waves [16, 16, 1].
+    for key in ["s1", "s20"] {
+        store.cache_sent_header(&sent_mail(key, "root")).unwrap();
+    }
+    let backend = SentReadBackend {
+        envelopes,
+        unreadable_envelopes: 0,
+        read_calls: std::cell::Cell::new(0),
+        read_batch_calls: std::cell::Cell::new(0),
+        batch_locations: std::cell::RefCell::new(Vec::new()),
+        responder: Box::new(move |locs| {
+            locs.iter()
+                .map(|at| {
+                    Ok(by_loc
+                        .get(&(at.folder.clone(), at.id.clone()))
+                        .unwrap()
+                        .clone())
+                })
+                .collect()
+        }),
+    };
+
+    let (headers, unreadable) =
+        stagecoach_matters::live::read_sent(&store, &backend, false).unwrap();
+    assert_eq!(unreadable, 0);
+    let expected_keys: Vec<String> = (0..35).map(|i| format!("s{i}")).collect();
+    let keys: Vec<String> = headers.iter().map(|m| m.envelope.key.0.clone()).collect();
+    assert_eq!(keys, expected_keys);
+    assert!(headers
+        .iter()
+        .all(|m| m.body_text.is_empty() && m.attachments.is_empty()));
+    assert_eq!(backend.read_calls.get(), 0);
+    assert_eq!(backend.read_batch_calls.get(), 3);
+    let wave_sizes: Vec<usize> = backend
+        .batch_locations
+        .borrow()
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(wave_sizes, vec![16, 16, 1]);
+    let requested_ids: Vec<String> = backend
+        .batch_locations
+        .borrow()
+        .iter()
+        .flatten()
+        .map(|loc| loc.id.clone())
+        .collect();
+    let expected_misses: Vec<String> = (0..35)
+        .filter(|&i| i != 1 && i != 20)
+        .map(|i| format!("s{i}"))
+        .collect();
+    assert_eq!(requested_ids, expected_misses);
+
+    // Second pass hits cache for all 35 and avoids read_batch.
+    let (cached_headers, unreadable) =
+        stagecoach_matters::live::read_sent(&store, &backend, false).unwrap();
+    assert_eq!(unreadable, 0);
+    assert_eq!(cached_headers, headers);
+    assert_eq!(backend.read_batch_calls.get(), 3);
+
+    // Dry run fetches via read_batch waves and strips bodies/attachments without caching.
+    let dry_store = SqliteStore::in_memory().unwrap();
+    let (dry_headers, unreadable) =
+        stagecoach_matters::live::read_sent(&dry_store, &backend, true).unwrap();
+    assert_eq!(unreadable, 0);
+    let dry_keys: Vec<String> = dry_headers
+        .iter()
+        .map(|m| m.envelope.key.0.clone())
+        .collect();
+    assert_eq!(dry_keys, expected_keys);
+    assert!(dry_headers
+        .iter()
+        .all(|m| m.body_text.is_empty() && m.attachments.is_empty()));
+    for key in &expected_keys {
+        assert!(dry_store
+            .sent_header(&MailKey(key.clone()))
+            .unwrap()
+            .is_none());
+    }
+}
+
+#[test]
+fn read_sent_handles_mixed_unreadable_service_and_short_batch_errors() {
+    let envelopes: Vec<Envelope> = ["m3", "m2", "m1", "m0"]
+        .into_iter()
+        .map(|k| sent_mail(k, "root").envelope)
+        .collect();
+
+    // Mixed readable, non-service error, key mismatch, and location mismatch.
+    let store = SqliteStore::in_memory().unwrap();
+    let mixed_backend = SentReadBackend {
+        envelopes: envelopes.clone(),
+        unreadable_envelopes: 1,
+        read_calls: std::cell::Cell::new(0),
+        read_batch_calls: std::cell::Cell::new(0),
+        batch_locations: std::cell::RefCell::new(Vec::new()),
+        responder: Box::new(|_| {
+            let mut wrong_key = sent_mail("m2", "root");
+            wrong_key.envelope.key = MailKey("other".into());
+            let mut wrong_loc = sent_mail("m3", "root");
+            wrong_loc.envelope.at.id = "other".into();
+            vec![
+                Ok(sent_mail("m0", "root")),
+                Err(BackendError::Other("corrupt mime".into())),
+                Ok(wrong_key),
+                Ok(wrong_loc),
+            ]
+        }),
+    };
+    let (headers, unreadable) =
+        stagecoach_matters::live::read_sent(&store, &mixed_backend, false).unwrap();
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].envelope.key, MailKey("m0".into()));
+    assert_eq!(unreadable, 4);
+    assert!(store.sent_header(&MailKey("m0".into())).unwrap().is_some());
+
+    // Service error in wave 2 stops before wave 3, flushes wave 1 and earlier validated headers
+    // from wave 2 when !dry, and caches nothing when dry.
+    let multi_wave_envelopes: Vec<Envelope> = (0..35)
+        .rev()
+        .map(|i| sent_mail(&format!("m{i}"), "root").envelope)
+        .collect();
+    let service_backend = SentReadBackend {
+        envelopes: multi_wave_envelopes,
+        unreadable_envelopes: 0,
+        read_calls: std::cell::Cell::new(0),
+        read_batch_calls: std::cell::Cell::new(0),
+        batch_locations: std::cell::RefCell::new(Vec::new()),
+        responder: Box::new(|locs| {
+            locs.iter()
+                .map(|loc| match loc.id.as_str() {
+                    "m17" => Err(BackendError::Other("parse".into())),
+                    "m18" => Err(BackendError::Service("imap timeout".into())),
+                    id => Ok(sent_mail(id, "root")),
+                })
+                .collect()
+        }),
+    };
+    let live_store = SqliteStore::in_memory().unwrap();
+    let err =
+        stagecoach_matters::live::read_sent(&live_store, &service_backend, false).unwrap_err();
+    assert_eq!(err, "imap timeout");
+    assert_eq!(service_backend.read_batch_calls.get(), 2);
+    let wave_sizes: Vec<usize> = service_backend
+        .batch_locations
+        .borrow()
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(wave_sizes, vec![16, 16]);
+    for i in 0..=16 {
+        assert!(
+            live_store
+                .sent_header(&MailKey(format!("m{i}")))
+                .unwrap()
+                .is_some(),
+            "expected m{i} to be cached"
+        );
+    }
+    for key in ["m17", "m18", "m19", "m32"] {
+        assert!(
+            live_store
+                .sent_header(&MailKey(key.into()))
+                .unwrap()
+                .is_none(),
+            "expected {key} not to be cached"
+        );
+    }
+
+    let dry_store = SqliteStore::in_memory().unwrap();
+    let err = stagecoach_matters::live::read_sent(&dry_store, &service_backend, true).unwrap_err();
+    assert_eq!(err, "imap timeout");
+    assert_eq!(service_backend.read_batch_calls.get(), 4);
+    for key in ["m0", "m15", "m16"] {
+        assert!(dry_store
+            .sent_header(&MailKey(key.into()))
+            .unwrap()
+            .is_none());
+    }
+
+    // Mismatched read_batch result length returns an error without caching.
+    let short_backend = SentReadBackend {
+        envelopes,
+        unreadable_envelopes: 0,
+        read_calls: std::cell::Cell::new(0),
+        read_batch_calls: std::cell::Cell::new(0),
+        batch_locations: std::cell::RefCell::new(Vec::new()),
+        responder: Box::new(|_| vec![Ok(sent_mail("m0", "root"))]),
+    };
+    let short_store = SqliteStore::in_memory().unwrap();
+    let err = stagecoach_matters::live::read_sent(&short_store, &short_backend, false).unwrap_err();
+    assert!(err.contains("incomplete mail read batch"), "got {err}");
+    assert!(short_store
+        .sent_header(&MailKey("m0".into()))
+        .unwrap()
+        .is_none());
+}

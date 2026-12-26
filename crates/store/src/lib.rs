@@ -463,6 +463,9 @@ impl Store for SqliteStore {
     fn cache_sent_header(&self, header: &Message) -> Result<()> {
         sent_headers::put(self, header)
     }
+    fn cache_sent_headers(&self, headers: &[Message]) -> Result<()> {
+        sent_headers::put_batch(self, headers)
+    }
     fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> Result<bool> {
         matter_store::has_sent_receipt(self, uid, key)
     }
