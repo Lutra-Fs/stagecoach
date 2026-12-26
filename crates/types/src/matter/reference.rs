@@ -2,18 +2,19 @@
 use sha2::{Digest, Sha256};
 
 const PREFIX: &str = "Stagecoach-ID: ";
+const HEX: &[u8; 16] = b"0123456789abcdef";
 
 /// A deterministic 128-bit reference avoids exposing historical mail-derived matter UIDs.
 /// Resolvers must still reject collisions/duplicates rather than treating this as authorization.
 pub fn token(uid: &str) -> String {
     let digest = Sha256::digest(uid.as_bytes());
-    format!(
-        "m_{}",
-        digest[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    )
+    let mut out = String::with_capacity(34);
+    out.push_str("m_");
+    for &byte in &digest[..16] {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn split(description: &str) -> Option<(&str, &str)> {
@@ -98,5 +99,21 @@ mod tests {
             Some("Notes")
         );
         assert!(read(Some(&format!("{footer}\nmore notes"))).is_none());
+    }
+    #[test]
+    fn token_encodes_exact_34_byte_lowercase_hex() {
+        // Known SHA-256 prefixes (first 16 bytes) for standard test vectors.
+        assert_eq!(token(""), "m_e3b0c44298fc1c149afbf4c8996fb924");
+        assert_eq!(token("abc"), "m_ba7816bf8f01cfea414140de5dae2223");
+
+        for uid in ["", "abc", "private@example.test", "matter-0001"] {
+            let encoded = token(uid);
+            assert_eq!(encoded.len(), 34);
+            assert!(encoded.capacity() >= 34);
+            assert!(encoded.starts_with("m_"));
+            assert!(encoded[2..]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
     }
 }
