@@ -1454,6 +1454,12 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         ) -> Result<Vec<stagecoach_types::PendingOutbox>> {
             self.inner.pending_outbox(set_id, subject, now)
         }
+        fn recent_set_summaries(
+            &self,
+            subject: &str,
+        ) -> Result<Vec<stagecoach_types::RecentSetSummary>> {
+            self.inner.recent_set_summaries(subject)
+        }
         fn set_move_status(&self, set_id: &str) -> Result<stagecoach_types::SetMoveStatus> {
             self.inner.set_move_status(set_id)
         }

@@ -522,6 +522,7 @@ FROM calendar_changes
 WHERE set_id = ?1
 ORDER BY id DESC";
 
+// `ORDER BY +seq DESC` intentionally prevents SQLite from choosing `outbox_subject_seq` over `outbox_set`.
 const RECENT_SET_LATEST_OUTBOX_SQL: &str = "SELECT kind, state, expires, payload
 FROM outbox
 WHERE set_id = ?1 AND subject = ?2

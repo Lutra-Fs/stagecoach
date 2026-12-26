@@ -3637,7 +3637,6 @@ fn unscoped_changes_and_recent_set_summaries_match_fallback_and_edge_cases() {
 #[ignore = "manual 50k-row unscoped changes and summary scaling benchmark"]
 fn unscoped_changes_and_summaries_scale_at_50k_rows() {
     let store = SqliteStore::in_memory().unwrap();
-    let now = 2_000_i64;
     let payload = r#"{"action":{"Mail":{"to":"a@b","subject":"Status","body":"ok"}},"token":"t"}"#;
 
     {
@@ -3700,7 +3699,6 @@ fn unscoped_changes_and_summaries_scale_at_50k_rows() {
         summary_times.push(t.elapsed());
         assert_eq!(summaries.len(), 20);
     }
-    let _ = now;
     eprintln!(
         "50k-row benchmark (5-run median): changes(None)={:?}, recent_set_summaries={:?}",
         median(changes_times),
