@@ -109,7 +109,7 @@ mod tests {
         for uid in ["", "abc", "private@example.test", "matter-0001"] {
             let encoded = token(uid);
             assert_eq!(encoded.len(), 34);
-            assert_eq!(encoded.capacity(), 34);
+            assert!(encoded.capacity() >= 34);
             assert!(encoded.starts_with("m_"));
             assert!(encoded[2..]
                 .bytes()

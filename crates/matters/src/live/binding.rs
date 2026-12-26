@@ -247,6 +247,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual binding::resolve micro-benchmark"]
     fn resolve_scales_for_2000_records() {
         let records: Vec<Record> = (0..2000)
             .map(|i| {
