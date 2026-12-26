@@ -64,7 +64,7 @@ impl Session<'_> {
                             )
                             .map_err(fail)?;
                     }
-                    self.records.insert(uid.clone(), record);
+                    self.store_record(record);
                     self.plan
                         .push(format!("Refresh linked mail folders for {uid}"));
                 }

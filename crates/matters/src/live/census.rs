@@ -51,6 +51,8 @@ impl<'a> Session<'a> {
             .collect();
         let mut history =
             History::read(&lock, &read, &roles, &outcome_receipts, dry).map_err(fail)?;
+        let creates: Vec<CalendarChange> = history.creates().cloned().collect();
+        let creates_index = CreatesIndex::build(&creates);
         let mut session = Self {
             backend,
             store: lock,
@@ -60,6 +62,7 @@ impl<'a> Session<'a> {
             roles: roles.clone(),
             dry,
             records: BTreeMap::new(),
+            matter_index: MatterIndex::default(),
             unlinked: Default::default(),
             plan: vec![],
             calendars: calendars.clone(),
@@ -67,7 +70,8 @@ impl<'a> Session<'a> {
             census_complete: read.complete,
             absent: Default::default(),
             unresolved: Default::default(),
-            creates: history.creates().cloned().collect(),
+            creates,
+            creates_index,
             duplicates: Default::default(),
         };
         let needs_lookup = records
@@ -119,7 +123,7 @@ impl<'a> Session<'a> {
                 todos.remove(bound);
                 record.question = None;
                 session.unresolved.insert(uid.clone());
-                session.records.insert(uid, record);
+                session.store_record(record);
                 continue;
             }
             let listed = todos.remove(bound);
@@ -215,7 +219,7 @@ impl<'a> Session<'a> {
                 .map_err(fail)?;
         }
         for record in observed {
-            session.records.insert(record.matter.uid.clone(), record);
+            session.store_record(record);
         }
         Ok(session)
     }

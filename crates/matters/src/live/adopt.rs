@@ -2,10 +2,9 @@ use super::*;
 
 impl Session<'_> {
     pub(super) fn verified_create(&self, uid: &str) -> Option<&CalendarChange> {
-        self.creates.iter().rev().find(|change| {
-            change.undone_by.is_none()
-                && history::applied(change).is_some_and(|event| event.uid == uid)
-        })
+        self.creates_index
+            .verified_create_index(uid)
+            .map(|idx| &self.creates[idx])
     }
 
     pub(super) fn parent_record(&self, todo: &Event, receipt: &CalendarChange) -> Result<Record> {
