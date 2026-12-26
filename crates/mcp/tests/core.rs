@@ -1440,6 +1440,17 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
             }
             Ok(rows)
         }
+        fn pending_outbox(
+            &self,
+            set_id: Option<&str>,
+            subject: &str,
+            now: i64,
+        ) -> Result<Vec<stagecoach_types::PendingOutbox>> {
+            self.inner.pending_outbox(set_id, subject, now)
+        }
+        fn set_move_status(&self, set_id: &str) -> Result<stagecoach_types::SetMoveStatus> {
+            self.inner.set_move_status(set_id)
+        }
         fn sent_header(
             &self,
             key: &stagecoach_types::MailKey,
@@ -2137,4 +2148,59 @@ fn an_undo_of_another_sets_outbox_does_not_cap_later_drafts() {
     assert!(run.error.is_none(), "{:?}", run.error);
     assert_eq!(mail.list("Drafts", 100).unwrap().len(), 22);
     assert_eq!(mail.list("Trash", 100).unwrap().len(), 1);
+}
+
+#[test]
+fn read_only_run_and_status_report_pending_confirmations_via_targeted_queries() {
+    let store = SqliteStore::in_memory().unwrap();
+    let core = Arc::new(Core::new(FakeMail::default(), store, vec![]));
+    let owner = ctx();
+    let mut expected_ids = Vec::new();
+    for _ in 0..7 {
+        let send = core.send(draft(), &owner).unwrap();
+        expected_ids.push(send["pending_id"].as_str().unwrap().to_owned());
+    }
+    // A second set is closed via undo and must not appear in status or pending_in_set.
+    let closed_ctx = ctx();
+    core.send(draft(), &closed_ctx).unwrap();
+    core.act(
+        ActInput::Undo {
+            set_id: closed_ctx.set_id.clone(),
+        },
+        &closed_ctx,
+    )
+    .unwrap();
+
+    // Status keeps total count of all open pending confirmations and truncates preview to 5 oldest-first.
+    let status = core.status(StatusInput::default(), &owner).unwrap();
+    assert_eq!(status.decisions["pending_confirmations"], 7);
+    assert_eq!(status.pending.len(), 5);
+    assert_eq!(
+        status
+            .pending
+            .iter()
+            .map(|p| p.pending_id.as_str())
+            .collect::<Vec<_>>(),
+        expected_ids
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+
+    // Read-only run with the same set_id still reports pending_in_set oldest-first.
+    let ro = run::execute(core.clone(), "return 1;", &owner, true);
+    assert!(ro.error.is_none());
+    assert_eq!(
+        ro.pending
+            .iter()
+            .map(|p| p.pending_id.as_str())
+            .collect::<Vec<_>>(),
+        expected_ids.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // Closed set reports no pending items on read-only run.
+    let ro_closed = run::execute(core, "return 1;", &closed_ctx, true);
+    assert!(ro_closed.error.is_none());
+    assert!(ro_closed.pending.is_empty());
 }
