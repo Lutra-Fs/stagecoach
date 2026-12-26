@@ -3139,6 +3139,7 @@ fn indexed_session_updates_related_domains_on_cancel_and_reopen() {
 }
 
 #[test]
+#[ignore = "manual batch intake micro-benchmark"]
 fn batch_intake_scales_with_hundreds_of_matters_and_create_receipts() {
     let (b, s) = (calendar(), SqliteStore::in_memory().unwrap());
     let existing = 300usize;
