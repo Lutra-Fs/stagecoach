@@ -383,6 +383,33 @@ fn insert_outbox_row(tx: &rusqlite::Transaction<'_>, r: &OutboxRecord) -> Result
     Ok(())
 }
 
+const SINGLE_SET_CHANGES_SQL: &str = "SELECT kind, at, body FROM (
+  SELECT 'move' AS kind, at, seq, json_object('id',id,'set_id',set_id,'label',label,'key',key,'from',source,'to',destination,'via',via,'state',json(state),'undone_by',undone_by,'reverses',reverses,'at',at) AS body
+  FROM moves WHERE set_id=?1
+  UNION ALL
+  SELECT 'calendar' AS kind, at, seq, body
+  FROM calendar_changes WHERE set_id=?1
+  UNION ALL
+  SELECT 'outbox' AS kind, at, seq, json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) AS body
+  FROM outbox WHERE set_id=?1 AND subject=?2
+) ORDER BY seq DESC";
+
+const PENDING_OUTBOX_SET_SQL: &str = "SELECT o.id, o.set_id, o.expires
+FROM outbox o
+WHERE o.set_id=?1 AND o.subject=?2 AND o.state='pending' AND o.expires>?3
+  AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
+ORDER BY o.seq ASC";
+
+const PENDING_OUTBOX_ALL_SQL: &str = "SELECT o.id, o.set_id, o.expires
+FROM outbox o
+WHERE o.subject=?1 AND o.state='pending' AND o.expires>?2
+  AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
+ORDER BY o.seq ASC";
+
+const SET_MOVE_STATUS_SQL: &str = "SELECT
+  EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?2),
+  EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?3)";
+
 impl Store for SqliteStore {
     fn commit_matter_changes(
         &self,
@@ -509,20 +536,7 @@ impl Store for SqliteStore {
             }
         };
         if let Some(set_id) = set_id {
-            let mut stmt = db
-                .prepare(
-                    "SELECT kind, at, body FROM (
-                      SELECT 'move' AS kind, at, seq, json_object('id',id,'set_id',set_id,'label',label,'key',key,'from',source,'to',destination,'via',via,'state',json(state),'undone_by',undone_by,'reverses',reverses,'at',at) AS body
-                      FROM moves WHERE set_id=?1
-                      UNION ALL
-                      SELECT 'calendar' AS kind, at, seq, body
-                      FROM calendar_changes WHERE set_id=?1
-                      UNION ALL
-                      SELECT 'outbox' AS kind, at, seq, json_object('id',id,'set_id',set_id,'subject',subject,'kind',kind,'state',state,'payload',payload,'backend_id',backend_id,'token_hash',NULL,'expires',expires,'result',result,'at',at) AS body
-                      FROM outbox WHERE set_id=?1 AND subject=?2
-                    ) ORDER BY seq DESC",
-                )
-                .map_err(err)?;
+            let mut stmt = db.prepare(SINGLE_SET_CHANGES_SQL).map_err(err)?;
             let rows = stmt
                 .query_map(params![set_id, subject], |r| {
                     Ok((
@@ -568,29 +582,13 @@ impl Store for SqliteStore {
             })
         };
         if let Some(set_id) = set_id {
-            let mut stmt = db
-                .prepare(
-                    "SELECT o.id, o.set_id, o.expires
-                     FROM outbox o
-                     WHERE o.set_id=?1 AND o.subject=?2 AND o.state='pending' AND o.expires>?3
-                       AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
-                     ORDER BY o.seq ASC",
-                )
-                .map_err(err)?;
+            let mut stmt = db.prepare(PENDING_OUTBOX_SET_SQL).map_err(err)?;
             let rows = stmt
                 .query_map(params![set_id, subject, now], map_row)
                 .map_err(err)?;
             return rows.map(|r| r.map_err(err)).collect();
         }
-        let mut stmt = db
-            .prepare(
-                "SELECT o.id, o.set_id, o.expires
-                 FROM outbox o
-                 WHERE o.subject=?1 AND o.state='pending' AND o.expires>?2
-                   AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
-                 ORDER BY o.seq ASC",
-            )
-            .map_err(err)?;
+        let mut stmt = db.prepare(PENDING_OUTBOX_ALL_SQL).map_err(err)?;
         let rows = stmt
             .query_map(params![subject, now], map_row)
             .map_err(err)?;
@@ -600,9 +598,7 @@ impl Store for SqliteStore {
         let db = self.db()?;
         let (has_intent_move, has_unverified_move): (bool, bool) = db
             .query_row(
-                "SELECT
-                   EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?2),
-                   EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?3)",
+                SET_MOVE_STATUS_SQL,
                 params![
                     set_id,
                     encode(&MoveState::Intent)?,

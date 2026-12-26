@@ -1440,6 +1440,17 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
             }
             Ok(rows)
         }
+        fn pending_outbox(
+            &self,
+            set_id: Option<&str>,
+            subject: &str,
+            now: i64,
+        ) -> Result<Vec<stagecoach_types::PendingOutbox>> {
+            self.inner.pending_outbox(set_id, subject, now)
+        }
+        fn set_move_status(&self, set_id: &str) -> Result<stagecoach_types::SetMoveStatus> {
+            self.inner.set_move_status(set_id)
+        }
         fn sent_header(
             &self,
             key: &stagecoach_types::MailKey,
