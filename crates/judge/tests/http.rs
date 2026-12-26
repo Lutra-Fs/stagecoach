@@ -1203,65 +1203,50 @@ fn jev_score_batch_runs_in_parallel_and_preserves_order() {
     listener.set_nonblocking(true).unwrap();
     let fixture = Fixture::new(&format!("http://{}/v1", listener.local_addr().unwrap()));
     let scorer = fixture.scorer();
-    let delay = Duration::from_millis(50);
     let server = thread::spawn(move || {
-        let end = Instant::now() + Duration::from_secs(5);
-        let mut pending = Vec::new();
-        while pending.len() < 8 {
-            match listener.accept() {
-                Ok((mut socket, _)) => {
-                    socket
-                        .set_read_timeout(Some(Duration::from_secs(3)))
-                        .unwrap();
-                    let (line, payload) = request(&mut socket);
-                    assert!(line.starts_with("POST /v1/systemone "));
-                    let subject = payload["state"]["email"]["subject"]
-                        .as_str()
-                        .unwrap()
-                        .to_string();
-                    pending.push((socket, subject));
+        // 6 messages across 3 bounded workers (chunk size 2): two waves of 3 concurrent requests.
+        for wave in 0..2 {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut pending = Vec::new();
+            while pending.len() < 3 {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        let (line, payload) = request(&mut socket);
+                        assert!(line.starts_with("POST /v1/systemone "));
+                        let subject = payload["state"]["email"]["subject"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        pending.push((socket, subject));
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                    {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!(
+                        "wave {wave}: did not receive three simultaneous scorer requests: {e}"
+                    ),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => {
-                    thread::sleep(Duration::from_millis(2))
-                }
-                Err(e) => panic!("did not receive eight simultaneous scorer requests: {e}"),
+            }
+            for (mut socket, subject) in pending.into_iter().rev() {
+                let idx: usize = subject.strip_prefix("Receipt ").unwrap().parse().unwrap();
+                let score = (idx as f64 + 1.0) / 10.0;
+                let body = format!(r#"{{"answers":{{"owes_step":{{"noul":{score}}}}}}}"#);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
             }
         }
-        thread::sleep(delay);
-        for (mut socket, subject) in pending.into_iter().rev() {
-            let idx: usize = subject.strip_prefix("Receipt ").unwrap().parse().unwrap();
-            let score = (idx as f64 + 1.0) / 10.0;
-            let body = format!(r#"{{"answers":{{"owes_step":{{"noul":{score}}}}}}}"#);
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        }
-        listener.set_nonblocking(false).unwrap();
-        for _ in 0..8 {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let (_, payload) = request(&mut socket);
-            let subject = payload["state"]["email"]["subject"].as_str().unwrap();
-            let idx: usize = subject.strip_prefix("Receipt ").unwrap().parse().unwrap();
-            let score = (idx as f64 + 1.0) / 10.0;
-            thread::sleep(delay);
-            let body = format!(r#"{{"answers":{{"owes_step":{{"noul":{score}}}}}}}"#);
-            write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
-        }
     });
-    let messages: Vec<_> = (0..8)
+    let messages: Vec<_> = (0..6)
         .map(|i| {
             let mut m = mail();
             m.envelope.subject = format!("Receipt {i}");
@@ -1269,20 +1254,8 @@ fn jev_score_batch_runs_in_parallel_and_preserves_order() {
         })
         .collect();
     let refs: Vec<_> = messages.iter().collect();
-    let batch_start = Instant::now();
     let batch_results = scorer.score_batch(&refs);
-    let batch_elapsed = batch_start.elapsed();
-
-    let seq_start = Instant::now();
-    let seq_results: Vec<_> = messages.iter().map(|m| scorer.score(m)).collect();
-    let seq_elapsed = seq_start.elapsed();
-
     server.join().unwrap();
-    let expected: Vec<_> = (0..8).map(|i| Score::Ok((i as f32 + 1.0) / 10.0)).collect();
+    let expected: Vec<_> = (0..6).map(|i| Score::Ok((i as f32 + 1.0) / 10.0)).collect();
     assert_eq!(batch_results, expected);
-    assert_eq!(seq_results, expected);
-    assert!(
-        batch_elapsed * 2 < seq_elapsed,
-        "expected parallel score_batch ({batch_elapsed:?}) to be >2x faster than sequential ({seq_elapsed:?})"
-    );
 }

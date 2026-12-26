@@ -26,7 +26,8 @@ impl JevScorer {
 }
 impl Scorer for JevScorer {
     fn score_batch(&self, items: &[&Message]) -> Vec<Score> {
-        crate::parallel_scores(self, items)
+        // Align /systemone burst concurrency with CascadeJudge to avoid upstream 429s.
+        crate::parallel_scores_with(self, items, 3)
     }
 
     fn score(&self, mail: &Message) -> Score {
