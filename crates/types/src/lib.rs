@@ -426,6 +426,55 @@ pub struct SetMoveStatus {
     pub has_unverified_move: bool,
 }
 
+/// Minimal move fields needed to compose a change-set label without loading full records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveLabelRow {
+    pub id: i64,
+    pub key: MailKey,
+    pub to: String,
+    pub state: MoveState,
+    pub reverses: Option<i64>,
+    pub label: Option<String>,
+}
+
+/// Minimal visible calendar fields needed to compose a change-set label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalendarLabelRow {
+    pub operation: String,
+    pub title: String,
+    pub is_todo: bool,
+    pub rejected: bool,
+    pub is_applied: bool,
+}
+
+/// Minimal newest-outbox fields needed to compose a change-set label for outbox-only sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxLabelRow {
+    pub kind: OutboxKind,
+    pub state: OutboxState,
+    pub expires: i64,
+    pub payload: String,
+}
+
+/// Minimal set content needed to build a recent-set label.
+/// Precedence matches `set_label`: moves win over visible calendar changes, which win over outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecentSetLabelData {
+    Moves(Vec<MoveLabelRow>),
+    Calendar(Vec<CalendarLabelRow>),
+    Outbox(OutboxLabelRow),
+    Empty,
+}
+
+/// Lightweight summary of one recent change set for listing recent sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentSetSummary {
+    pub set_id: String,
+    pub at: Option<i64>,
+    pub is_closed: bool,
+    pub label_data: RecentSetLabelData,
+}
+
 mod change;
 pub use change::{ChangeRecord, OutboxKind, OutboxState};
 
@@ -592,6 +641,133 @@ pub trait Store {
             }
         }
         Ok(status)
+    }
+    /// Lightweight summaries for the 20 most recent sets, newest creation sequence first.
+    /// Outbox rows are visible only to their creating subject.
+    fn recent_set_summaries(&self, subject: &str) -> anyhow_free::Result<Vec<RecentSetSummary>> {
+        struct Acc {
+            set_id: String,
+            at: Option<i64>,
+            moves: Vec<MoveLabelRow>,
+            calendar: Vec<calendar::CalendarChange>,
+            outbox: Option<OutboxLabelRow>,
+        }
+        let mut sets: Vec<Acc> = Vec::new();
+        for row in self.changes(None, subject)? {
+            let (id, at) = match &row {
+                ChangeRecord::Move(m) => (m.set_id.as_deref(), Some(m.at)),
+                ChangeRecord::Calendar(c) => (c.set_id.as_deref(), c.at),
+                ChangeRecord::Outbox(r) => (Some(r.set_id.as_str()), Some(r.at)),
+            };
+            let Some(id) = id else {
+                continue;
+            };
+            let entry = if let Some(entry) = sets.iter_mut().find(|s| s.set_id == id) {
+                entry.at = entry.at.max(at);
+                entry
+            } else if sets.len() < 20 {
+                sets.push(Acc {
+                    set_id: id.to_owned(),
+                    at,
+                    moves: Vec::new(),
+                    calendar: Vec::new(),
+                    outbox: None,
+                });
+                sets.last_mut().unwrap()
+            } else {
+                continue;
+            };
+            match row {
+                ChangeRecord::Move(m) => entry.moves.push(MoveLabelRow {
+                    id: m.id,
+                    key: m.key,
+                    to: m.to,
+                    state: m.state,
+                    reverses: m.reverses,
+                    label: m.label,
+                }),
+                ChangeRecord::Calendar(c) => entry.calendar.push(c),
+                ChangeRecord::Outbox(r) => {
+                    if entry.outbox.is_none() {
+                        entry.outbox = Some(OutboxLabelRow {
+                            kind: r.kind,
+                            state: r.state,
+                            expires: r.expires,
+                            payload: r.payload,
+                        });
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(sets.len());
+        for mut acc in sets {
+            let is_closed = self.set_is_closed(&acc.set_id)?;
+            let label_data = if !acc.moves.is_empty() {
+                acc.moves.sort_by_key(|m| m.id);
+                RecentSetLabelData::Moves(acc.moves)
+            } else {
+                let claimed: std::collections::HashSet<i64> = acc
+                    .calendar
+                    .iter()
+                    .filter_map(|c| match &c.undo {
+                        Some(calendar::CalendarUndo::Matter { steps, .. }) => Some(steps),
+                        _ => None,
+                    })
+                    .flatten()
+                    .copied()
+                    .collect();
+                let visible_calendar: Vec<CalendarLabelRow> = acc
+                    .calendar
+                    .into_iter()
+                    .filter(|c| {
+                        let is_applied = !c.rejected
+                            && matches!(
+                                c.mutation,
+                                Some(calendar::CalendarMutation::Applied { .. })
+                            );
+                        !(c.matter_edit && claimed.contains(&c.id) && is_applied)
+                    })
+                    .map(|c| {
+                        let snap = c.proposed.as_ref().or(c.before.as_ref());
+                        let title = snap
+                            .map(|s| s.event.title.clone())
+                            .or_else(|| match &c.mutation {
+                                Some(calendar::CalendarMutation::Applied {
+                                    event: Some(e),
+                                    ..
+                                }) => Some(e.title.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let is_todo =
+                            snap.is_some_and(|s| s.event.component == calendar::Component::Todo);
+                        let is_applied =
+                            matches!(c.mutation, Some(calendar::CalendarMutation::Applied { .. }));
+                        CalendarLabelRow {
+                            operation: c.operation,
+                            title,
+                            is_todo,
+                            rejected: c.rejected,
+                            is_applied,
+                        }
+                    })
+                    .collect();
+                if !visible_calendar.is_empty() {
+                    RecentSetLabelData::Calendar(visible_calendar)
+                } else if let Some(o) = acc.outbox {
+                    RecentSetLabelData::Outbox(o)
+                } else {
+                    RecentSetLabelData::Empty
+                }
+            };
+            out.push(RecentSetSummary {
+                set_id: acc.set_id,
+                at: acc.at,
+                is_closed,
+                label_data,
+            });
+        }
+        Ok(out)
     }
 
     /// Seal this set before undo only if every outbox item is visible to this subject.

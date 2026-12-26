@@ -11,10 +11,12 @@ CREATE TABLE moves (
     undone_by INTEGER, at INTEGER NOT NULL, reverses INTEGER, verdict_id INTEGER, set_id TEXT NOT NULL, label TEXT, seq INTEGER NOT NULL);
 CREATE INDEX move_set ON moves(set_id, id);
 CREATE INDEX move_key ON moves(key, id);
+CREATE INDEX IF NOT EXISTS move_seq ON moves(seq DESC, set_id);
 CREATE TABLE hands_off (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 CREATE TABLE calendar_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0, reverses INTEGER, set_id TEXT, at INTEGER NOT NULL DEFAULT (unixepoch()), seq INTEGER NOT NULL);
 CREATE INDEX calendar_set ON calendar_changes(set_id, id);
+CREATE INDEX IF NOT EXISTS calendar_seq ON calendar_changes(seq DESC, set_id) WHERE set_id IS NOT NULL;
 -- The stored outbox states are exactly the typed enum's storable members;
 -- `expired` is never stored (a lapsed pending row is expired on read).
 CREATE TABLE outbox (id TEXT PRIMARY KEY, set_id TEXT NOT NULL, subject TEXT NOT NULL,
@@ -25,6 +27,7 @@ CREATE TABLE outbox (id TEXT PRIMARY KEY, set_id TEXT NOT NULL, subject TEXT NOT
     token_hash BLOB, expires INTEGER NOT NULL, result TEXT, at INTEGER NOT NULL, seq INTEGER NOT NULL);
 CREATE INDEX outbox_set ON outbox(set_id, subject);
 CREATE INDEX IF NOT EXISTS outbox_subject_pending ON outbox(subject, seq, expires) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS outbox_subject_seq ON outbox(subject, seq DESC, set_id);
 CREATE TABLE change_seq (slot INTEGER PRIMARY KEY CHECK (slot=0), next INTEGER NOT NULL);
 INSERT INTO change_seq (slot, next) VALUES (0, 1);
 
@@ -112,7 +115,10 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
     check_version(tx)?;
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS outbox_subject_pending ON outbox(subject, seq, expires) WHERE state = 'pending';
-         CREATE INDEX IF NOT EXISTS matter_key_uid ON matter_keys(uid);",
+         CREATE INDEX IF NOT EXISTS matter_key_uid ON matter_keys(uid);
+         CREATE INDEX IF NOT EXISTS move_seq ON moves(seq DESC, set_id);
+         CREATE INDEX IF NOT EXISTS calendar_seq ON calendar_changes(seq DESC, set_id) WHERE set_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS outbox_subject_seq ON outbox(subject, seq DESC, set_id);",
     )
     .map_err(err)?;
     Ok(())

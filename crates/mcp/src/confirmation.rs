@@ -176,18 +176,21 @@ pub(crate) enum Sealed {
     Send(MailDraft),
     Event(CalendarConfirmation),
 }
-pub(crate) fn sealed_contents(row: &OutboxRecord) -> Option<Sealed> {
-    if row.kind == stagecoach_types::OutboxKind::Draft {
-        return serde_json::from_str::<MailDraft>(&row.payload)
+pub(crate) fn sealed_payload(kind: stagecoach_types::OutboxKind, payload: &str) -> Option<Sealed> {
+    if kind == stagecoach_types::OutboxKind::Draft {
+        return serde_json::from_str::<MailDraft>(payload)
             .ok()
             .map(Sealed::Draft);
     }
-    let sealed: SealedAction = serde_json::from_str(&row.payload).ok()?;
-    match (sealed.action, row.kind) {
+    let sealed: SealedAction = serde_json::from_str(payload).ok()?;
+    match (sealed.action, kind) {
         (PendingAction::Mail(d), stagecoach_types::OutboxKind::Send) => Some(Sealed::Send(d)),
         (PendingAction::Calendar(c), stagecoach_types::OutboxKind::Event) => Some(Sealed::Event(c)),
         _ => None,
     }
+}
+pub(crate) fn sealed_contents(row: &OutboxRecord) -> Option<Sealed> {
+    sealed_payload(row.kind, &row.payload)
 }
 
 fn row(

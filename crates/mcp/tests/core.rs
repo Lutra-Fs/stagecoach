@@ -2261,3 +2261,418 @@ fn read_only_run_and_status_report_pending_confirmations_via_targeted_queries() 
     assert!(ro_closed.error.is_none());
     assert!(ro_closed.pending.is_empty());
 }
+
+#[test]
+fn recent_sets_summary_path_matches_fallback_across_label_edge_cases() {
+    use stagecoach_types::calendar::*;
+
+    use stagecoach_types::anyhow_free::Result as StoreResult;
+    struct FallbackRecentStore(SqliteStore);
+    impl Store for FallbackRecentStore {
+        fn changes(&self, set_id: Option<&str>, subject: &str) -> StoreResult<Vec<ChangeRecord>> {
+            self.0.changes(set_id, subject)
+        }
+        fn set_is_closed(&self, set: &str) -> StoreResult<bool> {
+            self.0.set_is_closed(set)
+        }
+        fn matter_deliveries(&self) -> StoreResult<Vec<matter::Delivery>> {
+            unimplemented!()
+        }
+        fn claim_matter_delivery(&self, _: &str, _: &str) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_matter_delivery(
+            &self,
+            _: &matter::Delivery,
+            _: &str,
+            _: &str,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn publish_judgment(&self, _: &Verdict, _: Option<&Message>) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn matter_mail_location(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn matter_inputs(&self) -> StoreResult<Vec<MatterInput>> {
+            unimplemented!()
+        }
+        fn sent_header(&self, _: &MailKey) -> StoreResult<Option<Message>> {
+            unimplemented!()
+        }
+        fn cache_sent_header(&self, _: &Message) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn has_sent_receipt(&self, _: &str, _: &MailKey) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_matter_mail(&self, _: &MailKey) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn commit_matter_changes(
+            &self,
+            _: &str,
+            _: Option<&matter::Record>,
+            _: &CalendarChange,
+            _: &[i64],
+        ) -> StoreResult<CalendarChange> {
+            unimplemented!()
+        }
+        fn matters(&self) -> StoreResult<Vec<matter::Record>> {
+            unimplemented!()
+        }
+        fn matter_census(&self) -> StoreResult<matter::MatterCensus> {
+            unimplemented!()
+        }
+        fn publish_matter_census(
+            &self,
+            _: &[matter::Record],
+            _: &std::collections::BTreeSet<String>,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn close_set(&self, _: &str, _: &str, _: i64) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn insert_outbox(&self, _: &OutboxRecord) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn replace_pending_mail(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: i64,
+            _: &OutboxRecord,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn outbox(&self, _: &str) -> StoreResult<Option<OutboxRecord>> {
+            unimplemented!()
+        }
+        fn list_outbox(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<OutboxRecord>> {
+            unimplemented!()
+        }
+        fn claim_outbox(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: i64,
+            _: OutboxState,
+        ) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_outbox(
+            &self,
+            _: &str,
+            _: OutboxState,
+            _: OutboxState,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn begin_calendar(&self, _: &CalendarChange) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn finish_calendar(&self, _: &CalendarChange) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn confirm_matter_step(&self, _: &CalendarChange) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn calendar_change(&self, _: i64) -> StoreResult<Option<CalendarChange>> {
+            unimplemented!()
+        }
+        fn calendar_changes(&self) -> StoreResult<Vec<CalendarChange>> {
+            unimplemented!()
+        }
+        fn get_setting(&self, _: &str) -> StoreResult<Option<String>> {
+            unimplemented!()
+        }
+        fn put_setting(&self, _: &str, _: &str) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn verdict(&self, _: &MailKey) -> StoreResult<Option<Verdict>> {
+            unimplemented!()
+        }
+        fn put_verdict(&self, _: &Verdict) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn unjudgeable(&self) -> StoreResult<Vec<Verdict>> {
+            unimplemented!()
+        }
+        fn begin_move(&self, _: MoveIntent<'_>, _: Option<i64>) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn finish_move(&self, _: i64, _: MoveState) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn record_rejected(&self, _: MoveIntent<'_>) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn open_intents(&self) -> StoreResult<Vec<MoveRecord>> {
+            unimplemented!()
+        }
+        fn get_move(&self, _: i64) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn last_move(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn recent_moves(&self, _: usize) -> StoreResult<Vec<MoveRecord>> {
+            unimplemented!()
+        }
+        fn set_hands_off(&self, _: &MailKey, _: i64) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn is_hands_off(&self, _: &MailKey) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn recent_corrections(&self, _: usize) -> StoreResult<Vec<Correction>> {
+            unimplemented!()
+        }
+        fn mem_lock(&self) -> StoreResult<Box<dyn Send>> {
+            unimplemented!()
+        }
+        fn lock(&self) -> StoreResult<Box<dyn Send>> {
+            unimplemented!()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("recent-parity.sqlite");
+    let store = SqliteStore::open(&db_path).unwrap();
+    let now = chrono::Utc::now().timestamp();
+
+    // 1. Rejected move set
+    store
+        .record_rejected(MoveIntent {
+            key: &MailKey("rej@example.test".into()),
+            from: INBOX,
+            to: ARCHIVE,
+            via: "mcp",
+            at: now - 50,
+            set_id: Some("set-rejected-move"),
+            label: Some("Invoice — Billing"),
+        })
+        .unwrap();
+
+    // 2. Executed move + outbox in same set (move wins)
+    let mv_id = store
+        .begin_move(
+            MoveIntent {
+                key: &MailKey("ok@example.test".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "mcp",
+                at: now - 40,
+                set_id: Some("set-move-wins"),
+                label: Some("Newsletter — News"),
+            },
+            None,
+        )
+        .unwrap();
+    store.finish_move(mv_id, MoveState::Executed).unwrap();
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "o-shadowed".into(),
+            set_id: "set-move-wins".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Draft,
+            state: OutboxState::Saved,
+            payload: r#"{"to":"a@b","subject":"Shadowed","body":"x"}"#.into(),
+            backend_id: None,
+            token_hash: None,
+            expires: 0,
+            result: None,
+            at: now - 39,
+        })
+        .unwrap();
+
+    // 3. Expired pending send
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "o-expired".into(),
+            set_id: "set-expired-send".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: r#"{"action":{"to":"a@b","subject":"Expired","body":"x","reply_key":null,"reply_folder":null},"token":"t"}"#.into(),
+            backend_id: None,
+            token_hash: None,
+            expires: now - 10,
+            result: None,
+            at: now - 30,
+        })
+        .unwrap();
+
+    // 4. Closed-set pending send
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "o-closed".into(),
+            set_id: "set-closed-send".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: r#"{"action":{"to":"a@b","subject":"Closed","body":"x","reply_key":null,"reply_folder":null},"token":"t"}"#.into(),
+            backend_id: None,
+            token_hash: None,
+            expires: now + 600,
+            result: None,
+            at: now - 20,
+        })
+        .unwrap();
+    store
+        .close_set("set-closed-send", "owner", now - 19)
+        .unwrap();
+
+    // 5. Open pending send
+    store
+        .insert_outbox(&OutboxRecord {
+            id: "o-open".into(),
+            set_id: "set-open-send".into(),
+            subject: "owner".into(),
+            kind: OutboxKind::Send,
+            state: OutboxState::Pending,
+            payload: r#"{"action":{"to":"a@b","subject":"Open","body":"x","reply_key":null,"reply_folder":null},"token":"t"}"#.into(),
+            backend_id: None,
+            token_hash: None,
+            expires: now + 600,
+            result: None,
+            at: now - 10,
+        })
+        .unwrap();
+
+    // 6. Claimed matter calendar edit folded into matter step
+    let todo_ev = Event {
+        id: "ev-1".into(),
+        uid: "u-1".into(),
+        recurrence_id: None,
+        recurring: false,
+        component: Component::Todo,
+        timezone: Some("UTC".into()),
+        organizer: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        calendar: "Tasks".into(),
+        title: "Follow up".into(),
+        start: None,
+        end: None,
+        due: None,
+        completed: None,
+        priority: None,
+        location: None,
+        description: None,
+        attendees: vec![],
+        recurrence: None,
+        revision: Some("r1".into()),
+        source: None,
+        busy: false,
+    };
+    let mut matter_step = CalendarChange {
+        matter_edit: true,
+        matter_origin: None,
+        transfer_matter: None,
+        restore_origin: None,
+        at: Some(now - 5),
+        set_id: Some("set-claimed-matter".into()),
+        id: 0,
+        calendar: "Tasks".into(),
+        operation: "create".into(),
+        before: None,
+        proposed: Some(CalendarSnapshot {
+            event: todo_ev.clone(),
+            source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+        }),
+        mutation: None,
+        undo: None,
+        reverses: None,
+        undone_by: None,
+        rejected: false,
+    };
+    let step_id = store.begin_calendar(&matter_step).unwrap();
+    matter_step.id = step_id;
+    matter_step.mutation = Some(CalendarMutation::Applied {
+        object_id: "ev-1".into(),
+        event: Some(todo_ev.clone()),
+    });
+    store.finish_calendar(&matter_step).unwrap();
+
+    let mut matter_parent = CalendarChange {
+        matter_edit: false,
+        matter_origin: None,
+        transfer_matter: None,
+        restore_origin: None,
+        at: Some(now - 4),
+        set_id: Some("set-claimed-matter".into()),
+        id: 0,
+        calendar: "Tasks".into(),
+        operation: "matter".into(),
+        before: None,
+        proposed: Some(CalendarSnapshot {
+            event: todo_ev.clone(),
+            source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+        }),
+        mutation: None,
+        undo: None,
+        reverses: None,
+        undone_by: None,
+        rejected: false,
+    };
+    let parent_id = store.begin_calendar(&matter_parent).unwrap();
+    matter_parent.id = parent_id;
+    matter_parent.mutation = Some(CalendarMutation::Applied {
+        object_id: "ev-1".into(),
+        event: Some(todo_ev),
+    });
+    matter_parent.undo = Some(CalendarUndo::Matter {
+        uid: "u-1".into(),
+        version: "1".into(),
+        steps: vec![step_id],
+        previous: None,
+    });
+    store.finish_calendar(&matter_parent).unwrap();
+
+    let direct_core = Core::new(FakeMail::default(), store, vec![]);
+    let fallback_core = Core::new(
+        FakeMail::default(),
+        FallbackRecentStore(SqliteStore::open(&db_path).unwrap()),
+        vec![],
+    );
+    let owner = Ctx::new("owner");
+    let direct_out = direct_core
+        .changes(ChangesInput::default(), &owner)
+        .unwrap();
+    let fallback_out = fallback_core
+        .changes(ChangesInput::default(), &owner)
+        .unwrap();
+    assert_eq!(direct_out, fallback_out);
+
+    let sets = direct_out["sets"].as_array().unwrap();
+    let label_of = |id: &str| {
+        sets.iter().find(|s| s["set_id"] == id).unwrap()["label"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(label_of("set-rejected-move"), "Invoice not moved");
+    assert_eq!(label_of("set-move-wins"), "Newsletter archived");
+    assert_eq!(
+        label_of("set-expired-send"),
+        "Reply “Expired” waiting expired"
+    );
+    assert_eq!(
+        label_of("set-closed-send"),
+        "Reply “Closed” closed for confirmation"
+    );
+    assert_eq!(
+        label_of("set-open-send"),
+        "Reply “Open” waiting for confirmation"
+    );
+    assert_eq!(label_of("set-claimed-matter"), "Follow up changed");
+    assert_eq!(direct_out["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(direct_out["pending"][0]["pending_id"], "o-open");
+}
