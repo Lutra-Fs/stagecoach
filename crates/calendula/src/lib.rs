@@ -1,17 +1,26 @@
-//! Synchronous Calendula 0.2 master adapter with conditional writes.
+//! Synchronous native CalDAV adapter (RFC 4791 + RFC 6578) with lossless iCalendar patching.
+pub mod dav;
+pub mod event;
 mod mutation;
-mod parse;
-mod runner;
 pub mod source;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod time;
 pub mod todo;
+
+pub use dav::{
+    CollectionState, DavError, DavResponse, DavTransport, HttpTransport, SyncCollection,
+};
 pub use mutation::{allow_delete, revision as validate_revision, single_with as writable_event};
-pub use runner::{CommandOutput, CommandRunner, ProcessRunner, SessionRunner};
-use serde::Deserialize;
+use roxmltree::Document;
 use stagecoach_types::calendar::*;
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use url::Url;
 
 /// Unfold RFC 5545 content lines (continuations begin with a space or tab) into one line
 /// per logical content line. Used to inspect what a source *says* — component kinds,
@@ -36,313 +45,455 @@ fn unfold(raw: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub binary: PathBuf,
-    pub account: Option<String>,
-    /// Explicit fallback for the CLI's missing calendar timezone metadata.
+    /// CalDAV calendar-home-set URL ending in `/`.
+    pub home: String,
+    /// Private 0600 file with login on line 1 and app password on line 2.
+    pub secret_file: PathBuf,
+    /// Fallback timezone for date-only all-day events and floating to-do DUE dates.
     pub timezone: String,
     pub timeout: Duration,
 }
+
 impl Config {
     pub fn validate(&self) -> Result<(), CalendarError> {
         time::timezone(&self.timezone)?;
-        if self.binary.as_os_str().is_empty()
-            || self.timeout.is_zero()
-            || self.account.as_ref().is_some_and(|a| a.trim().is_empty())
-        {
+        dav::validate_home_url(&self.home)?;
+        if self.secret_file.as_os_str().is_empty() || self.timeout.is_zero() {
             return Err(time::invalid(
-                "configure calendar binary, optional nonempty account and positive timeout",
+                "configure CalDAV home URL, secret_file, timezone and positive timeout",
             ));
         }
         Ok(())
     }
 }
-const READER_POOL_SIZE: usize = 4;
 
-/// Optional conditional transport. None delegates an unmapped object to Calendula.
-pub trait TodoPut: Send + Sync {
-    fn put(&self, event: &Event, expected: &str, raw: &str) -> Option<Result<(), CalendarError>>;
-}
-pub struct Calendula<R = SessionRunner> {
-    todo_put: Option<Box<dyn TodoPut>>,
+const READER_WORKERS: usize = 4;
+const MULTIGET_CHUNK: usize = 50;
+
+type QueryRow = (String, Option<String>, Option<String>);
+
+#[derive(Clone)]
+pub struct Calendula<T = HttpTransport> {
     config: Config,
-    runner: R,
-    readers: Vec<SessionRunner>,
+    home: Url,
+    transport: T,
+    written: Arc<Mutex<HashMap<(String, String), String>>>,
 }
-impl Calendula<SessionRunner> {
-    pub fn with_todo_put(mut self, put: impl TodoPut + 'static) -> Self {
-        self.todo_put = Some(Box::new(put));
-        self
-    }
+
+impl Calendula<HttpTransport> {
     pub fn new(config: Config) -> Result<Self, CalendarError> {
-        let runner = SessionRunner::default();
-        let readers = std::iter::once(runner.clone())
-            .chain((1..READER_POOL_SIZE).map(|_| SessionRunner::default()))
-            .collect();
-        let mut calendula = Self::with_runner(config, runner)?;
-        calendula.readers = readers;
-        Ok(calendula)
-    }
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawItem {
-    id: String,
-    #[serde(default)]
-    etag: Option<String>,
-    #[serde(default)]
-    contents: Option<serde_json::Value>,
-}
-impl RawItem {
-    fn raw(&self) -> Option<String> {
-        let bytes = self
-            .contents
-            .as_ref()?
-            .as_array()?
-            .iter()
-            .map(|v| u8::try_from(v.as_u64()?).ok())
-            .collect::<Option<Vec<_>>>()?;
-        String::from_utf8(bytes).ok()
-    }
-}
-impl<R: CommandRunner> Calendula<R> {
-    fn raw_items(&self, calendar: &str) -> Result<Vec<RawItem>, CalendarError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Output {
-            items: Vec<RawItem>,
-            next_page: Option<String>,
-        }
-        let output: Output = self.command(vec![
-            "item".into(),
-            "list".into(),
-            format!("--calendar={calendar}"),
-            // Zero pages size lists every item: unlike `event list` with a date range (whose
-            // window must return every match), `item list` caps pages by default.
-            "--page-size=0".into(),
-        ])?;
-        if output.next_page.is_some() {
-            return Err(time::invalid(
-                "incomplete calendar census; the calendar holds more items than one page lists",
-            ));
-        }
-        Ok(output.items)
-    }
-    pub fn with_runner(config: Config, runner: R) -> Result<Self, CalendarError> {
         config.validate()?;
+        let transport = HttpTransport::new(config.secret_file.clone(), config.timeout);
+        Self::with_transport(config, transport)
+    }
+}
+
+impl<T: DavTransport> Calendula<T> {
+    pub fn with_transport(config: Config, transport: T) -> Result<Self, CalendarError> {
+        config.validate()?;
+        let home = dav::validate_home_url(&config.home)?;
         Ok(Self {
             config,
-            runner,
-            readers: Vec::new(),
-            todo_put: None,
+            home,
+            transport,
+            written: Arc::new(Mutex::new(HashMap::new())),
         })
     }
-    fn read_batch<T: Send>(
+
+    pub fn timezone(&self) -> &str {
+        &self.config.timezone
+    }
+
+    pub(crate) fn record_written_etag(&self, calendar: &str, id: &str, etag: &str) {
+        if let Ok(mut map) = self.written.lock() {
+            map.insert(
+                (calendar.to_owned(), id.to_owned()),
+                dav::normalize_etag(etag),
+            );
+        }
+    }
+
+    pub fn is_written_etag(&self, calendar: &str, id: &str, etag: &str) -> bool {
+        let normalized = dav::normalize_etag(etag);
+        self.written
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(calendar.to_owned(), id.to_owned())).cloned())
+            .is_some_and(|saved| saved == normalized)
+    }
+
+    fn xml_request(
+        &self,
+        method: &str,
+        url: &Url,
+        depth: Option<&str>,
+        body: &str,
+    ) -> Result<DavResponse, DavError> {
+        let mut headers = vec![("Content-Type", "application/xml; charset=utf-8")];
+        if let Some(d) = depth {
+            headers.push(("Depth", d));
+        }
+        let resp = self
+            .transport
+            .request(method, url.as_str(), &headers, Some(body))?;
+        match resp.status {
+            207 => Ok(resp),
+            429 => Err(DavError::RateLimited(resp.retry_after.unwrap_or(60))),
+            404 => Err(DavError::Calendar(CalendarError::NotFound(
+                "calendar collection not found".into(),
+            ))),
+            403 | 410 if method == "REPORT" => Err(DavError::TokenExpired),
+            _ if method == "REPORT" && resp.body.contains("valid-sync-token") => {
+                Err(DavError::TokenExpired)
+            }
+            _ => Err(DavError::Calendar(CalendarError::Service(format!(
+                "CalDAV {method} failed with HTTP {}",
+                resp.status
+            )))),
+        }
+    }
+
+    fn dav_err(err: DavError) -> CalendarError {
+        match err {
+            DavError::Calendar(e) => e,
+            DavError::RateLimited(_) => {
+                CalendarError::Service("CalDAV server rate limited the request".into())
+            }
+            DavError::TokenExpired => CalendarError::Service("CalDAV sync token expired".into()),
+        }
+    }
+
+    /// Lightweight `PROPFIND Depth: 0` for `getctag` and `sync-token` (for delta polling).
+    pub fn propfind_ctag(&self, calendar: &str) -> Result<CollectionState, DavError> {
+        let col = dav::collection_url(&self.home, calendar)?;
+        const BODY: &str = r#"<d:propfind xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/"><d:prop><cs:getctag/><d:sync-token/></d:prop></d:propfind>"#;
+        let resp = self.xml_request("PROPFIND", &col, Some("0"), BODY)?;
+        let doc = Document::parse(&resp.body)
+            .map_err(|_| time::invalid("malformed CalDAV PROPFIND XML"))?;
+        let root = dav::parse_multistatus(&doc)?;
+        Ok(CollectionState {
+            ctag: dav::text_of(root, Some(dav::CS_NS), "getctag")
+                .or_else(|| dav::text_of(root, None, "getctag")),
+            sync_token: dav::text_of(root, Some(dav::DAV_NS), "sync-token"),
+        })
+    }
+
+    /// RFC 6578 `REPORT sync-collection` (no `Depth` header per §3.2).
+    pub fn sync_collection(
+        &self,
+        calendar: &str,
+        sync_token: &str,
+    ) -> Result<SyncCollection, DavError> {
+        let col = dav::collection_url(&self.home, calendar)?;
+        let token = dav::xml_escape(sync_token);
+        let body = format!(
+            r#"<d:sync-collection xmlns:d="DAV:"><d:sync-token>{token}</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>"#
+        );
+        let resp = self.xml_request("REPORT", &col, None, &body)?;
+        let doc = Document::parse(&resp.body)
+            .map_err(|_| time::invalid("malformed CalDAV sync-collection XML"))?;
+        let root = dav::parse_multistatus(&doc)?;
+        let next_token = root
+            .children()
+            .find(|n| n.has_tag_name((dav::DAV_NS, "sync-token")))
+            .and_then(|n| n.text())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| time::invalid("sync-collection response missing sync-token"))?
+            .to_owned();
+        let mut changed = Vec::new();
+        let mut deleted = Vec::new();
+        for row in root
+            .children()
+            .filter(|n| n.has_tag_name((dav::DAV_NS, "response")))
+        {
+            let href = dav::text_of(row, Some(dav::DAV_NS), "href")
+                .ok_or_else(|| time::invalid("sync-collection response missing href"))?;
+            let Some(id) = dav::member_id(&col, &href)? else {
+                continue;
+            };
+            let status = dav::response_status(row);
+            if status == Some("404") {
+                deleted.push(id);
+                continue;
+            }
+            if !matches!(status, None | Some("200")) {
+                return Err(time::invalid("partial CalDAV sync-collection response").into());
+            }
+            let etag = dav::text_of(row, Some(dav::DAV_NS), "getetag")
+                .ok_or_else(|| time::invalid("sync-collection item missing getetag"))?;
+            changed.push((id, dav::normalize_etag(&etag)));
+        }
+        Ok(SyncCollection {
+            sync_token: next_token,
+            changed,
+            deleted,
+        })
+    }
+
+    /// RFC 4791 §7.9 `REPORT calendar-multiget` in bounded chunks.
+    /// Returns `(id, normalized_etag, raw_ical)` for every found object.
+    pub fn multiget(
+        &self,
+        calendar: &str,
+        ids: &[String],
+    ) -> Result<Vec<(String, Option<String>, String)>, DavError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let col = dav::collection_url(&self.home, calendar)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(MULTIGET_CHUNK) {
+            let mut hrefs = String::new();
+            for id in chunk {
+                let url = dav::resource_url(&self.home, calendar, id)?;
+                hrefs.push_str("<d:href>");
+                hrefs.push_str(&dav::xml_escape(url.path()));
+                hrefs.push_str("</d:href>");
+            }
+            let body = format!(
+                r#"<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop>{hrefs}</c:calendar-multiget>"#
+            );
+            let resp = self.xml_request("REPORT", &col, Some("1"), &body)?;
+            let doc = Document::parse(&resp.body)
+                .map_err(|_| time::invalid("malformed CalDAV multiget XML"))?;
+            let root = dav::parse_multistatus(&doc)?;
+            for row in root
+                .children()
+                .filter(|n| n.has_tag_name((dav::DAV_NS, "response")))
+            {
+                if dav::response_status(row) == Some("404") {
+                    continue;
+                }
+                let href = dav::text_of(row, Some(dav::DAV_NS), "href")
+                    .ok_or_else(|| time::invalid("multiget response missing href"))?;
+                let Some(id) = dav::member_id(&col, &href)? else {
+                    continue;
+                };
+                let etag = dav::text_of(row, Some(dav::DAV_NS), "getetag")
+                    .map(|t| dav::normalize_etag(&t));
+                let Some(raw) = dav::raw_text_of(row, Some(dav::CALDAV_NS), "calendar-data") else {
+                    continue;
+                };
+                out.push((id, etag, raw));
+            }
+        }
+        Ok(out)
+    }
+
+    fn calendar_query(&self, calendar: &str, body: &str) -> Result<Vec<QueryRow>, CalendarError> {
+        let col = dav::collection_url(&self.home, calendar)?;
+        let resp = self
+            .xml_request("REPORT", &col, Some("1"), body)
+            .map_err(Self::dav_err)?;
+        let doc = Document::parse(&resp.body)
+            .map_err(|_| time::invalid("malformed CalDAV calendar-query XML"))?;
+        let root = dav::parse_multistatus(&doc)?;
+        let mut rows = Vec::new();
+        for row in root
+            .children()
+            .filter(|n| n.has_tag_name((dav::DAV_NS, "response")))
+        {
+            if dav::response_status(row) == Some("404") {
+                continue;
+            }
+            let href = dav::text_of(row, Some(dav::DAV_NS), "href")
+                .ok_or_else(|| time::invalid("calendar-query response missing href"))?;
+            let Some(id) = dav::member_id(&col, &href)? else {
+                continue;
+            };
+            let etag =
+                dav::text_of(row, Some(dav::DAV_NS), "getetag").map(|t| dav::normalize_etag(&t));
+            let raw = dav::raw_text_of(row, Some(dav::CALDAV_NS), "calendar-data");
+            rows.push((id, etag, raw));
+        }
+        Ok(rows)
+    }
+
+    fn read_batch<R: Send>(
         &self,
         calendars: &[&str],
-        single: impl Fn(&Self, &str) -> Result<T, CalendarError>,
-        pooled: impl Fn(&Calendula<SessionRunner>, &str) -> Result<T, CalendarError> + Sync,
-    ) -> Vec<Result<T, CalendarError>> {
-        let readers = &self.readers;
-        if calendars.len() < 2 || readers.is_empty() {
-            return calendars
-                .iter()
-                .map(|calendar| single(self, calendar))
-                .collect();
+        f: impl Fn(&Self, &str) -> Result<R, CalendarError> + Sync,
+    ) -> Vec<Result<R, CalendarError>> {
+        if calendars.len() < 2 {
+            return calendars.iter().map(|c| f(self, c)).collect();
         }
-        let chunk_size = calendars.len().div_ceil(readers.len());
+        let workers = READER_WORKERS.min(calendars.len());
+        let chunk_size = calendars.len().div_ceil(workers);
         std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for (runner, chunk) in readers.iter().zip(calendars.chunks(chunk_size)) {
-                let reader = Calendula {
-                    config: self.config.clone(),
-                    runner: runner.clone(),
-                    readers: Vec::new(),
-                    todo_put: None,
-                };
-                let pooled = &pooled;
-                workers.push(scope.spawn(move || {
-                    chunk
-                        .iter()
-                        .map(|calendar| pooled(&reader, calendar))
-                        .collect::<Vec<_>>()
-                }));
-            }
-            workers
+            let handles: Vec<_> = calendars
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let f = &f;
+                    scope.spawn(move || chunk.iter().map(|c| f(self, c)).collect::<Vec<_>>())
+                })
+                .collect();
+            handles
                 .into_iter()
-                .flat_map(|worker| worker.join().expect("calendar worker panicked"))
+                .flat_map(|h| h.join().expect("calendar reader worker panicked"))
                 .collect()
         })
     }
-    fn command<T: serde::de::DeserializeOwned>(
-        &self,
-        tail: Vec<String>,
-    ) -> Result<T, CalendarError> {
-        // The range completeness guarantee is verified only for CalDAV REPORTs.
-        let mut args = vec![
-            "--json".into(),
-            "--log-level=off".into(),
-            "--backend=caldav".into(),
-        ];
-        if let Some(account) = &self.config.account {
-            args.push(format!("--account={account}"));
-        }
-        args.extend(tail);
-        let output = self
-            .runner
-            .run(&self.config.binary, &args, self.config.timeout)
-            .map_err(|_| {
-                CalendarError::Service(
-                    "cannot run calendula; check installation, credentials and timeout".into(),
-                )
-            })?;
-        if !output.success {
-            return Err(mutation::failure(&output.stdout));
-        }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|_| time::invalid("unexpected calendula JSON; verify CLI version and schema"))
-    }
 }
-fn nonempty(value: &str) -> Result<(), CalendarError> {
+
+pub(crate) fn nonempty(value: &str) -> Result<(), CalendarError> {
     if value.trim().is_empty() {
         Err(time::invalid("provide a nonempty calendar or event id"))
     } else {
         Ok(())
     }
 }
-impl<R: CommandRunner> CalendarBackend for Calendula<R> {
+
+impl<T: DavTransport> CalendarBackend for Calendula<T> {
     fn calendars(&self) -> Result<Vec<Calendar>, CalendarError> {
-        #[derive(Deserialize)]
-        struct Row {
-            id: String,
-            // `displayName` from the CalDAV listing; the unified listing says `name`.
-            #[serde(alias = "displayName")]
-            name: String,
-            /// Accepted component kinds; absent when the listing does not say.
-            #[serde(default)]
-            components: Option<Vec<String>>,
-        }
-        #[derive(Deserialize)]
-        struct Output {
-            calendars: Vec<Row>,
-        }
-        // The protocol-specific listing is preferred: it also reports each calendar's
-        // accepted component kinds (RFC 4791 5.2.3), which the unified `calendar list`
-        // does not carry. When it is unavailable (a backend without the extra verb),
-        // the unified listing still answers, with components unknown — nothing is
-        // filtered then, so reads never silently lose a calendar.
-        let caldav: Result<Output, CalendarError> =
-            self.command(vec!["caldav".into(), "list".into()]);
-        let output = match caldav {
-            Ok(output) => output,
-            Err(_) => self.command(vec!["calendar".into(), "list".into()])?,
-        };
+        const BODY: &str = r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/></d:prop></d:propfind>"#;
+        let resp = self
+            .xml_request("PROPFIND", &self.home, Some("1"), BODY)
+            .map_err(Self::dav_err)?;
+        let doc = Document::parse(&resp.body)
+            .map_err(|_| time::invalid("malformed CalDAV calendar list XML"))?;
+        let root = dav::parse_multistatus(&doc)?;
+        let mut calendars = Vec::new();
         let mut ids = HashSet::new();
-        if output.calendars.len() > 100 {
+        for row in root
+            .children()
+            .filter(|n| n.has_tag_name((dav::DAV_NS, "response")))
+        {
+            let Some(href) = dav::text_of(row, Some(dav::DAV_NS), "href") else {
+                continue;
+            };
+            let resolved = self
+                .home
+                .join(&href)
+                .map_err(|_| time::invalid("invalid calendar href"))?;
+            if resolved.path().trim_end_matches('/') == self.home.path().trim_end_matches('/') {
+                continue;
+            }
+            let Some(rt) = row
+                .descendants()
+                .find(|n| n.has_tag_name((dav::DAV_NS, "resourcetype")))
+            else {
+                continue;
+            };
+            let is_calendar = rt
+                .children()
+                .any(|n| n.has_tag_name((dav::CALDAV_NS, "calendar")));
+            let is_scheduling = rt.children().any(|n| {
+                n.has_tag_name((dav::CALDAV_NS, "schedule-inbox"))
+                    || n.has_tag_name((dav::CALDAV_NS, "schedule-outbox"))
+            });
+            if !is_calendar || is_scheduling {
+                continue;
+            }
+            let rel = resolved
+                .path()
+                .strip_prefix(self.home.path())
+                .map(|p| p.trim_end_matches('/'))
+                .ok_or_else(|| time::invalid("calendar href escapes home"))?;
+            if rel.is_empty() || rel.contains('/') {
+                continue;
+            }
+            let id = rel.to_owned();
+            nonempty(&id)?;
+            if !ids.insert(id.clone()) {
+                return Err(time::invalid(
+                    "duplicate calendar identities in CalDAV response",
+                ));
+            }
+            let name =
+                dav::text_of(row, Some(dav::DAV_NS), "displayname").unwrap_or_else(|| id.clone());
+            let components = row
+                .descendants()
+                .find(|n| n.has_tag_name((dav::CALDAV_NS, "supported-calendar-component-set")))
+                .map(|set| {
+                    set.children()
+                        .filter(|n| n.has_tag_name((dav::CALDAV_NS, "comp")))
+                        .filter_map(|n| n.attribute("name").map(str::to_owned))
+                        .collect::<Vec<_>>()
+                });
+            calendars.push(Calendar {
+                id,
+                name,
+                timezone: Some(self.config.timezone.clone()),
+                components,
+            });
+        }
+        if calendars.len() > 100 {
             return Err(time::invalid(
                 "too many calendars; narrow the configured account",
             ));
         }
-        output
-            .calendars
-            .into_iter()
-            .map(|row| {
-                nonempty(&row.id)?;
-                if !ids.insert(row.id.clone()) {
-                    return Err(time::invalid(
-                        "duplicate calendar identities in CLI response",
-                    ));
-                }
-                Ok(Calendar {
-                    id: row.id,
-                    name: row.name,
-                    timezone: Some(self.config.timezone.clone()),
-                    components: row.components,
-                })
-            })
-            .collect()
+        Ok(calendars)
     }
+
     fn has_event_uid(&self, calendar: &str, uid: &str) -> Result<bool, CalendarError> {
         use ical::parser::Component as _;
-
-        for item in self.raw_items(calendar)? {
-            let raw = item
-                .raw()
-                .ok_or_else(|| time::invalid("unreadable calendar item"))?;
-            if todo::calendar_object(&raw)?.events.iter().any(|event| {
-                event
-                    .get_property("UID")
+        nonempty(calendar)?;
+        nonempty(uid)?;
+        let escaped = dav::xml_escape(uid);
+        let body = format!(
+            r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:prop-filter name="UID"><c:text-match collation="i;octet">{escaped}</c:text-match></c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#
+        );
+        for (_, _, raw) in self.calendar_query(calendar, &body)? {
+            let raw = raw.ok_or_else(|| time::invalid("unreadable calendar item"))?;
+            if todo::calendar_object(&raw)?.events.iter().any(|ev| {
+                ev.get_property("UID")
                     .and_then(|p| p.value.as_deref())
-                    .is_some_and(|value| source::unescape(value) == uid)
+                    .is_some_and(|v| source::unescape(v) == uid)
             }) {
                 return Ok(true);
             }
         }
         Ok(false)
     }
+
     fn event_uids(&self, calendar: &str) -> Result<HashSet<String>, CalendarError> {
         use ical::parser::Component as _;
-
+        nonempty(calendar)?;
+        const BODY: &str = r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><c:calendar-data><c:comp name="VCALENDAR"><c:comp name="VEVENT"><c:prop name="UID"/></c:comp></c:comp></c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"/></c:comp-filter></c:filter></c:calendar-query>"#;
         let mut uids = HashSet::new();
-        for item in self.raw_items(calendar)? {
-            let raw = item
-                .raw()
-                .ok_or_else(|| time::invalid("unreadable calendar item"))?;
-            for event in todo::calendar_object(&raw)?.events {
-                if let Some(value) = event.get_property("UID").and_then(|p| p.value.as_deref()) {
+        for (_, _, raw) in self.calendar_query(calendar, BODY)? {
+            let raw = raw.ok_or_else(|| time::invalid("unreadable calendar item"))?;
+            for ev in todo::calendar_object(&raw)?.events {
+                if let Some(value) = ev.get_property("UID").and_then(|p| p.value.as_deref()) {
                     uids.insert(source::unescape(value));
                 }
             }
         }
         Ok(uids)
     }
+
     fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Event>, CalendarError> {
         nonempty(calendar)?;
         let (from_time, to_time) = time::range(from, to)?;
-        // Expand inclusive CLI dates to encompass all offsets, then filter by absolute overlap.
-        let first = from_time
-            .with_timezone(&chrono::Utc)
-            .date_naive()
-            .pred_opt()
-            .ok_or_else(|| time::invalid("date range is out of bounds"))?;
-        let last = to_time
-            .with_timezone(&chrono::Utc)
-            .date_naive()
-            .succ_opt()
-            .ok_or_else(|| time::invalid("date range is out of bounds"))?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Output {
-            events: Vec<parse::Row>,
-            next_page: Option<String>,
-        }
-        let output: Output = self.command(vec![
-            "event".into(),
-            "list".into(),
-            format!("--calendar={calendar}"),
-            format!("--from={first}"),
-            format!("--to={last}"),
-        ])?;
-        if output.next_page.is_some() {
-            return Err(time::invalid(
-                "incomplete event listing; narrow the requested range",
-            ));
-        }
-        if output.events.len() > 1000 {
-            return Err(time::invalid("too many events; narrow the requested range"));
-        }
-        let mut ids = HashSet::new();
+        // Widen query bounds by 1 day on each side so all-day events in local zones
+        // are never missed by UTC comparison, then filter locally by exact bounds.
+        let q_from = (from_time.with_timezone(&chrono::Utc) - chrono::Duration::days(1))
+            .format("%Y%m%dT%H%M%SZ");
+        let q_to = (to_time.with_timezone(&chrono::Utc) + chrono::Duration::days(1))
+            .format("%Y%m%dT%H%M%SZ");
+        let body = format!(
+            r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data><c:expand start="{q_from}" end="{q_to}"/></c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="{q_from}" end="{q_to}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#
+        );
+        let rows = self.calendar_query(calendar, &body)?;
+        let mut seen = HashSet::new();
         let mut events = Vec::new();
-        for row in output.events {
-            if !ids.insert((row.id.clone(), row.uid.clone(), row.recurrence_id.clone())) {
-                return Err(time::invalid(
-                    "duplicate or recurring event identities require occurrence expansion",
-                ));
+        for (id, etag, raw) in rows {
+            let raw = raw.ok_or_else(|| time::invalid("calendar event missing iCalendar data"))?;
+            for ev in event::vevents(&raw, calendar, &id, etag, &self.config.timezone, false)? {
+                if !seen.insert((ev.id.clone(), ev.uid.clone(), ev.recurrence_id.clone())) {
+                    return Err(time::invalid(
+                        "duplicate or recurring event identities require occurrence expansion",
+                    ));
+                }
+                let (start, end) = time::event_bounds(&ev, Some(&self.config.timezone))?;
+                if start < to_time && end > from_time {
+                    events.push(ev);
+                }
             }
-            let event = row.event(calendar, &self.config.timezone, None)?;
-            let (start, end) = time::event_bounds(&event, Some(&self.config.timezone))?;
-            if start < to_time && end > from_time {
-                events.push(event);
-            }
+        }
+        if events.len() > 1000 {
+            return Err(time::invalid("too many events; narrow the requested range"));
         }
         events.sort_by_key(|e| {
             time::event_bounds(e, Some(&self.config.timezone))
@@ -351,18 +502,16 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
         });
         Ok(events)
     }
+
     fn events_batch(
         &self,
         calendars: &[&str],
         from: &str,
         to: &str,
     ) -> Vec<Result<Vec<Event>, CalendarError>> {
-        self.read_batch(
-            calendars,
-            |backend, calendar| backend.events(calendar, from, to),
-            |reader, calendar| reader.events(calendar, from, to),
-        )
+        self.read_batch(calendars, |b, cal| b.events(cal, from, to))
     }
+
     fn get(&self, calendar: &str, id: &str) -> Result<Event, CalendarError> {
         let object = self.get_object(calendar, id)?;
         if object.events.len() != 1 {
@@ -372,149 +521,107 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
         }
         Ok(object.events.into_iter().next().unwrap())
     }
+
     fn get_object(&self, calendar: &str, id: &str) -> Result<CalendarObject, CalendarError> {
         nonempty(calendar)?;
         nonempty(id)?;
-        #[derive(Deserialize)]
-        struct Output {
-            contents: String,
-            events: Vec<parse::Row>,
+        let url = dav::resource_url(&self.home, calendar, id)?;
+        let resp = self.transport.request("GET", url.as_str(), &[], None)?;
+        match resp.status {
+            200 => {}
+            404 => {
+                return Err(CalendarError::NotFound(
+                    "server object is absent; refresh the calendar".into(),
+                ))
+            }
+            status => {
+                return Err(CalendarError::Service(format!(
+                    "CalDAV GET failed with HTTP {status}"
+                )))
+            }
         }
-        let output: Output = self.command(vec![
-            "event".into(),
-            "read".into(),
-            format!("--calendar={calendar}"),
-            "--".into(),
-            id.into(),
-        ])?;
-        if output.events.is_empty() {
-            // A VTODO: the component-agnostic item API reads any component by id. `event
-            // read` is VEVENT-only by design, so an empty events list means the object
-            // holds another component kind (or none at all).
-            #[derive(Deserialize)]
-            struct Item {
-                #[serde(default)]
-                contents: String,
-                #[serde(default)]
-                etag: Option<String>,
+        let revision = resp.etag;
+        let raw = resp.body;
+        let parsed_cal = todo::calendar_object(&raw)?;
+        if !parsed_cal.journals.is_empty()
+            || (!parsed_cal.todos.is_empty() && !parsed_cal.events.is_empty())
+        {
+            return Err(time::invalid(
+                "object mixes components; only VEVENT and VTODO are understood",
+            ));
+        }
+        if !parsed_cal.todos.is_empty() {
+            let mut master = todo::todo(&raw, calendar, id, Some(self.config.timezone.as_str()))?;
+            master.revision = revision.clone();
+            let mut overrides =
+                todo::overrides(&raw, calendar, Some(self.config.timezone.as_str()))?;
+            for item in &mut overrides {
+                item.revision = revision.clone();
             }
-            let item: Item = self.command(vec![
-                "item".into(),
-                "read".into(),
-                format!("--calendar={calendar}"),
-                "--".into(),
-                id.into(),
-            ])?;
-            let mut parsed = todo::todo(
-                &item.contents,
-                calendar,
-                id,
-                Some(self.config.timezone.as_str()),
-            )?;
-            // `item read` reports the ETag beside the contents; the parsed item carries it
-            // so conditional writes and read-backs work exactly as events do.
-            parsed.revision = item.etag.clone();
-            // A series (master plus RECURRENCE-ID overrides) is carried whole: the shared
-            // `CalendarObject` contract represents every component, and reads stay
-            // available while writes are gated by the one-component rule.
-            let mut overrides = todo::overrides(
-                &item.contents,
-                calendar,
-                Some(self.config.timezone.as_str()),
-            )?;
-            for event in &mut overrides {
-                event.revision = item.etag.clone();
-            }
-            let revision = item.etag.clone();
-            let mut events = vec![parsed];
+            let mut events = vec![master];
             events.append(&mut overrides);
             return Ok(CalendarObject {
                 id: id.into(),
                 calendar: calendar.into(),
                 revision,
                 events,
-                source: Some(item.contents),
+                source: Some(raw),
             });
         }
-        let events = output
-            .events
-            .into_iter()
-            .map(|row| {
-                if row.id != id {
-                    return Err(time::invalid(
-                        "calendar returned a different server object id",
-                    ));
-                }
-                row.event(
-                    calendar,
-                    &self.config.timezone,
-                    Some(output.contents.clone()),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let revision = events[0].revision.clone();
-        if events.iter().any(|e| e.revision != revision) {
-            return Err(time::invalid("inconsistent object revisions"));
+        if !parsed_cal.events.is_empty() {
+            let events = event::vevents(
+                &raw,
+                calendar,
+                id,
+                revision.clone(),
+                &self.config.timezone,
+                true,
+            )?;
+            return Ok(CalendarObject {
+                id: id.into(),
+                calendar: calendar.into(),
+                revision,
+                events,
+                source: Some(raw),
+            });
         }
-        Ok(CalendarObject {
-            id: id.into(),
-            calendar: calendar.into(),
-            revision,
-            events,
-            source: Some(output.contents),
-        })
+        Err(time::invalid("calendar object holds no VEVENT or VTODO"))
     }
+
     fn todos(&self, calendar: &str) -> Result<Census, CalendarError> {
         nonempty(calendar)?;
-        // The raw item census: every component kind, no server-side date filter (the
-        // CalDAV comp-filter couples a time-range to the component kind, and RFC 4791
-        // defines the overlap test against a component's own start and end, which a
-        // to-do without them would fail for the wrong reason). Complete or cancelled
-        // to-dos are included: the caller filters by status.
-        let items = self.raw_items(calendar)?;
-        // No cap on the census itself: a calendar of many old events and few to-dos is
-        // ordinary, and refusing it would fail every agenda. The subprocess stream cap
-        // (16 MiB) remains the hard bound on one response; a census that exceeds it fails
-        // loudly instead of truncating.
+        const BODY: &str = r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter></c:calendar-query>"#;
+        let items = self.calendar_query(calendar, BODY)?;
         let mut todos = Vec::new();
         let mut unreadable = Vec::new();
-        for item in items {
-            let raw = item.raw();
+        for (id, etag, raw) in items {
             let Some(raw) = raw else {
-                unreadable.push(item.id);
+                unreadable.push(id);
                 continue;
             };
             if todo::known_non_todo(&raw) {
                 continue;
             }
-            // One unreadable to-do never fails the census or the agenda: it is counted
-            // by id, so nothing disappears silently, and the rest of the list reads on.
-            match todo::todo(
-                &raw,
-                calendar,
-                &item.id,
-                Some(self.config.timezone.as_str()),
-            ) {
+            match todo::todo(&raw, calendar, &id, Some(self.config.timezone.as_str())) {
                 Ok(mut parsed) => {
-                    parsed.revision = item.etag;
+                    parsed.revision = etag;
                     todos.push(parsed);
                 }
-                Err(_) => unreadable.push(item.id),
+                Err(_) => unreadable.push(id),
             }
         }
         todos.sort_by(|a, b| a.uid.cmp(&b.uid));
         Ok(Census { todos, unreadable })
     }
+
     fn todos_batch(&self, calendars: &[&str]) -> Vec<Result<Census, CalendarError>> {
-        self.read_batch(
-            calendars,
-            |backend, calendar| backend.todos(calendar),
-            |reader, calendar| reader.todos(calendar),
-        )
+        self.read_batch(calendars, |b, cal| b.todos(cal))
     }
+
     fn create(&self, event: &Event, confirmed: bool) -> Result<CalendarMutation, CalendarError> {
         self.mutate_with(event, None, false, confirmed)
     }
+
     fn update(
         &self,
         event: &Event,
@@ -523,6 +630,7 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
     ) -> Result<CalendarMutation, CalendarError> {
         self.mutate_with(event, Some(revision), false, confirmed)
     }
+
     fn delete(
         &self,
         calendar: &str,
@@ -533,6 +641,7 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
         let event = self.checked_current_with(calendar, id, revision, confirmed)?;
         self.mutate_with(&event, Some(revision), true, confirmed)
     }
+
     fn free_busy(&self, from: &str, to: &str) -> Result<Vec<BusyInterval>, CalendarError> {
         time::range(from, to)?;
         let calendars: Vec<_> = self

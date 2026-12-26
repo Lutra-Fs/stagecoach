@@ -1,42 +1,9 @@
-use crate::{source, time, Calendula, CommandRunner};
-use serde::Deserialize;
+use crate::{dav, source, time, Calendula, DavTransport};
 use stagecoach_types::calendar::*;
 use std::time::Duration;
 
-const CREATE_READ_BACKOFF_MS: [u64; 3] = [500, 1500, 3000];
+const CREATE_READ_BACKOFF_MS: [u64; 3] = [250, 750, 1500];
 
-pub(crate) fn failure(bytes: &[u8]) -> CalendarError {
-    let value: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_default();
-    let code = value["code"].as_str();
-    let messages = value["error"].as_str().into_iter().chain(
-        value["sources"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str()),
-    );
-    // Pinned io-webdav 0.8 has no CalDAV error codes: match only its anchored
-    // source-chain messages, never arbitrary diagnostics or echoed event text.
-    let mut conflict = matches!(code, Some("precondition-failed" | "item-duplicate"));
-    let mut missing = false;
-    for message in messages {
-        conflict |= message == "WebDAV server returned HTTP 412"
-            || message.starts_with("WebDAV server returned HTTP 412:")
-            || message
-                .starts_with("WebDAV collection already holds a resource with the same UID (HTTP ");
-        missing |= message == "WebDAV server returned HTTP 404"
-            || message.starts_with("WebDAV server returned HTTP 404:");
-    }
-    if conflict {
-        CalendarError::Conflict(
-            "precondition failed; read the current object before choosing another action".into(),
-        )
-    } else if missing {
-        CalendarError::NotFound("server object is absent; refresh the calendar".into())
-    } else {
-        CalendarError::Service("calendula failed; inspect the calendar before retrying".into())
-    }
-}
 pub fn allow_delete(event: &Event) -> Result<(), CalendarError> {
     if event.component == Component::Todo {
         return Err(time::invalid("cancel the to-do by updating its status"));
@@ -44,10 +11,8 @@ pub fn allow_delete(event: &Event) -> Result<(), CalendarError> {
     Ok(())
 }
 
-/// A strong server ETag as calendula reports it: calendula strips the quotes when
-/// reading and adds them back when sending `--if-match`, so the bare form is the
-/// normal one; an already-quoted strong tag is accepted too. Weak tags, `*`, empty
-/// values and embedded quotes or line breaks are refused.
+/// Strong server ETag (bare or quoted). Weak tags, `*`, empty values and
+/// embedded quotes or line breaks are refused.
 pub fn revision(value: &str) -> Result<(), CalendarError> {
     let inner = match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
         Some(inner) => inner,
@@ -64,6 +29,7 @@ pub fn revision(value: &str) -> Result<(), CalendarError> {
     }
     Ok(())
 }
+
 pub fn single_with(object: CalendarObject, confirmed: bool) -> Result<Event, CalendarError> {
     if object.events.len() != 1 {
         return Err(time::invalid(
@@ -83,7 +49,8 @@ pub fn single_with(object: CalendarObject, confirmed: bool) -> Result<Event, Cal
     )?;
     Ok(event)
 }
-impl<R: CommandRunner> Calendula<R> {
+
+impl<T: DavTransport> Calendula<T> {
     pub(crate) fn checked_current_with(
         &self,
         calendar: &str,
@@ -92,14 +59,22 @@ impl<R: CommandRunner> Calendula<R> {
         confirmed: bool,
     ) -> Result<Event, CalendarError> {
         revision(expected)?;
+        let expected_norm = dav::normalize_etag(expected);
         let object = self.get_object(calendar, id)?;
-        if object.revision.as_deref() != Some(expected) {
+        if object
+            .revision
+            .as_deref()
+            .map(dav::normalize_etag)
+            .as_deref()
+            != Some(expected_norm.as_str())
+        {
             return Err(CalendarError::Conflict(
                 "object changed; read it again".into(),
             ));
         }
         single_with(object, confirmed)
     }
+
     pub(crate) fn mutate_with(
         &self,
         event: &Event,
@@ -123,10 +98,6 @@ impl<R: CommandRunner> Calendula<R> {
                     self.config.timezone
                 )));
             }
-            // A dated to-do's DUE is a floating date: the server reads it in the calendar's
-            // own zone, which for this adapter is the configured one, and the to-do reader
-            // records exactly that zone on the item (`timezone`). A to-do carries no date-only
-            // `start`, so the check above never reaches it and nothing further is needed here.
         }
         crate::nonempty(&event.calendar)?;
         source::allowed_with(event, confirmed)?;
@@ -152,84 +123,84 @@ impl<R: CommandRunner> Calendula<R> {
             )?,
         };
         source::validate_with(&raw, event, confirmed)?;
-        let verb = if delete {
-            "delete"
-        } else if expected.is_some() {
-            "update"
+
+        let object_id = if expected.is_some() || !event.id.trim().is_empty() {
+            event.id.clone()
         } else {
-            "create"
+            dav::resource_id_for_uid(&event.uid)
         };
-        let mut args = vec![
-            if event.component == Component::Todo || verb == "update" {
-                "item".into()
-            } else {
-                "event".into()
-            },
-            verb.into(),
-            format!("--calendar={}", event.calendar),
-        ];
-        if let Some(expected) = expected {
-            args.push(format!("--if-match={expected}"));
-        }
-        args.push("--".into());
-        if expected.is_some() {
-            args.push(event.id.clone());
-        }
-        if !delete {
-            args.push(raw.clone());
-        }
-        #[derive(Deserialize)]
-        struct Receipt {
-            id: String,
-            #[serde(default)]
-            queued: bool,
-        }
-        let native = expected
-            .filter(|_| !delete && event.component == Component::Todo)
-            .and_then(|tag| self.todo_put.as_ref()?.put(event, tag, &raw))
-            .map(|r| {
-                r.map(|()| Receipt {
-                    id: event.id.clone(),
-                    queued: false,
-                })
-            });
-        let receipt: Receipt = match native.unwrap_or_else(|| self.command(args)) {
-            Ok(r) => r,
-            Err(e @ CalendarError::Conflict(_)) => return Err(e),
-            Err(_) => {
-                return Ok(CalendarMutation::Unconfirmed {
-                    object_id: expected.map(|_| event.id.clone()),
-                })
-            }
+        let url = dav::resource_url(&self.home, &event.calendar, &object_id)?;
+
+        let resp = if delete {
+            let tag = dav::quoted_etag(expected.unwrap());
+            self.transport
+                .request("DELETE", url.as_str(), &[("If-Match", &tag)], None)
+        } else if let Some(expected) = expected {
+            let tag = dav::quoted_etag(expected);
+            self.transport.request(
+                "PUT",
+                url.as_str(),
+                &[
+                    ("Content-Type", "text/calendar; charset=utf-8"),
+                    ("If-Match", &tag),
+                ],
+                Some(&raw),
+            )
+        } else {
+            self.transport.request(
+                "PUT",
+                url.as_str(),
+                &[
+                    ("Content-Type", "text/calendar; charset=utf-8"),
+                    ("If-None-Match", "*"),
+                ],
+                Some(&raw),
+            )
         };
-        if receipt.id.is_empty() || (expected.is_some() && receipt.id != event.id) {
-            return Ok(CalendarMutation::Unconfirmed { object_id: None });
+
+        let resp =
+            match resp {
+                Ok(r) if (200..300).contains(&r.status) => r,
+                Ok(r) if r.status == 412 => return Err(CalendarError::Conflict(
+                    "precondition failed; read the current object before choosing another action"
+                        .into(),
+                )),
+                Ok(r) if r.status == 404 => {
+                    return Err(CalendarError::NotFound(
+                        "server object is absent; refresh the calendar".into(),
+                    ))
+                }
+                _ => {
+                    return Ok(CalendarMutation::Unconfirmed {
+                        object_id: expected.map(|_| object_id),
+                    })
+                }
+            };
+
+        if let Some(etag) = &resp.etag {
+            self.record_written_etag(&event.calendar, &object_id, etag);
         }
-        if receipt.queued {
-            return Ok(CalendarMutation::Queued {
-                object_id: receipt.id,
-            });
-        }
+
         if delete {
-            return match self.get_object(&event.calendar, &receipt.id) {
+            return match self.get_object(&event.calendar, &object_id) {
                 Err(CalendarError::NotFound(_)) => Ok(CalendarMutation::Applied {
-                    object_id: receipt.id,
+                    object_id,
                     event: None,
                 }),
                 _ => Ok(CalendarMutation::Unconfirmed {
-                    object_id: Some(receipt.id),
+                    object_id: Some(object_id),
                 }),
             };
         }
-        let mut object = self.get_object(&event.calendar, &receipt.id);
+
+        let mut object = self.get_object(&event.calendar, &object_id);
         if expected.is_none() {
-            // A newly assigned id can return 404 until the server exposes the object.
             for delay_ms in CREATE_READ_BACKOFF_MS {
                 if !matches!(object, Err(CalendarError::NotFound(_))) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(delay_ms));
-                object = self.get_object(&event.calendar, &receipt.id);
+                object = self.get_object(&event.calendar, &object_id);
             }
         }
         match object.and_then(|object| single_with(object, confirmed)) {
@@ -245,13 +216,16 @@ impl<R: CommandRunner> Calendula<R> {
                         .as_deref()
                         .is_some_and(|s| source::equivalent(s, &raw)) =>
             {
+                if let Some(etag) = &read.revision {
+                    self.record_written_etag(&event.calendar, &object_id, etag);
+                }
                 Ok(CalendarMutation::Applied {
-                    object_id: receipt.id,
+                    object_id,
                     event: Some(read),
                 })
             }
             _ => Ok(CalendarMutation::Unconfirmed {
-                object_id: Some(receipt.id),
+                object_id: Some(object_id),
             }),
         }
     }
@@ -261,10 +235,7 @@ fn same_fields(read: &Event, expected: &Event) -> bool {
     if read.component != expected.component {
         return false;
     }
-    // CLI rows collapse empty optional text to None; the full source must still match.
     let bounds = |e: &Event| time::event_bounds(e, e.timezone.as_deref()).ok();
-    // Date-times compared as instants, dates as dates: a value submitted as `…Z` and read
-    // back as `…+00:00` is the same to-do, and a date is never silently a datetime.
     let same_time = |a: &Option<EventTime>, b: &Option<EventTime>| match (a, b) {
         (None, None) => true,
         (Some(EventTime::Date(x)), Some(EventTime::Date(y))) => x == y,
@@ -320,7 +291,6 @@ mod revision_tests {
 
     #[test]
     fn the_atomic_gate_accepts_only_strong_tags() {
-        // Bare or quoted strong ETags; never a weak, wildcard, empty or malformed one.
         for good in ["2b1385244f719df9815065d0e9a352ab0c778524", "\"abc\""] {
             assert!(revision(good).is_ok(), "{good:?}");
         }

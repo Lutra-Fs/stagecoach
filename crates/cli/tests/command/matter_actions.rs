@@ -6,22 +6,35 @@ fn item(uid: &str, extra: &str) -> Value {
     json!({"id":format!("{uid}.ics"),"etag":"r1","contents":source})
 }
 
-fn fixture(school: Vec<Value>, waiting: Vec<Value>, outside: Vec<Value>) -> tempfile::TempDir {
+struct Fixture {
+    dir: tempfile::TempDir,
+    _dav: CalDavServer,
+}
+
+impl Fixture {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+fn fixture(school: Vec<Value>, waiting: Vec<Value>, outside: Vec<Value>) -> Fixture {
     let dir = setup(true);
     let path = dir.path();
+    let dav = CalDavServer::start(path);
     let config = path.join("stagecoach.toml");
     let mut raw = fs::read_to_string(&config).unwrap();
-    raw.push_str("\n[calendar]\nbinary='./calendar-fake'\ntimezone='UTC'\ntodo_list='Tasks'\nwaiting_list='Waiting'\n[matters]\nenabled=true\naction_lists=['Tasks','School']\n");
+    raw.push_str(&format!(
+        "\n[calendar]\nhome='{}'\nsecret_file='{}'\ntimezone='UTC'\ntodo_list='Tasks'\nwaiting_list='Waiting'\n[matters]\nenabled=true\naction_lists=['Tasks','School']\n",
+        dav.home,
+        dav.secret_file.display()
+    ));
     fs::write(config, raw).unwrap();
     fs::write(
         path.join("calendar.json"),
         json!({"Tasks":[],"School":school,"Waiting":waiting,"Other":outside}).to_string(),
     )
     .unwrap();
-    let binary = path.join("calendar-fake");
-    fs::write(&binary, include_str!("../fixtures/calendar.py")).unwrap();
-    fs::set_permissions(binary, fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+    Fixture { dir, _dav: dav }
 }
 
 fn seed(path: &Path, uid: &str, calendar: &str, row: &Value) {

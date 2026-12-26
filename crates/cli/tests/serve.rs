@@ -32,7 +32,8 @@ resource = "http://{address}/mcp"
 allowed_hosts = ["{address}"]
 allowed_subjects = ["owner"]
 [calendar]
-binary = "/nonexistent/calendar-must-not-be-contacted"
+home = "http://127.0.0.1:9/dav/"
+secret_file = "unused-caldav.secret"
 timezone = "UTC"
 "#
     )
@@ -89,20 +90,26 @@ fn serve_requires_valid_configuration_before_creating_database() {
         assert!(!dir.path().join("state.db").exists());
         assert!(String::from_utf8_lossy(&output.stderr).contains("allowed_subjects"));
     }
-    fs::write(&path, "[calendar]\nbinary = './bin/calendula'\ntimezone = 'Australia/Sydney'\naccount = 'personal'\n").unwrap();
+    fs::write(
+        &path,
+        "[calendar]\nhome = 'https://caldav.example.test/dav/'\nsecret_file = './caldav.secret'\ntimezone = 'Australia/Sydney'\n",
+    )
+    .unwrap();
     let loaded = Config::load(Some(&path)).unwrap();
     assert_eq!(
         Config::default().himalaya.binary,
         std::path::PathBuf::from("/opt/stagecoach/tools/bin/himalaya")
     );
     let calendar = loaded.calendar.unwrap();
-    assert_eq!(calendar.binary, dir.path().join("./bin/calendula"));
+    assert_eq!(calendar.secret_file, dir.path().join("./caldav.secret"));
     assert_eq!(calendar.backend().timezone, "Australia/Sydney");
     for text in [
         "[calendar]\n",
-        "[calendar]\ntimezone='Unknown/Place'",
-        "[calendar]\ntimezone='UTC'\ntimeout_seconds=0",
-        "[calendar]\ntimezone='UTC'\nunknown=true",
+        "[calendar]\nhome='https://caldav.example.test/dav/'\nsecret_file='s'\ntimezone='Unknown/Place'",
+        "[calendar]\nhome='http://remote.example.test/dav/'\nsecret_file='s'\ntimezone='UTC'",
+        "[calendar]\nhome='https://caldav.example.test/dav'\nsecret_file='s'\ntimezone='UTC'",
+        "[calendar]\nhome='https://caldav.example.test/dav/'\nsecret_file='s'\ntimezone='UTC'\ntimeout_seconds=0",
+        "[calendar]\nhome='https://caldav.example.test/dav/'\nsecret_file='s'\ntimezone='UTC'\nunknown=true",
     ] {
         fs::write(&path, text).unwrap();
         let output = command(dir.path(), &["serve", "--config", "config.toml"]);
@@ -112,11 +119,6 @@ fn serve_requires_valid_configuration_before_creating_database() {
         );
         assert!(!dir.path().join("state.db").exists());
     }
-    fs::write(&path, "[calendar]\ntimezone='UTC'\n").unwrap();
-    assert_eq!(
-        Config::load(Some(&path)).unwrap().calendar.unwrap().binary,
-        std::path::PathBuf::from("/opt/stagecoach/tools/bin/calendula")
-    );
     assert!(!dir.path().join("stagecoach.sqlite3").exists());
 }
 

@@ -108,7 +108,9 @@ pub fn busy_events(
 ) -> Result<Vec<BusyInterval>, CalendarError> {
     let mut intervals = Vec::new();
     for event in events {
-        if event.recurrence.is_some() {
+        if event.recurrence.as_deref() == Some("recurring series")
+            || (event.recurring && event.recurrence_id.is_none())
+        {
             return Err(invalid(
                 "recurring events need occurrence expansion before computing free time",
             ));

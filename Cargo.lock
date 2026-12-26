@@ -2675,19 +2675,23 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "stagecoach-calendula"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "ical",
+ "libc",
+ "roxmltree",
  "serde",
  "serde_json",
  "stagecoach-journal",
  "stagecoach-matters",
  "stagecoach-mcp",
- "stagecoach-process",
  "stagecoach-store",
  "stagecoach-sync",
  "stagecoach-types",
  "tempfile",
+ "ureq",
+ "url",
 ]
 
 [[package]]
@@ -2696,13 +2700,11 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-imap",
- "base64 0.22.1",
  "chrono",
  "futures-util",
  "libc",
  "mail-parser",
  "rand 0.8.8",
- "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2720,7 +2722,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
- "ureq",
  "url",
  "webpki-roots 1.0.12",
 ]

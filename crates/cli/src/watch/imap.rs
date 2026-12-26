@@ -217,7 +217,57 @@ impl MailFeeder {
                     next.known_uids.insert(uid, None);
                 }
             }
-            for chunk in added.chunks(16) {
+            // For Inbox, peek lightweight headers first so already-judged mail never
+            // downloads full bodies and attachments on cold start.
+            let mut need_body = Vec::new();
+            if self.sent {
+                need_body = added;
+            } else {
+                for chunk in added.chunks(64) {
+                    let ids = chunk
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let mut rows = timeout(
+                        IO,
+                        session.uid_fetch(
+                            ids,
+                            "(UID FLAGS BODY.PEEK[HEADER.FIELDS (Message-ID Date From Subject)])",
+                        ),
+                    )
+                    .await??;
+                    while let Some(row) = timeout(IO, rows.try_next()).await?? {
+                        let Some(uid) = row.uid.filter(|u| chunk.contains(u)) else {
+                            continue;
+                        };
+                        let Some(bytes) = row.header().or_else(|| row.body()) else {
+                            need_body.push(uid);
+                            continue;
+                        };
+                        if let Ok(peek) = parse(
+                            bytes,
+                            folder,
+                            uid,
+                            row.flags().any(|f| f == Flag::Seen),
+                            next.flagged.contains(&uid),
+                        ) {
+                            let mail_key = peek.envelope.key;
+                            if self
+                                .core
+                                .store()
+                                .verdict(&mail_key)?
+                                .is_some_and(|v| matches!(v.body, VerdictBody::Judged { .. }))
+                            {
+                                next.known_uids.insert(uid, Some(mail_key));
+                                continue;
+                            }
+                        }
+                        need_body.push(uid);
+                    }
+                }
+            }
+            for chunk in need_body.chunks(16) {
                 let ids = chunk
                     .iter()
                     .map(u32::to_string)
@@ -331,7 +381,11 @@ mod tests {
             } else if cmd.starts_with("UID FETCH ") {
                 assert!(!woke && cmd.contains("BODY.PEEK["));
                 let data = format!("Message-ID: <m{uid}@x>\r\nSubject: Check\r\n\r\n");
-                let part = if sent { "HEADER" } else { "" };
+                let part = if sent || cmd.contains("HEADER") {
+                    "HEADER"
+                } else {
+                    ""
+                };
                 reply = format!(
                     "* 1 FETCH (UID {uid} FLAGS (\\Flagged) BODY[{part}] {{{}}}\r\n{data})\r\n",
                     data.len()

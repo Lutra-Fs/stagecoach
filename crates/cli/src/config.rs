@@ -11,7 +11,6 @@ pub struct Config {
     pub database: PathBuf,
     pub watch: Watch,
     pub imap: Option<Imap>,
-    pub caldav: Option<CalDav>,
     pub allow_writes: bool,
     pub classifier: Option<ClassifierConfig>,
     pub decider: Option<stagecoach_judge::DeciderConfig>,
@@ -95,10 +94,11 @@ pub struct HimalayaConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CalendarConfig {
-    #[serde(default = "calendar_binary")]
-    pub binary: PathBuf,
-    pub account: Option<String>,
-    /// Required because Calendula does not return calendar timezone metadata.
+    /// CalDAV calendar-home-set URL ending in `/`.
+    pub home: String,
+    /// Private 0600 file with account login on line 1 and app password on line 2.
+    pub secret_file: PathBuf,
+    /// Fallback timezone for all-day events and floating to-do DUE dates.
     pub timezone: String,
     #[serde(default = "classifier_timeout")]
     pub timeout_seconds: u64,
@@ -115,14 +115,11 @@ pub struct CalendarConfig {
     #[serde(default)]
     pub mail_link: Option<String>,
 }
-fn calendar_binary() -> PathBuf {
-    "/opt/stagecoach/tools/bin/calendula".into()
-}
 impl CalendarConfig {
     pub fn backend(&self) -> stagecoach_calendula::Config {
         stagecoach_calendula::Config {
-            binary: self.binary.clone(),
-            account: self.account.clone(),
+            home: self.home.clone(),
+            secret_file: self.secret_file.clone(),
             timezone: self.timezone.clone(),
             timeout: Duration::from_secs(self.timeout_seconds),
         }
@@ -155,7 +152,6 @@ impl Default for Config {
             allow_writes: false,
             watch: Default::default(),
             imap: None,
-            caldav: None,
             classifier: None,
             decider: None,
             scorer: None,
@@ -211,7 +207,7 @@ impl Config {
         let base = file.parent().unwrap_or_else(|| Path::new("."));
         for file in [
             config.imap.as_mut().map(|i| &mut i.secret_file),
-            config.caldav.as_mut().map(|d| &mut d.secret_file),
+            config.calendar.as_mut().map(|c| &mut c.secret_file),
         ]
         .into_iter()
         .flatten()
@@ -231,11 +227,6 @@ impl Config {
             .filter(|p| p.components().count() > 1)
         {
             resolve_path(base, path);
-        }
-        if let Some(calendar) = &mut config.calendar {
-            if calendar.binary.is_relative() && calendar.binary.components().count() > 1 {
-                calendar.binary = base.join(&calendar.binary);
-            }
         }
         if config.notify.state_file.is_relative() {
             config.notify.state_file = base.join(&config.notify.state_file);
@@ -268,7 +259,7 @@ impl Config {
     pub(crate) fn build_watched_core(
         &self,
         store: stagecoach_store::SqliteStore,
-        dav: Option<crate::watch::CalDavFeeder>,
+        shared_calendar: Option<stagecoach_calendula::Calendula>,
     ) -> Result<stagecoach_mcp::core::Core, String> {
         self.validate()?;
         let mut core = stagecoach_mcp::core::Core::new(
@@ -293,12 +284,10 @@ impl Config {
         }
         if let Some(calendar) = &self.calendar {
             let lists = calendar.lists();
-            let backend = stagecoach_calendula::Calendula::new(calendar.backend())
-                .map_err(|e| e.to_string())?;
-            let backend = if let Some(d) = dav {
-                backend.with_todo_put(d)
-            } else {
-                backend
+            let backend = match shared_calendar {
+                Some(client) => client,
+                None => stagecoach_calendula::Calendula::new(calendar.backend())
+                    .map_err(|e| e.to_string())?,
             };
             core = core
                 .with_calendar(Box::new(backend), calendar.timezone.clone())
@@ -579,11 +568,4 @@ fn imap_port() -> u16 {
 }
 fn sent_folder() -> String {
     "Sent".into()
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CalDav {
-    pub secret_file: PathBuf,
-    pub collections: std::collections::BTreeMap<String, String>,
 }

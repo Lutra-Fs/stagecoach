@@ -107,19 +107,17 @@ timeout_seconds = 5
 # allowed_subjects = ["owner-sub-from-your-issuer"] # Required nonempty list; exact, case-sensitive JWT sub.
 
 # Optional calendar reads and conditional writes for MCP. Configure CalDAV separately.
-# Pinned 0.2.0 + master, rev 69ff1e5b1c6a5ed0f60fa805c7c4ab6e84a95f0b.
-# CARGO_BUILD_JOBS=2 cargo install --locked --git https://github.com/pimalaya/calendula --rev 69ff1e5b1c6a5ed0f60fa805c7c4ab6e84a95f0b --root /opt/stagecoach/tools
-# This adapter explicitly selects CalDAV; other Calendula backends are not supported.
+# Native CalDAV calendar backend (RFC 4791 + RFC 6578).
 # Omit this section to show "Calendar not configured".
 # Own-event writes are reversible. Current/proposed attendees require a pending human
 # confirmation outside run. Recurrence writes are refused; uncertain outcomes require inspection.
 # Writes require whole-second times; all-day events must use the timezone below.
 # Text line endings normalize to LF in previews and saved events.
 # [calendar]
-# binary = "/opt/stagecoach/tools/bin/calendula" # Also the default.
-# account = "personal"
+# home = "https://caldav.example.test/dav/calendars/user/you/"
+# secret_file = "caldav.secret" # 0600 regular file: login on line 1, app password on line 2.
 # timezone = "Australia/Sydney" # Required IANA zone for all calendars' all-day dates.
-# timeout_seconds = 60
+# timeout_seconds = 30
 # To-dos share the calendar write path: one item type (VEVENT or VTODO), same conditional
 # writes, undo and change sets; the agenda shows them in their own list, never busy.
 # Turning mail into a to-do is act({action:'todo',key,folder,due?}).
@@ -141,8 +139,7 @@ enabled = false
 # space = "personal"
 
 # Optional native feeds in serve. Requires allow_writes, classifier, calendar,
-# matters.enabled and at least one feed below. Keep the CLI adapters installed
-# for verified mutations, folder checks and periodic full reconciliation.
+# matters.enabled and at least one feed below. CalDAV delta watching reuses [calendar].
 [watch]
 enabled = false
 archive_mail_on_todo_done = false
@@ -150,17 +147,8 @@ reconcile_seconds = 3600
 
 # Each secret_file is a regular 0600 file outside the repository, no symlinks.
 # Two LF-terminated lines: account login, then the protocol's app password.
-# Both feeds and the CLI adapters must point to the same account.
 # [imap]
 # host = "imap.example.test"
 # port = 993
 # sent = "Sent"
 # secret_file = "imap.secret"
-
-# Use Calendula calendar IDs as keys and exact VTODO collection URLs with
-# trailing slashes as values. Discover these in your account's DAV directory.
-# [caldav]
-# secret_file = "caldav.secret"
-# [caldav.collections]
-# tasks = "https://dav.example.test/calendars/example/admin/"
-# waiting = "https://dav.example.test/calendars/example/waiting/"

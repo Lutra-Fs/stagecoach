@@ -36,7 +36,12 @@ fn current(
 ) -> Result<CalendarSnapshot, CalendarError> {
     validate_revision(revision)?;
     let object = backend.get_object(calendar, id)?;
-    if object.revision.as_deref() != Some(revision) {
+    if object
+        .revision
+        .as_deref()
+        .map(stagecoach_calendula::dav::normalize_etag)
+        != Some(stagecoach_calendula::dav::normalize_etag(revision))
+    {
         return Err(CalendarError::Conflict(
             "event changed; refresh it before writing".into(),
         ));
@@ -86,7 +91,12 @@ fn restored_target(
         };
         if before.event.calendar != event.calendar
             || before.event.id != id
-            || before.event.revision.as_deref() != Some(&revision)
+            || before
+                .event
+                .revision
+                .as_deref()
+                .map(stagecoach_calendula::dav::normalize_etag)
+                != Some(stagecoach_calendula::dav::normalize_etag(&revision))
             || !source::equivalent(&before.source, &expected.source)
         {
             continue;

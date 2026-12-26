@@ -845,18 +845,201 @@ fn briefing_opens_read_only_reports_frozen_records_and_defaults_matters_off() {
     assert!(!dir.path().join("calls").exists());
 }
 
+pub(super) struct CalDavServer {
+    pub home: String,
+    pub secret_file: std::path::PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    addr: std::net::SocketAddr,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CalDavServer {
+    pub(super) fn start(dir: &Path) -> Self {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let secret_file = dir.join("caldav.secret");
+        fs::write(&secret_file, "synthetic\nexample\n").unwrap();
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let root = dir.to_path_buf();
+        let thread = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                handle_caldav(&mut stream, &root);
+            }
+        });
+        Self {
+            home: format!("http://{addr}/dav/"),
+            secret_file,
+            stop,
+            addr,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for CalDavServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn handle_caldav(stream: &mut std::net::TcpStream, dir: &Path) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let (method, path) = (parts[0], parts[1]);
+    let mut headers = std::collections::HashMap::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let mut body_bytes = vec![0u8; len];
+    if len > 0 {
+        let _ = reader.read_exact(&mut body_bytes);
+    }
+    let body = String::from_utf8_lossy(&body_bytes).to_string();
+
+    if dir.join("check-completion-lock").exists() {
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("state.db.lock"))
+            .unwrap();
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            let _ = fs::write(dir.join("observed-lock-gap"), format!("{method} {path}"));
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+
+    let db_path = dir.join("calendar.json");
+    let mut items: Value = serde_json::from_slice(&fs::read(&db_path).unwrap()).unwrap();
+    let rel = path.strip_prefix("/dav/").unwrap_or("");
+    let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+
+    let (status, etag, resp_body) = match (method, segments.as_slice()) {
+        ("PROPFIND", []) => {
+            let mut xml = String::from(
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">"#,
+            );
+            for name in items.as_object().unwrap().keys() {
+                xml.push_str(&format!(
+                    r#"<d:response><d:href>/dav/{name}/</d:href><d:propstat><d:prop><d:displayname>{name}</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set></d:prop></d:propstat></d:response>"#
+                ));
+            }
+            xml.push_str("</d:multistatus>");
+            (207, None, xml)
+        }
+        ("REPORT", [cal]) => {
+            let mut xml = String::from(
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">"#,
+            );
+            if let Some(arr) = items.get(*cal).and_then(|v| v.as_array()) {
+                for row in arr {
+                    let id = row["id"].as_str().unwrap();
+                    let tag = row["etag"].as_str().unwrap();
+                    let raw =
+                        stagecoach_calendula::dav::xml_escape(row["contents"].as_str().unwrap());
+                    xml.push_str(&format!(
+                        r#"<d:response><d:href>/dav/{cal}/{id}</d:href><d:propstat><d:prop><d:getetag>"{tag}"</d:getetag><c:calendar-data>{raw}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                    ));
+                }
+            }
+            xml.push_str("</d:multistatus>");
+            (207, None, xml)
+        }
+        ("GET", [cal, id]) => {
+            if let Some(row) = items
+                .get(*cal)
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.iter().find(|r| r["id"].as_str() == Some(*id)))
+            {
+                let tag = if dir.join("simulate-conflict").exists() {
+                    "changed-on-phone".to_owned()
+                } else {
+                    row["etag"].as_str().unwrap().to_owned()
+                };
+                (200, Some(tag), row["contents"].as_str().unwrap().to_owned())
+            } else {
+                (404, None, String::new())
+            }
+        }
+        ("PUT", [cal, id]) => {
+            let arr = items.get_mut(*cal).and_then(|v| v.as_array_mut()).unwrap();
+            if let Some(row) = arr.iter_mut().find(|r| r["id"].as_str() == Some(*id)) {
+                let expected = format!("\"{}\"", row["etag"].as_str().unwrap());
+                if headers.get("if-match").map(String::as_str) != Some(expected.as_str()) {
+                    (412, None, String::new())
+                } else {
+                    let next_tag = format!("{}x", row["etag"].as_str().unwrap());
+                    row["contents"] = json!(body);
+                    row["etag"] = json!(next_tag);
+                    fs::write(&db_path, serde_json::to_string(&items).unwrap()).unwrap();
+                    (204, Some(next_tag), String::new())
+                }
+            } else {
+                arr.push(json!({"id": id, "etag": "r1", "contents": body}));
+                fs::write(&db_path, serde_json::to_string(&items).unwrap()).unwrap();
+                (201, Some("r1".into()), String::new())
+            }
+        }
+        _ => (404, None, String::new()),
+    };
+
+    let etag_hdr = etag
+        .map(|t| format!("ETag: \"{t}\"\r\n"))
+        .unwrap_or_default();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} Test\r\n{etag_hdr}Connection: close\r\nContent-Length: {}\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+}
+
 #[test]
 fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
     use stagecoach_calendula::testing::FakeCalendar;
     use stagecoach_journal::calendar::{execute_in_set, Write};
     let dir = setup(false);
     let path = dir.path();
+    let dav = CalDavServer::start(path);
     let config = path.join("stagecoach.toml");
     fs::write(
         &config,
         format!(
-            "{}\n[calendar]\nbinary='./calendar-fake'\ntimezone='UTC'\ntodo_list='Tasks'\nwaiting_list='Waiting'\n",
-            fs::read_to_string(&config).unwrap()
+            "{}\n[calendar]\nhome='{}'\nsecret_file='{}'\ntimezone='UTC'\ntodo_list='Tasks'\nwaiting_list='Waiting'\n",
+            fs::read_to_string(&config).unwrap(),
+            dav.home,
+            dav.secret_file.display()
         ),
     )
     .unwrap();
@@ -878,38 +1061,18 @@ fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
     execute_in_set(&backend, &store, Write::Create(todo), Some("partial")).unwrap();
     let made = backend.events.borrow()[0].clone();
     fs::write(
-        path.join("item.json"),
-        json!({"contents":made.source,"etag":made.revision,"events":[]}).to_string(),
+        path.join("calendar.json"),
+        json!({
+            "Tasks": [{"id": made.id, "etag": stagecoach_calendula::dav::normalize_etag(made.revision.as_deref().unwrap()), "contents": made.source.unwrap()}],
+            "Waiting": []
+        })
+        .to_string(),
     )
     .unwrap();
-    let script = path.join("calendar-fake");
-    fs::write(
-        &script,
-        r#"#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-p=Path("item.json")
-if "list" in sys.argv:
-    print(json.dumps({"calendars":[{"id":name,"name":name} for name in ["Tasks","Waiting"]]}))
-elif "update" in sys.argv:
-    assert '--if-match="r1"' in sys.argv and "STATUS:CANCELLED" in sys.argv[-1]
-    item=json.loads(p.read_text())
-    item.update(contents=sys.argv[-1],etag='"r2"')
-    p.write_text(json.dumps(item))
-    print(json.dumps({"id":sys.argv[-2]}))
-elif not p.exists():
-    print(json.dumps({"error":"operation failed","sources":["WebDAV server returned HTTP 404"]}))
-    sys.exit(1)
-else:
-    print(p.read_text())
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let result = value(command(path, &["undo", "partial", "--json"]), 0);
     assert_eq!(result["incomplete"], false);
     assert_eq!(fs::read_to_string(path.join("location")).unwrap(), "Inbox");
-    assert!(fs::read_to_string(path.join("item.json"))
+    assert!(fs::read_to_string(path.join("calendar.json"))
         .unwrap()
         .contains("STATUS:CANCELLED"));
     assert!(store
@@ -925,7 +1088,9 @@ fn public_undo_closes_published_matter_set_before_first_receipt() {
     let dir = setup(true);
     let config = dir.path().join("stagecoach.toml");
     let mut raw = fs::read_to_string(&config).unwrap();
-    raw.push_str("\n[calendar]\nbinary='./calendar-fake'\ntimezone='UTC'\n");
+    raw.push_str(
+        "\n[calendar]\nhome='http://127.0.0.1:9/dav/'\nsecret_file='unused'\ntimezone='UTC'\n",
+    );
     fs::write(config, raw).unwrap();
     let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
     let mail:Message=serde_json::from_value(json!({"envelope":{"key":"one","at":{"id":"1","folder":"Inbox"},"from_name":"A","from_addr":"a@x","subject":"Sign","date":"","seen":false,"flagged":false,"has_attachment":false},"body_text":"","attachments":[]})).unwrap();
@@ -965,6 +1130,8 @@ fn matter_list_groups_load_from_config_and_validate_resolved_roles() {
     text.push_str(
         r#"
 [calendar]
+home = "http://127.0.0.1:9/dav/"
+secret_file = "unused"
 timezone = "UTC"
 todo_list = "Tasks"
 waiting_list = "Waiting"

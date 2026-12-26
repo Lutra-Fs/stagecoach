@@ -71,10 +71,10 @@ Bind loopback behind a TLS reverse proxy preserving `Host`. Model-visible tools 
 ### Optional live sync
 
 Enable `[watch]` in the example configuration after checking a dry run. Use one
-`serve` process per database. Both native feeds must refer to the same account
-as the CLI adapters. Keep the login and app password in separate lines of a
-private 0600 file for each protocol. Configure only VTODO collections, keyed by
-their Calendula IDs. The server must support DAV sync-collection and IMAP IDLE.
+`serve` process per database. Keep the login and app password in separate lines
+of a private 0600 file. CalDAV delta watching reuses `[calendar]` directly
+(watching the configured to-do/waiting lists). The server must support DAV
+sync-collection and IMAP IDLE.
 
 The first scan reads Inbox, the latest 60 Sent headers and the configured lists.
 Subsequent scans compare UIDs and DAV revisions. A removed Inbox UID triggers

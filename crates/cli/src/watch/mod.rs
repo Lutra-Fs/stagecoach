@@ -3,8 +3,8 @@ mod dav;
 mod imap;
 use crate::config::Config;
 use anyhow::{ensure, Context, Result};
-pub(crate) use dav::CalDavFeeder;
 use serde::{Deserialize, Serialize};
+use stagecoach_calendula::Calendula;
 use stagecoach_mcp::core::Core;
 use stagecoach_types::{calendar::Event, *};
 use std::{
@@ -73,7 +73,7 @@ async fn emit(tx: &Sender, event: DomainEvent) -> Result<()> {
     );
     Ok(())
 }
-pub fn prepare(cfg: Arc<Config>) -> Result<Option<CalDavFeeder>> {
+pub fn prepare(cfg: Arc<Config>) -> Result<Option<Calendula>> {
     if !cfg.watch.enabled {
         return Ok(None);
     }
@@ -81,7 +81,7 @@ pub fn prepare(cfg: Arc<Config>) -> Result<Option<CalDavFeeder>> {
     ensure!(
         cfg.matters.enabled
             && cfg.watch.reconcile_seconds > 0
-            && (cfg.imap.is_some() || cfg.caldav.is_some()),
+            && (cfg.imap.is_some() || cfg.calendar.is_some()),
         "invalid watch configuration"
     );
     if let Some(i) = &cfg.imap {
@@ -94,10 +94,12 @@ pub fn prepare(cfg: Arc<Config>) -> Result<Option<CalDavFeeder>> {
             "invalid IMAP configuration"
         );
     }
-    cfg.caldav
-        .is_some()
-        .then(|| CalDavFeeder::new(cfg))
-        .transpose()
+    if let Some(c) = &cfg.calendar {
+        stagecoach_calendula::dav::read_secret(&c.secret_file).map_err(anyhow::Error::msg)?;
+        let client = Calendula::new(c.backend()).map_err(anyhow::Error::msg)?;
+        return Ok(Some(client));
+    }
+    Ok(None)
 }
 struct Reducer {
     core: Arc<Core>,
@@ -266,17 +268,20 @@ impl Reducer {
             DomainEvent::SentMailObserved(mut m) => {
                 m.body_text.clear();
                 m.attachments.clear();
+                let already_cached = store.sent_header(&m.envelope.key)?.is_some();
                 store.cache_sent_header(&m)?;
-                if !m.references.is_empty() || !m.in_reply_to.is_empty() {
+                if !already_cached && (!m.references.is_empty() || !m.in_reply_to.is_empty()) {
                     let parents = m
                         .in_reply_to
                         .iter()
                         .chain(&m.references)
                         .collect::<Vec<_>>();
                     if store.matters()?.iter().any(|r| {
-                        r.matter.keys.iter().any(|k| {
-                            k.kind == matter::KeyKind::Mid && parents.iter().any(|p| p.0 == k.value)
-                        })
+                        r.matter.state == matter::State::Open
+                            && r.matter.keys.iter().any(|k| {
+                                k.kind == matter::KeyKind::Mid
+                                    && parents.iter().any(|p| p.0 == k.value)
+                            })
                     }) {
                         open()?.apply_sent(vec![*m]).map_err(anyhow::Error::msg)?;
                     }
@@ -319,7 +324,7 @@ impl Reducer {
     }
 }
 
-pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<CalDavFeeder>) -> JoinSet<()> {
+pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<Calendula>) -> JoinSet<()> {
     let mut tasks = JoinSet::new();
     if !cfg.watch.enabled {
         return tasks;
@@ -391,11 +396,8 @@ pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<CalDavFeeder>) -> Jo
         }
     }
     if let Some(dav) = dav {
-        for (list, url) in &cfg.caldav.as_ref().unwrap().collections {
-            tasks.spawn(
-                dav.clone()
-                    .run(list.clone(), url.clone(), core.clone(), tx.clone()),
-            );
+        for list in dav::watched_lists(&cfg) {
+            tasks.spawn(dav::run(dav.clone(), list, core.clone(), tx.clone()));
         }
     }
     tasks.spawn(async move {

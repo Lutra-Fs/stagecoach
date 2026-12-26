@@ -27,6 +27,8 @@ pub(super) fn config() -> Config {
     toml::from_str(
         r#"
     [calendar]
+    home="http://127.0.0.1:9/dav/"
+    secret_file="unused"
     timezone="UTC"
     todo_list="Tasks"
     waiting_list="Waiting"
