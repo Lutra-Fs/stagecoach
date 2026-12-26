@@ -1408,6 +1408,12 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         fn matters(&self) -> stagecoach_types::anyhow_free::Result<Vec<matter::Record>> {
             self.inner.matters()
         }
+        fn matter(
+            &self,
+            uid: &str,
+        ) -> stagecoach_types::anyhow_free::Result<Option<matter::Record>> {
+            self.inner.matter(uid)
+        }
         fn matter_census(&self) -> stagecoach_types::anyhow_free::Result<matter::MatterCensus> {
             self.inner.matter_census()
         }
