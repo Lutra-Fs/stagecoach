@@ -466,6 +466,7 @@ impl Core {
         let mut undo_stop: Option<String> = None;
         // A pending event review is resolved by this call: its event exists, or its mail was filed.
         let mut event_created: Option<core::MailKey> = None;
+        let mut snapshots = FolderSnapshots::default();
         match input {
             ActInput::Archive { keys, folder }
             | ActInput::Trash { keys, folder }
@@ -513,6 +514,7 @@ impl Core {
                     &folder,
                     core::ARCHIVE,
                     &mut reasons,
+                    &mut snapshots,
                 )?;
             }
             // Trash is a move like any other: flagged mail and mail that is not where the
@@ -535,6 +537,7 @@ impl Core {
                     &folder,
                     core::TRASH,
                     &mut reasons,
+                    &mut snapshots,
                 )?;
             }
             ActInput::Move { keys, folder, to } => {
@@ -555,6 +558,7 @@ impl Core {
                     &folder,
                     &to,
                     &mut reasons,
+                    &mut snapshots,
                 )?;
             }
             ActInput::AnswerMatter {
@@ -718,7 +722,8 @@ impl Core {
             undo_note = parts.join("; ");
             undo_stop = stops.first().map(|(_, set)| set.clone());
         }
-        let mut result = change_set(&self.mail, store, &ctx.set_id, &ctx.subject)?;
+        let mut result =
+            change_set_with_snapshots(&self.mail, store, &ctx.set_id, &ctx.subject, snapshots)?;
         result.memory_pending = memory_pending.then_some(true);
         result.incomplete |= incomplete;
         for item in &mut result.changes {
@@ -758,13 +763,31 @@ fn offset(cursor: Option<&str>) -> Result<usize, FunctionError> {
         .map(|v| v.unwrap_or(0))
         .map_err(|_| FunctionError::InvalidArguments)
 }
-enum Authorization {
-    Refused(stagecoach_journal::MoveOutcome),
-    Failed,
+#[derive(Default)]
+struct FolderSnapshots {
+    folders: std::collections::HashMap<String, std::collections::HashSet<core::MailKey>>,
 }
-impl From<stagecoach_journal::MoveError> for Authorization {
-    fn from(_: stagecoach_journal::MoveError) -> Self {
-        Self::Failed
+impl FolderSnapshots {
+    fn insert(&mut self, folder: &str, keys: std::collections::HashSet<core::MailKey>) {
+        self.folders.insert(folder.to_owned(), keys);
+    }
+    fn contains(
+        &mut self,
+        mail: &dyn MailBackend,
+        folder: &str,
+        key: &core::MailKey,
+    ) -> Result<bool, FunctionError> {
+        if !self.folders.contains_key(folder) {
+            let keys = failed(mail.list(folder, usize::MAX))?
+                .into_iter()
+                .map(|e| e.key)
+                .collect();
+            self.folders.insert(folder.to_owned(), keys);
+        }
+        Ok(self
+            .folders
+            .get(folder)
+            .is_some_and(|keys| keys.contains(key)))
     }
 }
 /// Services already borrowed under Core's operation locks.
@@ -780,6 +803,7 @@ fn move_batch(
     from: &str,
     to: &str,
     reasons: &mut std::collections::BTreeMap<i64, String>,
+    snapshots: &mut FolderSnapshots,
 ) -> Result<bool, FunctionError> {
     let MoveBatch {
         mail,
@@ -793,97 +817,72 @@ fn move_batch(
     {
         return Err(FunctionError::InvalidArguments);
     }
-    let envelopes = failed(mail.list(from, usize::MAX))?;
-    let mut refused = false;
-    for key in keys {
-        let label = envelopes
-            .iter()
-            .find(|e| e.key.0 == key)
-            .map(|e| format!("{} — {} <{}>", e.subject, e.from_name, e.from_addr));
-        let key = core::MailKey(key);
-        let mover = Mover::new(mail, store, folders.iter().cloned())
-            .with_set(Some(&ctx.set_id), label.as_deref());
-        let mut authorize = || {
-            let at = mail
-                .find(from, &key)
-                .map_err(stagecoach_journal::MoveError::from)?;
-            let reason = if let Some(at) = &at {
-                let message = mail.read(at).map_err(stagecoach_journal::MoveError::from)?;
-                if message.envelope.key != key || message.envelope.at != *at {
-                    Some("Mail identity changed; refresh the plan.")
-                } else if from.eq_ignore_ascii_case(core::INBOX) && message.envelope.flagged {
-                    Some("flagged mail must stay in Inbox")
-                } else {
-                    None
-                }
-            } else {
-                Some("mail is absent from the planned source; refresh the plan")
-            };
-            if let Some(reason) = reason {
-                let id = store
-                    .record_rejected(stagecoach_types::MoveIntent {
-                        key: &key,
-                        from,
-                        to,
-                        via: "mcp",
-                        at: chrono::Utc::now().timestamp(),
-                        set_id: Some(&ctx.set_id),
-                        label: label.as_deref(),
-                    })
-                    .map_err(stagecoach_journal::MoveError::from)?;
-                return Err(Authorization::Refused(stagecoach_journal::MoveOutcome {
-                    move_id: Some(id),
-                    state: core::MoveState::Rejected,
-                    reason: Some(reason.into()),
-                }));
-            }
-            Ok(at.expect("authorized location"))
-        };
-        let result = match mover.move_authorized(&key, from, to, "mcp", &mut authorize) {
-            Ok(outcome) | Err(Authorization::Refused(outcome)) => Ok(outcome),
-            Err(Authorization::Failed) => Err(()),
-        };
-        match result {
-            Ok(o) if o.state == core::MoveState::Executed => (),
-            Ok(o) => {
-                if let (Some(id), Some(reason)) = (o.move_id, o.reason) {
-                    reasons.insert(id, reason);
-                }
-                if matches!(
-                    o.state,
-                    core::MoveState::Intent | core::MoveState::Unverified
-                ) {
-                    return Ok(true);
-                }
-                let record = failed(store.changes(Some(&ctx.set_id), &ctx.subject))?
-                    .into_iter()
-                    .find_map(|r| match r {
-                        core::ChangeRecord::Move(m) if Some(m.id) == o.move_id => Some(m),
-                        _ => None,
-                    })
-                    .ok_or(FunctionError::OperationFailed)?;
-                refused |= matches!(move_item(mail, record)?.outcome, ItemState::Refused);
-            }
-            Err(_) => return Ok(true),
-        }
+    let mail_keys: Vec<_> = keys.into_iter().map(core::MailKey).collect();
+    let mover = Mover::new(mail, store, folders.iter().cloned()).with_set(Some(&ctx.set_id), None);
+    let batch_outcome = match mover.move_batch_labeled(
+        &mail_keys,
+        from,
+        to,
+        "mcp",
+        |e| Some(format!("{} — {} <{}>", e.subject, e.from_name, e.from_addr)),
+        |_| Ok(()),
+    ) {
+        Ok(outcome) => outcome,
+        Err(_) => return Ok(true),
+    };
+    if let Some(source_keys) = batch_outcome.source_keys {
+        snapshots.insert(from, source_keys);
     }
-    Ok(refused)
+    if let Some(dest_keys) = batch_outcome.destination_keys {
+        snapshots.insert(to, dest_keys);
+    }
+    let mut incomplete = false;
+    for (key, outcome) in mail_keys.iter().zip(batch_outcome.outcomes) {
+        if outcome.state == core::MoveState::Executed {
+            continue;
+        }
+        if let (Some(id), Some(reason)) = (outcome.move_id, outcome.reason) {
+            reasons.insert(id, reason);
+        }
+        if matches!(
+            outcome.state,
+            core::MoveState::Intent | core::MoveState::Unverified
+        ) {
+            incomplete = true;
+            continue;
+        }
+        let item_state = classify_rejected(mail, snapshots, key, from, to)?;
+        incomplete |= matches!(item_state, ItemState::Refused);
+    }
+    Ok(incomplete)
 }
-fn move_item(mail: &dyn MailBackend, record: MoveRecord) -> Result<MoveItem, FunctionError> {
+fn classify_rejected(
+    mail: &dyn MailBackend,
+    snapshots: &mut FolderSnapshots,
+    key: &core::MailKey,
+    from: &str,
+    to: &str,
+) -> Result<ItemState, FunctionError> {
+    if from == to {
+        Ok(ItemState::Done)
+    } else if snapshots.contains(mail, from, key)? {
+        Ok(ItemState::Refused)
+    } else if snapshots.contains(mail, to, key)? {
+        Ok(ItemState::Done)
+    } else {
+        Ok(ItemState::Skipped)
+    }
+}
+fn move_item(
+    mail: &dyn MailBackend,
+    snapshots: &mut FolderSnapshots,
+    record: MoveRecord,
+) -> Result<MoveItem, FunctionError> {
     let outcome = match record.state {
         MoveState::Executed => ItemState::Done,
         MoveState::Intent | MoveState::Unverified => ItemState::Uncertain,
         MoveState::Rejected => {
-            let source = failed(mail.find(&record.from, &record.key))?;
-            if record.from == record.to
-                || (source.is_none() && failed(mail.find(&record.to, &record.key))?.is_some())
-            {
-                ItemState::Done
-            } else if source.is_none() {
-                ItemState::Skipped
-            } else {
-                ItemState::Refused
-            }
+            classify_rejected(mail, snapshots, &record.key, &record.from, &record.to)?
         }
     };
     Ok(MoveItem {
@@ -1280,6 +1279,16 @@ fn change_set(
     set: &str,
     subject: &str,
 ) -> Result<ChangeSet, FunctionError> {
+    change_set_with_snapshots(mail, store, set, subject, FolderSnapshots::default())
+}
+
+fn change_set_with_snapshots(
+    mail: &Mutex<Box<dyn MailBackend + Send>>,
+    store: &dyn Store,
+    set: &str,
+    subject: &str,
+    mut snapshots: FolderSnapshots,
+) -> Result<ChangeSet, FunctionError> {
     let all_rows = failed(store.changes(Some(set), subject))?;
     let claimed = claimed_matter_steps(&all_rows);
     let needs_mail = all_rows.iter().any(|row| {
@@ -1298,7 +1307,7 @@ fn change_set(
             match row {
                 core::ChangeRecord::Move(m) if m.set_id.as_deref() == Some(set) => {
                     if let Some(mail) = mail.as_deref() {
-                        records.push(move_item(&**mail, m)?);
+                        records.push(move_item(&**mail, &mut snapshots, m)?);
                     } else {
                         let outcome = match m.state {
                             MoveState::Executed => ItemState::Done,

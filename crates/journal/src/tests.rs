@@ -868,3 +868,157 @@ fn batch_verifies_each_intent_and_undoes_executed_members_without_body_reads() {
     }
     assert!(mail.read_calls().is_empty());
 }
+
+#[test]
+fn batch_labeled_preserves_per_item_labels_case_insensitive_inbox_and_exact_reasons() {
+    let store = SqliteStore::in_memory().unwrap();
+    let mut valid = message("INBOX", false);
+    valid.envelope.key = MailKey("valid@fixture".into());
+    valid.envelope.at.id = "1".into();
+    valid.envelope.subject = "Valid Mail".into();
+
+    let mut flagged = message("INBOX", true);
+    flagged.envelope.key = MailKey("flagged@fixture".into());
+    flagged.envelope.at.id = "2".into();
+    flagged.envelope.subject = "Flagged Mail".into();
+
+    let mut dup_src = message("INBOX", false);
+    dup_src.envelope.key = MailKey("dup@fixture".into());
+    dup_src.envelope.at.id = "3".into();
+    dup_src.envelope.subject = "Duplicate Mail".into();
+    let mut dup_dst = dup_src.clone();
+    dup_dst.envelope.at.folder = ARCHIVE.into();
+    dup_dst.envelope.at.id = "30".into();
+
+    let mut noop = message("INBOX", false);
+    noop.envelope.key = MailKey("noop@fixture".into());
+    noop.envelope.at.id = "4".into();
+    noop.envelope.subject = "Noop Mail".into();
+
+    let mut copy = message("INBOX", false);
+    copy.envelope.key = MailKey("copy@fixture".into());
+    copy.envelope.at.id = "5".into();
+    copy.envelope.subject = "Copy Mail".into();
+
+    let mail = FakeMail::new([valid, flagged, dup_src, dup_dst, noop, copy]);
+    let mover =
+        Mover::new(&mail, &store, ["INBOX".to_owned()]).with_set(Some("labeled"), Some("fallback"));
+
+    let keys = vec![
+        MailKey("valid@fixture".into()),
+        MailKey("flagged@fixture".into()),
+        MailKey("dup@fixture".into()),
+        MailKey("missing@fixture".into()),
+    ];
+    let batch = mover
+        .move_batch_labeled(
+            &keys,
+            "INBOX",
+            ARCHIVE,
+            "mcp",
+            |e| Some(format!("{} — {} <{}>", e.subject, e.from_name, e.from_addr)),
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(batch.outcomes[0].state, MoveState::Executed);
+    assert_eq!(batch.outcomes[0].reason, None);
+    assert_eq!(batch.outcomes[1].state, MoveState::Rejected);
+    assert_eq!(
+        batch.outcomes[1].reason.as_deref(),
+        Some("flagged mail must stay in Inbox")
+    );
+    assert_eq!(batch.outcomes[2].state, MoveState::Rejected);
+    assert_eq!(
+        batch.outcomes[2].reason.as_deref(),
+        Some("mail key already exists in destination; resolve the duplicate first")
+    );
+    assert_eq!(batch.outcomes[3].state, MoveState::Rejected);
+    assert_eq!(
+        batch.outcomes[3].reason.as_deref(),
+        Some("mail is absent from the planned source; refresh the plan")
+    );
+    let source_keys = batch.source_keys.as_ref().unwrap();
+    let dest_keys = batch.destination_keys.as_ref().unwrap();
+    assert!(!source_keys.contains(&MailKey("valid@fixture".into())));
+    assert!(dest_keys.contains(&MailKey("valid@fixture".into())));
+    assert!(source_keys.contains(&MailKey("flagged@fixture".into())));
+
+    let rows = store.recent_moves(10).unwrap();
+    let label_of = |key: &str| {
+        rows.iter()
+            .find(|r| r.key.0 == key)
+            .and_then(|r| r.label.clone())
+    };
+    assert_eq!(
+        label_of("valid@fixture").as_deref(),
+        Some("Valid Mail — Sender <sender@example.com>")
+    );
+    assert_eq!(
+        label_of("flagged@fixture").as_deref(),
+        Some("Flagged Mail — Sender <sender@example.com>")
+    );
+    assert_eq!(
+        label_of("dup@fixture").as_deref(),
+        Some("Duplicate Mail — Sender <sender@example.com>")
+    );
+    assert_eq!(label_of("missing@fixture").as_deref(), Some("fallback"));
+
+    // Invalid and identical folders match Mover::move_authorized reasons.
+    let invalid = mover
+        .move_batch_labeled(
+            &[MailKey("flagged@fixture".into())],
+            "INBOX",
+            "Unconfigured",
+            "mcp",
+            |_| None,
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        invalid.outcomes[0].reason.as_deref(),
+        Some("folder is not allowed; configure it before moving mail")
+    );
+    assert!(invalid.source_keys.is_none());
+    let same = mover
+        .move_batch_labeled(
+            &[MailKey("flagged@fixture".into())],
+            "INBOX",
+            "INBOX",
+            "mcp",
+            |_| None,
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(
+        same.outcomes[0].reason.as_deref(),
+        Some("source and destination are the same")
+    );
+    assert!(same.source_keys.is_none());
+
+    // Post-move Noop and Copy faults preserve exact Mover::execute reason strings.
+    mail.script(MoveFault::Noop);
+    mail.script(MoveFault::Copy);
+    let faults = mover
+        .move_batch_labeled(
+            &[
+                MailKey("noop@fixture".into()),
+                MailKey("copy@fixture".into()),
+            ],
+            "INBOX",
+            ARCHIVE,
+            "mcp",
+            |_| None,
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(faults.outcomes[0].state, MoveState::Rejected);
+    assert_eq!(
+        faults.outcomes[0].reason.as_deref(),
+        Some("mail remains in source; refresh the plan before retrying")
+    );
+    assert_eq!(faults.outcomes[1].state, MoveState::Unverified);
+    assert_eq!(
+        faults.outcomes[1].reason.as_deref(),
+        Some("mail is in both folders or neither; inspect the mailbox")
+    );
+}
