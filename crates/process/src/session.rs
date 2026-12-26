@@ -439,7 +439,7 @@ for line in sys.stdin:
 "#,
         );
         let session =
-            JsonSession::with_backoff(Duration::from_millis(40), Duration::from_millis(160));
+            JsonSession::with_backoff(Duration::from_millis(100), Duration::from_millis(200));
         let ok = cmd(&["--json"], &["ping"]);
         let crash = cmd(&["--json"], &["crash"]);
 
@@ -470,7 +470,7 @@ for line in sys.stdin:
         assert_eq!(fake.spawns(), 1);
 
         // After cooldown expires, REPL restarts and subsequent calls reuse the new PID.
-        thread::sleep(Duration::from_millis(60));
+        thread::sleep(Duration::from_millis(125));
         let v3 = parse_json(
             session
                 .run(&fake.path, &ok, Duration::from_secs(2), LIMIT)
@@ -518,61 +518,71 @@ for line in sys.stdin:
     print(json.dumps({'ok': True}), flush=True)
 "#,
         );
-        let session =
-            JsonSession::with_backoff(Duration::from_millis(30), Duration::from_millis(60));
+        let initial = Duration::from_millis(100);
+        let max = Duration::from_millis(200);
+        let session = JsonSession::with_backoff(initial, max);
         let hang = cmd(&["--json"], &["hang"]);
         let ok = cmd(&["--json"], &["ok"]);
 
-        // Failure 1 -> 30ms cooldown.
+        // Failure 1 -> 100ms cooldown.
+        let before = Instant::now();
         assert!(session
             .run(&fake.path, &hang, Duration::from_millis(40), LIMIT)
             .is_err());
+        let after = Instant::now();
         {
             let state = session.state.lock().unwrap();
-            assert!(matches!(
-                state.fallback,
-                FallbackState::Cooldown { failures: 1, .. }
-            ));
+            let FallbackState::Cooldown { until, failures } = state.fallback else {
+                panic!("expected Cooldown after failure 1");
+            };
+            assert_eq!(failures, 1);
+            assert!(until >= before + initial && until <= after + initial);
         }
         assert!(session
             .run(&fake.path, &ok, Duration::from_secs(1), LIMIT)
             .unwrap()
             .is_none());
 
-        // After 30ms, Failure 2 -> 60ms cooldown (doubled).
-        thread::sleep(Duration::from_millis(40));
+        // After 100ms, Failure 2 -> 200ms cooldown (doubled).
+        thread::sleep(Duration::from_millis(125));
+        let before = Instant::now();
         assert!(session
             .run(&fake.path, &hang, Duration::from_millis(40), LIMIT)
             .is_err());
+        let after = Instant::now();
         {
             let state = session.state.lock().unwrap();
-            assert!(matches!(
-                state.fallback,
-                FallbackState::Cooldown { failures: 2, .. }
-            ));
+            let FallbackState::Cooldown { until, failures } = state.fallback else {
+                panic!("expected Cooldown after failure 2");
+            };
+            assert_eq!(failures, 2);
+            assert!(until >= before + max && until <= after + max);
         }
-        // Still in 60ms cooldown at 30ms.
-        thread::sleep(Duration::from_millis(30));
+        // Still in 200ms cooldown at 25ms.
+        thread::sleep(Duration::from_millis(25));
         assert!(session
             .run(&fake.path, &ok, Duration::from_secs(1), LIMIT)
             .unwrap()
             .is_none());
 
-        // After 60ms total, Failure 3 -> still capped at 60ms.
-        thread::sleep(Duration::from_millis(40));
+        // After 200ms total, Failure 3 -> still capped at 200ms.
+        thread::sleep(Duration::from_millis(200));
+        let before = Instant::now();
         assert!(session
             .run(&fake.path, &hang, Duration::from_millis(40), LIMIT)
             .is_err());
+        let after = Instant::now();
         {
             let state = session.state.lock().unwrap();
-            assert!(matches!(
-                state.fallback,
-                FallbackState::Cooldown { failures: 3, .. }
-            ));
+            let FallbackState::Cooldown { until, failures } = state.fallback else {
+                panic!("expected Cooldown after failure 3");
+            };
+            assert_eq!(failures, 3);
+            assert!(until >= before + max && until <= after + max);
         }
 
-        // After 60ms cap, recovery resets state to Active and failures back to 1 on next error.
-        thread::sleep(Duration::from_millis(70));
+        // After 200ms cap, recovery resets state to Active and failures back to 1 on next error.
+        thread::sleep(Duration::from_millis(225));
         assert!(session
             .run(&fake.path, &ok, Duration::from_secs(1), LIMIT)
             .unwrap()
@@ -582,15 +592,18 @@ for line in sys.stdin:
             assert!(matches!(state.fallback, FallbackState::Active));
             assert!(state.ever_succeeded);
         }
+        let before = Instant::now();
         assert!(session
             .run(&fake.path, &hang, Duration::from_millis(40), LIMIT)
             .is_err());
+        let after = Instant::now();
         {
             let state = session.state.lock().unwrap();
-            assert!(matches!(
-                state.fallback,
-                FallbackState::Cooldown { failures: 1, .. }
-            ));
+            let FallbackState::Cooldown { until, failures } = state.fallback else {
+                panic!("expected Cooldown after post-recovery failure");
+            };
+            assert_eq!(failures, 1);
+            assert!(until >= before + initial && until <= after + initial);
         }
     }
 
@@ -605,7 +618,7 @@ sys.exit(2)
 "#,
         );
         let session =
-            JsonSession::with_backoff(Duration::from_millis(25), Duration::from_millis(50));
+            JsonSession::with_backoff(Duration::from_millis(100), Duration::from_millis(200));
         let args = cmd(&["--json"], &["list"]);
 
         // First attempt: early non-zero exit -> Cooldown (not Permanent yet).
@@ -620,7 +633,7 @@ sys.exit(2)
         assert_eq!(fake.spawns(), 1);
 
         // Second attempt after cooldown: second consecutive early non-zero exit -> Permanent.
-        thread::sleep(Duration::from_millis(35));
+        thread::sleep(Duration::from_millis(125));
         assert!(session
             .run(&fake.path, &args, Duration::from_secs(1), LIMIT)
             .is_err());
@@ -631,7 +644,7 @@ sys.exit(2)
         }
 
         // Even after waiting past max backoff, Permanent never spawns again.
-        thread::sleep(Duration::from_millis(70));
+        thread::sleep(Duration::from_millis(225));
         assert!(session
             .run(&fake.path, &args, Duration::from_secs(1), LIMIT)
             .unwrap()
@@ -655,18 +668,18 @@ for line in sys.stdin:
 "#,
         );
         let session =
-            JsonSession::with_backoff(Duration::from_millis(25), Duration::from_millis(50));
+            JsonSession::with_backoff(Duration::from_millis(100), Duration::from_millis(200));
         let hang = cmd(&["--json"], &["hang"]);
         let crash = cmd(&["--json"], &["crash"]);
         let ok = cmd(&["--json"], &["ok"]);
 
         // Two initial timeouts must NOT trigger Permanent fallback.
         assert!(session
-            .run(&fake.path, &hang, Duration::from_millis(30), LIMIT)
+            .run(&fake.path, &hang, Duration::from_millis(40), LIMIT)
             .is_err());
-        thread::sleep(Duration::from_millis(35));
+        thread::sleep(Duration::from_millis(125));
         assert!(session
-            .run(&fake.path, &hang, Duration::from_millis(30), LIMIT)
+            .run(&fake.path, &hang, Duration::from_millis(40), LIMIT)
             .is_err());
         {
             let state = session.state.lock().unwrap();
@@ -674,7 +687,7 @@ for line in sys.stdin:
         }
 
         // Recovery succeeds, setting ever_succeeded = true.
-        thread::sleep(Duration::from_millis(60));
+        thread::sleep(Duration::from_millis(225));
         assert!(session
             .run(&fake.path, &ok, Duration::from_secs(1), LIMIT)
             .unwrap()
@@ -684,7 +697,7 @@ for line in sys.stdin:
         assert!(session
             .run(&fake.path, &crash, Duration::from_secs(1), LIMIT)
             .is_err());
-        thread::sleep(Duration::from_millis(35));
+        thread::sleep(Duration::from_millis(125));
         assert!(session
             .run(&fake.path, &crash, Duration::from_secs(1), LIMIT)
             .is_err());
@@ -692,7 +705,7 @@ for line in sys.stdin:
             let state = session.state.lock().unwrap();
             assert!(matches!(state.fallback, FallbackState::Cooldown { .. }));
         }
-        thread::sleep(Duration::from_millis(60));
+        thread::sleep(Duration::from_millis(225));
         assert!(session
             .run(&fake.path, &ok, Duration::from_secs(1), LIMIT)
             .unwrap()
@@ -702,9 +715,12 @@ for line in sys.stdin:
     #[test]
     fn spawn_not_found_and_permission_denied_enter_permanent_fallback() {
         let session =
-            JsonSession::with_backoff(Duration::from_millis(10), Duration::from_millis(20));
+            JsonSession::with_backoff(Duration::from_millis(100), Duration::from_millis(200));
         let args = cmd(&["--json"], &["list"]);
-        let missing = std::env::temp_dir().join("stagecoach-does-not-exist-binary");
+        let missing = std::env::temp_dir().join(format!(
+            "stagecoach-does-not-exist-binary-{}",
+            std::process::id()
+        ));
 
         assert!(session
             .run(&missing, &args, Duration::from_secs(1), LIMIT)
@@ -736,7 +752,8 @@ for line in sys.stdin:
     print(json.dumps({'globals': sys.argv[1:-1], 'pid': os.getpid()}), flush=True)
 "#,
         );
-        let session = JsonSession::with_backoff(Duration::from_millis(10), Duration::from_secs(60));
+        let session =
+            JsonSession::with_backoff(Duration::from_millis(100), Duration::from_secs(60));
         let args_a = cmd(&["--json", "--account=a"], &["list"]);
         let args_b = cmd(&["--json", "--account=b"], &["list"]);
 
@@ -744,7 +761,7 @@ for line in sys.stdin:
         assert!(session
             .run(&unsupported.path, &args_a, Duration::from_secs(1), LIMIT)
             .is_err());
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(125));
         assert!(session
             .run(&unsupported.path, &args_a, Duration::from_secs(1), LIMIT)
             .is_err());
@@ -776,7 +793,7 @@ for line in sys.stdin:
         assert!(session
             .run(&unsupported.path, &args_a, Duration::from_secs(1), LIMIT)
             .is_err());
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(125));
         assert!(session
             .run(&unsupported.path, &args_a, Duration::from_secs(1), LIMIT)
             .is_err());
