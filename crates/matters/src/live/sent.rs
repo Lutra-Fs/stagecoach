@@ -1,5 +1,7 @@
 use super::*;
 
+const READ_WAVE_SIZE: usize = 16;
+
 /// Cache successful reads by message key. Only the current page participates in intake.
 pub fn read_sent(
     store: &dyn Store,
@@ -23,14 +25,14 @@ pub fn read_sent(
             misses.push((idx, env));
         }
     }
-    if !misses.is_empty() {
-        let locations: Vec<_> = misses.iter().map(|(_, env)| env.at.clone()).collect();
+    for wave in misses.chunks(READ_WAVE_SIZE) {
+        let locations: Vec<_> = wave.iter().map(|(_, env)| env.at.clone()).collect();
         let reads = backend.read_batch(&locations);
-        if reads.len() != misses.len() {
+        if reads.len() != wave.len() {
             return Err("incomplete mail read batch".into());
         }
         let mut to_cache = Vec::new();
-        for ((idx, env), result) in misses.into_iter().zip(reads) {
+        for ((idx, env), result) in wave.iter().zip(reads) {
             let mut message = match result {
                 Ok(m) if m.envelope.key == env.key && m.envelope.at == env.at => m,
                 Err(stagecoach_types::BackendError::Service(e)) => {
@@ -49,7 +51,7 @@ pub fn read_sent(
             if !dry {
                 to_cache.push(message.clone());
             }
-            slots[idx] = Some(message);
+            slots[*idx] = Some(message);
         }
         if !dry && !to_cache.is_empty() {
             store.cache_sent_headers(&to_cache).map_err(fail)?;

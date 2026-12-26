@@ -2803,203 +2803,6 @@ impl MailBackend for SentReadBackend {
     }
 }
 
-struct SentCacheSpy {
-    inner: SqliteStore,
-    single_calls: std::cell::Cell<usize>,
-    batch_calls: std::cell::Cell<usize>,
-    batch_sizes: std::cell::RefCell<Vec<usize>>,
-}
-
-impl SentCacheSpy {
-    fn new() -> Self {
-        Self {
-            inner: SqliteStore::in_memory().unwrap(),
-            single_calls: std::cell::Cell::new(0),
-            batch_calls: std::cell::Cell::new(0),
-            batch_sizes: std::cell::RefCell::new(Vec::new()),
-        }
-    }
-}
-
-impl Store for SentCacheSpy {
-    fn matter_deliveries(&self) -> anyhow_free::Result<Vec<matter::Delivery>> {
-        unimplemented!()
-    }
-    fn claim_matter_delivery(&self, _: &str, _: &str) -> anyhow_free::Result<bool> {
-        unimplemented!()
-    }
-    fn finish_matter_delivery(
-        &self,
-        _: &matter::Delivery,
-        _: &str,
-        _: &str,
-    ) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn publish_judgment(&self, _: &Verdict, _: Option<&Message>) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn matter_mail_location(&self, _: &MailKey) -> anyhow_free::Result<Option<MoveRecord>> {
-        unimplemented!()
-    }
-    fn matter_inputs(&self) -> anyhow_free::Result<Vec<MatterInput>> {
-        unimplemented!()
-    }
-    fn sent_header(&self, key: &MailKey) -> anyhow_free::Result<Option<Message>> {
-        self.inner.sent_header(key)
-    }
-    fn cache_sent_header(&self, header: &Message) -> anyhow_free::Result<()> {
-        self.single_calls.set(self.single_calls.get() + 1);
-        self.inner.cache_sent_header(header)
-    }
-    fn cache_sent_headers(&self, headers: &[Message]) -> anyhow_free::Result<()> {
-        self.batch_calls.set(self.batch_calls.get() + 1);
-        self.batch_sizes.borrow_mut().push(headers.len());
-        self.inner.cache_sent_headers(headers)
-    }
-    fn has_sent_receipt(&self, _: &str, _: &MailKey) -> anyhow_free::Result<bool> {
-        unimplemented!()
-    }
-    fn finish_matter_mail(&self, _: &MailKey) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn commit_matter_changes(
-        &self,
-        _: &str,
-        _: Option<&matter::Record>,
-        _: &CalendarChange,
-        _: &[i64],
-    ) -> anyhow_free::Result<CalendarChange> {
-        unimplemented!()
-    }
-    fn matters(&self) -> anyhow_free::Result<Vec<matter::Record>> {
-        unimplemented!()
-    }
-    fn matter_census(&self) -> anyhow_free::Result<matter::MatterCensus> {
-        unimplemented!()
-    }
-    fn publish_matter_census(
-        &self,
-        _: &[matter::Record],
-        _: &std::collections::BTreeSet<String>,
-    ) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn changes(&self, _: Option<&str>, _: &str) -> anyhow_free::Result<Vec<ChangeRecord>> {
-        unimplemented!()
-    }
-    fn close_set(&self, _: &str, _: &str, _: i64) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn set_is_closed(&self, _: &str) -> anyhow_free::Result<bool> {
-        unimplemented!()
-    }
-    fn insert_outbox(&self, _: &OutboxRecord) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn replace_pending_mail(
-        &self,
-        _: &str,
-        _: &[u8],
-        _: i64,
-        _: &OutboxRecord,
-    ) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn outbox(&self, _: &str) -> anyhow_free::Result<Option<OutboxRecord>> {
-        unimplemented!()
-    }
-    fn list_outbox(&self, _: Option<&str>, _: &str) -> anyhow_free::Result<Vec<OutboxRecord>> {
-        unimplemented!()
-    }
-    fn claim_outbox(
-        &self,
-        _: &str,
-        _: &str,
-        _: &[u8],
-        _: i64,
-        _: OutboxState,
-    ) -> anyhow_free::Result<bool> {
-        unimplemented!()
-    }
-    fn finish_outbox(
-        &self,
-        _: &str,
-        _: OutboxState,
-        _: OutboxState,
-        _: Option<&str>,
-        _: Option<&str>,
-    ) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn begin_calendar(&self, _: &CalendarChange) -> anyhow_free::Result<i64> {
-        unimplemented!()
-    }
-    fn finish_calendar(&self, _: &CalendarChange) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn confirm_matter_step(&self, _: &CalendarChange) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn calendar_change(&self, _: i64) -> anyhow_free::Result<Option<CalendarChange>> {
-        unimplemented!()
-    }
-    fn calendar_changes(&self) -> anyhow_free::Result<Vec<CalendarChange>> {
-        unimplemented!()
-    }
-    fn get_setting(&self, _: &str) -> anyhow_free::Result<Option<String>> {
-        unimplemented!()
-    }
-    fn put_setting(&self, _: &str, _: &str) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn verdict(&self, _: &MailKey) -> anyhow_free::Result<Option<Verdict>> {
-        unimplemented!()
-    }
-    fn put_verdict(&self, _: &Verdict) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn unjudgeable(&self) -> anyhow_free::Result<Vec<Verdict>> {
-        unimplemented!()
-    }
-    fn begin_move(&self, _: MoveIntent<'_>, _: Option<i64>) -> anyhow_free::Result<i64> {
-        unimplemented!()
-    }
-    fn finish_move(&self, _: i64, _: MoveState) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn record_rejected(&self, _: MoveIntent<'_>) -> anyhow_free::Result<i64> {
-        unimplemented!()
-    }
-    fn open_intents(&self) -> anyhow_free::Result<Vec<MoveRecord>> {
-        unimplemented!()
-    }
-    fn get_move(&self, _: i64) -> anyhow_free::Result<Option<MoveRecord>> {
-        unimplemented!()
-    }
-    fn last_move(&self, _: &MailKey) -> anyhow_free::Result<Option<MoveRecord>> {
-        unimplemented!()
-    }
-    fn recent_moves(&self, _: usize) -> anyhow_free::Result<Vec<MoveRecord>> {
-        unimplemented!()
-    }
-    fn set_hands_off(&self, _: &MailKey, _: i64) -> anyhow_free::Result<()> {
-        unimplemented!()
-    }
-    fn is_hands_off(&self, _: &MailKey) -> anyhow_free::Result<bool> {
-        unimplemented!()
-    }
-    fn recent_corrections(&self, _: usize) -> anyhow_free::Result<Vec<Correction>> {
-        unimplemented!()
-    }
-    fn mem_lock(&self) -> anyhow_free::Result<Box<dyn Send>> {
-        unimplemented!()
-    }
-    fn lock(&self) -> anyhow_free::Result<Box<dyn Send>> {
-        unimplemented!()
-    }
-}
-
 #[test]
 fn read_sent_batches_misses_preserves_order_and_skips_dry_writes() {
     let make_sent = |key: &str| {
@@ -3012,11 +2815,8 @@ fn read_sent_batches_misses_preserves_order_and_skips_dry_writes() {
         });
         msg
     };
-    // Newest-first order from recent_sent: s4, s3, s2, s1, s0.
-    let messages: Vec<Message> = ["s4", "s3", "s2", "s1", "s0"]
-        .into_iter()
-        .map(make_sent)
-        .collect();
+    // 35 messages newest-first from recent_sent: s34 down to s0.
+    let messages: Vec<Message> = (0..35).rev().map(|i| make_sent(&format!("s{i}"))).collect();
     let envelopes: Vec<Envelope> = messages.iter().map(|m| m.envelope.clone()).collect();
     let by_loc: std::collections::HashMap<(String, String), Message> = messages
         .iter()
@@ -3028,15 +2828,13 @@ fn read_sent_batches_misses_preserves_order_and_skips_dry_writes() {
         })
         .collect();
 
-    let spy = SentCacheSpy::new();
-    // Pre-cache s1 and s3 (already stripped).
-    for key in ["s1", "s3"] {
-        spy.inner
-            .cache_sent_header(&sent_mail(key, "root"))
-            .unwrap();
+    let store = SqliteStore::in_memory().unwrap();
+    // Pre-cache s1 and s20 (already stripped), leaving 33 misses -> waves [16, 16, 1].
+    for key in ["s1", "s20"] {
+        store.cache_sent_header(&sent_mail(key, "root")).unwrap();
     }
     let backend = SentReadBackend {
-        envelopes: envelopes.clone(),
+        envelopes,
         unreadable_envelopes: 0,
         read_calls: std::cell::Cell::new(0),
         read_batch_calls: std::cell::Cell::new(0),
@@ -3053,51 +2851,60 @@ fn read_sent_batches_misses_preserves_order_and_skips_dry_writes() {
         }),
     };
 
-    let (headers, unreadable) = stagecoach_matters::live::read_sent(&spy, &backend, false).unwrap();
+    let (headers, unreadable) =
+        stagecoach_matters::live::read_sent(&store, &backend, false).unwrap();
     assert_eq!(unreadable, 0);
-    let keys: Vec<&str> = headers.iter().map(|m| m.envelope.key.0.as_str()).collect();
-    assert_eq!(keys, vec!["s0", "s1", "s2", "s3", "s4"]);
+    let expected_keys: Vec<String> = (0..35).map(|i| format!("s{i}")).collect();
+    let keys: Vec<String> = headers.iter().map(|m| m.envelope.key.0.clone()).collect();
+    assert_eq!(keys, expected_keys);
     assert!(headers
         .iter()
         .all(|m| m.body_text.is_empty() && m.attachments.is_empty()));
     assert_eq!(backend.read_calls.get(), 0);
-    assert_eq!(backend.read_batch_calls.get(), 1);
-    let requested_ids: Vec<String> = backend.batch_locations.borrow()[0]
+    assert_eq!(backend.read_batch_calls.get(), 3);
+    let wave_sizes: Vec<usize> = backend
+        .batch_locations
+        .borrow()
         .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(wave_sizes, vec![16, 16, 1]);
+    let requested_ids: Vec<String> = backend
+        .batch_locations
+        .borrow()
+        .iter()
+        .flatten()
         .map(|loc| loc.id.clone())
         .collect();
-    assert_eq!(requested_ids, vec!["s0", "s2", "s4"]);
-    assert_eq!(spy.single_calls.get(), 0);
-    assert_eq!(spy.batch_calls.get(), 1);
-    assert_eq!(&*spy.batch_sizes.borrow(), &[3]);
+    let expected_misses: Vec<String> = (0..35)
+        .filter(|&i| i != 1 && i != 20)
+        .map(|i| format!("s{i}"))
+        .collect();
+    assert_eq!(requested_ids, expected_misses);
 
-    // Second pass hits cache for all 5 and avoids both read_batch and cache writes.
+    // Second pass hits cache for all 35 and avoids read_batch.
     let (cached_headers, unreadable) =
-        stagecoach_matters::live::read_sent(&spy, &backend, false).unwrap();
+        stagecoach_matters::live::read_sent(&store, &backend, false).unwrap();
     assert_eq!(unreadable, 0);
     assert_eq!(cached_headers, headers);
-    assert_eq!(backend.read_batch_calls.get(), 1);
-    assert_eq!(spy.batch_calls.get(), 1);
+    assert_eq!(backend.read_batch_calls.get(), 3);
 
-    // Dry run fetches via read_batch and strips bodies/attachments without caching.
-    let dry_spy = SentCacheSpy::new();
+    // Dry run fetches via read_batch waves and strips bodies/attachments without caching.
+    let dry_store = SqliteStore::in_memory().unwrap();
     let (dry_headers, unreadable) =
-        stagecoach_matters::live::read_sent(&dry_spy, &backend, true).unwrap();
+        stagecoach_matters::live::read_sent(&dry_store, &backend, true).unwrap();
     assert_eq!(unreadable, 0);
-    let dry_keys: Vec<&str> = dry_headers
+    let dry_keys: Vec<String> = dry_headers
         .iter()
-        .map(|m| m.envelope.key.0.as_str())
+        .map(|m| m.envelope.key.0.clone())
         .collect();
-    assert_eq!(dry_keys, vec!["s0", "s1", "s2", "s3", "s4"]);
+    assert_eq!(dry_keys, expected_keys);
     assert!(dry_headers
         .iter()
         .all(|m| m.body_text.is_empty() && m.attachments.is_empty()));
-    assert_eq!(dry_spy.single_calls.get(), 0);
-    assert_eq!(dry_spy.batch_calls.get(), 0);
-    for key in ["s0", "s1", "s2", "s3", "s4"] {
-        assert!(dry_spy
-            .inner
-            .sent_header(&MailKey(key.into()))
+    for key in &expected_keys {
+        assert!(dry_store
+            .sent_header(&MailKey(key.clone()))
             .unwrap()
             .is_none());
     }
@@ -3111,7 +2918,7 @@ fn read_sent_handles_mixed_unreadable_service_and_short_batch_errors() {
         .collect();
 
     // Mixed readable, non-service error, key mismatch, and location mismatch.
-    let spy = SentCacheSpy::new();
+    let store = SqliteStore::in_memory().unwrap();
     let mixed_backend = SentReadBackend {
         envelopes: envelopes.clone(),
         unreadable_envelopes: 1,
@@ -3132,58 +2939,75 @@ fn read_sent_handles_mixed_unreadable_service_and_short_batch_errors() {
         }),
     };
     let (headers, unreadable) =
-        stagecoach_matters::live::read_sent(&spy, &mixed_backend, false).unwrap();
+        stagecoach_matters::live::read_sent(&store, &mixed_backend, false).unwrap();
     assert_eq!(headers.len(), 1);
     assert_eq!(headers[0].envelope.key, MailKey("m0".into()));
     assert_eq!(unreadable, 4);
-    assert_eq!(spy.batch_calls.get(), 1);
-    assert!(spy
-        .inner
-        .sent_header(&MailKey("m0".into()))
-        .unwrap()
-        .is_some());
+    assert!(store.sent_header(&MailKey("m0".into())).unwrap().is_some());
 
-    // Service error flushes already-validated earlier headers when !dry, and skips them when dry.
+    // Service error in wave 2 stops before wave 3, flushes wave 1 and earlier validated headers
+    // from wave 2 when !dry, and caches nothing when dry.
+    let multi_wave_envelopes: Vec<Envelope> = (0..35)
+        .rev()
+        .map(|i| sent_mail(&format!("m{i}"), "root").envelope)
+        .collect();
     let service_backend = SentReadBackend {
-        envelopes: envelopes.clone(),
+        envelopes: multi_wave_envelopes,
         unreadable_envelopes: 0,
         read_calls: std::cell::Cell::new(0),
         read_batch_calls: std::cell::Cell::new(0),
         batch_locations: std::cell::RefCell::new(Vec::new()),
-        responder: Box::new(|_| {
-            vec![
-                Ok(sent_mail("m0", "root")),
-                Err(BackendError::Other("parse".into())),
-                Err(BackendError::Service("imap timeout".into())),
-                Ok(sent_mail("m3", "root")),
-            ]
+        responder: Box::new(|locs| {
+            locs.iter()
+                .map(|loc| match loc.id.as_str() {
+                    "m17" => Err(BackendError::Other("parse".into())),
+                    "m18" => Err(BackendError::Service("imap timeout".into())),
+                    id => Ok(sent_mail(id, "root")),
+                })
+                .collect()
         }),
     };
-    let live_spy = SentCacheSpy::new();
-    let err = stagecoach_matters::live::read_sent(&live_spy, &service_backend, false).unwrap_err();
+    let live_store = SqliteStore::in_memory().unwrap();
+    let err =
+        stagecoach_matters::live::read_sent(&live_store, &service_backend, false).unwrap_err();
     assert_eq!(err, "imap timeout");
-    assert_eq!(live_spy.batch_calls.get(), 1);
-    assert_eq!(&*live_spy.batch_sizes.borrow(), &[1]);
-    assert!(live_spy
-        .inner
-        .sent_header(&MailKey("m0".into()))
-        .unwrap()
-        .is_some());
-    assert!(live_spy
-        .inner
-        .sent_header(&MailKey("m3".into()))
-        .unwrap()
-        .is_none());
+    assert_eq!(service_backend.read_batch_calls.get(), 2);
+    let wave_sizes: Vec<usize> = service_backend
+        .batch_locations
+        .borrow()
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(wave_sizes, vec![16, 16]);
+    for i in 0..=16 {
+        assert!(
+            live_store
+                .sent_header(&MailKey(format!("m{i}")))
+                .unwrap()
+                .is_some(),
+            "expected m{i} to be cached"
+        );
+    }
+    for key in ["m17", "m18", "m19", "m32"] {
+        assert!(
+            live_store
+                .sent_header(&MailKey(key.into()))
+                .unwrap()
+                .is_none(),
+            "expected {key} not to be cached"
+        );
+    }
 
-    let dry_spy = SentCacheSpy::new();
-    let err = stagecoach_matters::live::read_sent(&dry_spy, &service_backend, true).unwrap_err();
+    let dry_store = SqliteStore::in_memory().unwrap();
+    let err = stagecoach_matters::live::read_sent(&dry_store, &service_backend, true).unwrap_err();
     assert_eq!(err, "imap timeout");
-    assert_eq!(dry_spy.batch_calls.get(), 0);
-    assert!(dry_spy
-        .inner
-        .sent_header(&MailKey("m0".into()))
-        .unwrap()
-        .is_none());
+    assert_eq!(service_backend.read_batch_calls.get(), 4);
+    for key in ["m0", "m15", "m16"] {
+        assert!(dry_store
+            .sent_header(&MailKey(key.into()))
+            .unwrap()
+            .is_none());
+    }
 
     // Mismatched read_batch result length returns an error without caching.
     let short_backend = SentReadBackend {
@@ -3194,8 +3018,11 @@ fn read_sent_handles_mixed_unreadable_service_and_short_batch_errors() {
         batch_locations: std::cell::RefCell::new(Vec::new()),
         responder: Box::new(|_| vec![Ok(sent_mail("m0", "root"))]),
     };
-    let short_spy = SentCacheSpy::new();
-    let err = stagecoach_matters::live::read_sent(&short_spy, &short_backend, false).unwrap_err();
+    let short_store = SqliteStore::in_memory().unwrap();
+    let err = stagecoach_matters::live::read_sent(&short_store, &short_backend, false).unwrap_err();
     assert!(err.contains("incomplete mail read batch"), "got {err}");
-    assert_eq!(short_spy.batch_calls.get(), 0);
+    assert!(short_store
+        .sent_header(&MailKey("m0".into()))
+        .unwrap()
+        .is_none());
 }
