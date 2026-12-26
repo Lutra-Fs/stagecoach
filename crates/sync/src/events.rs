@@ -4,7 +4,7 @@ use stagecoach_matters::live::{resolve_list, IntakeOutcome};
 use stagecoach_types::{calendar::*, OpLockGuard, Verdict, VerdictBody};
 use std::collections::HashSet;
 
-pub(crate) struct EventIntake<'a> {
+pub struct EventIntake<'a> {
     backend: &'a dyn CalendarBackend,
     destination: &'a str,
     zone: &'a str,

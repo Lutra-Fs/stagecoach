@@ -1,11 +1,11 @@
-use stagecoach_cli::{config::Config, configured_sync, matters, output, undo};
+use stagecoach_cli::{config::Config, configured_sync_with_rejudge, matters, output, undo};
 use stagecoach_notify::Notifier;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::Notify;
 use std::path::PathBuf;
 
 const USAGE: &str = "stagecoach serve [--config PATH]
-stagecoach sync [--dry-run] [--verbose] [--json] [--config PATH]
+stagecoach sync [--dry-run] [--rejudge] [--verbose] [--json] [--config PATH]
 stagecoach matters --json [--config PATH]
 stagecoach matters complete <uid> [--json] [--config PATH]
 stagecoach matters answer <uid> <question-id> <answer> [--json] [--config PATH]
@@ -26,7 +26,7 @@ fn execute() -> Result<i32, String> {
         return Err(USAGE.into());
     }
     let mut verbose = false;
-    let (mut dry_run, mut json) = (false, false);
+    let (mut dry_run, mut rejudge, mut json) = (false, false, false);
     let (mut path, mut id) = (None, None);
     let mut args = args.peekable();
     let subcommand = if command == "matters" {
@@ -54,6 +54,8 @@ fn execute() -> Result<i32, String> {
     while let Some(arg) = args.next() {
         if arg == "--dry-run" && command == "sync" && !dry_run {
             dry_run = true;
+        } else if arg == "--rejudge" && command == "sync" && !rejudge {
+            rejudge = true;
         } else if arg == "--verbose" && command == "sync" && !verbose {
             verbose = true;
         } else if arg == "--json" && command != "serve" && !json {
@@ -131,7 +133,7 @@ fn execute() -> Result<i32, String> {
         }
         "undo" => undo::configured(&cfg, store, &id.unwrap())?,
         _ => {
-            let report = configured_sync(&cfg, &store, dry_run);
+            let report = configured_sync_with_rejudge(&cfg, &store, dry_run, rejudge);
             for error in &report.errors {
                 eprintln!("{error}");
             }

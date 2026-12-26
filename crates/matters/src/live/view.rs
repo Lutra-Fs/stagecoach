@@ -187,6 +187,9 @@ mod tests {
         fn calendars(&self) -> Result<Vec<Calendar>, CalendarError> {
             Ok(vec![])
         }
+        fn event_uids(&self, _: &str) -> Result<std::collections::HashSet<String>, CalendarError> {
+            Ok(Default::default())
+        }
         fn has_event_uid(&self, _: &str, _: &str) -> Result<bool, CalendarError> {
             Ok(false)
         }

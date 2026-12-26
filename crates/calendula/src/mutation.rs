@@ -184,7 +184,16 @@ impl<R: CommandRunner> Calendula<R> {
             #[serde(default)]
             queued: bool,
         }
-        let receipt: Receipt = match self.command(args) {
+        let native = expected
+            .filter(|_| !delete && event.component == Component::Todo)
+            .and_then(|tag| self.todo_put.as_ref()?.put(event, tag, &raw))
+            .map(|r| {
+                r.map(|()| Receipt {
+                    id: event.id.clone(),
+                    queued: false,
+                })
+            });
+        let receipt: Receipt = match native.unwrap_or_else(|| self.command(args)) {
             Ok(r) => r,
             Err(e @ CalendarError::Conflict(_)) => return Err(e),
             Err(_) => {

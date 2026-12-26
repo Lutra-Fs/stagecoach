@@ -5,11 +5,26 @@ impl Session<'_> {
         &mut self,
         mut locate: impl FnMut(&stagecoach_types::MailKey) -> Result<Option<String>>,
     ) -> Result<()> {
+        self.reconcile_locations(None, &mut locate)
+    }
+    pub fn reconcile_mail_locations_for(
+        &mut self,
+        key: &MailKey,
+        mut locate: impl FnMut(&MailKey) -> Result<Option<String>>,
+    ) -> Result<()> {
+        self.reconcile_locations(Some(key), &mut locate)
+    }
+    fn reconcile_locations(
+        &mut self,
+        key: Option<&MailKey>,
+        locate: &mut impl FnMut(&MailKey) -> Result<Option<String>>,
+    ) -> Result<()> {
         let candidates: Vec<_> = self
             .records
             .values()
             .filter(|r| {
-                r.matter.state == State::Open
+                key.is_none_or(|k| r.matter.mails.iter().any(|m| &m.key == k))
+                    && r.matter.state == State::Open
                     && self.in_scope(r)
                     && !self.unresolved.contains(&r.matter.uid)
                     && !r.matter.mails.is_empty()
@@ -28,6 +43,7 @@ impl Session<'_> {
                     .find(|m| m.key == linked.key.0);
                 let folder = match locate(&linked.key) {
                     Ok(folder) => folder,
+                    Err(error) if key.is_some() => return Err(error),
                     Err(error) => {
                         self.plan.push(format!(
                             "Defer matter {uid}: mailbox lookup failed: {error}"

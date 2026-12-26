@@ -68,6 +68,26 @@ stagecoach serve --config ~/.config/stagecoach/stagecoach.toml
 
 Bind loopback behind a TLS reverse proxy preserving `Host`. Model-visible tools are `status`, `search`, `read`, `agenda`, `changes`, `query`, `act`, `run`, `draft`, and `send` (`apply` is app-only). One `status` call answers what needs a decision: `needs_you` and `decisions` count it and the groups list it. `draft` saves a reversible draft; `send` prepares an irreversible send that waits in the outbox for the user to confirm in the card or via elicitation (15-minute expiry). Event candidates a mail proposes are recorded as `event_reviews` until the event is created or the mail is filed; such mail is never filed automatically.
 
+### Optional live sync
+
+Enable `[watch]` in the example configuration after checking a dry run. Use one
+`serve` process per database. Both native feeds must refer to the same account
+as the CLI adapters. Keep the login and app password in separate lines of a
+private 0600 file for each protocol. Configure only VTODO collections, keyed by
+their Calendula IDs. The server must support DAV sync-collection and IMAP IDLE.
+
+The first scan reads Inbox, the latest 60 Sent headers and the configured lists.
+Subsequent scans compare UIDs and DAV revisions. A removed Inbox UID triggers
+a check of Archive and monitored folders before any cancellation. Deleting a
+to-do triggers the existing list and transfer checks. Phone completion clears
+the question and queues memory delivery. Optional archiving is off by default.
+
+The built-in reconciliation interval defaults to one hour. Avoid scheduling a
+second hourly pass alongside it. To return to batch operation, disable watch,
+restart serve and resume your existing timer. The same v2 database works in
+both modes. Already-judged mail stays judged across policy changes unless you
+run `stagecoach sync --rejudge`.
+
 ## Develop & test
 
 Git hooks are the gate: `prek install -t pre-commit -t pre-push` once per clone (`uv tool install prek`). A commit checks what changed; a push runs `tools/gate.sh`, the same checks as CI. By hand:

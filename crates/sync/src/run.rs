@@ -61,6 +61,9 @@ pub struct Config {
     pub failure_ratio: f64,
     pub failure_min_attempts: usize,
     pub oldest_unjudged_hours: u64,
+    /// When false (default), already-judged mail keeps its verdict across policy
+    /// changes instead of re-entering the classification queue automatically.
+    pub rejudge: bool,
 }
 
 pub const DEFAULT_BATCH_CAP: usize = 100;
@@ -82,6 +85,7 @@ impl Default for Config {
             failure_ratio: 0.5,
             failure_min_attempts: 4,
             oldest_unjudged_hours: 48,
+            rejudge: false,
         }
     }
 }
@@ -268,6 +272,19 @@ enum WaveStep<'a> {
     Persist(Box<WavePersist<'a>>),
 }
 
+fn verdict_applies(
+    verdict: &Verdict,
+    policy: &str,
+    model: &str,
+    rejudge: bool,
+    settled: bool,
+) -> bool {
+    match verdict.body {
+        VerdictBody::Judged { .. } => !rejudge || settled || verdict.policy == policy,
+        VerdictBody::Unjudgeable { .. } => verdict.policy == policy && verdict.model == model,
+    }
+}
+
 fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Result<(), String> {
     if !cfg.failure_ratio.is_finite()
         || !(0.0..=1.0).contains(&cfg.failure_ratio)
@@ -319,12 +336,36 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             verdicts.insert(mail.key.clone(), v);
         }
     }
+    let mut settled_keys = std::collections::HashSet::new();
+    if cfg.rejudge {
+        for record in deps.store.matters().map_err(|e| e.to_string())? {
+            if record.matter.state != stagecoach_types::matter::State::Open {
+                for linked in record.matter.mails {
+                    settled_keys.insert(linked.key);
+                }
+            }
+        }
+        for mail in &inbox {
+            if deps
+                .store
+                .is_hands_off(&mail.key)
+                .map_err(|e| e.to_string())?
+            {
+                settled_keys.insert(mail.key.clone());
+            }
+        }
+    }
     let candidates: Vec<_> = inbox
         .iter()
         .map(|mail| {
             let verdict = verdicts.get(&mail.key).filter(|v| {
-                v.policy == policy
-                    && (!matches!(v.body, VerdictBody::Unjudgeable { .. }) || v.model == model)
+                verdict_applies(
+                    v,
+                    &policy,
+                    &model,
+                    cfg.rejudge,
+                    settled_keys.contains(&mail.key),
+                )
             });
             select::Candidate { mail, verdict }
         })
@@ -773,13 +814,18 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         .iter()
         .filter(|m| {
             !verdicts.get(&m.key).is_some_and(|v| {
-                v.policy == policy
-                    && match v.body {
-                        VerdictBody::Judged { .. } => true,
-                        // Backed-off unjudgeable mail is already tracked in `status`
-                        // and should not fire the unjudged backlog alert every hour.
-                        VerdictBody::Unjudgeable { retry_after, .. } => retry_after > cfg.now,
-                    }
+                verdict_applies(
+                    v,
+                    &policy,
+                    &model,
+                    cfg.rejudge,
+                    settled_keys.contains(&m.key),
+                ) && match v.body {
+                    VerdictBody::Judged { .. } => true,
+                    // Backed-off unjudgeable mail is already tracked in `status`
+                    // and should not fire the unjudged backlog alert every hour.
+                    VerdictBody::Unjudgeable { retry_after, .. } => retry_after > cfg.now,
+                }
             })
         })
         .filter_map(|m| time::epoch(&m.date))
@@ -809,7 +855,15 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         })?;
         let verdict = verdicts
             .get(&mail.key)
-            .filter(|v| v.policy == policy)
+            .filter(|v| {
+                verdict_applies(
+                    v,
+                    &policy,
+                    &model,
+                    cfg.rejudge,
+                    settled_keys.contains(&mail.key),
+                )
+            })
             .map(|v| &v.body);
         let input = |score| rules::Input {
             flagged: mail.flagged,

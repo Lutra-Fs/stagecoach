@@ -150,52 +150,8 @@ impl<'a> Session<'a> {
                 record.question = None;
                 session.unresolved.insert(uid);
             } else if let Some(todo) = listed {
-                if let Some(old) = &record.cache.todo {
-                    let expected = history.expected_fields(old, &todo);
-                    record.cache.owner_due |= expected.due != todo.due;
-                    record.cache.owner_description |=
-                        stagecoach_types::matter::reference::body(expected.description.as_deref())
-                            != stagecoach_types::matter::reference::body(
-                                todo.description.as_deref(),
-                            );
-                    if !record.same_step(&todo, roles[&todo.calendar]) {
-                        record.question = None;
-                        session
-                            .plan
-                            .push(format!("Read phone changes to {}", todo.title));
-                        record.cache.version = id();
-                    }
-                }
-                if record.calendar != todo.calendar {
-                    record.question = None;
-                }
-                record.cache.source = todo.source.clone();
-                record.matter.kind = roles[&todo.calendar];
-                let state = match todo.status.as_deref() {
-                    Some("COMPLETED") => State::Done,
-                    Some("CANCELLED") => State::Cancelled,
-                    _ => State::Open,
-                };
-                if state != State::Open && record.matter.state == State::Open {
-                    record.cache.outcomes.push(Outcome {
-                        receipt: history.closure_receipt(&todo),
-                        id: id(),
-                        description: format!(
-                            "{} was {} on the calendar",
-                            todo.title,
-                            todo.status.as_deref().unwrap()
-                        ),
-                        decision: false,
-                        status_changed: true,
-                    });
-                }
-                if state != State::Open || record.asks_about_deletion() {
-                    record.question = None;
-                }
-                record.matter.state = state;
-                record.calendar = todo.calendar.clone();
-                record.matter.title = todo.title.clone();
-                record.cache.todo = Some(todo);
+                let role = roles[&todo.calendar];
+                observe(&mut record, todo, role, &history, &mut session.plan);
             } else {
                 session.absent.insert(uid.clone());
                 session.unresolved.insert(uid.clone());
@@ -223,4 +179,118 @@ impl<'a> Session<'a> {
         }
         Ok(session)
     }
+}
+
+fn observe(
+    record: &mut Record,
+    todo: Event,
+    role: MatterKind,
+    history: &History,
+    plan: &mut Vec<String>,
+) {
+    if let Some(old) = &record.cache.todo {
+        let expected = history.expected_fields(old, &todo);
+        record.cache.owner_due |= expected.due != todo.due;
+        record.cache.owner_description |=
+            stagecoach_types::matter::reference::body(expected.description.as_deref())
+                != stagecoach_types::matter::reference::body(todo.description.as_deref());
+        if !record.same_step(&todo, role) {
+            record.question = None;
+            plan.push(format!("Read phone changes to {}", todo.title));
+            record.cache.version = id();
+        }
+    }
+    if record.calendar != todo.calendar {
+        record.question = None;
+    }
+    record.cache.source = todo.source.clone();
+    record.matter.kind = role;
+    let state = match todo.status.as_deref() {
+        Some("COMPLETED") => State::Done,
+        Some("CANCELLED") => State::Cancelled,
+        _ => State::Open,
+    };
+    if state != State::Open && record.matter.state == State::Open {
+        record.cache.outcomes.push(Outcome {
+            receipt: history.closure_receipt(&todo),
+            id: id(),
+            description: format!(
+                "{} was {} on the calendar",
+                todo.title,
+                todo.status.as_deref().unwrap()
+            ),
+            decision: false,
+            status_changed: true,
+        });
+    }
+    if state != State::Open || record.asks_about_deletion() {
+        record.question = None;
+    }
+    record.matter.state = state;
+    record.calendar = todo.calendar.clone();
+    record.matter.title = todo.title.clone();
+    record.cache.todo = Some(todo);
+}
+
+/// Apply a single changed resource without claiming anything about other lists.
+/// A removed resource may have moved, so only the complete census confirms deletion.
+pub fn observe_delta(
+    store: &dyn Store,
+    mut todo: Event,
+    prior: Option<&str>,
+) -> Result<Vec<MailKey>> {
+    let lock = OpLockGuard::acquire(store).map_err(fail)?;
+    let census = store.matter_census().map_err(fail)?;
+    if !census.calendars.contains(&todo.calendar) {
+        return Ok(vec![]);
+    }
+    let mut matches = census
+        .records
+        .into_iter()
+        .filter(|r| r.calendar == todo.calendar && r.todo_uid() == todo.uid);
+    let Some(mut record) = matches.next() else {
+        return Ok(vec![]);
+    };
+    if matches.next().is_some() {
+        return Err("ambiguous to-do".into());
+    }
+    let Some(old) = &record.cache.todo else {
+        return Ok(vec![]);
+    };
+    if old.revision.is_some() && old.revision == todo.revision {
+        return Ok(vec![]);
+    }
+    if old.revision.as_deref() != prior {
+        // A concurrent MCP write or census won. Leave the cursor unacknowledged
+        // so the feeder will compare the latest remote version next time.
+        return Err("local revision changed while fetching the delta".into());
+    }
+    // Calendula's object id need not be the DAV href.
+    todo.id = old.id.clone();
+    let role = record.matter.kind;
+    let read = ListedTodos {
+        todos: BTreeMap::from([(todo.uid.clone(), todo.clone())]),
+        duplicates: Default::default(),
+        complete: false,
+    };
+    let history = History::read(
+        &lock,
+        &read,
+        &BTreeMap::from([(todo.calendar.clone(), role)]),
+        &[],
+        false,
+    )
+    .map_err(fail)?;
+    let completed = record.matter.state == State::Open
+        && todo.status.as_deref() == Some("COMPLETED")
+        && history.closure_receipt(&todo).is_none();
+    observe(&mut record, todo, role, &history, &mut vec![]);
+    store
+        .publish_matter_census(std::slice::from_ref(&record), &census.calendars)
+        .map_err(fail)?;
+    Ok(if completed {
+        record.matter.mails.into_iter().map(|m| m.key).collect()
+    } else {
+        vec![]
+    })
 }

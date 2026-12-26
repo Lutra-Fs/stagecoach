@@ -15,6 +15,7 @@ mod adopt;
 pub use adopt::new_record;
 mod binding;
 mod census;
+pub use census::observe_delta;
 mod completion;
 pub use completion::completion_target;
 mod correction;

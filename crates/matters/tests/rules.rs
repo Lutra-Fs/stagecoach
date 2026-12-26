@@ -603,3 +603,16 @@ fn older_actions_and_reading_suggestions_cannot_supersede_an_ask() {
         }
     }
 }
+
+#[test]
+fn ticket_without_thread_headers_links_existing_matter() {
+    for ticket in ["INC0686961", "CS1020403"] {
+        let first = message(ticket);
+        let mut second = message(&format!("Update {ticket}"));
+        second.envelope.key = MailKey("second@x".into());
+        let mut existing = matter(MatterKind::UserAction, State::Open);
+        let v = verdict(Kind::UserAction, "Check ticket", None);
+        existing.keys = keys(&first, &v);
+        assert_eq!(link(&existing, &second, &v, &context()).uid, "todo");
+    }
+}

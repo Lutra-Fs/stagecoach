@@ -9,6 +9,9 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub database: PathBuf,
+    pub watch: Watch,
+    pub imap: Option<Imap>,
+    pub caldav: Option<CalDav>,
     pub allow_writes: bool,
     pub classifier: Option<ClassifierConfig>,
     pub decider: Option<stagecoach_judge::DeciderConfig>,
@@ -150,6 +153,9 @@ impl Default for Config {
         Self {
             database: "stagecoach.sqlite3".into(),
             allow_writes: false,
+            watch: Default::default(),
+            imap: None,
+            caldav: None,
             classifier: None,
             decider: None,
             scorer: None,
@@ -203,6 +209,15 @@ impl Config {
         };
         config.validate()?;
         let base = file.parent().unwrap_or_else(|| Path::new("."));
+        for file in [
+            config.imap.as_mut().map(|i| &mut i.secret_file),
+            config.caldav.as_mut().map(|d| &mut d.secret_file),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            resolve_path(base, file);
+        }
         if config.database.is_relative() {
             config.database = base.join(&config.database);
         }
@@ -248,6 +263,13 @@ impl Config {
         &self,
         store: stagecoach_store::SqliteStore,
     ) -> Result<stagecoach_mcp::core::Core, String> {
+        self.build_watched_core(store, None)
+    }
+    pub(crate) fn build_watched_core(
+        &self,
+        store: stagecoach_store::SqliteStore,
+        dav: Option<crate::watch::CalDavFeeder>,
+    ) -> Result<stagecoach_mcp::core::Core, String> {
         self.validate()?;
         let mut core = stagecoach_mcp::core::Core::new(
             stagecoach_himalaya::Himalaya::new(self.backend()),
@@ -273,6 +295,11 @@ impl Config {
             let lists = calendar.lists();
             let backend = stagecoach_calendula::Calendula::new(calendar.backend())
                 .map_err(|e| e.to_string())?;
+            let backend = if let Some(d) = dav {
+                backend.with_todo_put(d)
+            } else {
+                backend
+            };
             core = core
                 .with_calendar(Box::new(backend), calendar.timezone.clone())
                 .with_event_calendar(lists.event_calendar)
@@ -519,4 +546,44 @@ fn validate_service(
         return Err(format!("configure {name} with an HTTP(S) base_url, model, key_file, positive timeout_seconds and body_chars"));
     }
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Watch {
+    pub enabled: bool,
+    pub archive_mail_on_todo_done: bool,
+    pub reconcile_seconds: u64,
+}
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            archive_mail_on_todo_done: false,
+            reconcile_seconds: 3600,
+        }
+    }
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Imap {
+    pub host: String,
+    pub secret_file: PathBuf,
+    #[serde(default = "imap_port")]
+    pub port: u16,
+    #[serde(default = "sent_folder")]
+    pub sent: String,
+}
+fn imap_port() -> u16 {
+    993
+}
+fn sent_folder() -> String {
+    "Sent".into()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalDav {
+    pub secret_file: PathBuf,
+    pub collections: std::collections::BTreeMap<String, String>,
 }

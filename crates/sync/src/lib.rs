@@ -8,7 +8,7 @@ pub mod run;
 pub mod select;
 pub mod time;
 
-mod events;
+pub mod events;
 pub mod matters;
 use run::{Config, Deps, Report};
 use stagecoach_journal::{MoveError, Mover};

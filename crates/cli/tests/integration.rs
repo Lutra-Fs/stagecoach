@@ -1688,7 +1688,7 @@ fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
     let db = dir.path().join("state");
     let store = SqliteStore::open(&db).unwrap();
     let mail = FakeMail::new([m.clone()]);
-    let cfg = Config {
+    let mut cfg = Config {
         matters_enabled: true,
         ..cfg()
     };
@@ -1709,6 +1709,7 @@ fn unjudgeable_replaces_pending_waiting_in_preview_and_live() {
     let (_, mut old) = store.matter_inputs().unwrap().pop().unwrap();
     old.policy = "earlier-policy".into();
     store.publish_matter_mail(&m, &old).unwrap();
+    cfg.rejudge = true;
     let judge = ScriptedJudge::new([(
         1,
         VerdictBody::Unjudgeable {
@@ -2793,5 +2794,48 @@ fn matter_location_misses_and_outages_scan_each_folder_once_per_pass() {
             store.matter_inputs().unwrap().len(),
             if outage { 23 } else { 0 }
         );
+    }
+}
+
+#[test]
+fn ticket_without_thread_headers_links_existing_matter() {
+    use stagecoach_matters::live::{ListScope, Session};
+    let store = SqliteStore::in_memory().unwrap();
+    let cal = matter_calendar();
+    let mut session = Session::open(
+        &cal,
+        &store,
+        ListScope {
+            action: "Tasks",
+            waiting: "Waiting",
+            groups: &Default::default(),
+        },
+        "ticket",
+        false,
+    )
+    .unwrap();
+    let day = "2026-12-26".parse().unwrap();
+    for (i, ticket) in ["INC0686961", "CS1020403"].into_iter().enumerate() {
+        let mut m = message(i * 2);
+        m.envelope.subject = ticket.into();
+        let mut v = Verdict {
+            key: m.envelope.key.clone(),
+            body: body(Kind::UserAction, None),
+            at: 0,
+            score: None,
+            policy: "test".into(),
+            model: "test".into(),
+        };
+        if let VerdictBody::Judged { next_step, .. } = &mut v.body {
+            *next_step = "Check ticket".into()
+        }
+        session.intake(&m, &v, day, &[]).unwrap();
+        assert_eq!(store.matters().unwrap().len(), i + 1);
+        m.envelope.key = message(i * 2 + 1).envelope.key;
+        v.key = m.envelope.key.clone();
+        session.intake(&m, &v, day, &[]).unwrap();
+        let rows = store.matters().unwrap();
+        assert_eq!(rows.len(), i + 1);
+        assert!(rows.iter().all(|r| r.matter.mails.len() == 2));
     }
 }

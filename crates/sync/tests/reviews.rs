@@ -174,15 +174,16 @@ fn every_reason_for_review_is_recorded_and_a_settled_creation_is_not() {
 
 #[test]
 fn a_rejudged_mail_is_asked_only_about_its_current_candidates() {
-    let f = fixture();
+    let mut f = fixture();
     let r = f.run_with(
         &proposes("p1", vec![candidate(false, EventChangeKind::Create)]),
         false,
     );
     assert_eq!(decision_of(&r, 0), STAY);
     assert_eq!(event_reviews(&f.store).unwrap().len(), 1);
-    // A new policy rejudges the mail; its new verdict needs no review, so the old one is gone
+    // An explicit rejudge under a new policy needs no review, so the old one is gone
     // and the mail may be filed again.
+    f.cfg.rejudge = true;
     let judge = proposes("p2", vec![candidate(true, EventChangeKind::Create)]);
     let r = f.run_with(&judge, false);
     // Only the reviewed mail is still in Inbox to rejudge.
@@ -232,6 +233,7 @@ fn disabled_mail_to_event_writes_record_nothing_and_keep_filing() {
     );
     assert_eq!(event_reviews(&f.store).unwrap().len(), 1);
     f.cfg.events_enabled = false;
+    f.cfg.rejudge = true;
     *f.judge.policy.borrow_mut() = "p2".into();
     f.run(false);
     assert!(event_reviews(&f.store).unwrap().is_empty());

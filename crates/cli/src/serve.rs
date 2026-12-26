@@ -12,7 +12,10 @@ pub fn run(config: Config) -> Result<(), String> {
     mcp.validate()?;
     let verifier = Arc::new(JwtVerifier::new(&mcp)?);
     let store = SqliteStore::open(&config.database).map_err(|e| e.to_string())?;
-    let dispatcher = Arc::new(config.build_core(store)?);
+    let config = Arc::new(config);
+    let dav = crate::watch::prepare(config.clone())
+        .map_err(|_| "invalid watch configuration or secret files")?;
+    let dispatcher = Arc::new(config.build_watched_core(store, dav.clone())?);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -22,12 +25,15 @@ pub fn run(config: Config) -> Result<(), String> {
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .map_err(|_| "cannot install MCP shutdown handler")?;
-        server::serve(mcp, dispatcher, verifier, async move {
+        let mut tasks = crate::watch::start(config, dispatcher.clone(), dav);
+        let result = server::serve(mcp, dispatcher, verifier, async move {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {},
                 _ = terminate.recv() => {},
             }
         })
-        .await
+        .await;
+        tasks.shutdown().await;
+        result
     })
 }

@@ -93,6 +93,28 @@ impl Core {
             owner_addresses: Vec::new(),
         }
     }
+    pub fn store(&self) -> &(dyn Store + Send + Sync) {
+        self.store.as_ref()
+    }
+
+    /// Acquire the same backend locks as MCP before a watcher takes the operation lock.
+    pub fn with_backends<T>(
+        &self,
+        f: impl FnOnce(
+            &dyn MailBackend,
+            &dyn stagecoach_types::calendar::CalendarBackend,
+        ) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mail = self.mail.lock().map_err(|_| "mail lock poisoned")?;
+        let calendar = self
+            .calendar
+            .as_ref()
+            .ok_or("missing calendar")?
+            .lock()
+            .map_err(|_| "calendar lock poisoned")?;
+        f(mail.as_ref(), calendar.as_ref())
+    }
+
     pub fn output_scope(&self, subject: &str) -> String {
         format!("{}:{}", self.output_scope, subject)
     }

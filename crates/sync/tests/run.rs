@@ -76,41 +76,22 @@ fn poison_mail_waits_for_retry_with_a_backoff_that_doubles_and_caps_at_sixteen_d
     }
 }
 #[test]
-fn changed_policy_or_model_retries_immediately_and_resets_the_backoff() {
-    // A verdict stored under another policy or model is stale whatever its body: a
-    // failure is retried at once with its backoff reset, and a success is rejudged.
-    let stale_success = stored(0, good());
-    for (field, body, expected) in [
-        (
-            "policy",
-            VerdictBody::Unjudgeable {
-                error: "old".into(),
-                fail_count: 9,
-                retry_after: i64::MAX,
-            },
-            "p2",
-        ),
-        (
-            "model",
-            VerdictBody::Unjudgeable {
-                error: "old".into(),
-                fail_count: 9,
-                retry_after: i64::MAX,
-            },
-            "new-model",
-        ),
-        ("policy", stale_success.body.clone(), "p2"),
-    ] {
+fn changed_policy_or_model_retries_failures_but_keeps_judged_mail_until_rejudge() {
+    // Unjudgeable mail retries immediately on a policy or model change with backoff reset.
+    for (field, expected) in [("policy", "p2"), ("model", "new-model")] {
+        let body = VerdictBody::Unjudgeable {
+            error: "old".into(),
+            fail_count: 9,
+            retry_after: i64::MAX,
+        };
         let f = Fixture::new(1);
-        f.store.put_verdict(&stored(0, body.clone())).unwrap();
+        f.store.put_verdict(&stored(0, body)).unwrap();
         if field == "policy" {
             *f.judge.policy.borrow_mut() = expected.into();
         } else {
             *f.judge.model.borrow_mut() = expected.into();
         }
-        if matches!(body, VerdictBody::Unjudgeable { .. }) {
-            f.judge.poison.borrow_mut().insert(envelope(0).key);
-        }
+        f.judge.poison.borrow_mut().insert(envelope(0).key);
         let r = f.run(false);
         let v = f.store.verdict(&envelope(0).key).unwrap().unwrap();
         let current = if field == "policy" {
@@ -119,18 +100,44 @@ fn changed_policy_or_model_retries_immediately_and_resets_the_backoff() {
             &v.model
         };
         assert_eq!(current, expected, "{field}");
-        if matches!(body, VerdictBody::Unjudgeable { .. }) {
-            assert_eq!(r.attempts, 1, "{field}");
-            assert_eq!(r.judged, 0, "{field}");
-            assert!(
-                matches!(v.body, VerdictBody::Unjudgeable { fail_count: 1, retry_after, .. } if retry_after == f.cfg.now + 86400),
-                "{field}"
-            );
-        } else {
-            assert_eq!(r.judged, 1, "{field}");
-            assert_eq!(v.body, good(), "{field}");
-        }
+        assert_eq!(r.attempts, 1, "{field}");
+        assert_eq!(r.judged, 0, "{field}");
+        assert!(
+            matches!(v.body, VerdictBody::Unjudgeable { fail_count: 1, retry_after, .. } if retry_after == f.cfg.now + 86400),
+            "{field}"
+        );
     }
+
+    // Already-judged mail stays judged across policy changes in normal sync, still
+    // participates in move planning, and does not trigger an old-unjudged alert.
+    let mut f = Fixture::new(2);
+    f.store.put_verdict(&stored(0, good())).unwrap();
+    f.store.put_verdict(&stored(1, good())).unwrap();
+    f.store.set_hands_off(&envelope(1).key, 1).unwrap();
+    f.cfg.now = 2_000_000_000;
+    *f.judge.policy.borrow_mut() = "p2".into();
+    let r = f.run(true);
+    assert_eq!(r.judged, 0);
+    assert_eq!(r.planned_moves, 1);
+    assert!(r.alerts.is_empty());
+    assert_eq!(
+        f.store.verdict(&envelope(0).key).unwrap().unwrap().policy,
+        "p1"
+    );
+
+    // Explicit --rejudge reclassifies unsettled mail under the new policy while
+    // skipping hands-off mail.
+    f.cfg.rejudge = true;
+    let r = f.run(false);
+    assert_eq!(r.judged, 1);
+    assert_eq!(
+        f.store.verdict(&envelope(0).key).unwrap().unwrap().policy,
+        "p2"
+    );
+    assert_eq!(
+        f.store.verdict(&envelope(1).key).unwrap().unwrap().policy,
+        "p1"
+    );
 }
 #[test]
 fn dry_run_plans_without_writes_and_reports_failure_without_notification() {
@@ -961,7 +968,8 @@ fn move_service_failure_stops_remaining_moves_and_keeps_verdicts() {
 #[test]
 fn competing_judgment_cannot_publish_during_authorized_move() {
     use stagecoach_sync::run::{sync, Deps};
-    let f = Fixture::new(1);
+    let mut f = Fixture::new(1);
+    f.cfg.rejudge = true;
     f.store.require_write_lock.set(true);
     let hook = || {
         let before = f.store.verdict(&envelope(0).key).unwrap();

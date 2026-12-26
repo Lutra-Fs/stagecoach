@@ -26,11 +26,24 @@ stagecoach-journal = { path = "../journal" }
 stagecoach-himalaya = { path = "../himalaya" }
 stagecoach-sync = { path = "../sync" }
 stagecoach-mcp = { path = "../mcp" }
-tokio = { version = "1", features = ["rt-multi-thread", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "signal", "sync", "time", "net", "io-util", "macros"] }
 serde.workspace = true
 serde_json.workspace = true
 toml = "0.8"
 url = "2"
+
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+futures-util = "0.3"
+mail-parser = "0.11"
+ureq = "2.12"
+base64 = "0.22"
+rand = "0.8"
+anyhow = "1"
+roxmltree = "0.21"
+libc = "0.2"
+chrono = "0.4"
 
 [dev-dependencies]
 stagecoach-store = { workspace = true, features = ["testing"] }

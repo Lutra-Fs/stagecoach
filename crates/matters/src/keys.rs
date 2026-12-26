@@ -7,7 +7,10 @@ pub use stagecoach_types::matter::{KeyKind, MatterKey};
 static BUSINESS_IDS: LazyLock<[(KeyKind, Regex); 4]> = LazyLock::new(|| {
     [
         (KeyKind::Order, r"\b[0-9]{3}-[0-9]{7}-[0-9]{7}\b"),
-        (KeyKind::Ticket, r"\bPTN [0-9]{5,}\b"),
+        (
+            KeyKind::Ticket,
+            r"\b(?:PTN [0-9]{5,}|(?:INC|CS)[0-9]{6,})\b",
+        ),
         (KeyKind::Quote, r"\bQTEN[0-9]{6,}\b"),
         (KeyKind::Request, r"\bREQ[0-9]{4}-[0-9]{4,}\b"),
     ]

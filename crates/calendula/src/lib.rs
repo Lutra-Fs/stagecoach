@@ -58,12 +58,21 @@ impl Config {
 }
 const READER_POOL_SIZE: usize = 4;
 
+/// Optional conditional transport. None delegates an unmapped object to Calendula.
+pub trait TodoPut: Send + Sync {
+    fn put(&self, event: &Event, expected: &str, raw: &str) -> Option<Result<(), CalendarError>>;
+}
 pub struct Calendula<R = SessionRunner> {
+    todo_put: Option<Box<dyn TodoPut>>,
     config: Config,
     runner: R,
     readers: Vec<SessionRunner>,
 }
 impl Calendula<SessionRunner> {
+    pub fn with_todo_put(mut self, put: impl TodoPut + 'static) -> Self {
+        self.todo_put = Some(Box::new(put));
+        self
+    }
     pub fn new(config: Config) -> Result<Self, CalendarError> {
         let runner = SessionRunner::default();
         let readers = std::iter::once(runner.clone())
@@ -124,6 +133,7 @@ impl<R: CommandRunner> Calendula<R> {
             config,
             runner,
             readers: Vec::new(),
+            todo_put: None,
         })
     }
     fn read_batch<T: Send>(
@@ -147,6 +157,7 @@ impl<R: CommandRunner> Calendula<R> {
                     config: self.config.clone(),
                     runner: runner.clone(),
                     readers: Vec::new(),
+                    todo_put: None,
                 };
                 let pooled = &pooled;
                 workers.push(scope.spawn(move || {

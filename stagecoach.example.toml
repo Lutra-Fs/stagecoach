@@ -139,3 +139,28 @@ enabled = false
 # Set both to record matter outcomes and decisions in this space.
 # nmem = "nmem"
 # space = "personal"
+
+# Optional native feeds in serve. Requires allow_writes, classifier, calendar,
+# matters.enabled and at least one feed below. Keep the CLI adapters installed
+# for verified mutations, folder checks and periodic full reconciliation.
+[watch]
+enabled = false
+archive_mail_on_todo_done = false
+reconcile_seconds = 3600
+
+# Each secret_file is a regular 0600 file outside the repository, no symlinks.
+# Two LF-terminated lines: account login, then the protocol's app password.
+# Both feeds and the CLI adapters must point to the same account.
+# [imap]
+# host = "imap.example.test"
+# port = 993
+# sent = "Sent"
+# secret_file = "imap.secret"
+
+# Use Calendula calendar IDs as keys and exact VTODO collection URLs with
+# trailing slashes as values. Discover these in your account's DAV directory.
+# [caldav]
+# secret_file = "caldav.secret"
+# [caldav.collections]
+# tasks = "https://dav.example.test/calendars/example/admin/"
+# waiting = "https://dav.example.test/calendars/example/waiting/"

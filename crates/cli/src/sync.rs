@@ -57,6 +57,15 @@ pub fn sync_matters(
 
 /// Construct the configured adapters once, and defer calendar setup until the mail pass succeeds.
 pub fn configured_sync(cfg: &crate::config::Config, store: &dyn Store, dry: bool) -> Report {
+    configured_sync_with_rejudge(cfg, store, dry, false)
+}
+
+pub fn configured_sync_with_rejudge(
+    cfg: &crate::config::Config,
+    store: &dyn Store,
+    dry: bool,
+    rejudge: bool,
+) -> Report {
     let mail = stagecoach_himalaya::Himalaya::new(cfg.backend());
     let mut cadence = cfg.notify.clone();
     cadence.window_seconds = 0;
@@ -70,7 +79,9 @@ pub fn configured_sync(cfg: &crate::config::Config, store: &dyn Store, dry: bool
         health_notify: &stagecoach_notify::Notifier::new(cadence),
         folders: &cfg.folders,
     };
-    pass.execute(&cfg.sync(), cfg.judge(), dry, |report| {
+    let mut sync_cfg = cfg.sync();
+    sync_cfg.rejudge = rejudge;
+    pass.execute(&sync_cfg, cfg.judge(), dry, |report| {
         sync_matters(cfg, store, &mail, dry, report)
     })
 }
