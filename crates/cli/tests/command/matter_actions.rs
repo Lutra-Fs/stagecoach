@@ -7,7 +7,7 @@ fn item(uid: &str, extra: &str) -> Value {
 }
 
 struct Fixture {
-    dir: tempfile::TempDir,
+    dir: crate::mail_server::Imap,
     _dav: CalDavServer,
 }
 

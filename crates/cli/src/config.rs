@@ -10,7 +10,7 @@ use std::{
 pub struct Config {
     pub database: PathBuf,
     pub watch: Watch,
-    pub imap: Option<Imap>,
+    pub mail: Option<stagecoach_himalaya::Config>,
     pub allow_writes: bool,
     pub classifier: Option<ClassifierConfig>,
     pub decider: Option<stagecoach_judge::DeciderConfig>,
@@ -19,7 +19,6 @@ pub struct Config {
     pub folders: Vec<String>,
     pub auto_move: AutoMove,
     pub batch_cap: usize,
-    pub himalaya: HimalayaConfig,
     pub mcp: Option<stagecoach_mcp::config::Config>,
     pub calendar: Option<CalendarConfig>,
     pub matters: MattersConfig,
@@ -84,14 +83,6 @@ fn body_chars() -> usize {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HimalayaConfig {
-    pub binary: PathBuf,
-    pub account: Option<String>,
-    pub timeout_seconds: u64,
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CalendarConfig {
     /// CalDAV calendar-home-set URL ending in `/`.
@@ -135,23 +126,13 @@ impl CalendarConfig {
     }
 }
 
-impl Default for HimalayaConfig {
-    fn default() -> Self {
-        let backend = stagecoach_himalaya::Config::default();
-        Self {
-            binary: backend.binary,
-            account: backend.account,
-            timeout_seconds: backend.timeout.as_secs(),
-        }
-    }
-}
 impl Default for Config {
     fn default() -> Self {
         Self {
             database: "stagecoach.sqlite3".into(),
             allow_writes: false,
             watch: Default::default(),
-            imap: None,
+            mail: None,
             classifier: None,
             decider: None,
             scorer: None,
@@ -159,7 +140,6 @@ impl Default for Config {
             folders: vec![],
             auto_move: AutoMove::default(),
             batch_cap: stagecoach_sync::run::DEFAULT_BATCH_CAP,
-            himalaya: HimalayaConfig::default(),
             mcp: None,
             calendar: None,
             matters: Default::default(),
@@ -206,7 +186,7 @@ impl Config {
         config.validate()?;
         let base = file.parent().unwrap_or_else(|| Path::new("."));
         for file in [
-            config.imap.as_mut().map(|i| &mut i.secret_file),
+            config.mail.as_mut().map(|i| &mut i.secret_file),
             config.calendar.as_mut().map(|c| &mut c.secret_file),
         ]
         .into_iter()
@@ -216,9 +196,6 @@ impl Config {
         }
         if config.database.is_relative() {
             config.database = base.join(&config.database);
-        }
-        if config.himalaya.binary.is_relative() && config.himalaya.binary.components().count() > 1 {
-            config.himalaya.binary = base.join(&config.himalaya.binary);
         }
         if let Some(path) = config
             .mem
@@ -324,8 +301,8 @@ impl Config {
         if self.database.as_os_str().is_empty() || self.database == Path::new(":memory:") {
             return Err("configure a persistent database path".into());
         }
-        if self.himalaya.binary.as_os_str().is_empty() || self.himalaya.timeout_seconds == 0 {
-            return Err("configure a himalaya binary and a positive timeout_seconds".into());
+        if let Some(mail) = &self.mail {
+            mail.validate()?;
         }
         if self.batch_cap == 0 {
             return Err("configure a positive batch_cap".into());
@@ -428,11 +405,7 @@ impl Config {
     }
 
     pub fn backend(&self) -> stagecoach_himalaya::Config {
-        stagecoach_himalaya::Config {
-            binary: self.himalaya.binary.clone(),
-            account: self.himalaya.account.clone(),
-            timeout: Duration::from_secs(self.himalaya.timeout_seconds),
-        }
+        self.mail.clone().unwrap_or_default()
     }
     pub fn sync(&self) -> stagecoach_sync::run::Config {
         stagecoach_sync::run::Config {
@@ -552,20 +525,4 @@ impl Default for Watch {
             reconcile_seconds: 3600,
         }
     }
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Imap {
-    pub host: String,
-    pub secret_file: PathBuf,
-    #[serde(default = "imap_port")]
-    pub port: u16,
-    #[serde(default = "sent_folder")]
-    pub sent: String,
-}
-fn imap_port() -> u16 {
-    993
-}
-fn sent_folder() -> String {
-    "Sent".into()
 }

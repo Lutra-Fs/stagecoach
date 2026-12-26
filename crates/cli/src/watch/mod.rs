@@ -7,43 +7,13 @@ use serde::{Deserialize, Serialize};
 use stagecoach_calendula::Calendula;
 use stagecoach_mcp::core::Core;
 use stagecoach_types::{calendar::Event, *};
-use std::{
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
     task::{spawn_blocking, JoinSet},
 };
 
-fn secret(path: &Path) -> Result<(String, String)> {
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = f.metadata()?;
-    ensure!(
-        meta.is_file() && meta.mode() & 0o7777 == 0o600 && meta.len() <= 8192,
-        "expected private regular file"
-    );
-    let mut text = String::new();
-    f.take(8193).read_to_string(&mut text)?;
-    let mut lines = text.lines();
-    let user = lines.next().context("missing login")?;
-    let pass = lines.next().context("missing secret")?;
-    ensure!(
-        !user.is_empty()
-            && !pass.is_empty()
-            && lines.next().is_none()
-            && !user.contains(':')
-            && !text.contains(['\0', '\r']),
-        "invalid secret"
-    );
-    Ok((user.into(), pass.into()))
-}
+use stagecoach_secret::read_secret as secret;
 fn load<T: serde::de::DeserializeOwned + Default>(store: &dyn Store, key: &str) -> Result<T> {
     Ok(store
         .get_setting(key)?
@@ -81,18 +51,12 @@ pub fn prepare(cfg: Arc<Config>) -> Result<Option<Calendula>> {
     ensure!(
         cfg.matters.enabled
             && cfg.watch.reconcile_seconds > 0
-            && (cfg.imap.is_some() || cfg.calendar.is_some()),
+            && (cfg.mail.is_some() || cfg.calendar.is_some()),
         "invalid watch configuration"
     );
-    if let Some(i) = &cfg.imap {
+    if let Some(i) = &cfg.mail {
         secret(&i.secret_file)?;
-        ensure!(
-            tokio_rustls::rustls::pki_types::ServerName::try_from(i.host.as_str()).is_ok()
-                && i.port != 0
-                && !i.sent.eq_ignore_ascii_case(INBOX)
-                && !i.sent.is_empty(),
-            "invalid IMAP configuration"
-        );
+        i.validate().map_err(anyhow::Error::msg)?;
     }
     if let Some(c) = &cfg.calendar {
         stagecoach_calendula::dav::read_secret(&c.secret_file).map_err(anyhow::Error::msg)?;
@@ -382,7 +346,7 @@ pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<Calendula>) -> JoinS
             }
         });
     }
-    if cfg.imap.is_some() {
+    if cfg.mail.is_some() {
         for sent in [false, true] {
             tasks.spawn(
                 imap::MailFeeder {

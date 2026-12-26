@@ -15,13 +15,18 @@ allow_writes = false
 # Additional business folders; Inbox, Archive and Trash are built-in roles.
 folders = ["Finance"]
 
-[himalaya]
-# Pinned 2.2.1 + master, rev d70fb8d11cf9d7d66b1cda8f2e8bb5270acd0da2.
-# CARGO_BUILD_JOBS=2 cargo install --locked --git https://github.com/pimalaya/himalaya --rev d70fb8d11cf9d7d66b1cda8f2e8bb5270acd0da2 --root /opt/stagecoach/tools
-# This source-build path is also the default. Overrides may use PATH or config-relative paths.
-binary = "/opt/stagecoach/tools/bin/himalaya"
-# account = "personal"
-timeout_seconds = 90
+[mail]
+imap_host = "imap.example.test"
+imap_port = 993
+# Omit smtp_host to disable sending. Port 587 requires STARTTLS.
+smtp_host = "smtp.example.test"
+smtp_port = 465
+# Regular 0600 file, no symlinks. Login on line one, app password on line two.
+secret_file = "mail.secret"
+sent = "Sent"
+drafts = "Drafts"
+trash = "Trash"
+timeout_seconds = 60
 
 [classifier]
 # API prefix: /chat/completions is appended. Include /v1 if your provider needs it.
@@ -139,16 +144,8 @@ enabled = false
 # space = "personal"
 
 # Optional native feeds in serve. Requires allow_writes, classifier, calendar,
-# matters.enabled and at least one feed below. CalDAV delta watching reuses [calendar].
+# matters.enabled and at least one of [mail] and [calendar]. Both feeds reuse those settings.
 [watch]
 enabled = false
 archive_mail_on_todo_done = false
 reconcile_seconds = 3600
-
-# Each secret_file is a regular 0600 file outside the repository, no symlinks.
-# Two LF-terminated lines: account login, then the protocol's app password.
-# [imap]
-# host = "imap.example.test"
-# port = 993
-# sent = "Sent"
-# secret_file = "imap.secret"

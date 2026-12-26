@@ -1,7 +1,7 @@
 use super::*;
 use async_imap::{types::Flag, Client};
 use futures_util::TryStreamExt;
-use mail_parser::{MessageParser, MimeHeaders};
+pub(super) use stagecoach_himalaya::parse_message as parse;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -24,88 +24,17 @@ struct Cursor {
     displaced: BTreeSet<MailKey>,
 }
 
-pub(super) fn parse(
-    raw: &[u8],
-    folder: &str,
-    uid: u32,
-    seen: bool,
-    flagged: bool,
-) -> Result<Message> {
-    let m = MessageParser::default().parse(raw).context("bad MIME")?;
-    let sender = m.from().and_then(|a| a.first());
-    let from_addr = sender
-        .and_then(|a| a.address())
-        .unwrap_or_default()
-        .to_owned();
-    let date = m.date().map(|d| d.to_rfc3339()).unwrap_or_default();
-    let subject = m.subject().unwrap_or_default().to_owned();
-    let key = stagecoach_himalaya::mail_key(
-        m.header_raw("Message-ID").map(str::trim),
-        &date,
-        &from_addr,
-        &subject,
-    );
-    let ids = |v: &mail_parser::HeaderValue<'_>| {
-        v.as_text_list()
-            .unwrap_or_default()
-            .iter()
-            .map(|s| MailKey(s.to_string()))
-            .collect()
-    };
-    let attachments: Vec<_> = m
-        .attachments()
-        .filter_map(|p| {
-            let t = p.content_type();
-            if t.is_some_and(|t| t.ctype().eq_ignore_ascii_case("image"))
-                && p.content_disposition().is_some_and(|d| d.is_inline())
-            {
-                return None;
-            }
-            Some(Attachment {
-                filename: p.attachment_name().unwrap_or_default().into(),
-                content_type: t
-                    .map(|t| format!("{}/{}", t.ctype(), t.subtype().unwrap_or_default()))
-                    .unwrap_or_else(|| "application/octet-stream".into()),
-                text: t
-                    .filter(|t| t.ctype().eq_ignore_ascii_case("text"))
-                    .and_then(|_| p.text_contents())
-                    .map(str::to_owned),
-            })
-        })
-        .collect();
-    Ok(Message {
-        envelope: Envelope {
-            key,
-            date,
-            subject,
-            from_addr,
-            from_name: sender.and_then(|a| a.name()).unwrap_or_default().into(),
-            at: Location {
-                folder: folder.into(),
-                id: uid.to_string(),
-            },
-            seen,
-            flagged,
-            has_attachment: !attachments.is_empty(),
-        },
-        attachments,
-        body_text: m.body_text(0).unwrap_or_default().into_owned(),
-        list_id: m.header_raw("List-ID").map(|s| s.trim().into()),
-        references: ids(m.references()),
-        in_reply_to: ids(m.in_reply_to()),
-    })
-}
-
 pub(super) struct MailFeeder {
     pub cfg: Arc<Config>,
     pub core: Arc<Core>,
     pub sent: bool,
     pub tx: Sender,
 }
-const IO: Duration = Duration::from_secs(60);
+
 impl MailFeeder {
     pub async fn run(self) {
-        let cfg = self.cfg.imap.as_ref().unwrap();
+        let cfg = self.cfg.mail.as_ref().unwrap();
+        let io_timeout = Duration::from_secs(cfg.timeout_seconds);
         let tls = TlsConnector::from(Arc::new(
             ClientConfig::builder()
                 .with_root_certificates(RootCertStore::from_iter(
@@ -118,14 +47,14 @@ impl MailFeeder {
         loop {
             let start = tokio::time::Instant::now();
             let connect = async {
-                let socket = TcpStream::connect((cfg.host.as_str(), cfg.port)).await?;
-                tls.connect(ServerName::try_from(cfg.host.clone()).unwrap(), socket)
+                let socket = TcpStream::connect((cfg.imap_host.as_str(), cfg.imap_port)).await?;
+                tls.connect(ServerName::try_from(cfg.imap_host.clone()).unwrap(), socket)
                     .await
             };
-            if let Ok(Ok(stream)) = timeout(IO, connect).await {
+            if let Ok(Ok(stream)) = timeout(io_timeout, connect).await {
                 let _ = self.session(stream, &mut recovering).await;
             }
-            if start.elapsed() > IO {
+            if start.elapsed() > io_timeout {
                 delay = 1
             }
             eprintln!("watch: IMAP disconnected, retrying");
@@ -141,18 +70,21 @@ impl MailFeeder {
         stream: T,
         recovering: &mut bool,
     ) -> Result<()> {
-        let cfg = self.cfg.imap.as_ref().unwrap();
+        let cfg = self.cfg.mail.as_ref().unwrap();
+        let io_timeout = Duration::from_secs(cfg.timeout_seconds);
         let folder = if self.sent { cfg.sent.as_str() } else { INBOX };
         let (user, password) = secret(&cfg.secret_file)?;
-        let key = format!("watch.imap.{}.{}", cfg.host, folder);
-        let (mut session, validity) = timeout(IO, async {
+        let key = format!("watch.imap.{}.{}", cfg.imap_host, folder);
+        let (mut session, validity) = timeout(io_timeout, async {
             let mut client = Client::new(stream);
             client.read_response().await?.context("no greeting")?;
             let mut session = client
                 .login(user, password)
                 .await
                 .map_err(|_| anyhow::anyhow!("login refused"))?;
-            let mailbox = session.examine(folder).await?;
+            let mailbox = session
+                .examine(stagecoach_himalaya::encode_mailbox(folder)?)
+                .await?;
             Ok::<_, anyhow::Error>((
                 session,
                 mailbox.uid_validity.context("missing UIDVALIDITY")?,
@@ -165,8 +97,8 @@ impl MailFeeder {
             // The next search covers updates already received. Anything later,
             // including during IDLE setup, must trigger another comparison.
             while unsolicited.try_recv().is_ok() {}
-            let remote = timeout(IO, session.uid_search("ALL")).await??;
-            let flagged = timeout(IO, session.uid_search("FLAGGED")).await??;
+            let remote = timeout(io_timeout, session.uid_search("ALL")).await??;
+            let flagged = timeout(io_timeout, session.uid_search("FLAGGED")).await??;
             let reset = cursor.uidvalidity != validity;
             let mut next = Cursor {
                 uidvalidity: validity,
@@ -230,14 +162,14 @@ impl MailFeeder {
                         .collect::<Vec<_>>()
                         .join(",");
                     let mut rows = timeout(
-                        IO,
+                        io_timeout,
                         session.uid_fetch(
                             ids,
                             "(UID FLAGS BODY.PEEK[HEADER.FIELDS (Message-ID Date From Subject)])",
                         ),
                     )
                     .await??;
-                    while let Some(row) = timeout(IO, rows.try_next()).await?? {
+                    while let Some(row) = timeout(io_timeout, rows.try_next()).await?? {
                         let Some(uid) = row.uid.filter(|u| chunk.contains(u)) else {
                             continue;
                         };
@@ -278,8 +210,8 @@ impl MailFeeder {
                 } else {
                     "(UID FLAGS BODY.PEEK[])"
                 };
-                let mut rows = timeout(IO, session.uid_fetch(ids, query)).await??;
-                while let Some(row) = timeout(IO, rows.try_next()).await?? {
+                let mut rows = timeout(io_timeout, session.uid_fetch(ids, query)).await??;
+                while let Some(row) = timeout(io_timeout, rows.try_next()).await?? {
                     let Some(uid) = row.uid.filter(|u| chunk.contains(u)) else {
                         continue;
                     };
@@ -327,7 +259,7 @@ impl MailFeeder {
                 continue;
             }
             let mut idle = session.idle();
-            timeout(IO, idle.init()).await??;
+            timeout(io_timeout, idle.init()).await??;
             {
                 let (wait, _interrupt) = idle.wait_with_timeout(Duration::from_secs(720));
                 tokio::select! {
@@ -335,7 +267,7 @@ impl MailFeeder {
                     _=unsolicited.recv()=>{}
                 }
             }
-            session = timeout(IO, idle.done()).await??;
+            session = timeout(io_timeout, idle.done()).await??;
         }
     }
 }
@@ -409,11 +341,11 @@ mod tests {
     async fn idle_disconnect_then_catch_up_by_uid() {
         let file = credentials();
         let mut cfg = config();
-        cfg.imap = Some(crate::config::Imap {
-            host: "localhost".into(),
-            port: 993,
+        cfg.mail = Some(stagecoach_himalaya::Config {
+            imap_host: "localhost".into(),
+            imap_port: 993,
             secret_file: file.path().into(),
-            sent: "Sent".into(),
+            ..Default::default()
         });
         let (tx, mut rx): (Sender, _) = mpsc::channel(8);
         let mut feeder = MailFeeder {

@@ -4,8 +4,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use roxmltree::{Document, Node};
 use stagecoach_types::calendar::CalendarError;
 use std::{
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -67,30 +65,8 @@ impl HttpTransport {
 /// Read a private 0600 regular file (never following symlinks) containing
 /// two LF-terminated lines: account login and app password.
 pub fn read_secret(path: &Path) -> Result<(String, String), CalendarError> {
-    let bad = || CalendarError::Service("invalid CalDAV secret file".into());
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| bad())?;
-    let meta = file.metadata().map_err(|_| bad())?;
-    if !meta.is_file() || meta.mode() & 0o7777 != 0o600 || meta.len() > 8192 {
-        return Err(bad());
-    }
-    let mut text = String::new();
-    file.take(8193)
-        .read_to_string(&mut text)
-        .map_err(|_| bad())?;
-    if text.contains(['\0', '\r']) {
-        return Err(bad());
-    }
-    let mut lines = text.lines();
-    let user = lines.next().ok_or_else(bad)?;
-    let pass = lines.next().ok_or_else(bad)?;
-    if user.is_empty() || pass.is_empty() || lines.next().is_some() || user.contains(':') {
-        return Err(bad());
-    }
-    Ok((user.into(), pass.into()))
+    stagecoach_secret::read_secret(path)
+        .map_err(|_| CalendarError::Service("invalid CalDAV secret file".into()))
 }
 
 impl DavTransport for HttpTransport {

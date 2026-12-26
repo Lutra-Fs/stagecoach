@@ -1,45 +1,26 @@
 use serde_json::json;
-use stagecoach_himalaya::{CommandOutput, CommandRunner, Config, Himalaya};
+use stagecoach_himalaya::{Config, Himalaya};
 use stagecoach_mcp::core::{Core, Ctx};
 use stagecoach_store::SqliteStore;
-use stagecoach_types::BackendError;
-use std::{
-    collections::VecDeque,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-
-struct FakeRunner {
-    calls: Arc<Mutex<Vec<Vec<String>>>>,
-    outputs: Mutex<VecDeque<&'static str>>,
-}
-impl CommandRunner for FakeRunner {
-    fn run(&self, _: &Path, args: &[String], _: Duration) -> Result<CommandOutput, BackendError> {
-        self.calls.lock().unwrap().push(args.to_vec());
-        Ok(CommandOutput {
-            exit_code: Some(0),
-            stdout: self
-                .outputs
-                .lock()
-                .unwrap()
-                .pop_front()
-                .expect("unexpected CLI call")
-                .as_bytes()
-                .to_vec(),
-            stderr: vec![],
-        })
-    }
-}
+#[path = "../../himalaya/tests/smtp.rs"]
+mod smtp;
 #[test]
 fn configured_backend_sends_exact_edited_content_once_after_confirmation() {
-    let calls = Arc::new(Mutex::new(vec![]));
-    let backend=Himalaya::with_runner(Config::default(),FakeRunner {calls:calls.clone(),outputs:Mutex::new([r#"{"capabilities":[{"name":"message.read","backend":"imap","level":"full"},{"name":"message.add","backend":"imap","level":"full"},{"name":"submit","backend":"smtp","level":"full"}]}"#,r#"{"sent":true,"queued":false}"#].into())});
+    let secret = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(secret.path(), "owner@example.test\nfixture\n").unwrap();
+    let (smtp_port, calls) = smtp::smtp(false);
+    let backend = Himalaya::new(Config {
+        imap_host: "127.0.0.1".into(),
+        smtp_host: Some("127.0.0.1".into()),
+        smtp_port,
+        secret_file: secret.path().into(),
+        ..Default::default()
+    });
     let core = Core::new(backend, SqliteStore::in_memory().unwrap(), vec![]);
     let ctx = Ctx::new("owner");
     let p = core
         .send(
-            json!({"to":"a@example.org","subject":"Hello","body":"First"}),
+            json!({"to":"a@example.test","subject":"Hello","body":"First"}),
             &ctx,
         )
         .unwrap();
@@ -58,6 +39,6 @@ fn configured_backend_sends_exact_edited_content_once_after_confirmation() {
     assert_eq!(core.apply(a.clone(), &ctx).unwrap()["state"], "confirmed");
     assert!(core.apply(a, &ctx).is_err());
     let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert!(calls[1].contains(&"--body=Edited".into()));
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].ends_with("\r\n\r\nEdited\r\n.\r\n"));
 }

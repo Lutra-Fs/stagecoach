@@ -21,7 +21,7 @@ ureq = "2.12"
 roxmltree = "0.21"
 base64 = "0.22"
 url = "2"
-libc = "0.2"
+stagecoach-secret = { path = "../secret" }
 
 [features]
 testing = []

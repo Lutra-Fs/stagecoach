@@ -11,10 +11,23 @@ name = "main"
 path = "tests/main.rs"
 
 [dependencies]
-stagecoach-process = { path = "../process" }
 stagecoach-types.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = "0.10"
-libc = "0.2"
 html2text = "0.14"
+stagecoach-secret = { path = "../secret" }
+chrono = "0.4"
+mail-parser = "0.11"
+imap-proto = "0.17"
+base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+rand = "0.8"
+
+[features]
+testing = []
+
+[dev-dependencies]
+tempfile = "3"
+stagecoach-himalaya = { path = ".", features = ["testing"] }

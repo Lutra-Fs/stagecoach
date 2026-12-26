@@ -1482,51 +1482,16 @@ fn matter_preview_has_a_separate_budget_and_replaces_old_pending_judgments() {
 }
 
 #[test]
-fn repaired_himalaya_read_retries_the_same_sent_page() {
-    use stagecoach_himalaya::{CommandOutput, CommandRunner, Config, Himalaya};
-    use std::{cell::Cell, path::Path, time::Duration};
-    struct Runner<'a>(&'a Cell<u8>);
-    impl CommandRunner for Runner<'_> {
-        fn run(
-            &self,
-            _: &Path,
-            argv: &[String],
-            _: Duration,
-        ) -> Result<CommandOutput, BackendError> {
-            assert!(argv.iter().any(|v| v == "--mailbox=Sent"));
-            let value = if argv.iter().any(|v| v == "list") {
-                assert!(argv
-                    .windows(2)
-                    .any(|pair| pair == ["--page-size", "60"] || pair == ["--page-size", "5000"]));
-                let mut page: serde_json::Value = serde_json::from_str(include_str!(
-                    "../../himalaya/tests/fixtures/envelopes.json"
-                ))
-                .unwrap();
-                page["envelopes"][0] = serde_json::Value::Null;
-                page["envelopes"][1]["date"] = serde_json::json!("2026-11-16T09:00:00Z");
-                page
-            } else if self.0.get() == 2 {
-                return Err(BackendError::Other("process refused command line".into()));
-            } else if self.0.get() == 1 {
-                serde_json::json!({"error":"invalid command","code":"usage-invalid","sources":[],"backtrace":null})
-            } else {
-                let mut msg: serde_json::Value = serde_json::from_str(include_str!(
-                    "../../himalaya/tests/fixtures/message.json"
-                ))
-                .unwrap();
-                msg["headers"]["inReplyTo"] = serde_json::json!(["mail-1@example.test"]);
-                msg
-            };
-            Ok(CommandOutput {
-                exit_code: Some(0),
-                stdout: serde_json::to_vec(&value).unwrap(),
-                stderr: vec![],
-            })
-        }
-    }
+fn repaired_imap_read_retries_the_same_sent_page() {
+    let server = crate::mail_server::Imap::new();
+    server
+        .state()
+        .mail
+        .insert(1, ("Sent".into(), String::new()));
+    server.state().mail.insert(2,("Sent".into(),"Message-ID: <garden-1@example.test>\r\nDate: Mon, 16 Nov 2026 09:00:00 +0000\r\nFrom: Sender <sender@example.test>\r\nIn-Reply-To: <mail-1@example.test>\r\nSubject: Re: test\r\n\r\nreply".into()));
+    server.state().fail_read = true;
+    let adapter = server.backend();
     let store = SqliteStore::in_memory().unwrap();
-    let broken = Cell::new(2);
-    let adapter = Himalaya::with_runner(Config::default(), Runner(&broken));
     assert!(adapter.list("Sent", usize::MAX).is_err());
     let backend = matter_calendar();
     publish_action(&store, 1);
@@ -1557,9 +1522,7 @@ fn repaired_himalaya_read_retries_the_same_sent_page() {
     };
     assert!(apply().is_err());
     assert_eq!(store.matters().unwrap()[0].matter.mails.len(), 1);
-    broken.set(1);
-    assert!(apply().is_err());
-    broken.set(0);
+    server.state().fail_read = false;
     let report = apply().unwrap();
     assert!(report
         .matter_plan
@@ -1567,7 +1530,7 @@ fn repaired_himalaya_read_retries_the_same_sent_page() {
         .any(|p| p.contains("1 unreadable Sent")));
     let r = store.matters().unwrap().pop().unwrap();
     assert!(r.question.is_some());
-    assert_eq!(r.matter.mails[1].key.0, "garden-1@example.org");
+    assert_eq!(r.matter.mails[1].key.0, "garden-1@example.test");
 }
 
 fn matter_calendar() -> stagecoach_calendula::testing::FakeCalendar {

@@ -1,59 +1,14 @@
-use serde_json::{json, Value};
-use stagecoach_himalaya::{CommandOutput, CommandRunner, Config, Himalaya};
+use crate::mail_server::Imap;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::*;
-use std::{
-    cell::{Cell, RefCell},
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::cell::Cell;
 
-struct Runner {
-    n: usize,
-    calls: RefCell<Vec<(String, Duration)>>,
-}
-impl CommandRunner for &Runner {
-    fn run(&self, _: &Path, args: &[String], _: Duration) -> Result<CommandOutput, BackendError> {
-        let start = Instant::now();
-        let (kind, value) = if args.iter().any(|a| a == "envelope") {
-            let size: usize = args[args.iter().position(|a| a == "--page-size").unwrap() + 1]
-                .parse()
-                .unwrap();
-            let template: Value =
-                serde_json::from_str(include_str!("../../himalaya/tests/fixtures/envelopes.json"))
-                    .unwrap();
-            let rows: Vec<_> = (0..self.n.min(size))
-                .map(|i| {
-                    let mut row = template["envelopes"][0].clone();
-                    row["id"] = json!(i.to_string());
-                    row["messageId"] = json!(format!("mail-{i}@example.test"));
-                    rowsafe(row)
-                })
-                .collect();
-            (
-                "census",
-                json!({"envelopes": rows, "errors": [], "nextPage": if self.n > size { Some("2") } else { None }, "total": self.n}),
-            )
-        } else {
-            assert!(args.iter().any(|a| a == "read"));
-            (
-                "read",
-                serde_json::from_str(include_str!("../../himalaya/tests/fixtures/message.json"))
-                    .unwrap(),
-            )
-        };
-        let stdout = serde_json::to_vec(&value).unwrap();
-        self.calls.borrow_mut().push((kind.into(), start.elapsed()));
-        Ok(CommandOutput {
-            exit_code: Some(0),
-            stdout,
-            stderr: vec![],
-        })
+fn mailbox(n: usize) -> Imap {
+    let server = Imap::new();
+    for i in 0..n {
+        server.add(i as u32 + 1, INBOX, &format!("mail-{i}"))
     }
-}
-fn rowsafe(mut row: Value) -> Value {
-    row["flags"] = json!([{"raw": "\\Seen", "iana": "seen"}]);
-    row
+    server
 }
 struct JudgeFake(Cell<usize>);
 impl Judge for JudgeFake {
@@ -95,11 +50,8 @@ impl Notify for Silent {
 #[test]
 fn thousand_mail_run_has_only_census_and_k_reads_and_reviewable_output() {
     for (n, k, census_count) in [(100, 0, 1), (100, 12, 1), (1015, 12, 1)] {
-        let runner = Runner {
-            n,
-            calls: RefCell::new(vec![]),
-        };
-        let mail = Himalaya::with_runner(Config::default(), &runner);
+        let runner = mailbox(n);
+        let mail = runner.backend();
         let store = SqliteStore::in_memory().unwrap();
         let judge = JudgeFake(Cell::new(0));
         let score = FixedScorer(Cell::new(0), 0.1);
@@ -127,13 +79,14 @@ fn thousand_mail_run_has_only_census_and_k_reads_and_reviewable_output() {
         assert_eq!(report.timings.judge.count, k);
         assert_eq!(report.timings.score.count, k);
         assert_eq!(report.timings.reconcile.count, 1);
-        let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), census_count + k);
-        assert_eq!(calls.iter().filter(|(kind, _)| kind == "read").count(), k);
-        eprintln!(
-            "N={n} K={k}: {} commands, {:?}",
-            calls.len(),
-            calls.iter().map(|(_, t)| *t).sum::<Duration>()
+        let calls = runner.state().calls.clone();
+        assert_eq!(
+            calls.iter().filter(|c| c.starts_with("UID SEARCH")).count(),
+            census_count
+        );
+        assert_eq!(
+            calls.iter().filter(|c| c.contains("BODY.PEEK[]")).count(),
+            k
         );
         let output = stagecoach_cli::output::sync_verbose(&report, false);
         assert_eq!(output["plan"].as_array().unwrap().len(), k);
@@ -166,11 +119,8 @@ fn cached_mail_costs_only_timings_and_counts_without_reads_or_scores() {
         ("scored cache, one new mail", Some(0.9), 1, 1),
         ("unscored cache, empty batch", None, 0, 2),
     ] {
-        let runner = Runner {
-            n: 1000,
-            calls: RefCell::new(vec![]),
-        };
-        let mail = Himalaya::with_runner(Config::default(), &runner);
+        let runner = mailbox(1000);
+        let mail = runner.backend();
         let store = SqliteStore::in_memory().unwrap();
         let judge = JudgeFake(Cell::new(0));
         for envelope in mail.list(INBOX, usize::MAX).unwrap() {
@@ -195,11 +145,8 @@ fn cached_mail_costs_only_timings_and_counts_without_reads_or_scores() {
                 .unwrap();
         }
         // The batch runs against the same mailbox plus the new mails, counted from scratch.
-        let current_runner = Runner {
-            n: 1000 + new_mails,
-            calls: RefCell::new(vec![]),
-        };
-        let current_mail = Himalaya::with_runner(Config::default(), &current_runner);
+        let current_runner = mailbox(1000 + new_mails);
+        let current_mail = current_runner.backend();
         let cfg = stagecoach_sync::run::Config {
             batch_cap: new_mails,
             ..Default::default()
@@ -231,10 +178,10 @@ fn cached_mail_costs_only_timings_and_counts_without_reads_or_scores() {
             );
             assert_eq!(
                 current_runner
+                    .state()
                     .calls
-                    .borrow()
                     .iter()
-                    .filter(|(kind, _)| kind == "read")
+                    .filter(|c| c.contains("BODY.PEEK[]"))
                     .count(),
                 new_mails,
                 "{name}"
@@ -291,10 +238,10 @@ fn cached_mail_costs_only_timings_and_counts_without_reads_or_scores() {
         if score.is_none() {
             assert_eq!(judge.0.get(), 0, "{name}");
             assert!(current_runner
+                .state()
                 .calls
-                .borrow()
                 .iter()
-                .all(|(kind, _)| kind == "census"));
+                .all(|c| !c.contains("BODY.PEEK[]")));
         }
     }
 }

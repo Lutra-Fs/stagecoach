@@ -1006,7 +1006,8 @@ fn code_metadata_survives_wire_fallback_and_fragments_are_repeatable() {
 fn draft_wire_reports_the_actual_saved_or_uncertain_write() {
     let tmp = tempfile::tempdir().unwrap();
     let unavailable = stagecoach_himalaya::Himalaya::new(stagecoach_himalaya::Config {
-        binary: tmp.path().join("unavailable"),
+        imap_host: "imap.example.test".into(),
+        secret_file: tmp.path().join("unavailable"),
         ..Default::default()
     });
     for (c, state) in [

@@ -160,7 +160,7 @@ pub trait MailBackend {
     /// Move one mail. Success means the backend accepted it; callers verify with `find`.
     fn move_mail(&self, at: &Location, to_folder: &str) -> Result<(), BackendError>;
     fn folders(&self) -> Result<Vec<String>, BackendError>;
-    /// Search one folder with the backend's own query language (for himalaya: `from alice and subject report`).
+    /// Search one folder with structured terms such as `from alice and subject report`.
     /// Newest first.
     fn search(
         &self,

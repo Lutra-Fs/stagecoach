@@ -21,8 +21,9 @@ fn config(address: SocketAddr) -> String {
         r#"
 database = "state.db"
 allow_writes = false
-[himalaya]
-binary = "/nonexistent/mailbox-must-not-be-contacted"
+[mail]
+imap_host = "imap.example.test"
+secret_file = "unused-mail.secret"
 [mcp]
 listen = "{address}"
 public_base_url = "http://{address}"
@@ -96,10 +97,7 @@ fn serve_requires_valid_configuration_before_creating_database() {
     )
     .unwrap();
     let loaded = Config::load(Some(&path)).unwrap();
-    assert_eq!(
-        Config::default().himalaya.binary,
-        std::path::PathBuf::from("/opt/stagecoach/tools/bin/himalaya")
-    );
+    assert!(loaded.mail.is_none());
     let calendar = loaded.calendar.unwrap();
     assert_eq!(calendar.secret_file, dir.path().join("./caldav.secret"));
     assert_eq!(calendar.backend().timezone, "Australia/Sydney");

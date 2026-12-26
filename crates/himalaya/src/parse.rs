@@ -1,6 +1,6 @@
-use serde_json::Value;
+use mail_parser::{MessageParser, MimeHeaders, PartType};
 use sha2::{Digest, Sha256};
-use stagecoach_types::{Attachment, BackendError, Envelope, Location, MailKey};
+use stagecoach_types::{Attachment, BackendError, Envelope, Location, MailKey, Message};
 
 pub fn mail_key(message_id: Option<&str>, date: &str, from: &str, subject: &str) -> MailKey {
     if let Some(id) = message_id.and_then(crate::identity::message_id) {
@@ -12,177 +12,135 @@ pub fn mail_key(message_id: Option<&str>, date: &str, from: &str, subject: &str)
     ))
 }
 
-pub(crate) fn invalid(context: &str) -> BackendError {
-    BackendError::Other(format!(
-        "invalid himalaya {context} JSON; check the installed CLI version"
-    ))
+pub(crate) const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+pub(crate) fn unreadable() -> BackendError {
+    BackendError::Unreadable("invalid or oversized MIME message".into())
 }
-
-pub(crate) fn rows<'a>(v: &'a Value, key: &str) -> Result<&'a Vec<Value>, BackendError> {
-    v.get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid(key))
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Row {
-    id: String,
-    message_id: Option<String>,
-    date: Option<String>,
-    subject: Option<String>,
-    #[serde(default)]
-    from: Vec<Sender>,
-    #[serde(default)]
-    flags: Vec<Flag>,
-    has_attachment: Option<bool>,
-}
-#[derive(serde::Deserialize)]
-struct Sender {
-    name: Option<String>,
-    email: Option<String>,
-}
-#[derive(serde::Deserialize)]
-struct Flag {
-    iana: Option<String>,
-    raw: Option<String>,
-}
-
-pub(crate) fn envelope(
-    raw: &serde_json::value::RawValue,
+pub fn parse_message(
+    raw: &[u8],
     folder: &str,
-) -> Result<Envelope, BackendError> {
-    let row: Row = serde_json::from_str(raw.get()).map_err(|_| invalid("envelope"))?;
-    if row.id.is_empty() {
-        return Err(invalid("envelope id"));
+    uid: u32,
+    seen: bool,
+    flagged: bool,
+) -> Result<Message, BackendError> {
+    parse(raw, folder, uid, seen, flagged, false)
+}
+pub(super) fn parse(
+    raw: &[u8],
+    folder: &str,
+    uid: u32,
+    seen: bool,
+    flagged: bool,
+    headers: bool,
+) -> Result<Message, BackendError> {
+    if raw.len() > MAX_MESSAGE {
+        return Err(unreadable());
     }
-    let sender = row.from.into_iter().next();
-    let date = row.date.unwrap_or_default();
-    let subject = row.subject.unwrap_or_default();
-    let (name, addr) = sender
-        .map(|s| (s.name.unwrap_or_default(), s.email.unwrap_or_default()))
+    let parser = MessageParser::default();
+    let m = if headers {
+        parser.parse_headers(raw)
+    } else {
+        parser.parse(raw)
+    }
+    .ok_or_else(unreadable)?;
+    if m.parts.len() > 512 {
+        return Err(unreadable());
+    }
+    let plain = m
+        .text_part(0)
+        .and_then(|p| match &p.body {
+            PartType::Text(t) => Some(t.as_ref()),
+            _ => None,
+        })
         .unwrap_or_default();
-    let has_flag = |name: &str| {
-        row.flags
+    let body_text = if plain.trim().is_empty() {
+        match m.html_part(0).and_then(|p| p.text_contents()) {
+            Some(html) => html2text::from_read(html.as_bytes(), 100).map_err(|_| unreadable())?,
+            None => plain.to_owned(),
+        }
+    } else {
+        plain.to_owned()
+    };
+    let sender = m.from().and_then(|a| a.first());
+    let from_addr = sender
+        .and_then(|a| a.address())
+        .unwrap_or_default()
+        .to_owned();
+    let date = m
+        .date()
+        .filter(|d| d.is_valid())
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_default();
+    let subject = m.subject().unwrap_or_default().to_owned();
+    let key = mail_key(
+        m.header_raw("Message-ID").map(str::trim),
+        &date,
+        &from_addr,
+        &subject,
+    );
+    let ids = |v: &mail_parser::HeaderValue<'_>| {
+        v.as_text_list()
+            .unwrap_or_default()
             .iter()
-            .filter_map(|flag| flag.iana.as_ref().or(flag.raw.as_ref()))
-            .any(|s| s.trim_start_matches(['\\', '$']).eq_ignore_ascii_case(name))
+            .filter_map(|s| crate::identity::message_id(s).map(MailKey))
+            .collect()
     };
-    Ok(Envelope {
-        key: mail_key(row.message_id.as_deref(), &date, &addr, &subject),
-        at: Location {
-            folder: folder.into(),
-            id: row.id,
+    // A named inline text document can also appear among the parser's body parts.
+    let attachments: Vec<_> = m
+        .parts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, p)| {
+            let inline = p.content_disposition().is_some_and(|d| d.is_inline());
+            if !(m.attachments.contains(&(index as u32)) || inline && p.attachment_name().is_some())
+            {
+                return None;
+            }
+            let t = p.content_type();
+            if t.is_some_and(|t| t.ctype().eq_ignore_ascii_case("image")) && inline {
+                return None;
+            }
+            Some(Attachment {
+                filename: p.attachment_name().unwrap_or_default().into(),
+                content_type: t
+                    .map(|t| format!("{}/{}", t.ctype(), t.subtype().unwrap_or_default()))
+                    .unwrap_or_else(|| "application/octet-stream".into()),
+                text: t
+                    .filter(|t| t.ctype().eq_ignore_ascii_case("text"))
+                    .and_then(|_| p.text_contents())
+                    .map(str::to_owned),
+            })
+        })
+        .collect();
+    Ok(Message {
+        envelope: Envelope {
+            key,
+            date,
+            subject,
+            from_addr,
+            from_name: sender.and_then(|a| a.name()).unwrap_or_default().into(),
+            at: Location {
+                folder: folder.into(),
+                id: uid.to_string(),
+            },
+            seen,
+            flagged,
+            // A header-only census conservatively flags mixed or binary mail.
+            // Full reads use the actual MIME parts, excluding inline images.
+            has_attachment: !attachments.is_empty()
+                || headers
+                    && (m.content_disposition().is_some_and(|d| d.is_attachment())
+                        || m.content_type().is_some_and(|t| {
+                            !t.ctype().eq_ignore_ascii_case("text")
+                                && !t
+                                    .subtype()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("alternative"))
+                        })),
         },
-        from_name: name,
-        from_addr: addr,
-        date,
-        subject,
-        seen: has_flag("seen"),
-        flagged: has_flag("flagged"),
-        has_attachment: row.has_attachment.unwrap_or(true),
+        attachments,
+        body_text,
+        list_id: m.header_raw("List-ID").map(|s| s.trim().lines().collect()),
+        references: ids(m.references()),
+        in_reply_to: ids(m.in_reply_to()),
     })
-}
-
-fn optional_string<'a>(v: &'a Value, key: &str) -> Result<&'a str, BackendError> {
-    match v.get(key) {
-        None | Some(Value::Null) => Ok(""),
-        Some(Value::String(s)) => Ok(s),
-        _ => Err(invalid(key)),
-    }
-}
-
-pub(crate) fn list_id(message: &Value) -> Result<Option<String>, BackendError> {
-    let Some(header) = message["headers"].get("listId").filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    let raw = header.as_str().ok_or_else(|| invalid("listId"))?;
-    let mut lines = raw.lines();
-    let mut value = lines.next().unwrap_or_default().to_owned();
-    for continuation in lines {
-        if !continuation.starts_with([' ', '\t']) {
-            return Err(invalid("listId continuation"));
-        }
-        value.push_str(continuation);
-    }
-    Ok(Some(value))
-}
-
-pub(crate) fn threading_headers(
-    message: &Value,
-) -> Result<(Vec<MailKey>, Vec<MailKey>), BackendError> {
-    match message.get("headers") {
-        None => Ok((Vec::new(), Vec::new())),
-        Some(headers @ Value::Object(_)) => Ok((
-            thread_ids(headers, "inReplyTo")?,
-            thread_ids(headers, "references")?,
-        )),
-        Some(_) => Err(invalid("headers")),
-    }
-}
-
-fn thread_ids(headers: &Value, field: &str) -> Result<Vec<MailKey>, BackendError> {
-    if headers[field].is_null() {
-        return Ok(Vec::new());
-    }
-    let mut ids = Vec::new();
-    for value in rows(headers, field)? {
-        let raw = value.as_str().ok_or_else(|| invalid(field))?;
-        if let Some(id) = crate::identity::message_id(raw) {
-            ids.push(MailKey(id));
-        }
-    }
-    Ok(ids)
-}
-
-/// Whether a MIME type is an image, by its essence (`image/png`, `IMAGE/SVG+xml; ...`).
-fn is_image(mime: &str) -> bool {
-    mime.split_once(';')
-        .map_or(mime, |(essence, _)| essence)
-        .trim_start()
-        .get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
-}
-
-pub(crate) fn message_parts(v: &Value) -> Result<(String, Vec<Attachment>), BackendError> {
-    let text = v.get("text").ok_or_else(|| invalid("message text"))?;
-    let html = v.get("html").ok_or_else(|| invalid("message html"))?;
-    let body = match (text, html) {
-        (Value::String(s), Value::Null | Value::String(_)) => s.clone(),
-        (Value::Null, Value::String(s)) => {
-            html2text::from_read(s.as_bytes(), 100).map_err(|_| invalid("HTML body"))?
-        }
-        (Value::Null, Value::Null) => String::new(),
-        _ => return Err(invalid("message body")),
-    };
-    let mut attachments = Vec::new();
-    let mut ids = std::collections::HashSet::new();
-    for part in rows(v, "parts")? {
-        let id = part
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| invalid("part id"))?;
-        if !ids.insert(id) {
-            return Err(invalid("duplicate part id"));
-        }
-        let mime = part
-            .get("mime")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid("part MIME type"))?;
-        match part.get("role").and_then(Value::as_str) {
-            Some("body") => {}
-            // An inline image (a signature logo, a banner) is part of the rendered page, not
-            // something the person must open: it never counts as an unread attachment. An
-            // image attached as a file, and an inline document of any other type, still does.
-            Some("inline") if is_image(mime) => {}
-            Some("attachment" | "inline") => attachments.push(Attachment {
-                filename: optional_string(part, "filename")?.into(),
-                content_type: mime.into(),
-                text: None,
-            }),
-            _ => return Err(invalid("part role")),
-        }
-    }
-    Ok((body, attachments))
 }

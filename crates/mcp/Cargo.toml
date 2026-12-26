@@ -42,7 +42,7 @@ base64 = "0.22"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 p256 = { version = "0.13", features = ["pem", "pkcs8"] }
-stagecoach-himalaya = { path = "../himalaya" }
+stagecoach-himalaya = { path = "../himalaya", features = ["testing"] }
 
 [[test]]
 name = "main"

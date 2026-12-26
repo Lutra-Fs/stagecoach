@@ -20,34 +20,30 @@ pub(crate) fn command(dir: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn setup(empty: bool) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+fn setup(empty: bool) -> crate::mail_server::Imap {
+    let dir = crate::mail_server::Imap::new();
+    if !empty {
+        dir.add(1, INBOX, "one");
+    }
     fs::write(
         dir.path().join("stagecoach.toml"),
-        r#"
+        format!(
+            r#"
 database = "state.db"
 folders = ["Finance"]
 batch_cap = 3
-[himalaya]
-binary = "./himalaya-fake"
-account = "fixture"
+[mail]
+imap_host = "127.0.0.1"
+imap_port = {}
+secret_file = "mail.secret"
 timeout_seconds = 5
 [auto_move]
 folders = ["Finance"]
 "#,
+            dir.config.imap_port
+        ),
     )
     .unwrap();
-    fs::write(dir.path().join("envelopes.json"), if empty { r#"{"envelopes":[],"errors":[],"nextPage":null,"total":0}"# } else {
-        r#"{"envelopes":[{"id":"1","messageId":"<one@example.test>","date":"2026-11-15T00:00:00Z","from":[{"email":"sender@example.test"}],"subject":"promotion","flags":[{"iana":"seen"}],"hasAttachment":false}],"errors":[],"nextPage":null,"total":1}"#
-    }).unwrap();
-    fs::write(
-        dir.path().join("message.json"),
-        r#"{"text":"body","html":null,"parts":[]}"#,
-    )
-    .unwrap();
-    let script = dir.path().join("himalaya-fake");
-    fs::write(&script, include_str!("../fixtures/himalaya.py")).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     dir
 }
 /// An Inbox-to-Archive intent as the sync and the tests record it.
@@ -109,10 +105,9 @@ fn dry_run_uses_configured_local_backend_and_reports_missing_classifier() {
     assert!(stdout.contains("seen=1"), "{stdout}");
     assert!(stdout.contains("executed=0"));
     assert!(String::from_utf8_lossy(&output.stderr).contains("no classifier configured"));
-    let calls = fs::read_to_string(dir.path().join("calls")).unwrap();
-    assert!(calls.contains("--account=fixture"));
-    assert!(calls.contains("message read"));
-    assert!(!calls.contains("--seen") && !calls.contains("message move"));
+    let calls = dir.state().calls.join("\n");
+    assert!(calls.contains("LOGIN") && calls.contains("BODY.PEEK[]"));
+    assert!(!calls.contains("SELECT") && !calls.contains("UID MOVE"));
     assert!(!dir.path().join("state.db").exists());
     let dir = setup(true);
     let output = command(dir.path(), &["sync", "--dry-run"]);
@@ -182,7 +177,7 @@ fn status_reports_protective_state_and_recent_move_ids_without_mailbox_access() 
         MoveState::Intent
     );
     assert_eq!(state["recent_moves"].as_array().unwrap().len(), 1);
-    assert!(!dir.path().join("calls").exists());
+    assert!(dir.state().calls.is_empty());
     let dir = setup(true);
     let store = SqliteStore::open(dir.path().join("state.db")).unwrap();
     let first = store
@@ -208,7 +203,7 @@ fn status_reports_protective_state_and_recent_move_ids_without_mailbox_access() 
     );
     let rejected = value(command(dir.path(), &["undo", "999", "--json"]), 1);
     assert_eq!(rejected["state"], "rejected");
-    assert!(!dir.path().join("calls").exists());
+    assert!(dir.state().calls.is_empty());
     for args in [
         vec!["moves", "--limit", "-1"],
         vec!["undo"],
@@ -230,12 +225,16 @@ fn config_defaults_paths_validation_and_example_are_explicit() {
     assert_eq!(config.batch_cap, 3);
     assert_eq!(config.auto_move.classes, ["merchant_promotion"]);
     assert!(config.auto_move.require_seen);
-    assert_eq!(config.backend().account.as_deref(), Some("fixture"));
+    assert_eq!(config.backend().secret_file, dir.path().join("mail.secret"));
     for invalid in [
         "batch_cap = 0",
         "batch_cp = 3",
         "[classifier]\nmodel='x'",
-        "[himalaya]\ntimeout_seconds=0",
+        "[mail]\nimap_host='localhost'\nsecret_file='file'\ntimeout_seconds=0",
+        "[mail]\nimap_host='bad host'\nsecret_file='file'",
+        "[mail]\nimap_host='localhost'\nsecret_file='file'\nsmtp_host='bad host'",
+        "[mail]\nimap_host='localhost'\nsecret_file='file'\nimap_port=0",
+        "[mail]\nimap_host='localhost'",
         "[auto_move]\nscore_low=0.9\nscore_high=0.2",
         "[auto_move]\nfolders=['Unknown']",
         "[auto_move]\nrequire_seem=false",
@@ -307,7 +306,7 @@ fn bad_arguments_and_missing_config_fail_before_any_backend_call() {
     ] {
         assert!(!command(dir.path(), &args).status.success());
     }
-    assert!(!dir.path().join("calls").exists());
+    assert!(dir.state().calls.is_empty());
     assert!(command(dir.path(), &["--help"]).status.success());
 }
 
@@ -355,7 +354,8 @@ fn write_gate_requires_both_settings_before_any_io() {
                 .unwrap()
                 .contains("allow_writes = true"));
         }
-        for name in ["calls", "state.db", "state.db.lock", "notify-state.json"] {
+        assert!(dir.state().calls.is_empty());
+        for name in ["state.db", "state.db.lock", "notify-state.json"] {
             assert!(!dir.path().join(name).exists(), "{name}");
         }
     }
@@ -409,9 +409,7 @@ fn configured_dry_run_judges_and_plans_without_persisting_or_notifying() {
         store.get_move(pending).unwrap().unwrap().state,
         MoveState::Intent
     );
-    assert!(!fs::read_to_string(dir.path().join("calls"))
-        .unwrap()
-        .contains("message move"));
+    assert!(!dir.state().calls.iter().any(|c| c.starts_with("UID MOVE")));
     assert!(!dir.path().join("alerts.json").exists());
     let requests = server.finish();
     assert!(requests[0].0.starts_with("POST /chat/completions "));
@@ -433,10 +431,7 @@ fn writable_cli_moves_then_undo_protects_against_next_sync() {
     let reply = value(command(dir.path(), &["sync", "--json"]), 0);
     assert_eq!(reply["judged"], 1);
     assert_eq!(reply["executed"], 1);
-    assert_eq!(
-        fs::read_to_string(dir.path().join("location")).unwrap(),
-        ARCHIVE
-    );
+    assert_eq!(dir.state().mail[&1].0, ARCHIVE);
     server.finish();
     let status = value(command(dir.path(), &["status", "--json"]), 0);
     assert_eq!(status["classifier"], "configured");
@@ -463,10 +458,7 @@ fn writable_cli_moves_then_undo_protects_against_next_sync() {
     // Undo is an explicit recovery action, available even if automatic sync is disabled.
     let undone = value(command(dir.path(), &["undo", &id.to_string(), "--json"]), 0);
     assert_eq!(undone["state"], "executed");
-    assert_eq!(
-        fs::read_to_string(dir.path().join("location")).unwrap(),
-        INBOX
-    );
+    assert_eq!(dir.state().mail[&1].0, INBOX);
     let store = SqliteStore::open_read_only(dir.path().join("state.db")).unwrap();
     let reverse = undone["set_id"].as_str().unwrap();
     assert_ne!(Some(reverse), Some(source.as_str()));
@@ -721,19 +713,7 @@ fn invalid_model_content_is_cached_with_backoff_and_reported_by_status() {
 #[test]
 fn cli_undo_accepts_automatic_set_id_and_restores_both_messages() {
     let dir = setup(false);
-    let path = dir.path().join("envelopes.json");
-    let mut envelopes: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    let mut second = envelopes["envelopes"][0].clone();
-    second["id"] = json!("2");
-    second["messageId"] = json!("<two@example.test>");
-    envelopes["envelopes"].as_array_mut().unwrap().push(second);
-    envelopes["total"] = json!(2);
-    fs::write(path, envelopes.to_string()).unwrap();
-    fs::write(
-        dir.path().join("locations.json"),
-        json!({"1": INBOX, "2": INBOX}).to_string(),
-    )
-    .unwrap();
+    dir.add(2, INBOX, "two");
     let server = Server::new(vec![completion(None), completion(None)]);
     configure_classifier(dir.path(), &server.url, true);
     assert_eq!(
@@ -751,9 +731,7 @@ fn cli_undo_accepts_automatic_set_id_and_restores_both_messages() {
     assert_eq!(result["changes"].as_array().unwrap().len(), 2);
     let reverse_set = result["set_id"].as_str().unwrap();
     assert_ne!(reverse_set, set);
-    let positions: Value =
-        serde_json::from_slice(&fs::read(dir.path().join("locations.json")).unwrap()).unwrap();
-    assert_eq!(positions, json!({"1": INBOX, "2": INBOX}));
+    assert!(dir.state().mail.values().all(|(folder, _)| folder == INBOX));
     for original in &originals {
         assert!(store
             .get_move(original.id)
@@ -842,7 +820,7 @@ fn briefing_opens_read_only_reports_frozen_records_and_defaults_matters_off() {
     assert_eq!(result["frozen"][0]["calendar"], "personal");
     assert_eq!(result["frozen"][0]["frozen"], true);
     assert_eq!(result["waiting"], json!([]));
-    assert!(!dir.path().join("calls").exists());
+    assert!(dir.state().calls.is_empty());
 }
 
 pub(super) struct CalDavServer {
@@ -1043,7 +1021,7 @@ fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
         ),
     )
     .unwrap();
-    fs::write(path.join("location"), "Archive").unwrap();
+    dir.state().mail.get_mut(&1).unwrap().0 = ARCHIVE.into();
     let store = SqliteStore::open(path.join("state.db")).unwrap();
     let key = MailKey("one@example.test".into());
     let move_id = store
@@ -1071,7 +1049,7 @@ fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
     .unwrap();
     let result = value(command(path, &["undo", "partial", "--json"]), 0);
     assert_eq!(result["incomplete"], false);
-    assert_eq!(fs::read_to_string(path.join("location")).unwrap(), "Inbox");
+    assert_eq!(dir.state().mail[&1].0, "Inbox");
     assert!(fs::read_to_string(path.join("calendar.json"))
         .unwrap()
         .contains("STATUS:CANCELLED"));

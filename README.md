@@ -13,12 +13,7 @@ CARGO_BUILD_JOBS=2 cargo install --path crates/cli --locked
 stagecoach --help
 ```
 
-Build the pinned upstream adapters (Himalaya 2.2.1 + master, Calendula 0.2.0 + master) and configure their accounts separately:
-
-```sh
-CARGO_BUILD_JOBS=2 cargo install --locked --git https://github.com/pimalaya/himalaya --rev d70fb8d11cf9d7d66b1cda8f2e8bb5270acd0da2 --root /opt/stagecoach/tools
-CARGO_BUILD_JOBS=2 cargo install --locked --git https://github.com/pimalaya/calendula --rev 69ff1e5b1c6a5ed0f60fa805c7c4ab6e84a95f0b --root /opt/stagecoach/tools
-```
+Stagecoach connects directly to IMAP, SMTP and CalDAV.
 
 ## Configure
 
@@ -32,6 +27,17 @@ cp skill/policy.md ~/.config/stagecoach/skill/policy.md
 ```
 
 Place API keys in `0600` regular files beside the config (never in TOML or argv). All relative paths resolve against the config file (`~` is not expanded). Unknown config fields are rejected.
+
+Use one `[mail]` section for sync, undo, MCP and IMAP IDLE. When upgrading, remove
+`[himalaya]` and rename `[imap]` to `[mail]`, changing `host` and `port` to
+`imap_host` and `imap_port`. Set `secret_file` to a regular 0600 file with the
+login address on the first line and app password on the second. Symlinks are
+rejected. IMAP uses implicit TLS on port 993 by default. Configure `smtp_host`
+to enable sending with the same credentials and sender address. SMTP uses
+implicit TLS by default (465) and requires STARTTLS on 587. Check the
+`sent`, `drafts` and `trash` names against your mailbox. The SMTP provider
+must retain sent copies for reply tracking. Inspect uncertain submissions
+before sending again.
 
 ## Run
 
@@ -71,8 +77,7 @@ Bind loopback behind a TLS reverse proxy preserving `Host`. Model-visible tools 
 ### Optional live sync
 
 Enable `[watch]` in the example configuration after checking a dry run. Use one
-`serve` process per database. Keep the login and app password in separate lines
-of a private 0600 file. CalDAV delta watching reuses `[calendar]` directly
+`serve` process per database. IMAP IDLE reuses `[mail]`. CalDAV delta watching reuses `[calendar]` directly
 (watching the configured to-do/waiting lists). The server must support DAV
 sync-collection and IMAP IDLE.
 
