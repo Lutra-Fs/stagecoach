@@ -1194,3 +1194,68 @@ fn batch_judge_receives_eight_overlapping_requests_and_returns_input_order() {
         );
     }
 }
+#[test]
+fn jev_score_batch_runs_in_parallel_and_preserves_order() {
+    let empty_fixture = Fixture::new("http://127.0.0.1:1");
+    assert!(empty_fixture.scorer().score_batch(&[]).is_empty());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let fixture = Fixture::new(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    let scorer = fixture.scorer();
+    let server = thread::spawn(move || {
+        // 6 messages across 3 bounded workers (chunk size 2): two waves of 3 concurrent requests.
+        for wave in 0..2 {
+            let end = Instant::now() + Duration::from_secs(5);
+            let mut pending = Vec::new();
+            while pending.len() < 3 {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        let (line, payload) = request(&mut socket);
+                        assert!(line.starts_with("POST /v1/systemone "));
+                        let subject = payload["state"]["email"]["subject"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        pending.push((socket, subject));
+                    }
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                    {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!(
+                        "wave {wave}: did not receive three simultaneous scorer requests: {e}"
+                    ),
+                }
+            }
+            for (mut socket, subject) in pending.into_iter().rev() {
+                let idx: usize = subject.strip_prefix("Receipt ").unwrap().parse().unwrap();
+                let score = (idx as f64 + 1.0) / 10.0;
+                let body = format!(r#"{{"answers":{{"owes_step":{{"noul":{score}}}}}}}"#);
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        }
+    });
+    let messages: Vec<_> = (0..6)
+        .map(|i| {
+            let mut m = mail();
+            m.envelope.subject = format!("Receipt {i}");
+            m
+        })
+        .collect();
+    let refs: Vec<_> = messages.iter().collect();
+    let batch_results = scorer.score_batch(&refs);
+    server.join().unwrap();
+    let expected: Vec<_> = (0..6).map(|i| Score::Ok((i as f32 + 1.0) / 10.0)).collect();
+    assert_eq!(batch_results, expected);
+}

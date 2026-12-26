@@ -239,6 +239,35 @@ pub fn sync(deps: Deps<'_>, cfg: &Config, dry_run: bool) -> Report {
     report
 }
 
+enum StepScore {
+    None,
+    Pending,
+    Ready(Score),
+}
+
+enum PersistOutcome {
+    Retry(VerdictBody),
+    Unjudgeable(String),
+    Judged(VerdictBody),
+}
+
+struct WavePersist<'a> {
+    mail: &'a Envelope,
+    message: Message,
+    outcome: PersistOutcome,
+    score: StepScore,
+}
+
+enum WaveStep<'a> {
+    ReadServiceFailure(String),
+    Unreadable { mail: &'a Envelope, error: String },
+    ReadFailure(String),
+    JudgeConfigError(String),
+    JudgeServiceError(String),
+    IncompleteJudgeBatch,
+    Persist(Box<WavePersist<'a>>),
+}
+
 fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Result<(), String> {
     if !cfg.failure_ratio.is_finite()
         || !(0.0..=1.0).contains(&cfg.failure_ratio)
@@ -359,7 +388,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             .filter(|(e, _)| !retry_keys.contains(&e.key))
             .filter_map(|(_, r)| r.as_ref().ok())
             .collect();
-        let mut results = if messages.is_empty() {
+        let results = if messages.is_empty() {
             Vec::new()
         } else {
             let examples = deps
@@ -371,19 +400,107 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             let results = deps.judge.judge_batch(&items);
             report.timings.judge.total_ms += start.elapsed().as_secs_f64() * 1000.;
             results
-        }
-        .into_iter();
+        };
+        let mut results = results.into_iter();
+        let mut steps = Vec::with_capacity(wave.len());
         for (mail, read) in wave.iter().zip(reads) {
             let message = match read {
                 Ok(message) => message,
                 Err(BackendError::Service(e)) => {
-                    report.service(e);
-                    return Ok(());
+                    steps.push(WaveStep::ReadServiceFailure(e));
+                    break;
                 }
                 // Mail the backend cannot read is unjudgeable, like mail the classifier
                 // rejects: recorded with the same backoff, never an error retried every run.
                 // A score retry keeps its judged verdict and stays loud.
                 Err(BackendError::Unreadable(error)) if !retry_keys.contains(&mail.key) => {
+                    steps.push(WaveStep::Unreadable { mail, error });
+                    continue;
+                }
+                Err(e) => {
+                    steps.push(WaveStep::ReadFailure(e.to_string()));
+                    continue;
+                }
+            };
+            let (outcome, score) = if retry_keys.contains(&mail.key) {
+                let body = verdicts[&mail.key].body.clone();
+                let score = if cfg.scorer_enabled && matches!(body, VerdictBody::Judged { .. }) {
+                    StepScore::Pending
+                } else {
+                    StepScore::None
+                };
+                (PersistOutcome::Retry(body), score)
+            } else {
+                match results.next() {
+                    None => {
+                        steps.push(WaveStep::IncompleteJudgeBatch);
+                        break;
+                    }
+                    Some(Err(JudgeError::Configuration(e))) => {
+                        steps.push(WaveStep::JudgeConfigError(e));
+                        break;
+                    }
+                    Some(Err(JudgeError::Service(e))) => {
+                        steps.push(WaveStep::JudgeServiceError(e));
+                        break;
+                    }
+                    Some(Err(JudgeError::Mail(error)))
+                    | Some(Ok((VerdictBody::Unjudgeable { error, .. }, _))) => {
+                        (PersistOutcome::Unjudgeable(error), StepScore::None)
+                    }
+                    Some(Ok((body, calibration))) => {
+                        let score = if cfg.scorer_enabled {
+                            match calibration {
+                                Some(value) => StepScore::Ready(Score::Ok(value)),
+                                None => StepScore::Pending,
+                            }
+                        } else {
+                            StepScore::None
+                        };
+                        (PersistOutcome::Judged(body), score)
+                    }
+                }
+            };
+            steps.push(WaveStep::Persist(Box::new(WavePersist {
+                mail,
+                message,
+                outcome,
+                score,
+            })));
+        }
+        let to_score: Vec<_> = steps
+            .iter()
+            .filter_map(|step| match step {
+                WaveStep::Persist(persist) if matches!(persist.score, StepScore::Pending) => {
+                    Some(&persist.message)
+                }
+                _ => None,
+            })
+            .collect();
+        if !to_score.is_empty() {
+            let start = Instant::now();
+            let scores = deps.scorer.score_batch(&to_score);
+            report.timings.score.total_ms += start.elapsed().as_secs_f64() * 1000.;
+            if scores.len() != to_score.len() {
+                return Err("incomplete score batch".into());
+            }
+            let mut scores = scores.into_iter();
+            for step in &mut steps {
+                if let WaveStep::Persist(persist) = step {
+                    if matches!(persist.score, StepScore::Pending) {
+                        persist.score =
+                            StepScore::Ready(scores.next().ok_or("incomplete score batch")?);
+                    }
+                }
+            }
+        }
+        for step in steps {
+            let (mail, message, outcome, step_score) = match step {
+                WaveStep::ReadServiceFailure(e) => {
+                    report.service(e);
+                    return Ok(());
+                }
+                WaveStep::Unreadable { mail, error } => {
                     report.attempts += 1;
                     report.failures += 1;
                     report.unjudgeable += 1;
@@ -445,57 +562,64 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                     verdicts.insert(mail.key.clone(), verdict);
                     continue;
                 }
-                Err(e) => {
+                WaveStep::ReadFailure(e) => {
                     report.failures += 1;
-                    report.errors.push(e.to_string());
+                    report.errors.push(e);
                     continue;
                 }
-            };
-            let retry = retry_keys.contains(&mail.key);
-            let mut calibration = None;
-            let mut body = if retry {
-                verdicts[&mail.key].body.clone()
-            } else {
-                report.attempts += 1;
-                report.timings.judge.count += 1;
-                let result =
-                    results
-                        .next()
-                        .ok_or("incomplete judgment batch")?
-                        .map(|(body, score)| {
-                            calibration = score;
-                            body
-                        });
-                match result {
-                    Err(JudgeError::Configuration(e)) => {
-                        report.classifier = ClassifierObservation::ConfigurationError;
+                WaveStep::IncompleteJudgeBatch => {
+                    report.attempts += 1;
+                    report.timings.judge.count += 1;
+                    return Err("incomplete judgment batch".into());
+                }
+                WaveStep::JudgeConfigError(e) => {
+                    report.attempts += 1;
+                    report.timings.judge.count += 1;
+                    report.classifier = ClassifierObservation::ConfigurationError;
+                    report.service(e);
+                    return Ok(());
+                }
+                WaveStep::JudgeServiceError(e) => {
+                    report.attempts += 1;
+                    report.timings.judge.count += 1;
+                    report.classifier = ClassifierObservation::Outage;
+                    if dry_run {
                         report.service(e);
-                        return Ok(());
-                    }
-                    Err(JudgeError::Service(e)) => {
-                        report.classifier = ClassifierObservation::Outage;
-                        if dry_run {
-                            report.service(e);
-                        } else {
-                            report.service_failure = Some(e);
-                            report.failures += 1;
-                        }
-                        return Ok(());
-                    }
-                    Err(JudgeError::Mail(error)) | Ok(VerdictBody::Unjudgeable { error, .. }) => {
+                    } else {
+                        report.service_failure = Some(e);
                         report.failures += 1;
-                        report.classifier = ClassifierObservation::Responded;
-                        report.unjudgeable += 1;
-                        let previous = verdicts
-                            .get(&mail.key)
-                            .filter(|v| v.policy == policy && v.model == model);
-                        unjudgeable(error, previous.map(|v| &v.body), cfg.now)
                     }
-                    Ok(body) => {
-                        report.classifier = ClassifierObservation::Responded;
-                        report.judged += 1;
-                        body
-                    }
+                    return Ok(());
+                }
+                WaveStep::Persist(persist) => (
+                    persist.mail,
+                    persist.message,
+                    persist.outcome,
+                    persist.score,
+                ),
+            };
+            let (retry, mut body) = match outcome {
+                PersistOutcome::Retry(body) => (true, body),
+                PersistOutcome::Unjudgeable(error) => {
+                    report.attempts += 1;
+                    report.timings.judge.count += 1;
+                    report.failures += 1;
+                    report.classifier = ClassifierObservation::Responded;
+                    report.unjudgeable += 1;
+                    let previous = verdicts
+                        .get(&mail.key)
+                        .filter(|v| v.policy == policy && v.model == model);
+                    (
+                        false,
+                        unjudgeable(error, previous.map(|v| &v.body), cfg.now),
+                    )
+                }
+                PersistOutcome::Judged(body) => {
+                    report.attempts += 1;
+                    report.timings.judge.count += 1;
+                    report.classifier = ClassifierObservation::Responded;
+                    report.judged += 1;
+                    (false, body)
                 }
             };
             if let VerdictBody::Judged {
@@ -504,30 +628,28 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             {
                 *attachment_unread |= message.has_unread_attachments();
             }
-            let score = if cfg.scorer_enabled && matches!(body, VerdictBody::Judged { .. }) {
-                let start = Instant::now();
-                let result = calibration
-                    .map(Score::Ok)
-                    .unwrap_or_else(|| deps.scorer.score(&message));
-                report.timings.score.record(start);
-                match result {
-                    Score::Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
-                        Some(value)
-                    }
-                    Score::Disabled => None,
-                    _ => {
-                        if !report
-                            .alerts
-                            .iter()
-                            .any(|(title, _)| title == "Scorer unavailable")
-                        {
-                            report.alert("Scorer unavailable", "The configured scorer could not score mail; affected messages stay in Inbox. Check scorer configuration and service health.".into());
+            let score = match step_score {
+                StepScore::Ready(result) => {
+                    report.timings.score.count += 1;
+                    match result {
+                        Score::Ok(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
+                            Some(value)
                         }
-                        None
+                        Score::Disabled => None,
+                        _ => {
+                            if !report
+                                .alerts
+                                .iter()
+                                .any(|(title, _)| title == "Scorer unavailable")
+                            {
+                                report.alert("Scorer unavailable", "The configured scorer could not score mail; affected messages stay in Inbox. Check scorer configuration and service health.".into());
+                            }
+                            None
+                        }
                     }
                 }
-            } else {
-                None
+                StepScore::None => None,
+                StepScore::Pending => return Err("incomplete score batch".into()),
             };
             let verdict = Verdict {
                 score,
