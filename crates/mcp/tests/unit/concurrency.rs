@@ -90,11 +90,15 @@ impl MailBackend for BlockingMail {
 
 struct BlockingCalendar {
     inner: FakeCalendar,
-    block_create: Arc<Gate>,
+    block_create: Option<Arc<Gate>>,
+    block_calendars: Arc<Mutex<Option<Arc<Gate>>>>,
 }
 
 impl CalendarBackend for BlockingCalendar {
     fn calendars(&self) -> Result<Vec<Calendar>, CalendarError> {
+        if let Some(gate) = self.block_calendars.lock().unwrap().take() {
+            gate.arrive_and_wait();
+        }
         self.inner.calendars()
     }
     fn has_event_uid(&self, calendar: &str, uid: &str) -> Result<bool, CalendarError> {
@@ -113,7 +117,9 @@ impl CalendarBackend for BlockingCalendar {
         self.inner.get_object(calendar, id)
     }
     fn create(&self, event: &Event, confirmed: bool) -> Result<CalendarMutation, CalendarError> {
-        self.block_create.arrive_and_wait();
+        if let Some(gate) = &self.block_create {
+            gate.arrive_and_wait();
+        }
         self.inner.create(event, confirmed)
     }
     fn update(
@@ -341,7 +347,8 @@ fn mail_and_sqlite_calls_complete_while_calendar_write_is_blocked() {
     let store = SqliteStore::in_memory().unwrap();
     let calendar = BlockingCalendar {
         inner: FakeCalendar::new(fixture_calendars(), vec![]),
-        block_create: gate.clone(),
+        block_create: Some(gate.clone()),
+        block_calendars: Arc::new(Mutex::new(None)),
     };
     let core = Arc::new(
         Core::new(mail, store, vec!["Archive".into()])
@@ -522,4 +529,105 @@ fn concurrent_complete_matter_uid_act_receipt_and_calendar_write_do_not_deadlock
     t2.join().unwrap();
     t3.join().unwrap();
     t4.join().unwrap();
+}
+
+#[test]
+fn concurrent_undo_walk_skips_already_undone_move() {
+    let mail = FakeMail::new([
+        fixture_message("m0", "Earlier mail"),
+        fixture_message("m1", "Later mail"),
+    ]);
+    let store = SqliteStore::in_memory().unwrap();
+    let block_calendars = Arc::new(Mutex::new(None));
+    let calendar = BlockingCalendar {
+        inner: FakeCalendar::new(fixture_calendars(), vec![]),
+        block_create: None,
+        block_calendars: block_calendars.clone(),
+    };
+    let core = Arc::new(
+        Core::new(mail, store, vec!["Archive".into()])
+            .with_calendar(Box::new(calendar), "UTC".into())
+            .with_todo_lists(Some("action".into()), Some("waiting".into()), None),
+    );
+
+    // Build a change set ordered newest-first as [Todo, Move(m1), Move(m0)].
+    let orig_ctx = Ctx::new("owner");
+    let archived = core
+        .act_receipt(
+            ActInput::Archive {
+                keys: vec!["m0".into(), "m1".into()],
+                folder: "Inbox".into(),
+            },
+            &orig_ctx,
+        )
+        .unwrap();
+    let m1_move_id = archived
+        .changes
+        .iter()
+        .find(|c| c.record.key.0 == "m1")
+        .expect("m1 move recorded")
+        .record
+        .id;
+
+    let mut todo = fixture_event("uid-todo-undo", "Follow up");
+    todo.calendar = "action".into();
+    todo.component = Component::Todo;
+    todo.start = None;
+    todo.end = None;
+    todo.busy = false;
+    let created = core
+        .calendar_write(stagecoach_journal::calendar::Write::Create(todo), &orig_ctx)
+        .unwrap();
+    assert!(matches!(
+        created,
+        crate::calendar::CalendarWriteOutput::Applied(_)
+    ));
+
+    // Arm the calendars gate so the set-undo walk pauses inside resolve_undo_scope
+    // after taking its undo_snapshot (which still has m1.undone_by == None).
+    let gate = Arc::new(Gate::default());
+    *block_calendars.lock().unwrap() = Some(gate.clone());
+
+    let core_walk = core.clone();
+    let set_id = orig_ctx.set_id.clone();
+    let walk_thread = std::thread::spawn(move || {
+        let walk_ctx = Ctx::new("owner");
+        core_walk
+            .act_receipt(ActInput::Undo { set_id }, &walk_ctx)
+            .unwrap()
+    });
+    gate.wait_arrived();
+
+    // Concurrently undo m1 while the set-undo walk is paused on the newer to-do row.
+    let single_ctx = Ctx::new("owner");
+    let single_receipt = core
+        .act_receipt(
+            ActInput::UndoItem {
+                move_id: Some(m1_move_id),
+                change_id: None,
+                pending_id: None,
+            },
+            &single_ctx,
+        )
+        .unwrap();
+    assert!(!single_receipt.incomplete);
+    assert_eq!(single_receipt.changes.len(), 1);
+    assert_eq!(single_receipt.changes[0].record.state, MoveState::Executed);
+    assert_eq!(single_receipt.changes[0].record.key.0, "m1");
+
+    // Resume the set-undo walk: it must re-read m1, skip it without recording a
+    // spurious Rejected move, and continue to undo m0 cleanly.
+    gate.release();
+    let walk_receipt = walk_thread.join().unwrap();
+    assert!(
+        !walk_receipt.incomplete,
+        "unexpected incomplete walk: note={:?} stop={:?}",
+        walk_receipt.undo_note, walk_receipt.undo_stop
+    );
+    assert!(walk_receipt.undo_stop.is_none());
+    assert!(walk_receipt.undo_note.is_none());
+    assert_eq!(walk_receipt.calendar.len(), 1);
+    assert_eq!(walk_receipt.changes.len(), 1);
+    assert_eq!(walk_receipt.changes[0].record.key.0, "m0");
+    assert_eq!(walk_receipt.changes[0].record.state, MoveState::Executed);
 }

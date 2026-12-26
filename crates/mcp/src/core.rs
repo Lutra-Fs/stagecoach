@@ -1292,37 +1292,25 @@ fn change_set(
     let mut records = Vec::new();
     let mut calendar = Vec::new();
     let mut outbox = Vec::new();
-    if needs_mail {
-        let mail = failed(mail.lock())?;
+    {
+        let mail = needs_mail.then(|| failed(mail.lock())).transpose()?;
         for row in all_rows {
             match row {
                 core::ChangeRecord::Move(m) if m.set_id.as_deref() == Some(set) => {
-                    records.push(move_item(&**mail, m)?)
-                }
-                core::ChangeRecord::Calendar(c) if c.set_id.as_deref() == Some(set) => {
-                    if c.matter_edit && claimed.contains(&c.id) && is_applied_calendar(&c) {
-                        continue;
+                    if let Some(mail) = mail.as_deref() {
+                        records.push(move_item(&**mail, m)?);
+                    } else {
+                        let outcome = match m.state {
+                            MoveState::Executed => ItemState::Done,
+                            MoveState::Intent | MoveState::Unverified => ItemState::Uncertain,
+                            MoveState::Rejected => unreachable!("needs_mail guarantees mail lock"),
+                        };
+                        records.push(MoveItem {
+                            record: m,
+                            outcome,
+                            reason: None,
+                        });
                     }
-                    calendar.push(crate::calendar::public_change(c))
-                }
-                core::ChangeRecord::Outbox(r) => outbox.push(r),
-                _ => (),
-            }
-        }
-    } else {
-        for row in all_rows {
-            match row {
-                core::ChangeRecord::Move(m) if m.set_id.as_deref() == Some(set) => {
-                    let outcome = match m.state {
-                        MoveState::Executed => ItemState::Done,
-                        MoveState::Intent | MoveState::Unverified => ItemState::Uncertain,
-                        MoveState::Rejected => unreachable!("handled in needs_mail branch"),
-                    };
-                    records.push(MoveItem {
-                        record: m,
-                        outcome,
-                        reason: None,
-                    });
                 }
                 core::ChangeRecord::Calendar(c) if c.set_id.as_deref() == Some(set) => {
                     if c.matter_edit && claimed.contains(&c.id) && is_applied_calendar(&c) {

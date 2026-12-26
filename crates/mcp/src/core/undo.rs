@@ -68,6 +68,61 @@ fn resolve_undo_scope(
     }
 }
 
+/// The word the note uses for the uncertain state of one row. A reversal that itself
+/// never finished is still an uncertain outcome: the mail (or event) it touched may not
+/// be back, so undoing its set must say so, not skip it as history.
+fn uncertain(kind: &str, what: &str) -> String {
+    format!("the {kind} of {what} has an unverified outcome")
+}
+
+/// Outcome for a move row that does not need `Mover::undo`: `Some(Ok(()))` if already
+/// settled, `Some(Err(reason))` if uncertain, or `None` if it still needs reversal.
+fn settled_move(m: &core::MoveRecord) -> Option<Result<(), String>> {
+    if m.undone_by.is_some()
+        || m.state == core::MoveState::Rejected
+        || (m.state == core::MoveState::Executed && m.reverses.is_some())
+    {
+        Some(Ok(()))
+    } else if matches!(
+        m.state,
+        core::MoveState::Intent | core::MoveState::Unverified
+    ) {
+        Some(Err(uncertain(
+            if m.reverses.is_some() {
+                "reversal"
+            } else {
+                "move"
+            },
+            &m.key.0,
+        )))
+    } else {
+        None
+    }
+}
+
+fn undo_move(
+    mail: &Mutex<Box<dyn MailBackend + Send>>,
+    store: &dyn Store,
+    folders: &[String],
+    m: &core::MoveRecord,
+    ctx: &Ctx,
+) -> Result<Result<(), String>, FunctionError> {
+    if let Some(outcome) = settled_move(m) {
+        return Ok(outcome);
+    }
+    let mail = failed(mail.lock())?;
+    let m = failed(store.get_move(m.id))?.ok_or(FunctionError::OperationFailed)?;
+    if let Some(outcome) = settled_move(&m) {
+        return Ok(outcome);
+    }
+    let mover =
+        Mover::new(&**mail, store, folders.iter().cloned()).with_set(Some(&ctx.set_id), None);
+    Ok(match mover.undo(m.id, ctx.via()) {
+        Ok(o) if o.state == core::MoveState::Executed => Ok(()),
+        _ => Err(format!("mail {} could not be moved back", m.key.0)),
+    })
+}
+
 pub(super) fn walk(
     calendar: Option<&crate::calendar::Backend>,
     lists: &crate::calendar::Lists,
@@ -112,12 +167,6 @@ pub(super) fn walk(
         }
         Ok(())
     };
-    // The word the note uses for the uncertain state of one row. A reversal that itself
-    // never finished is still an uncertain outcome: the mail (or event) it touched may not
-    // be back, so undoing its set must say so, not skip it as history.
-    fn uncertain(kind: &str, what: &str) -> String {
-        format!("the {kind} of {what} has an unverified outcome")
-    }
     let mut stop: Option<String> = None;
     let mut irreversible: Vec<String> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -126,32 +175,8 @@ pub(super) fn walk(
         // it attempted was refused or itself became uncertain.
         let step: Result<(), String> = match row {
             core::ChangeRecord::Move(m) => {
-                if m.undone_by.is_some()
-                    || m.state == core::MoveState::Rejected
-                    || (m.state == core::MoveState::Executed && m.reverses.is_some())
-                {
-                    Ok(())
-                } else if matches!(
-                    m.state,
-                    core::MoveState::Intent | core::MoveState::Unverified
-                ) {
-                    Err(uncertain(
-                        if m.reverses.is_some() {
-                            "reversal"
-                        } else {
-                            "move"
-                        },
-                        &m.key.0,
-                    ))
-                } else {
-                    let mail = failed(mail.lock())?;
-                    let mover = Mover::new(&**mail, store, folders.iter().cloned())
-                        .with_set(Some(&ctx.set_id), None);
-                    match mover.undo(m.id, ctx.via()) {
-                        Ok(o) if o.state == core::MoveState::Executed => Ok(()),
-                        _ => Err(format!("mail {} could not be moved back", m.key.0)),
-                    }
-                }
+                let m = failed(store.get_move(m.id))?.ok_or(FunctionError::OperationFailed)?;
+                undo_move(mail, store, folders, &m, ctx)?
             }
             core::ChangeRecord::Calendar(c) => {
                 let c =
@@ -305,9 +330,6 @@ pub(super) fn single(
         .todo
         .as_deref()
         .map(|action| (action, lists.waiting.as_deref().unwrap_or(action)));
-    fn uncertain(kind: &str, what: &str) -> String {
-        format!("the {kind} of {what} has an unverified outcome")
-    }
     let mut irreversible = Vec::new();
     match target {
         SingleTarget::Move(move_id) => {
@@ -316,32 +338,7 @@ pub(super) fn single(
             }
             let m = failed(store.get_move(move_id))?.ok_or(FunctionError::InvalidArguments)?;
             let source_set = m.set_id.clone();
-            let stop = if m.undone_by.is_some()
-                || m.state == core::MoveState::Rejected
-                || (m.state == core::MoveState::Executed && m.reverses.is_some())
-            {
-                None
-            } else if matches!(
-                m.state,
-                core::MoveState::Intent | core::MoveState::Unverified
-            ) {
-                Some(uncertain(
-                    if m.reverses.is_some() {
-                        "reversal"
-                    } else {
-                        "move"
-                    },
-                    &m.key.0,
-                ))
-            } else {
-                let mail = failed(mail.lock())?;
-                let mover = Mover::new(&**mail, store, folders.iter().cloned())
-                    .with_set(Some(&ctx.set_id), None);
-                match mover.undo(m.id, ctx.via()) {
-                    Ok(o) if o.state == core::MoveState::Executed => None,
-                    _ => Some(format!("mail {} could not be moved back", m.key.0)),
-                }
-            };
+            let stop = undo_move(mail, store, folders, &m, ctx)?.err();
             Ok(SingleOutcome {
                 set_id: source_set,
                 walk: Walk { stop, irreversible },
