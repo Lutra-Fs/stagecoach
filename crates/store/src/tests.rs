@@ -1905,6 +1905,26 @@ fn filtered_calendar_queries_use_index_and_match_fallback_semantics() {
     });
     store.finish_calendar(&c2).unwrap();
 
+    // 5b. Rejected reversal of c1 (in set-a): finish_calendar_result clears SQL `reverses`
+    // to NULL while leaving `$.reverses` in JSON body. Must be excluded by
+    // calendar_changes_in_set_after and pending_calendar_changes.
+    let mut rej_rev_c1 = base_change(Some("set-a"), "cal-1", "delete");
+    rej_rev_c1.reverses = Some(id_c1);
+    let id_rej_rev_c1 = store.begin_calendar(&rej_rev_c1).unwrap();
+    rej_rev_c1.id = id_rej_rev_c1;
+    rej_rev_c1.rejected = true;
+    store.finish_calendar(&rej_rev_c1).unwrap();
+    let sql_reverses_col: Option<i64> = store
+        .db()
+        .unwrap()
+        .query_row(
+            "SELECT reverses FROM calendar_changes WHERE id = ?1",
+            [id_rej_rev_c1],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sql_reverses_col, None);
+
     // 6. Reversal of c1 (in set-a, reverses = Some(id_c1)) -> marks c1.undone_by
     let mut rev_c1 = base_change(Some("set-a"), "cal-1", "delete");
     rev_c1.reverses = Some(id_c1);
@@ -1940,36 +1960,46 @@ fn filtered_calendar_queries_use_index_and_match_fallback_semantics() {
     });
     store.finish_calendar(&todo_create).unwrap();
 
-    // 8. Applied todo update
-    let mut todo_update = base_change(Some("set-b"), "todo-cal", "update");
-    todo_update.matter_edit = true;
-    todo_update.before = Some(snap(make_event(
-        "todo-1",
-        "t-obj-1",
-        "todo-cal",
-        Some("tr1"),
-        Component::Todo,
-    )));
-    todo_update.proposed = Some(snap(make_event(
-        "todo-1",
-        "t-obj-1",
-        "todo-cal",
-        Some("tr1"),
-        Component::Todo,
-    )));
-    let id_todo_update = store.begin_calendar(&todo_update).unwrap();
-    todo_update.id = id_todo_update;
-    todo_update.mutation = Some(CalendarMutation::Applied {
-        object_id: "t-obj-1".into(),
-        event: Some(make_event(
-            "todo-1",
-            "t-obj-1",
-            "todo-cal",
-            Some("tr2"),
+    let add_applied_todo_update = |uid: &str, obj_id: &str, cal: &str, rev: &str| -> i64 {
+        let mut u = base_change(Some("set-b"), cal, "update");
+        u.matter_edit = true;
+        u.before = Some(snap(make_event(
+            uid,
+            obj_id,
+            cal,
+            Some("prev"),
             Component::Todo,
-        )),
-    });
-    store.finish_calendar(&todo_update).unwrap();
+        )));
+        u.proposed = Some(snap(make_event(
+            uid,
+            obj_id,
+            cal,
+            Some("prev"),
+            Component::Todo,
+        )));
+        let id = store.begin_calendar(&u).unwrap();
+        u.id = id;
+        u.mutation = Some(CalendarMutation::Applied {
+            object_id: obj_id.into(),
+            event: Some(make_event(uid, obj_id, cal, Some(rev), Component::Todo)),
+        });
+        store.finish_calendar(&u).unwrap();
+        id
+    };
+
+    // 8. Applied todo updates: exact match + cross-product / calendar / id mismatch decoys
+    let id_todo_update = add_applied_todo_update("todo-1", "t-obj-1", "todo-cal", "tr2");
+    let id_todo_update_2 = add_applied_todo_update("todo-2", "t-obj-2", "todo-cal", "tr3");
+    // Cross-product decoy: uid from todo-1 paired with revision from todo-2.
+    let _id_cross_product_decoy = add_applied_todo_update("todo-1", "t-obj-1", "todo-cal", "tr3");
+    // Calendar mismatch decoy: same uid/id/rev as todo-1, different calendar.
+    let _id_cal_mismatch_decoy = add_applied_todo_update("todo-1", "t-obj-1", "other-cal", "tr2");
+    // Object id mismatch decoy: same uid/cal/rev as todo-1, different id.
+    let _id_obj_mismatch_decoy = add_applied_todo_update("todo-1", "other-obj", "todo-cal", "tr2");
+    // Overflow chunk (>200 revisions) match + cross-product decoy.
+    let id_overflow_match = add_applied_todo_update("todo-205", "t-obj-205", "todo-cal", "tr205");
+    let _id_overflow_cross_decoy =
+        add_applied_todo_update("todo-205", "t-obj-205", "todo-cal", "tr206");
 
     // 9. Matter metadata receipt committing id_todo_create and id_todo_update
     let record = stagecoach_types::matter::Record {
@@ -2001,108 +2031,386 @@ fn filtered_calendar_queries_use_index_and_match_fallback_semantics() {
         .commit_matter_changes("matter-1", Some(&record), &matter_receipt, &[])
         .unwrap();
 
-    // Compare SqliteStore filtered queries against exact expectations
-    let pending_ids: Vec<i64> = store
-        .pending_calendar_changes()
-        .unwrap()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
+    // Thin fallback wrapper delegating only calendar_change/calendar_changes so every
+    // filtered query runs the default stagecoach_types::Store trait implementation.
+    use stagecoach_types::anyhow_free::Result as StoreResult;
+    struct FallbackStore<'a>(&'a SqliteStore);
+    impl Store for FallbackStore<'_> {
+        fn calendar_change(&self, id: i64) -> StoreResult<Option<CalendarChange>> {
+            self.0.calendar_change(id)
+        }
+        fn calendar_changes(&self) -> StoreResult<Vec<CalendarChange>> {
+            self.0.calendar_changes()
+        }
+        fn matter_deliveries(&self) -> StoreResult<Vec<matter::Delivery>> {
+            unimplemented!()
+        }
+        fn claim_matter_delivery(&self, _: &str, _: &str) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_matter_delivery(
+            &self,
+            _: &matter::Delivery,
+            _: &str,
+            _: &str,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn publish_judgment(&self, _: &Verdict, _: Option<&Message>) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn matter_mail_location(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn matter_inputs(&self) -> StoreResult<Vec<MatterInput>> {
+            unimplemented!()
+        }
+        fn sent_header(&self, _: &MailKey) -> StoreResult<Option<Message>> {
+            unimplemented!()
+        }
+        fn cache_sent_header(&self, _: &Message) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn has_sent_receipt(&self, _: &str, _: &MailKey) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_matter_mail(&self, _: &MailKey) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn commit_matter_changes(
+            &self,
+            _: &str,
+            _: Option<&matter::Record>,
+            _: &CalendarChange,
+            _: &[i64],
+        ) -> StoreResult<CalendarChange> {
+            unimplemented!()
+        }
+        fn matters(&self) -> StoreResult<Vec<matter::Record>> {
+            unimplemented!()
+        }
+        fn matter_census(&self) -> StoreResult<matter::MatterCensus> {
+            unimplemented!()
+        }
+        fn publish_matter_census(
+            &self,
+            _: &[matter::Record],
+            _: &std::collections::BTreeSet<String>,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn changes(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<ChangeRecord>> {
+            unimplemented!()
+        }
+        fn close_set(&self, _: &str, _: &str, _: i64) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn set_is_closed(&self, _: &str) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn insert_outbox(&self, _: &OutboxRecord) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn replace_pending_mail(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: i64,
+            _: &OutboxRecord,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn outbox(&self, _: &str) -> StoreResult<Option<OutboxRecord>> {
+            unimplemented!()
+        }
+        fn list_outbox(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<OutboxRecord>> {
+            unimplemented!()
+        }
+        fn claim_outbox(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: i64,
+            _: OutboxState,
+        ) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn finish_outbox(
+            &self,
+            _: &str,
+            _: OutboxState,
+            _: OutboxState,
+            _: Option<&str>,
+            _: Option<&str>,
+        ) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn begin_calendar(&self, _: &CalendarChange) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn finish_calendar(&self, _: &CalendarChange) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn confirm_matter_step(&self, _: &CalendarChange) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn get_setting(&self, _: &str) -> StoreResult<Option<String>> {
+            unimplemented!()
+        }
+        fn put_setting(&self, _: &str, _: &str) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn verdict(&self, _: &MailKey) -> StoreResult<Option<Verdict>> {
+            unimplemented!()
+        }
+        fn put_verdict(&self, _: &Verdict) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn unjudgeable(&self) -> StoreResult<Vec<Verdict>> {
+            unimplemented!()
+        }
+        fn begin_move(&self, _: MoveIntent<'_>, _: Option<i64>) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn finish_move(&self, _: i64, _: MoveState) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn record_rejected(&self, _: MoveIntent<'_>) -> StoreResult<i64> {
+            unimplemented!()
+        }
+        fn open_intents(&self) -> StoreResult<Vec<MoveRecord>> {
+            unimplemented!()
+        }
+        fn get_move(&self, _: i64) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn last_move(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>> {
+            unimplemented!()
+        }
+        fn recent_moves(&self, _: usize) -> StoreResult<Vec<MoveRecord>> {
+            unimplemented!()
+        }
+        fn set_hands_off(&self, _: &MailKey, _: i64) -> StoreResult<()> {
+            unimplemented!()
+        }
+        fn is_hands_off(&self, _: &MailKey) -> StoreResult<bool> {
+            unimplemented!()
+        }
+        fn recent_corrections(&self, _: usize) -> StoreResult<Vec<Correction>> {
+            unimplemented!()
+        }
+        fn mem_lock(&self) -> StoreResult<Box<dyn Send>> {
+            unimplemented!()
+        }
+        fn lock(&self) -> StoreResult<Box<dyn Send>> {
+            unimplemented!()
+        }
+    }
+    let fallback = FallbackStore(&store);
+    fn json_val<T: serde::Serialize>(value: &T) -> serde_json::Value {
+        serde_json::to_value(value).unwrap()
+    }
+
+    // Compare SqliteStore filtered queries against both FallbackStore and exact expectations.
+    let pending = store.pending_calendar_changes().unwrap();
+    assert_eq!(
+        json_val(&pending),
+        json_val(&fallback.pending_calendar_changes().unwrap())
+    );
+    let pending_ids: Vec<i64> = pending.iter().map(|c| c.id).collect();
     assert_eq!(pending_ids, vec![id_interrupted, id_queued, id_unconfirmed]);
 
-    let in_set_after: Vec<i64> = store
+    let in_set_after = store
         .calendar_changes_in_set_after("set-a", id_unconfirmed)
-        .unwrap()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
-    // rev_c1 is excluded because reverses IS NOT NULL; set-b rows are excluded.
-    assert_eq!(in_set_after, vec![id_rej, id_c1, id_c2]);
-
-    let latest = store
-        .latest_calendar_create("cal-1", "ev-dup")
-        .unwrap()
         .unwrap();
-    assert_eq!(latest.id, id_c2);
-    assert!(store
-        .latest_calendar_create("cal-1", "nonexistent")
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        json_val(&in_set_after),
+        json_val(
+            &fallback
+                .calendar_changes_in_set_after("set-a", id_unconfirmed)
+                .unwrap()
+        )
+    );
+    // Both rej_rev_c1 (rejected reversal whose SQL reverses column was cleared to NULL)
+    // and rev_c1 are excluded; set-b rows are excluded.
+    let in_set_after_ids: Vec<i64> = in_set_after.iter().map(|c| c.id).collect();
+    assert_eq!(in_set_after_ids, vec![id_rej, id_c1, id_c2]);
 
-    let by_ids: Vec<i64> = store
-        .calendar_changes_by_ids(&[id_c2, id_interrupted, id_c2, 999_999])
-        .unwrap()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
-    assert_eq!(by_ids, vec![id_interrupted, id_c2]);
+    let latest = store.latest_calendar_create("cal-1", "ev-dup").unwrap();
+    assert_eq!(
+        json_val(&latest),
+        json_val(&fallback.latest_calendar_create("cal-1", "ev-dup").unwrap())
+    );
+    assert_eq!(latest.unwrap().id, id_c2);
+    let latest_miss = store
+        .latest_calendar_create("cal-1", "nonexistent")
+        .unwrap();
+    assert_eq!(
+        json_val(&latest_miss),
+        json_val(
+            &fallback
+                .latest_calendar_create("cal-1", "nonexistent")
+                .unwrap()
+        )
+    );
+    assert!(latest_miss.is_none());
+
+    let query_ids = [id_c2, id_interrupted, id_c2, 999_999];
+    let by_ids = store.calendar_changes_by_ids(&query_ids).unwrap();
+    assert_eq!(
+        json_val(&by_ids),
+        json_val(&fallback.calendar_changes_by_ids(&query_ids).unwrap())
+    );
+    assert_eq!(
+        by_ids.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![id_interrupted, id_c2]
+    );
+    assert_eq!(
+        json_val(&store.calendar_changes_by_ids(&[]).unwrap()),
+        json_val(&fallback.calendar_changes_by_ids(&[]).unwrap())
+    );
     assert!(store.calendar_changes_by_ids(&[]).unwrap().is_empty());
 
-    let transfers: Vec<i64> = store
-        .transfer_calendar_changes()
-        .unwrap()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
-    assert_eq!(transfers, vec![id_todo_create]);
+    let transfers = store.transfer_calendar_changes().unwrap();
+    assert_eq!(
+        json_val(&transfers),
+        json_val(&fallback.transfer_calendar_changes().unwrap())
+    );
+    assert_eq!(
+        transfers.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![id_todo_create]
+    );
 
-    let committed = store
-        .committed_matter_step_ids(&[id_todo_create, id_c1, 999_999])
-        .unwrap();
+    let step_query = [id_todo_create, id_c1, 999_999];
+    let committed = store.committed_matter_step_ids(&step_query).unwrap();
+    assert_eq!(
+        committed,
+        fallback.committed_matter_step_ids(&step_query).unwrap()
+    );
     assert_eq!(
         committed,
         std::collections::BTreeSet::from([id_todo_create])
     );
-    assert!(store.committed_matter_step_ids(&[]).unwrap().is_empty());
-
-    let reversed = store
-        .reversed_calendar_change_ids(&[id_c1, id_c2, id_todo_create])
-        .unwrap();
-    assert_eq!(reversed, std::collections::BTreeSet::from([id_c1]));
-    assert!(store.reversed_calendar_change_ids(&[]).unwrap().is_empty());
-
-    let todo_creates: Vec<i64> = store
-        .todo_calendar_creates()
-        .unwrap()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
-    assert_eq!(todo_creates, vec![id_todo_create]);
-
-    let rev_query = vec![TodoRevision {
-        uid: "todo-1".into(),
-        calendar: "todo-cal".into(),
-        id: "t-obj-1".into(),
-        revision: "tr2".into(),
-    }];
-    let updates: Vec<i64> = store
-        .applied_todo_updates(&rev_query)
-        .unwrap()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
-    assert_eq!(updates, vec![id_todo_update]);
-    assert!(store.applied_todo_updates(&[]).unwrap().is_empty());
-
-    let matter_history: Vec<i64> = store
-        .matter_history_calendar_changes(&rev_query)
-        .unwrap()
-        .into_iter()
-        .map(|c| c.id)
-        .collect();
     assert_eq!(
-        matter_history,
+        store.committed_matter_step_ids(&[]).unwrap(),
+        fallback.committed_matter_step_ids(&[]).unwrap()
+    );
+
+    let rev_ids_query = [id_c1, id_c2, id_todo_create];
+    let reversed = store.reversed_calendar_change_ids(&rev_ids_query).unwrap();
+    assert_eq!(
+        reversed,
+        fallback
+            .reversed_calendar_change_ids(&rev_ids_query)
+            .unwrap()
+    );
+    assert_eq!(reversed, std::collections::BTreeSet::from([id_c1]));
+    assert_eq!(
+        store.reversed_calendar_change_ids(&[]).unwrap(),
+        fallback.reversed_calendar_change_ids(&[]).unwrap()
+    );
+
+    // Empty revisions query
+    let history_empty = store.matter_history_calendar_changes(&[]).unwrap();
+    assert_eq!(
+        json_val(&history_empty),
+        json_val(&fallback.matter_history_calendar_changes(&[]).unwrap())
+    );
+    assert_eq!(
+        history_empty.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![id_interrupted, id_queued, id_unconfirmed, id_todo_create]
+    );
+
+    // Small revisions query exercising (uid, revision) cross-product, calendar, and id filtering
+    let rev_query = vec![
+        TodoRevision {
+            uid: "todo-1".into(),
+            calendar: "todo-cal".into(),
+            id: "t-obj-1".into(),
+            revision: "tr2".into(),
+        },
+        TodoRevision {
+            uid: "todo-2".into(),
+            calendar: "todo-cal".into(),
+            id: "t-obj-2".into(),
+            revision: "tr3".into(),
+        },
+    ];
+    let matter_history = store.matter_history_calendar_changes(&rev_query).unwrap();
+    assert_eq!(
+        json_val(&matter_history),
+        json_val(
+            &fallback
+                .matter_history_calendar_changes(&rev_query)
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        matter_history.iter().map(|c| c.id).collect::<Vec<_>>(),
         vec![
             id_interrupted,
             id_queued,
             id_unconfirmed,
             id_todo_create,
             id_todo_update,
+            id_todo_update_2,
+        ]
+    );
+
+    // Large revisions query (> 200 items) exercising the private applied_todo_updates chunk path
+    let mut large_revisions = rev_query;
+    for idx in 3..=204 {
+        large_revisions.push(TodoRevision {
+            uid: format!("todo-{idx}"),
+            calendar: "todo-cal".into(),
+            id: format!("t-obj-{idx}"),
+            revision: format!("tr{idx}"),
+        });
+    }
+    large_revisions.push(TodoRevision {
+        uid: "todo-205".into(),
+        calendar: "todo-cal".into(),
+        id: "t-obj-205".into(),
+        revision: "tr205".into(),
+    });
+    large_revisions.push(TodoRevision {
+        uid: "todo-206".into(),
+        calendar: "todo-cal".into(),
+        id: "t-obj-206".into(),
+        revision: "tr206".into(),
+    });
+    assert!(large_revisions.len() > 200);
+    let matter_history_large = store
+        .matter_history_calendar_changes(&large_revisions)
+        .unwrap();
+    assert_eq!(
+        json_val(&matter_history_large),
+        json_val(
+            &fallback
+                .matter_history_calendar_changes(&large_revisions)
+                .unwrap()
+        )
+    );
+    assert_eq!(
+        matter_history_large
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>(),
+        vec![
+            id_interrupted,
+            id_queued,
+            id_unconfirmed,
+            id_todo_create,
+            id_todo_update,
+            id_todo_update_2,
+            id_overflow_match,
         ]
     );
 }
 
 #[test]
+#[ignore = "manual filtered-calendar micro-benchmark"]
 fn benchmark_filtered_calendar_queries_on_large_history() {
     use stagecoach_types::calendar::*;
     use std::time::Instant;
@@ -2336,20 +2644,35 @@ fn benchmark_filtered_calendar_queries_on_large_history() {
     }
     assert_eq!(restored_rows, 5);
 
-    // 3. Event intake (EventIntake::already_recorded -> latest_calendar_create)
-    let mut intake_times = Vec::with_capacity(iters);
-    let mut intake_rows = 0;
+    // 3a. Event intake hit (EventIntake::already_recorded -> latest_calendar_create)
+    let mut intake_hit_times = Vec::with_capacity(iters);
+    let mut intake_hit_rows = 0;
     for _ in 0..iters {
         let t = Instant::now();
-        intake_rows = usize::from(
+        intake_hit_rows = usize::from(
             store
                 .latest_calendar_create("cal-events", "hist-event-1999")
                 .unwrap()
                 .is_some(),
         );
-        intake_times.push(t.elapsed().as_micros());
+        intake_hit_times.push(t.elapsed().as_micros());
     }
-    assert_eq!(intake_rows, 1);
+    assert_eq!(intake_hit_rows, 1);
+
+    // 3b. Event intake miss (normal path for new mail events)
+    let mut intake_miss_times = Vec::with_capacity(iters);
+    let mut intake_miss_rows = 0;
+    for _ in 0..iters {
+        let t = Instant::now();
+        intake_miss_rows = usize::from(
+            store
+                .latest_calendar_create("cal-events", "hist-event-missing")
+                .unwrap()
+                .is_some(),
+        );
+        intake_miss_times.push(t.elapsed().as_micros());
+    }
+    assert_eq!(intake_miss_rows, 0);
 
     // 4. Matter census (History::read single-scan filtered query)
     let mut census_times = Vec::with_capacity(iters);
@@ -2393,14 +2716,16 @@ fn benchmark_filtered_calendar_queries_on_large_history() {
          - baseline calendar_changes(): p95={}us, decoded={full_rows}\n\
          - prepare (pending_calendar_changes): p95={}us, decoded={prepare_rows}\n\
          - restored_target (in_set_after): p95={}us, decoded={restored_rows}\n\
-         - event_intake (latest_calendar_create): p95={}us, decoded={intake_rows}\n\
+         - event_intake hit (latest_calendar_create): p95={}us, decoded={intake_hit_rows}\n\
+         - event_intake miss (latest_calendar_create): p95={}us, decoded={intake_miss_rows}\n\
          - matter_census (scoped History::read): p95={}us, decoded={census_rows}\n\
          - completion_target (transfer_calendar_changes): p95={}us, decoded={completion_rows}\n\
          - undo_correction (calendar_changes_by_ids): p95={}us, decoded={correction_rows}",
         p95(full_times),
         p95(prepare_times),
         p95(restored_times),
-        p95(intake_times),
+        p95(intake_hit_times),
+        p95(intake_miss_times),
         p95(census_times),
         p95(completion_times),
         p95(correction_times),

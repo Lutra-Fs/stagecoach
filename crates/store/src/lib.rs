@@ -346,6 +346,73 @@ impl SqliteStore {
         tx.commit().map_err(err)?;
         Ok(())
     }
+
+    fn applied_todo_updates(
+        &self,
+        revisions: &[calendar::TodoRevision],
+    ) -> Result<Vec<calendar::CalendarChange>> {
+        if revisions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: std::collections::HashSet<&calendar::TodoRevision> = revisions.iter().collect();
+        let db = self.db()?;
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for chunk in revisions.chunks(200) {
+            let mut uids: Vec<&str> = chunk.iter().map(|r| r.uid.as_str()).collect();
+            uids.sort_unstable();
+            uids.dedup();
+            let mut revs: Vec<&str> = chunk.iter().map(|r| r.revision.as_str()).collect();
+            revs.sort_unstable();
+            revs.dedup();
+            let sql = format!(
+                "SELECT body, at FROM calendar_changes \
+                 WHERE json_extract(body, '$.operation') = 'update' \
+                   AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
+                   AND json_extract(body, '$.undone_by') IS NULL \
+                   AND json_extract(body, '$.mutation.state') = 'applied' \
+                   AND json_extract(body, '$.mutation.event.component') = 'todo' \
+                   AND json_extract(body, '$.mutation.event.uid') IN ({}) \
+                   AND json_extract(body, '$.mutation.event.revision') IN ({}) \
+                 ORDER BY id",
+                placeholders(uids.len()),
+                placeholders(revs.len())
+            );
+            let mut stmt = db.prepare(&sql).map_err(err)?;
+            let params_iter = uids.into_iter().chain(revs);
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(params_iter), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (body, at) = row.map_err(err)?;
+                let change = decode_calendar_row(body, at)?;
+                if !seen.insert(change.id) {
+                    continue;
+                }
+                let matches = matches!(
+                    &change.mutation,
+                    Some(calendar::CalendarMutation::Applied {
+                        event: Some(after),
+                        ..
+                    }) if after.revision.as_ref().is_some_and(|rev| {
+                        wanted.contains(&calendar::TodoRevision {
+                            uid: after.uid.clone(),
+                            calendar: after.calendar.clone(),
+                            id: after.id.clone(),
+                            revision: rev.clone(),
+                        })
+                    })
+                );
+                if matches {
+                    out.push(change);
+                }
+            }
+        }
+        out.sort_by_key(|c| c.id);
+        Ok(out)
+    }
 }
 
 fn insert_outbox_row(tx: &rusqlite::Transaction<'_>, r: &OutboxRecord) -> Result<()> {
@@ -411,13 +478,12 @@ const SET_MOVE_STATUS_SQL: &str = "SELECT
   EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?3)";
 
 const PENDING_CALENDAR_CHANGES_SQL: &str = "SELECT body, at FROM calendar_changes
-WHERE finished = 0
-   OR (json_extract(body, '$.mutation.state') IS NOT 'applied'
-       AND COALESCE(json_extract(body, '$.rejected'), 0) = 0)
+WHERE (finished = 0 OR json_extract(body, '$.mutation.state') IS NOT 'applied')
+  AND COALESCE(json_extract(body, '$.rejected'), 0) = 0
 ORDER BY id";
 
 const CALENDAR_CHANGES_IN_SET_AFTER_SQL: &str = "SELECT body, at FROM calendar_changes
-WHERE set_id = ?1 AND id > ?2 AND reverses IS NULL
+WHERE set_id = ?1 AND id > ?2 AND reverses IS NULL AND json_extract(body, '$.reverses') IS NULL
 ORDER BY id";
 
 const LATEST_CALENDAR_CREATE_SQL: &str = "SELECT body, at FROM calendar_changes
@@ -431,12 +497,6 @@ LIMIT 1";
 const TRANSFER_CALENDAR_CHANGES_SQL: &str = "SELECT body, at FROM calendar_changes
 WHERE json_extract(body, '$.transfer_matter') IS NOT NULL
   AND COALESCE(json_extract(body, '$.rejected'), 0) = 0
-ORDER BY id";
-
-const TODO_CALENDAR_CREATES_SQL: &str = "SELECT body, at FROM calendar_changes
-WHERE json_extract(body, '$.operation') = 'create'
-  AND COALESCE(json_extract(body, '$.rejected'), 0) = 0
-  AND json_extract(body, '$.proposed.event.component') = 'todo'
 ORDER BY id";
 
 fn decode_calendar_row(body: String, at: i64) -> Result<calendar::CalendarChange> {
@@ -1021,84 +1081,6 @@ impl Store for SqliteStore {
         }
         Ok(out)
     }
-    fn todo_calendar_creates(&self) -> Result<Vec<calendar::CalendarChange>> {
-        let db = self.db()?;
-        let mut stmt = db.prepare(TODO_CALENDAR_CREATES_SQL).map_err(err)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
-            .map_err(err)?;
-        rows.map(|r| {
-            let (body, at) = r.map_err(err)?;
-            decode_calendar_row(body, at)
-        })
-        .collect()
-    }
-    fn applied_todo_updates(
-        &self,
-        revisions: &[calendar::TodoRevision],
-    ) -> Result<Vec<calendar::CalendarChange>> {
-        if revisions.is_empty() {
-            return Ok(Vec::new());
-        }
-        let wanted: std::collections::HashSet<&calendar::TodoRevision> = revisions.iter().collect();
-        let db = self.db()?;
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for chunk in revisions.chunks(200) {
-            let mut uids: Vec<&str> = chunk.iter().map(|r| r.uid.as_str()).collect();
-            uids.sort_unstable();
-            uids.dedup();
-            let mut revs: Vec<&str> = chunk.iter().map(|r| r.revision.as_str()).collect();
-            revs.sort_unstable();
-            revs.dedup();
-            let sql = format!(
-                "SELECT body, at FROM calendar_changes \
-                 WHERE json_extract(body, '$.operation') = 'update' \
-                   AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
-                   AND json_extract(body, '$.undone_by') IS NULL \
-                   AND json_extract(body, '$.mutation.state') = 'applied' \
-                   AND json_extract(body, '$.mutation.event.component') = 'todo' \
-                   AND json_extract(body, '$.mutation.event.uid') IN ({}) \
-                   AND json_extract(body, '$.mutation.event.revision') IN ({}) \
-                 ORDER BY id",
-                placeholders(uids.len()),
-                placeholders(revs.len())
-            );
-            let mut stmt = db.prepare(&sql).map_err(err)?;
-            let params_iter = uids.into_iter().chain(revs);
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(params_iter), |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })
-                .map_err(err)?;
-            for row in rows {
-                let (body, at) = row.map_err(err)?;
-                let change = decode_calendar_row(body, at)?;
-                if !seen.insert(change.id) {
-                    continue;
-                }
-                let matches = matches!(
-                    &change.mutation,
-                    Some(calendar::CalendarMutation::Applied {
-                        event: Some(after),
-                        ..
-                    }) if after.revision.as_ref().is_some_and(|rev| {
-                        wanted.contains(&calendar::TodoRevision {
-                            uid: after.uid.clone(),
-                            calendar: after.calendar.clone(),
-                            id: after.id.clone(),
-                            revision: rev.clone(),
-                        })
-                    })
-                );
-                if matches {
-                    out.push(change);
-                }
-            }
-        }
-        out.sort_by_key(|c| c.id);
-        Ok(out)
-    }
     fn matter_history_calendar_changes(
         &self,
         revisions: &[calendar::TodoRevision],
@@ -1114,12 +1096,12 @@ impl Store for SqliteStore {
         let mut seen = std::collections::HashSet::new();
         if first_chunk.is_empty() {
             let sql = "SELECT body, at FROM calendar_changes \
-                WHERE finished = 0 \
-                   OR ((json_extract(body, '$.mutation.state') IS NOT 'applied' \
-                        OR json_extract(body, '$.transfer_matter') IS NOT NULL \
-                        OR (json_extract(body, '$.operation') = 'create' \
-                            AND json_extract(body, '$.proposed.event.component') = 'todo')) \
-                       AND COALESCE(json_extract(body, '$.rejected'), 0) = 0) \
+                WHERE (finished = 0 \
+                       OR json_extract(body, '$.mutation.state') IS NOT 'applied' \
+                       OR json_extract(body, '$.transfer_matter') IS NOT NULL \
+                       OR (json_extract(body, '$.operation') = 'create' \
+                           AND json_extract(body, '$.proposed.event.component') = 'todo')) \
+                  AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
                 ORDER BY id";
             let mut stmt = db.prepare(sql).map_err(err)?;
             let rows = stmt
@@ -1141,17 +1123,17 @@ impl Store for SqliteStore {
             revs.dedup();
             let sql = format!(
                 "SELECT body, at FROM calendar_changes \
-                 WHERE finished = 0 \
-                    OR ((json_extract(body, '$.mutation.state') IS NOT 'applied' \
-                         OR json_extract(body, '$.transfer_matter') IS NOT NULL \
-                         OR (json_extract(body, '$.operation') = 'create' \
-                             AND json_extract(body, '$.proposed.event.component') = 'todo') \
-                         OR (json_extract(body, '$.operation') = 'update' \
-                             AND json_extract(body, '$.undone_by') IS NULL \
-                             AND json_extract(body, '$.mutation.event.component') = 'todo' \
-                             AND json_extract(body, '$.mutation.event.uid') IN ({}) \
-                             AND json_extract(body, '$.mutation.event.revision') IN ({}))) \
-                        AND COALESCE(json_extract(body, '$.rejected'), 0) = 0) \
+                 WHERE (finished = 0 \
+                        OR json_extract(body, '$.mutation.state') IS NOT 'applied' \
+                        OR json_extract(body, '$.transfer_matter') IS NOT NULL \
+                        OR (json_extract(body, '$.operation') = 'create' \
+                            AND json_extract(body, '$.proposed.event.component') = 'todo') \
+                        OR (json_extract(body, '$.operation') = 'update' \
+                            AND json_extract(body, '$.undone_by') IS NULL \
+                            AND json_extract(body, '$.mutation.event.component') = 'todo' \
+                            AND json_extract(body, '$.mutation.event.uid') IN ({}) \
+                            AND json_extract(body, '$.mutation.event.revision') IN ({}))) \
+                   AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
                  ORDER BY id",
                 placeholders(uids.len()),
                 placeholders(revs.len())
@@ -1196,7 +1178,9 @@ impl Store for SqliteStore {
                                 })
                             })
                     );
-                if is_pending || is_transfer || is_todo_create || is_matching_update {
+                if !change.rejected
+                    && (is_pending || is_transfer || is_todo_create || is_matching_update)
+                {
                     out.push(change);
                 }
             }

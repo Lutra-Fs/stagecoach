@@ -1545,6 +1545,54 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         fn calendar_changes(&self) -> Result<Vec<stagecoach_types::calendar::CalendarChange>> {
             self.inner.calendar_changes()
         }
+        fn pending_calendar_changes(
+            &self,
+        ) -> Result<Vec<stagecoach_types::calendar::CalendarChange>> {
+            self.inner.pending_calendar_changes()
+        }
+        fn calendar_changes_in_set_after(
+            &self,
+            set_id: &str,
+            after_id: i64,
+        ) -> Result<Vec<stagecoach_types::calendar::CalendarChange>> {
+            self.inner.calendar_changes_in_set_after(set_id, after_id)
+        }
+        fn latest_calendar_create(
+            &self,
+            calendar: &str,
+            uid: &str,
+        ) -> Result<Option<stagecoach_types::calendar::CalendarChange>> {
+            self.inner.latest_calendar_create(calendar, uid)
+        }
+        fn calendar_changes_by_ids(
+            &self,
+            ids: &[i64],
+        ) -> Result<Vec<stagecoach_types::calendar::CalendarChange>> {
+            self.inner.calendar_changes_by_ids(ids)
+        }
+        fn transfer_calendar_changes(
+            &self,
+        ) -> Result<Vec<stagecoach_types::calendar::CalendarChange>> {
+            self.inner.transfer_calendar_changes()
+        }
+        fn committed_matter_step_ids(
+            &self,
+            step_ids: &[i64],
+        ) -> Result<std::collections::BTreeSet<i64>> {
+            self.inner.committed_matter_step_ids(step_ids)
+        }
+        fn reversed_calendar_change_ids(
+            &self,
+            ids: &[i64],
+        ) -> Result<std::collections::BTreeSet<i64>> {
+            self.inner.reversed_calendar_change_ids(ids)
+        }
+        fn matter_history_calendar_changes(
+            &self,
+            revisions: &[stagecoach_types::calendar::TodoRevision],
+        ) -> Result<Vec<stagecoach_types::calendar::CalendarChange>> {
+            self.inner.matter_history_calendar_changes(revisions)
+        }
         fn get_setting(&self, key: &str) -> Result<Option<String>> {
             self.inner.get_setting(key)
         }

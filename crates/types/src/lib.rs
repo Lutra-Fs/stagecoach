@@ -738,54 +738,6 @@ pub trait Store {
         }
         Ok(out)
     }
-    /// Non-rejected `create` records whose proposed component is `Component::Todo`, in id order.
-    fn todo_calendar_creates(&self) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
-        Ok(self
-            .calendar_changes()?
-            .into_iter()
-            .filter(|c| {
-                c.operation == "create"
-                    && !c.rejected
-                    && c.proposed
-                        .as_ref()
-                        .is_some_and(|p| p.event.component == calendar::Component::Todo)
-            })
-            .collect())
-    }
-    /// Non-rejected, non-undone `update` records whose applied `Todo` event matches one of `revisions`, in id order.
-    fn applied_todo_updates(
-        &self,
-        revisions: &[calendar::TodoRevision],
-    ) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
-        if revisions.is_empty() {
-            return Ok(Vec::new());
-        }
-        let wanted: std::collections::HashSet<&calendar::TodoRevision> = revisions.iter().collect();
-        Ok(self
-            .calendar_changes()?
-            .into_iter()
-            .filter(|c| {
-                !c.rejected
-                    && c.undone_by.is_none()
-                    && c.operation == "update"
-                    && matches!(
-                        &c.mutation,
-                        Some(calendar::CalendarMutation::Applied {
-                            event: Some(after),
-                            ..
-                        }) if after.component == calendar::Component::Todo
-                            && after.revision.as_ref().is_some_and(|rev| {
-                                wanted.contains(&calendar::TodoRevision {
-                                    uid: after.uid.clone(),
-                                    calendar: after.calendar.clone(),
-                                    id: after.id.clone(),
-                                    revision: rev.clone(),
-                                })
-                            })
-                    )
-            })
-            .collect())
-    }
 
     /// Calendar records needed by matter census in one pass: pending writes, non-rejected
     /// transfer rows, non-rejected `Todo` creates, and non-rejected, non-undone applied `Todo`
