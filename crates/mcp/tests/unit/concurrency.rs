@@ -104,6 +104,12 @@ impl CalendarBackend for BlockingCalendar {
     fn has_event_uid(&self, calendar: &str, uid: &str) -> Result<bool, CalendarError> {
         self.inner.has_event_uid(calendar, uid)
     }
+    fn event_uids(
+        &self,
+        calendar: &str,
+    ) -> Result<std::collections::HashSet<String>, CalendarError> {
+        self.inner.event_uids(calendar)
+    }
     fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Event>, CalendarError> {
         self.inner.events(calendar, from, to)
     }

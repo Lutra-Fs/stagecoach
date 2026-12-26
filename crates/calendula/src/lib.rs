@@ -219,6 +219,22 @@ impl<R: CommandRunner> CalendarBackend for Calendula<R> {
         }
         Ok(false)
     }
+    fn event_uids(&self, calendar: &str) -> Result<HashSet<String>, CalendarError> {
+        use ical::parser::Component as _;
+
+        let mut uids = HashSet::new();
+        for item in self.raw_items(calendar)? {
+            let raw = item
+                .raw()
+                .ok_or_else(|| time::invalid("unreadable calendar item"))?;
+            for event in todo::calendar_object(&raw)?.events {
+                if let Some(value) = event.get_property("UID").and_then(|p| p.value.as_deref()) {
+                    uids.insert(source::unescape(value));
+                }
+            }
+        }
+        Ok(uids)
+    }
     fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Event>, CalendarError> {
         nonempty(calendar)?;
         let (from_time, to_time) = time::range(from, to)?;
