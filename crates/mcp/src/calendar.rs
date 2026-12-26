@@ -373,8 +373,11 @@ fn agenda(
         .filter(|calendar| calendar.accepts(Component::Event))
         .map(|calendar| calendar.id.as_str())
         .collect();
-    let mut event_batches = backend
-        .events_batch(&event_ids, &from, &to)
+    let event_results = backend.events_batch(&event_ids, &from, &to);
+    if event_results.len() != event_ids.len() {
+        return Err(FunctionError::CalendarFailed);
+    }
+    let mut event_batches = event_results
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .map_err(calendar_error)?
@@ -384,15 +387,18 @@ fn agenda(
         .filter(|calendar| calendar.accepts(Component::Todo))
         .map(|calendar| calendar.id.as_str())
         .collect();
-    let mut todo_batches = matters
-        .take_todos_batch(backend, &todo_ids)
+    let todo_results = matters.take_todos_batch(backend, &todo_ids);
+    if todo_results.len() != todo_ids.len() {
+        return Err(FunctionError::CalendarFailed);
+    }
+    let mut todo_batches = todo_results
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .map_err(calendar_error)?
         .into_iter();
     for calendar in calendars {
         let rows = if calendar.accepts(Component::Event) {
-            event_batches.next().unwrap()
+            event_batches.next().ok_or(FunctionError::CalendarFailed)?
         } else {
             Vec::new()
         };
@@ -420,7 +426,7 @@ fn agenda(
         // routine is not a task list). An item that cannot be read is counted, never
         // dropped silently.
         if calendar.accepts(Component::Todo) {
-            let census = todo_batches.next().unwrap();
+            let census = todo_batches.next().ok_or(FunctionError::CalendarFailed)?;
             unreadable += census.unreadable.len();
             for todo in census.todos {
                 let open = todo
@@ -934,7 +940,11 @@ pub(crate) fn read(
             let list_ids: Vec<_> = lists.iter().map(String::as_str).collect();
             let mut rows = Vec::new();
             let mut unreadable = Vec::new();
-            for page in snapshot.take_todos_batch(&**b, &list_ids) {
+            let pages = snapshot.take_todos_batch(&**b, &list_ids);
+            if pages.len() != list_ids.len() {
+                return Err(FunctionError::CalendarFailed);
+            }
+            for page in pages {
                 let page = page.map_err(calendar_error)?;
                 rows.extend(page.todos);
                 unreadable.extend(page.unreadable);
@@ -1089,4 +1099,82 @@ fn write_locked(
     }
     crate::confirmation::write_direct(backend, guard, write, &ctx.set_id)
         .map(CalendarWriteOutput::Applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ShortEventsBatchBackend;
+
+    impl CalendarBackend for ShortEventsBatchBackend {
+        fn calendars(&self) -> Result<Vec<Calendar>, CalendarError> {
+            Ok(vec![Calendar {
+                id: "work".into(),
+                name: "Work".into(),
+                timezone: Some("UTC".into()),
+                components: Some(vec!["VEVENT".into(), "VTODO".into()]),
+            }])
+        }
+        fn has_event_uid(&self, _: &str, _: &str) -> Result<bool, CalendarError> {
+            Ok(false)
+        }
+        fn events(&self, _: &str, _: &str, _: &str) -> Result<Vec<Event>, CalendarError> {
+            Ok(vec![])
+        }
+        fn events_batch(
+            &self,
+            _: &[&str],
+            _: &str,
+            _: &str,
+        ) -> Vec<Result<Vec<Event>, CalendarError>> {
+            vec![]
+        }
+        fn todos(&self, _: &str) -> Result<Census, CalendarError> {
+            Ok(Census::default())
+        }
+        fn get(&self, _: &str, _: &str) -> Result<Event, CalendarError> {
+            Err(CalendarError::NotFound("unused".into()))
+        }
+        fn get_object(&self, _: &str, _: &str) -> Result<CalendarObject, CalendarError> {
+            Err(CalendarError::NotFound("unused".into()))
+        }
+        fn create(&self, _: &Event, _: bool) -> Result<CalendarMutation, CalendarError> {
+            Err(CalendarError::Service("unused".into()))
+        }
+        fn update(&self, _: &Event, _: &str, _: bool) -> Result<CalendarMutation, CalendarError> {
+            Err(CalendarError::Service("unused".into()))
+        }
+        fn delete(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: bool,
+        ) -> Result<CalendarMutation, CalendarError> {
+            Err(CalendarError::Service("unused".into()))
+        }
+        fn free_busy(&self, _: &str, _: &str) -> Result<Vec<BusyInterval>, CalendarError> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn agenda_returns_calendar_failed_on_short_events_batch() {
+        let input = AgendaInput {
+            from: Some("2026-05-01T00:00:00Z".into()),
+            to: Some("2026-05-02T00:00:00Z".into()),
+            date: None,
+            view: View::Day,
+        };
+        let err = agenda(
+            &ShortEventsBatchBackend,
+            "UTC",
+            input,
+            stagecoach_matters::live::CalendarMatters::default(),
+        )
+        .err()
+        .expect("short events_batch must return error instead of panicking");
+        assert!(matches!(err, FunctionError::CalendarFailed));
+    }
 }

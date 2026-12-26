@@ -49,9 +49,11 @@ impl CommandRunner for SessionRunner {
                 .any(|a| matches!(a.as_str(), "-" | "-i" | "--interactive"))
         {
             let start = std::time::Instant::now();
-            match self.0.run(binary, args, timeout, 16 * 1024 * 1024) {
+            let result = self.0.run(binary, args, timeout, 16 * 1024 * 1024);
+            let remaining = timeout.saturating_sub(start.elapsed());
+            match result {
                 Ok(Some((success, stdout)))
-                    if success || !is_caldav_list || start.elapsed() >= timeout =>
+                    if success || !is_caldav_list || remaining.is_zero() =>
                 {
                     return Ok(CommandOutput {
                         success,
@@ -59,12 +61,16 @@ impl CommandRunner for SessionRunner {
                         stderr: vec![],
                     })
                 }
-                Err(e) if !matches!(verb, Some("list" | "read")) || start.elapsed() >= timeout => {
+                Err(e) if !matches!(verb, Some("list" | "read")) || remaining.is_zero() => {
                     return Err(e)
                 }
-                _ => {
-                    return ProcessRunner.run(binary, args, timeout.saturating_sub(start.elapsed()))
+                _ if remaining.is_zero() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "calendula: timed out",
+                    ))
                 }
+                _ => return ProcessRunner.run(binary, args, remaining),
             }
         }
         ProcessRunner.run(binary, args, timeout)

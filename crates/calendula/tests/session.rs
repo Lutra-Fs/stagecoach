@@ -6,7 +6,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 struct FakeCalendula {
@@ -335,35 +335,53 @@ for line in sys.stdin:
 }
 
 #[test]
-fn multi_calendar_batch_reads_reduce_wall_clock_latency_vs_single_session() {
-    let fake = FakeCalendula::new(
+fn batch_reads_execute_four_workers_concurrently() {
+    let barrier_dir = tempfile::tempdir().unwrap();
+    let barrier = barrier_dir.path().to_string_lossy().into_owned();
+    let script = format!(
         r#"
+BARRIER = {barrier:?}
+
+def rendezvous(prefix, cal):
+    marker = os.path.join(BARRIER, f'{{prefix}}-{{cal}}')
+    with open(marker, 'w') as f:
+        f.write(str(os.getpid()))
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        arrived = [name for name in os.listdir(BARRIER) if name.startswith(prefix + '-')]
+        if len(arrived) >= 4:
+            return True
+        time.sleep(0.005)
+    return False
+
 if sys.argv[-1] != 'repl':
-    print(json.dumps({'error': 'unexpected one-shot fallback'}))
+    print(json.dumps({{'error': 'unexpected one-shot fallback'}}))
     sys.exit(1)
 for line in sys.stdin:
     args = shlex.split(line)
     if args[:2] == ['caldav', 'list']:
         cals = [
-            {'id': f'cal-{i}', 'displayName': f'Cal {i}', 'components': ['VEVENT', 'VTODO']}
-            for i in range(8)
+            {{'id': f'cal-{{i}}', 'displayName': f'Cal {{i}}', 'components': ['VEVENT', 'VTODO']}}
+            for i in range(4)
         ]
-        print(json.dumps({'calendars': cals}), flush=True)
+        print(json.dumps({{'calendars': cals}}), flush=True)
     elif args[:2] == ['event', 'list']:
-        time.sleep(0.06)
         cal = next(a.split('=', 1)[1] for a in args if a.startswith('--calendar='))
+        if not rendezvous('event', cal):
+            print(json.dumps({{'error': 'barrier timeout: fewer than 4 concurrent event workers'}}), flush=True)
+            continue
         idx = int(cal.split('-')[1])
         hour = 8 + idx
-        print(json.dumps({
-            'events': [{
-                'id': f'ev-{cal}',
-                'uid': f'uid-{cal}',
+        print(json.dumps({{
+            'events': [{{
+                'id': f'ev-{{cal}}',
+                'uid': f'uid-{{cal}}',
                 'summary': cal,
                 'description': '',
                 'location': '',
                 'allDay': False,
-                'startsAt': f'2026-05-01T{hour:02d}:00:00Z',
-                'endsAt': f'2026-05-01T{hour:02d}:30:00Z',
+                'startsAt': f'2026-05-01T{{hour:02d}}:00:00Z',
+                'endsAt': f'2026-05-01T{{hour:02d}}:30:00Z',
                 'timeZone': 'UTC',
                 'zoneAssumed': False,
                 'recurring': False,
@@ -374,72 +392,45 @@ for line in sys.stdin:
                 'attendees': [],
                 'organizer': None,
                 'sequence': 0,
-            }],
+            }}],
             'nextPage': None,
-        }), flush=True)
+        }}), flush=True)
     elif args[:2] == ['item', 'list']:
-        time.sleep(0.06)
         cal = next(a.split('=', 1)[1] for a in args if a.startswith('--calendar='))
+        if not rendezvous('todo', cal):
+            print(json.dumps({{'error': 'barrier timeout: fewer than 4 concurrent todo workers'}}), flush=True)
+            continue
         ics = (
             'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\n'
-            f'UID:todo-{cal}\r\nSUMMARY:{cal}\r\nSTATUS:NEEDS-ACTION\r\n'
+            f'UID:todo-{{cal}}\r\nSUMMARY:{{cal}}\r\nSTATUS:NEEDS-ACTION\r\n'
             'END:VTODO\r\nEND:VCALENDAR\r\n'
         )
-        print(json.dumps({
-            'items': [{
-                'id': f'item-{cal}',
+        print(json.dumps({{
+            'items': [{{
+                'id': f'item-{{cal}}',
                 'etag': 'rev-1',
                 'contents': list(ics.encode('utf-8')),
-            }],
+            }}],
             'nextPage': None,
-        }), flush=True)
-"#,
+        }}), flush=True)
+"#
     );
-    let cal_names: Vec<String> = (0..8).map(|i| format!("cal-{i}")).collect();
-    let cal_refs: Vec<&str> = cal_names.iter().map(String::as_str).collect();
-
-    let single = Calendula::with_runner(fake.config(), SessionRunner::default()).unwrap();
+    let fake = FakeCalendula::new(&script);
     let pooled = Calendula::new(fake.config()).unwrap();
 
-    // Warm up REPLs before timing.
-    let _ = single.calendars().unwrap();
-    let _ = pooled.events_batch(&cal_refs, "2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z");
-
-    let t0 = Instant::now();
-    let single_busy = single
+    // All 4 workers must be in-flight simultaneously to pass the event rendezvous barrier.
+    let busy = pooled
         .free_busy("2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z")
         .unwrap();
-    let single_events_elapsed = t0.elapsed();
+    assert_eq!(busy.len(), 4);
 
-    let t1 = Instant::now();
-    let pooled_busy = pooled
-        .free_busy("2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z")
-        .unwrap();
-    let pooled_events_elapsed = t1.elapsed();
-
-    assert_eq!(single_busy, pooled_busy);
-    eprintln!(
-        "free_busy (8 calendars): single={single_events_elapsed:?}, pooled={pooled_events_elapsed:?}"
-    );
-    assert!(
-        pooled_events_elapsed * 2 < single_events_elapsed,
-        "expected >=2x speedup for free_busy: pooled={pooled_events_elapsed:?}, single={single_events_elapsed:?}"
-    );
-
-    let t2 = Instant::now();
-    let single_todos = single.todos_batch(&cal_refs);
-    let single_todos_elapsed = t2.elapsed();
-
-    let t3 = Instant::now();
-    let pooled_todos = pooled.todos_batch(&cal_refs);
-    let pooled_todos_elapsed = t3.elapsed();
-
-    assert_eq!(single_todos.len(), pooled_todos.len());
-    eprintln!(
-        "todos_batch (8 calendars): single={single_todos_elapsed:?}, pooled={pooled_todos_elapsed:?}"
-    );
-    assert!(
-        pooled_todos_elapsed * 2 < single_todos_elapsed,
-        "expected >=2x speedup for todos_batch: pooled={pooled_todos_elapsed:?}, single={single_todos_elapsed:?}"
-    );
+    // All 4 workers must be in-flight simultaneously to pass the todo rendezvous barrier.
+    let cal_refs = ["cal-0", "cal-1", "cal-2", "cal-3"];
+    let todos = pooled.todos_batch(&cal_refs);
+    assert_eq!(todos.len(), 4);
+    for (result, expected_cal) in todos.into_iter().zip(cal_refs) {
+        let census = result.unwrap();
+        assert_eq!(census.todos.len(), 1);
+        assert_eq!(census.todos[0].calendar, expected_cal);
+    }
 }

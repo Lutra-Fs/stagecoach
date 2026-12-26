@@ -312,6 +312,8 @@ pub trait CalendarBackend {
     /// returned here; use `todos`. Unsupported recurrence/time semantics must error, never
     /// silently omit busy time.
     fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Event>, CalendarError>;
+    /// Batch equivalent of `events`. Implementations must return exactly `calendars.len()`
+    /// results in input order.
     fn events_batch(
         &self,
         calendars: &[&str],
@@ -328,6 +330,8 @@ pub trait CalendarBackend {
     /// status. An item that cannot be read does not fail the census: it is counted in
     /// `unreadable` so nothing disappears silently.
     fn todos(&self, calendar: &str) -> Result<Census, CalendarError>;
+    /// Batch equivalent of `todos`. Implementations must return exactly `calendars.len()`
+    /// results in input order.
     fn todos_batch(&self, calendars: &[&str]) -> Vec<Result<Census, CalendarError>> {
         calendars
             .iter()
