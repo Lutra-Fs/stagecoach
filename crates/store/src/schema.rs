@@ -40,6 +40,7 @@ INSERT INTO change_seq (slot, next) VALUES (0, 1);
         open_question TEXT, mem_pointer TEXT, cache TEXT);
     CREATE TABLE IF NOT EXISTS matter_keys (
         key TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL REFERENCES matters(uid));
+    CREATE INDEX IF NOT EXISTS matter_key_uid ON matter_keys(uid);
     CREATE TABLE IF NOT EXISTS matter_mails (
         mail_key TEXT PRIMARY KEY NOT NULL, uid TEXT NOT NULL REFERENCES matters(uid),
         message_id TEXT UNIQUE, ask TEXT, sent_at TEXT, sender_domain TEXT);
@@ -110,7 +111,8 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
     }
     check_version(tx)?;
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS outbox_subject_pending ON outbox(subject, seq, expires) WHERE state = 'pending';",
+        "CREATE INDEX IF NOT EXISTS outbox_subject_pending ON outbox(subject, seq, expires) WHERE state = 'pending';
+         CREATE INDEX IF NOT EXISTS matter_key_uid ON matter_keys(uid);",
     )
     .map_err(err)?;
     Ok(())

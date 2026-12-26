@@ -524,6 +524,9 @@ pub trait Store {
         settled: &[i64],
     ) -> anyhow_free::Result<calendar::CalendarChange>;
     fn matters(&self) -> anyhow_free::Result<Vec<matter::Record>>;
+    fn matter(&self, uid: &str) -> anyhow_free::Result<Option<matter::Record>> {
+        Ok(self.matters()?.into_iter().find(|r| r.matter.uid == uid))
+    }
     fn matter_census(&self) -> anyhow_free::Result<matter::MatterCensus>;
     /// Publish observed records and their calendar scope as one offline snapshot.
     fn publish_matter_census(

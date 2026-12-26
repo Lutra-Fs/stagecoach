@@ -1719,3 +1719,226 @@ fn targeted_queries_stay_fast_with_large_history_and_64k_payloads() {
          changes(Some)={single_changes_elapsed:?}"
     );
 }
+
+#[test]
+#[ignore = "manual matter-read micro-benchmark"]
+fn matter_reads_and_delivery_benchmark() {
+    use stagecoach_types::matter::*;
+
+    let store = SqliteStore::in_memory().unwrap();
+    let count = 500;
+    let mut records = Vec::with_capacity(count);
+    for i in 0..count {
+        let uid = format!("matter-{i:04}");
+        let keys = vec![
+            MatterKey {
+                kind: KeyKind::Mid,
+                value: format!("mid-{i}@example.test"),
+            },
+            MatterKey {
+                kind: KeyKind::Order,
+                value: format!("ORD-{i:04}"),
+            },
+            MatterKey {
+                kind: KeyKind::Ticket,
+                value: format!("TKT-{i:04}"),
+            },
+            MatterKey {
+                kind: KeyKind::Quote,
+                value: format!("Q-{i:04}"),
+            },
+        ];
+        let mails = (0..3)
+            .map(|j| LinkedMail {
+                key: MailKey(format!("mail-{i:04}-{j}@example.test")),
+                message_id: Some(format!("<m-{i:04}-{j}@example.test>")),
+                ask: Some(format!("Follow up step {j}")),
+                sender_domain: Some("example.test".into()),
+                sent_at: None,
+            })
+            .collect();
+        let outcomes = if i < 10 {
+            vec![Outcome {
+                receipt: Some((i + 1) as i64),
+                id: format!("out-{i:04}"),
+                description: format!("Outcome {i}"),
+                decision: true,
+                status_changed: false,
+            }]
+        } else {
+            vec![]
+        };
+        records.push(Record {
+            matter: Matter {
+                uid,
+                title: format!("Matter {i}"),
+                kind: MatterKind::UserAction,
+                state: State::Open,
+                keys,
+                mails,
+            },
+            calendar: "Tasks".into(),
+            question: None,
+            mem_pointer: None,
+            cache: Cache {
+                outcomes,
+                ..Cache::default()
+            },
+        });
+    }
+    store
+        .publish_matter_census(
+            &records,
+            &std::collections::BTreeSet::from(["Tasks".into()]),
+        )
+        .unwrap();
+
+    // 11 samples of SqliteStore::matters()
+    let mut samples = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let t = std::time::Instant::now();
+        let loaded = store.matters().unwrap();
+        let elapsed = t.elapsed();
+        assert_eq!(loaded.len(), count);
+        samples.push(elapsed);
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+
+    // Measure 10 pending deliveries (claim + single-uid lookup + finish_matter_delivery)
+    let deliveries = store.matter_deliveries().unwrap();
+    assert_eq!(deliveries.len(), 10);
+    let t_deliveries = std::time::Instant::now();
+    for d in &deliveries {
+        assert!(store.claim_matter_delivery(&d.outcome.id, "bench").unwrap());
+        let found = store.matter(&d.uid).unwrap();
+        assert!(found.is_some());
+        store
+            .finish_matter_delivery(d, "bench", &format!("ptr-{}", d.outcome.id))
+            .unwrap();
+    }
+    let deliveries_elapsed = t_deliveries.elapsed();
+
+    eprintln!(
+        "matter benchmark (500 matters, 4 keys + 3 mails each, 11 samples): \
+         matters() median={median:?} (min={:?}, max={:?}), \
+         10x delivery_loop={deliveries_elapsed:?}",
+        samples.first().unwrap(),
+        samples.last().unwrap()
+    );
+}
+
+#[test]
+fn matter_keys_index_plan_and_legacy_v2_reopen() {
+    use stagecoach_types::matter::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("matters-v2.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+
+    let select_plan = query_plan(
+        &store,
+        super::matter_store::SELECT_MATTER_KEYS_BY_UID_SQL,
+        rusqlite::params!["m1"],
+    )
+    .join("\n");
+    assert!(
+        select_plan.contains("SEARCH matter_keys USING INDEX matter_key_uid (uid=?)"),
+        "expected matter_key_uid index search for SELECT:\n{select_plan}"
+    );
+    assert!(
+        !select_plan.contains("SCAN matter_keys"),
+        "unexpected full table scan on matter_keys for SELECT:\n{select_plan}"
+    );
+
+    let delete_plan = query_plan(
+        &store,
+        super::matter_store::DELETE_MATTER_KEYS_BY_UID_SQL,
+        rusqlite::params!["m1"],
+    )
+    .join("\n");
+    assert!(
+        delete_plan.contains("SEARCH matter_keys USING INDEX matter_key_uid (uid=?)")
+            || delete_plan
+                .contains("SEARCH matter_keys USING COVERING INDEX matter_key_uid (uid=?)"),
+        "expected matter_key_uid index search for DELETE:\n{delete_plan}"
+    );
+    assert!(
+        !delete_plan.contains("SCAN matter_keys"),
+        "unexpected full table scan on matter_keys for DELETE:\n{delete_plan}"
+    );
+
+    let record = Record {
+        matter: Matter {
+            uid: "m1".into(),
+            title: "Follow up".into(),
+            kind: MatterKind::UserAction,
+            state: State::Open,
+            keys: vec![
+                MatterKey {
+                    kind: KeyKind::Order,
+                    value: "ORD-1".into(),
+                },
+                MatterKey {
+                    kind: KeyKind::Ticket,
+                    value: "TKT-2".into(),
+                },
+            ],
+            mails: vec![LinkedMail {
+                key: MailKey("m1@example.test".into()),
+                message_id: Some("<m1@example.test>".into()),
+                ask: Some("Reply".into()),
+                sender_domain: Some("example.test".into()),
+                sent_at: None,
+            }],
+        },
+        calendar: "Tasks".into(),
+        question: None,
+        mem_pointer: None,
+        cache: Cache::default(),
+    };
+    store.save_matter(&record).unwrap();
+
+    // Simulate a legacy v2 database created before matter_key_uid existed.
+    store
+        .db()
+        .unwrap()
+        .execute("DROP INDEX matter_key_uid", [])
+        .unwrap();
+    drop(store);
+
+    let has_index = |s: &SqliteStore| -> bool {
+        s.db()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='matter_key_uid')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // Read-only open must not execute DDL, yet bulk matters() and single matter() still work.
+    let ro = SqliteStore::open_read_only(&path).unwrap();
+    assert!(!has_index(&ro));
+    let ro_all = ro.matters().unwrap();
+    assert_eq!(ro_all.len(), 1);
+    let ro_one = ro.matter("m1").unwrap().expect("m1 should exist");
+    assert_eq!(ro_one.matter.keys, ro_all[0].matter.keys);
+    assert_eq!(ro_one.matter.mails, ro_all[0].matter.mails);
+    assert!(ro.matter("missing").unwrap().is_none());
+    drop(ro);
+
+    // Writable open adds matter_key_uid while keeping user_version == 2.
+    let rw = SqliteStore::open(&path).unwrap();
+    assert!(has_index(&rw));
+    let version: i64 = rw
+        .db()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let rw_one = rw.matter("m1").unwrap().expect("m1 should exist");
+    assert_eq!(rw_one.matter.keys, record.matter.keys);
+    assert_eq!(rw_one.matter.mails, record.matter.mails);
+}

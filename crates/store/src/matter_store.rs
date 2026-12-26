@@ -1,6 +1,12 @@
 use super::{decode, encode, err, write_transaction, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use stagecoach_types::{matter::*, MailKey};
+use std::collections::HashMap;
+
+pub(super) const SELECT_MATTER_KEYS_BY_UID_SQL: &str =
+    "SELECT key FROM matter_keys WHERE uid=? ORDER BY rowid";
+#[cfg(test)]
+pub(super) const DELETE_MATTER_KEYS_BY_UID_SQL: &str = "DELETE FROM matter_keys WHERE uid=?";
 
 fn token(v: &impl serde::Serialize) -> Result<String> {
     serde_json::to_value(v)
@@ -13,85 +19,160 @@ fn from_token<T: serde::de::DeserializeOwned>(v: String) -> Result<T> {
     serde_json::from_value(serde_json::Value::String(v)).map_err(err)
 }
 
+fn parse_matter_key(raw: &str) -> Result<MatterKey> {
+    let (kind, value) = raw
+        .split_once(':')
+        .ok_or_else(|| err("invalid stored matter key"))?;
+    let kind = match kind {
+        "mid" => KeyKind::Mid,
+        "order" => KeyKind::Order,
+        "quote" => KeyKind::Quote,
+        "ticket" => KeyKind::Ticket,
+        "request" => KeyKind::Request,
+        "survey" => KeyKind::Survey,
+        _ => return Err(err("unknown matter key kind")),
+    };
+    Ok(MatterKey {
+        kind,
+        value: value.into(),
+    })
+}
+
+fn map_mail_row(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<LinkedMail> {
+    Ok(LinkedMail {
+        key: MailKey(r.get(offset)?),
+        message_id: r.get(offset + 1)?,
+        ask: r.get(offset + 2)?,
+        sender_domain: r.get(offset + 3)?,
+        sent_at: r
+            .get::<_, Option<String>>(offset + 4)?
+            .and_then(|v| v.parse().ok()),
+    })
+}
+
+fn map_matter_row(row: &rusqlite::Row<'_>) -> Result<Record> {
+    let uid: String = row.get(0).map_err(err)?;
+    let cache: Cache = row
+        .get::<_, Option<String>>(6)
+        .map_err(err)?
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
+    let question = row
+        .get::<_, Option<String>>(4)
+        .map_err(err)?
+        .map(decode)
+        .transpose()?;
+    Ok(Record {
+        matter: Matter {
+            uid,
+            title: cache
+                .todo
+                .as_ref()
+                .map(|e| e.title.clone())
+                .unwrap_or_default(),
+            kind: from_token(row.get(2).map_err(err)?)?,
+            state: from_token(row.get(3).map_err(err)?)?,
+            keys: Vec::new(),
+            mails: Vec::new(),
+        },
+        calendar: row.get(1).map_err(err)?,
+        question,
+        mem_pointer: row.get(5).map_err(err)?,
+        cache,
+    })
+}
+
 pub(super) fn read(db: &Connection) -> Result<Vec<Record>> {
     let mut records = Vec::new();
-    let mut stmt = db.prepare(
-        "SELECT uid,calendar,kind,state,open_question,mem_pointer,cache FROM matters ORDER BY uid"
-    ).map_err(err)?;
-    let mut rows = stmt.query([]).map_err(err)?;
-    while let Some(row) = rows.next().map_err(err)? {
-        let uid: String = row.get(0).map_err(err)?;
-        let cache: Cache = row
-            .get::<_, Option<String>>(6)
-            .map_err(err)?
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default();
-        let mut keys = vec![];
+    let mut by_uid = HashMap::new();
+    {
         let mut stmt = db
-            .prepare_cached("SELECT key FROM matter_keys WHERE uid=? ORDER BY rowid")
+            .prepare(
+                "SELECT uid,calendar,kind,state,open_question,mem_pointer,cache FROM matters ORDER BY uid",
+            )
             .map_err(err)?;
-        for raw in stmt
-            .query_map([&uid], |r| r.get::<_, String>(0))
-            .map_err(err)?
-        {
-            let raw = raw.map_err(err)?;
-            let (kind, value) = raw
-                .split_once(':')
-                .ok_or_else(|| err("invalid stored matter key"))?;
-            let kind = match kind {
-                "mid" => KeyKind::Mid,
-                "order" => KeyKind::Order,
-                "quote" => KeyKind::Quote,
-                "ticket" => KeyKind::Ticket,
-                "request" => KeyKind::Request,
-                "survey" => KeyKind::Survey,
-                _ => return Err(err("unknown matter key kind")),
-            };
-            keys.push(MatterKey {
-                kind,
-                value: value.into(),
-            });
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let record = map_matter_row(row)?;
+            let idx = records.len();
+            by_uid.insert(record.matter.uid.clone(), idx);
+            records.push(record);
         }
-        let mut stmt=db.prepare_cached("SELECT mail_key,message_id,ask,sender_domain,sent_at FROM matter_mails WHERE uid=? ORDER BY rowid").map_err(err)?;
-        let mails = stmt
-            .query_map([&uid], |r| {
-                Ok(LinkedMail {
-                    key: MailKey(r.get(0)?),
-                    message_id: r.get(1)?,
-                    ask: r.get(2)?,
-                    sender_domain: r.get(3)?,
-                    sent_at: r.get::<_, Option<String>>(4)?.and_then(|v| v.parse().ok()),
-                })
-            })
-            .map_err(err)?
-            .collect::<rusqlite::Result<_>>()
+    }
+    if records.is_empty() {
+        return Ok(records);
+    }
+    {
+        let mut stmt = db
+            .prepare_cached("SELECT uid,key FROM matter_keys ORDER BY rowid")
             .map_err(err)?;
-        let question = row
-            .get::<_, Option<String>>(4)
-            .map_err(err)?
-            .map(decode)
-            .transpose()?;
-        records.push(Record {
-            matter: Matter {
-                uid,
-                title: cache
-                    .todo
-                    .as_ref()
-                    .map(|e| e.title.clone())
-                    .unwrap_or_default(),
-                kind: from_token(row.get(2).map_err(err)?)?,
-                state: from_token(row.get(3).map_err(err)?)?,
-                keys,
-                mails,
-            },
-            calendar: row.get(1).map_err(err)?,
-            question,
-            mem_pointer: row.get(5).map_err(err)?,
-            cache,
-        });
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let uid: String = row.get(0).map_err(err)?;
+            if let Some(&idx) = by_uid.get(&uid) {
+                let raw: String = row.get(1).map_err(err)?;
+                records[idx].matter.keys.push(parse_matter_key(&raw)?);
+            }
+        }
+    }
+    {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT uid,mail_key,message_id,ask,sender_domain,sent_at FROM matter_mails ORDER BY rowid",
+            )
+            .map_err(err)?;
+        let mut rows = stmt.query([]).map_err(err)?;
+        while let Some(row) = rows.next().map_err(err)? {
+            let uid: String = row.get(0).map_err(err)?;
+            if let Some(&idx) = by_uid.get(&uid) {
+                records[idx]
+                    .matter
+                    .mails
+                    .push(map_mail_row(row, 1).map_err(err)?);
+            }
+        }
     }
     Ok(records)
+}
+
+pub(super) fn read_one(db: &Connection, uid: &str) -> Result<Option<Record>> {
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT uid,calendar,kind,state,open_question,mem_pointer,cache FROM matters WHERE uid=?",
+        )
+        .map_err(err)?;
+    let mut rows = stmt.query([uid]).map_err(err)?;
+    let Some(row) = rows.next().map_err(err)? else {
+        return Ok(None);
+    };
+    let mut record = map_matter_row(row)?;
+    drop(rows);
+    drop(stmt);
+
+    let mut key_stmt = db
+        .prepare_cached(SELECT_MATTER_KEYS_BY_UID_SQL)
+        .map_err(err)?;
+    for raw in key_stmt
+        .query_map([uid], |r| r.get::<_, String>(0))
+        .map_err(err)?
+    {
+        let raw = raw.map_err(err)?;
+        record.matter.keys.push(parse_matter_key(&raw)?);
+    }
+
+    let mut mail_stmt = db
+        .prepare_cached(
+            "SELECT mail_key,message_id,ask,sender_domain,sent_at FROM matter_mails WHERE uid=? ORDER BY rowid",
+        )
+        .map_err(err)?;
+    record.matter.mails = mail_stmt
+        .query_map([uid], |r| map_mail_row(r, 0))
+        .map_err(err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(err)?;
+
+    Ok(Some(record))
 }
 
 impl super::SqliteStore {
@@ -318,9 +399,7 @@ pub(super) fn finish_delivery(
     let changed = tx.execute("UPDATE matter_deliveries SET pointer=?2, finished=(withdrawn=0 OR ?3) WHERE id=?1 AND finished=0 AND space=?4",
         params![delivery.outcome.id,pointer,withdrawal,space]).map_err(err)?;
     if changed != 0 {
-        let mut record = read(&tx)?
-            .into_iter()
-            .find(|r| r.matter.uid == delivery.uid);
+        let mut record = read_one(&tx, &delivery.uid)?;
         if let Some(r) = record.as_mut() {
             r.cache.outcomes.retain(|o| o.id != delivery.outcome.id);
             r.mem_pointer = Some(pointer.into());
@@ -352,8 +431,117 @@ mod tests {
         assert!(before.question.is_none());
 
         assert!(read(&db).unwrap()[0].cache.todo.is_none());
+        assert!(read_one(&db, "one").unwrap().unwrap().cache.todo.is_none());
+        assert!(read_one(&db, "missing").unwrap().is_none());
         db.execute("UPDATE matters SET cache = 'invalid'", [])
             .unwrap();
         assert!(read(&db).is_err());
+        assert!(read_one(&db, "one").is_err());
+    }
+
+    #[test]
+    fn read_and_read_one_match_preserve_order_and_ignore_orphans() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "
+            CREATE TABLE matters(uid, calendar, kind, state, open_question, mem_pointer, cache);
+            CREATE TABLE matter_keys(uid, key);
+            CREATE TABLE matter_mails(uid, mail_key, message_id, ask, sender_domain, sent_at);
+            ",
+        )
+        .unwrap();
+
+        // Empty table returns early without error.
+        assert!(read(&db).unwrap().is_empty());
+        assert!(read_one(&db, "a-uid").unwrap().is_none());
+
+        db.execute_batch(
+            "
+            INSERT INTO matters VALUES ('b-uid','Waiting','waiting','done',NULL,'ptr-b',NULL);
+            INSERT INTO matters VALUES ('a-uid','Tasks','user_action','open',NULL,'ptr-a',NULL);
+
+            INSERT INTO matter_keys VALUES ('b-uid', 'order:B-1');
+            INSERT INTO matter_keys VALUES ('a-uid', 'ticket:A-1');
+            INSERT INTO matter_keys VALUES ('orphan-uid', 'invalid-no-colon');
+            INSERT INTO matter_keys VALUES ('a-uid', 'mid:A-2');
+            INSERT INTO matter_keys VALUES ('b-uid', 'quote:B-2');
+
+            INSERT INTO matter_mails VALUES ('b-uid', 'mb-1', '<mb-1@x>', 'ask-b1', 'b.test', NULL);
+            INSERT INTO matter_mails VALUES ('a-uid', 'ma-1', '<ma-1@x>', 'ask-a1', 'a.test', NULL);
+            INSERT INTO matter_mails VALUES ('orphan-uid', 'mo-1', '<mo-1@x>', NULL, 'o.test', NULL);
+            INSERT INTO matter_mails VALUES ('a-uid', 'ma-2', '<ma-2@x>', NULL, 'a.test', NULL);
+            ",
+        )
+        .unwrap();
+
+        let all = read(&db).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].matter.uid, "a-uid");
+        assert_eq!(all[1].matter.uid, "b-uid");
+
+        assert_eq!(
+            all[0].matter.keys,
+            vec![
+                MatterKey {
+                    kind: KeyKind::Ticket,
+                    value: "A-1".into(),
+                },
+                MatterKey {
+                    kind: KeyKind::Mid,
+                    value: "A-2".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            all[1].matter.keys,
+            vec![
+                MatterKey {
+                    kind: KeyKind::Order,
+                    value: "B-1".into(),
+                },
+                MatterKey {
+                    kind: KeyKind::Quote,
+                    value: "B-2".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            all[0]
+                .matter
+                .mails
+                .iter()
+                .map(|m| m.key.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ma-1", "ma-2"]
+        );
+        assert_eq!(
+            all[1]
+                .matter
+                .mails
+                .iter()
+                .map(|m| m.key.0.as_str())
+                .collect::<Vec<_>>(),
+            vec!["mb-1"]
+        );
+
+        for expected in &all {
+            let single = read_one(&db, &expected.matter.uid)
+                .unwrap()
+                .expect("matter should exist");
+            assert_eq!(single.matter.uid, expected.matter.uid);
+            assert_eq!(single.matter.kind, expected.matter.kind);
+            assert_eq!(single.matter.state, expected.matter.state);
+            assert_eq!(single.matter.keys, expected.matter.keys);
+            assert_eq!(single.matter.mails, expected.matter.mails);
+            assert_eq!(single.calendar, expected.calendar);
+            assert_eq!(single.mem_pointer, expected.mem_pointer);
+        }
+        assert!(read_one(&db, "orphan-uid").unwrap().is_none());
+
+        // Invalid key attached to a real matter must still fail both read and read_one.
+        db.execute("INSERT INTO matter_keys VALUES ('a-uid', 'bogus:123')", [])
+            .unwrap();
+        assert!(read(&db).is_err());
+        assert!(read_one(&db, "a-uid").is_err());
     }
 }

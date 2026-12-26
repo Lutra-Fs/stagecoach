@@ -322,11 +322,7 @@ pub fn flush_memories(store: &dyn Store, config: &crate::mem::Config) -> Result<
             {
                 return Ok(());
             }
-            let before = store
-                .matters()
-                .map_err(fail)?
-                .into_iter()
-                .find(|r| r.matter.uid == delivery.uid);
+            let before = store.matter(&delivery.uid).map_err(fail)?;
             let mut outcome = delivery.outcome.clone();
             let mut previous = before
                 .as_ref()
