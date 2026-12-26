@@ -109,6 +109,15 @@ impl Notifier {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
             Err(e) => return Err(e),
         }
+        // Explicitly unlock on drop so a concurrently forked child cannot keep
+        // the open file description's flock alive between fork() and exec().
+        struct LockGuard(fs::File);
+        impl Drop for LockGuard {
+            fn drop(&mut self) {
+                let _ = self.0.unlock();
+            }
+        }
+        let _lock = LockGuard(lock);
         let mut state: BTreeMap<String, u64> = match fs::File::open(path) {
             Ok(file) => {
                 let mut bytes = Vec::new();
