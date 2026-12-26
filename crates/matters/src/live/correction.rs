@@ -22,10 +22,9 @@ pub fn correct_single(
         true,
         false,
     )?;
-    let history = store.calendar_changes().map_err(fail)?;
-    let receipt = history
-        .iter()
-        .find(|c| c.id == receipt_id)
+    let receipt = store
+        .calendar_change(receipt_id)
+        .map_err(fail)?
         .ok_or("missing matter receipt")?;
     if receipt.undone_by.is_some() {
         return Ok(());
@@ -33,7 +32,8 @@ pub fn correct_single(
     let Some(CalendarUndo::Matter { uid, .. }) = &receipt.undo else {
         return Err("receipt is not a reversible matter change".into());
     };
-    session.correct(uid, &[receipt], &history)
+    let uid = uid.clone();
+    session.correct(&uid, &[receipt])
 }
 
 /// Correct consecutive matter actions at this point in an ordered undo walk.
@@ -60,7 +60,6 @@ pub fn correct_run(
         true,
         false,
     )?;
-    let history = store.calendar_changes().map_err(fail)?;
     let mut remaining = remaining;
     let mut corrected = std::collections::HashSet::new();
     while let Some(ChangeRecord::Calendar(first)) = remaining.first() {
@@ -76,9 +75,9 @@ pub fn correct_run(
             if entry.set_id != first.set_id {
                 break;
             }
-            let receipt = history
-                .iter()
-                .find(|c| c.id == entry.id)
+            let receipt = store
+                .calendar_change(entry.id)
+                .map_err(fail)?
                 .ok_or("missing matter receipt")?;
             let Some(CalendarUndo::Matter {
                 uid: owner, steps, ..
@@ -102,29 +101,25 @@ pub fn correct_run(
                 }
                 break;
             }
+            let consumed = 1 + linked.len();
             receipts.push(receipt);
-            remaining = &remaining[1 + linked.len()..];
+            remaining = &remaining[consumed..];
         }
         if receipts.is_empty() {
             break;
         }
         receipts.reverse();
-        session.correct(uid, &receipts, &history)?;
+        session.correct(uid, &receipts)?;
     }
     Ok(())
 }
 
 impl Session<'_> {
-    fn correct(
-        &mut self,
-        uid: &str,
-        rows: &[&CalendarChange],
-        changes: &[CalendarChange],
-    ) -> Result<()> {
+    fn correct(&mut self, uid: &str, rows: &[CalendarChange]) -> Result<()> {
         if rows.iter().any(|r| !self.roles.contains_key(&r.calendar)) {
             return Err("matter set contains a to-do outside the configured lists".into());
         }
-        let first = rows[0];
+        let first = &rows[0];
         let Some(CalendarUndo::Matter { previous, .. }) = &first.undo else {
             unreachable!()
         };
@@ -155,7 +150,7 @@ impl Session<'_> {
             );
         }
 
-        let steps = calendar_steps(rows, changes)?;
+        let steps = calendar_steps(rows, &*self.store)?;
         let live = current
             .cache
             .todo
@@ -295,10 +290,19 @@ impl Session<'_> {
     }
 }
 
-fn calendar_steps<'a>(
-    rows: &[&CalendarChange],
-    changes: &'a [CalendarChange],
-) -> Result<Vec<&'a CalendarChange>> {
+fn calendar_steps(rows: &[CalendarChange], store: &dyn Store) -> Result<Vec<CalendarChange>> {
+    let mut step_ids = Vec::new();
+    for row in rows {
+        if let Some(CalendarUndo::Matter { steps: ids, .. }) = &row.undo {
+            step_ids.extend_from_slice(ids);
+        }
+    }
+    let by_id: std::collections::HashMap<i64, CalendarChange> = store
+        .calendar_changes_by_ids(&step_ids)
+        .map_err(fail)?
+        .into_iter()
+        .map(|c| (c.id, c))
+        .collect();
     let mut prior_version = None;
     let mut steps = Vec::new();
     for row in rows {
@@ -326,12 +330,7 @@ fn calendar_steps<'a>(
         }
         prior_version = Some(version);
         for id in ids {
-            steps.push(
-                changes
-                    .iter()
-                    .find(|c| c.id == *id)
-                    .ok_or("missing calendar step")?,
-            );
+            steps.push(by_id.get(id).cloned().ok_or("missing calendar step")?);
         }
     }
     Ok(steps)

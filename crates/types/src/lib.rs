@@ -639,6 +639,198 @@ pub trait Store {
     fn calendar_change(&self, _id: i64) -> anyhow_free::Result<Option<calendar::CalendarChange>>;
     /// All protective calendar records, including interrupted intents, in id order.
     fn calendar_changes(&self) -> anyhow_free::Result<Vec<calendar::CalendarChange>>;
+    /// Calendar records that are not rejected and not yet `Applied`, in id order.
+    /// Includes interrupted intents (`finished = 0`), `Queued`, and `Unconfirmed` writes.
+    fn pending_calendar_changes(&self) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
+        Ok(self
+            .calendar_changes()?
+            .into_iter()
+            .filter(|c| {
+                !c.rejected
+                    && !matches!(c.mutation, Some(calendar::CalendarMutation::Applied { .. }))
+            })
+            .collect())
+    }
+    /// Non-reversing calendar records in `set_id` with `id > after_id`, in id order.
+    fn calendar_changes_in_set_after(
+        &self,
+        set_id: &str,
+        after_id: i64,
+    ) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
+        Ok(self
+            .calendar_changes()?
+            .into_iter()
+            .filter(|c| {
+                c.set_id.as_deref() == Some(set_id) && c.id > after_id && c.reverses.is_none()
+            })
+            .collect())
+    }
+    /// Newest non-rejected `create` record for `(calendar, uid)`, if any.
+    fn latest_calendar_create(
+        &self,
+        calendar: &str,
+        uid: &str,
+    ) -> anyhow_free::Result<Option<calendar::CalendarChange>> {
+        Ok(self.calendar_changes()?.into_iter().rev().find(|r| {
+            r.operation == "create"
+                && !r.rejected
+                && r.calendar == calendar
+                && r.proposed.as_ref().is_some_and(|p| p.event.uid == uid)
+        }))
+    }
+    /// Calendar records matching any primary-key id in `ids`, in id order.
+    fn calendar_changes_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
+        let mut unique: Vec<i64> = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = Vec::with_capacity(unique.len());
+        for id in unique {
+            if let Some(change) = self.calendar_change(id)? {
+                out.push(change);
+            }
+        }
+        Ok(out)
+    }
+    /// Non-rejected calendar records carrying `transfer_matter`, in id order.
+    fn transfer_calendar_changes(&self) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
+        Ok(self
+            .calendar_changes()?
+            .into_iter()
+            .filter(|c| c.transfer_matter.is_some() && !c.rejected)
+            .collect())
+    }
+    /// Subset of `step_ids` referenced by any `CalendarUndo::Matter { steps, .. }` record.
+    fn committed_matter_step_ids(
+        &self,
+        step_ids: &[i64],
+    ) -> anyhow_free::Result<std::collections::BTreeSet<i64>> {
+        if step_ids.is_empty() {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let wanted: std::collections::BTreeSet<i64> = step_ids.iter().copied().collect();
+        Ok(self
+            .calendar_changes()?
+            .into_iter()
+            .filter_map(|c| match c.undo {
+                Some(calendar::CalendarUndo::Matter { steps, .. }) => Some(steps),
+                _ => None,
+            })
+            .flatten()
+            .filter(|id| wanted.contains(id))
+            .collect())
+    }
+    /// Subset of `ids` whose `undone_by` field is set.
+    fn reversed_calendar_change_ids(
+        &self,
+        ids: &[i64],
+    ) -> anyhow_free::Result<std::collections::BTreeSet<i64>> {
+        let mut out = std::collections::BTreeSet::new();
+        for &id in ids {
+            if self
+                .calendar_change(id)?
+                .is_some_and(|c| c.undone_by.is_some())
+            {
+                out.insert(id);
+            }
+        }
+        Ok(out)
+    }
+    /// Non-rejected `create` records whose proposed component is `Component::Todo`, in id order.
+    fn todo_calendar_creates(&self) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
+        Ok(self
+            .calendar_changes()?
+            .into_iter()
+            .filter(|c| {
+                c.operation == "create"
+                    && !c.rejected
+                    && c.proposed
+                        .as_ref()
+                        .is_some_and(|p| p.event.component == calendar::Component::Todo)
+            })
+            .collect())
+    }
+    /// Non-rejected, non-undone `update` records whose applied `Todo` event matches one of `revisions`, in id order.
+    fn applied_todo_updates(
+        &self,
+        revisions: &[calendar::TodoRevision],
+    ) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
+        if revisions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: std::collections::HashSet<&calendar::TodoRevision> = revisions.iter().collect();
+        Ok(self
+            .calendar_changes()?
+            .into_iter()
+            .filter(|c| {
+                !c.rejected
+                    && c.undone_by.is_none()
+                    && c.operation == "update"
+                    && matches!(
+                        &c.mutation,
+                        Some(calendar::CalendarMutation::Applied {
+                            event: Some(after),
+                            ..
+                        }) if after.component == calendar::Component::Todo
+                            && after.revision.as_ref().is_some_and(|rev| {
+                                wanted.contains(&calendar::TodoRevision {
+                                    uid: after.uid.clone(),
+                                    calendar: after.calendar.clone(),
+                                    id: after.id.clone(),
+                                    revision: rev.clone(),
+                                })
+                            })
+                    )
+            })
+            .collect())
+    }
+
+    /// Calendar records needed by matter census in one pass: pending writes, non-rejected
+    /// transfer rows, non-rejected `Todo` creates, and non-rejected, non-undone applied `Todo`
+    /// updates matching `revisions`, in id order.
+    fn matter_history_calendar_changes(
+        &self,
+        revisions: &[calendar::TodoRevision],
+    ) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
+        let wanted: std::collections::HashSet<&calendar::TodoRevision> = revisions.iter().collect();
+        Ok(self
+            .calendar_changes()?
+            .into_iter()
+            .filter(|c| {
+                if c.rejected {
+                    return false;
+                }
+                let is_pending =
+                    !matches!(c.mutation, Some(calendar::CalendarMutation::Applied { .. }));
+                let is_transfer = c.transfer_matter.is_some();
+                let is_todo_create = c.operation == "create"
+                    && c.proposed
+                        .as_ref()
+                        .is_some_and(|p| p.event.component == calendar::Component::Todo);
+                let is_matching_update = !wanted.is_empty()
+                    && c.undone_by.is_none()
+                    && c.operation == "update"
+                    && matches!(
+                        &c.mutation,
+                        Some(calendar::CalendarMutation::Applied {
+                            event: Some(after),
+                            ..
+                        }) if after.component == calendar::Component::Todo
+                            && after.revision.as_ref().is_some_and(|rev| {
+                                wanted.contains(&calendar::TodoRevision {
+                                    uid: after.uid.clone(),
+                                    calendar: after.calendar.clone(),
+                                    id: after.id.clone(),
+                                    revision: rev.clone(),
+                                })
+                            })
+                    );
+                is_pending || is_transfer || is_todo_create || is_matching_update
+            })
+            .collect())
+    }
 
     /// UTF-8 operational metadata; absent keys return None. Never store credentials here.
     fn get_setting(&self, key: &str) -> anyhow_free::Result<Option<String>>;

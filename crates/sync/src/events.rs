@@ -16,13 +16,11 @@ impl EventIntake<'_> {
     // automatic input. For delayed writes, verify the exact original proposal
     // before finishing intake so undo always has a conditional revision.
     fn already_recorded(&self, calendar: &str, uid: &str) -> Result<bool, String> {
-        let changes = self.guard.calendar_changes().map_err(|e| e.to_string())?;
-        let Some(mut receipt) = changes.into_iter().rev().find(|r| {
-            r.operation == "create"
-                && !r.rejected
-                && r.calendar == calendar
-                && r.proposed.as_ref().is_some_and(|p| p.event.uid == uid)
-        }) else {
+        let Some(mut receipt) = self
+            .guard
+            .latest_calendar_create(calendar, uid)
+            .map_err(|e| e.to_string())?
+        else {
             return Ok(false);
         };
         let id = match &receipt.mutation {

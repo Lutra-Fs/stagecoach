@@ -2,10 +2,11 @@
 use super::ListedTodos;
 use stagecoach_journal::calendar::reconcile_proposal;
 use stagecoach_types::{calendar::*, matter::MatterKind, OpLockGuard};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) struct History {
-    changes: Vec<CalendarChange>,
+    creates: Vec<CalendarChange>,
+    updates: HashMap<TodoRevision, Vec<CalendarChange>>,
     pub reversed: BTreeSet<i64>,
     pub copies: BTreeMap<String, BTreeSet<String>>,
 }
@@ -15,10 +16,27 @@ impl History {
         store: &OpLockGuard<'_>,
         read: &ListedTodos,
         roles: &BTreeMap<String, MatterKind>,
+        outcome_receipts: &[i64],
         dry: bool,
     ) -> Result<Self, CalendarError> {
-        let mut changes = store.calendar_changes()?;
-        for change in &mut changes {
+        let revisions: Vec<TodoRevision> = read
+            .todos
+            .values()
+            .filter_map(|todo| {
+                todo.revision.as_ref().map(|revision| TodoRevision {
+                    uid: todo.uid.clone(),
+                    calendar: todo.calendar.clone(),
+                    id: todo.id.clone(),
+                    revision: revision.clone(),
+                })
+            })
+            .collect();
+        let mut rows = store.matter_history_calendar_changes(&revisions)?;
+        for change in &mut rows {
+            if change.rejected || matches!(change.mutation, Some(CalendarMutation::Applied { .. }))
+            {
+                continue;
+            }
             let Some(proposal) = &change.proposed else {
                 continue;
             };
@@ -34,32 +52,83 @@ impl History {
                 }
             }
         }
-        let copies = transfer_copies(&changes, &read.todos, read.complete, roles);
-        let reversed = changes
-            .iter()
-            .filter(|c| c.undone_by.is_some())
-            .map(|c| c.id)
-            .collect();
+        let copies = resolve_transfer_copies(store, &rows, &read.todos, read.complete, roles)?;
+        let reversed = store.reversed_calendar_change_ids(outcome_receipts)?;
+        let mut creates = Vec::new();
+        let mut updates: HashMap<TodoRevision, Vec<CalendarChange>> = HashMap::new();
+        for change in rows {
+            if change.rejected {
+                continue;
+            }
+            if change.operation == "create"
+                && change
+                    .proposed
+                    .as_ref()
+                    .is_some_and(|p| p.event.component == Component::Todo)
+            {
+                creates.push(change);
+            } else if change.undone_by.is_none() && change.operation == "update" {
+                if let Some(after) = applied(&change) {
+                    if after.component == Component::Todo {
+                        if let Some(revision) = &after.revision {
+                            let key = TodoRevision {
+                                uid: after.uid.clone(),
+                                calendar: after.calendar.clone(),
+                                id: after.id.clone(),
+                                revision: revision.clone(),
+                            };
+                            updates.entry(key).or_default().push(change);
+                        }
+                    }
+                }
+            }
+        }
         Ok(Self {
-            changes,
+            creates,
+            updates,
             reversed,
             copies,
         })
     }
 
+    /// Resolve active or unresolved transfer copies without loading unrelated calendar history.
+    pub fn transfer_copies(
+        store: &OpLockGuard<'_>,
+        read: &ListedTodos,
+        roles: &BTreeMap<String, MatterKind>,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>, CalendarError> {
+        let mut transfers = store.transfer_calendar_changes()?;
+        for change in &mut transfers {
+            let Some(proposal) = &change.proposed else {
+                continue;
+            };
+            if !roles.contains_key(&change.calendar)
+                || proposal.event.component != Component::Todo
+                || read.duplicates.contains(&proposal.event.uid)
+            {
+                continue;
+            }
+            if let Some(event) = read.todos.get(&proposal.event.uid) {
+                reconcile_proposal(change, event, read.complete);
+            }
+        }
+        resolve_transfer_copies(store, &transfers, &read.todos, read.complete, roles)
+    }
+
     pub fn creates(&self) -> impl DoubleEndedIterator<Item = &CalendarChange> {
-        self.changes
-            .iter()
-            .filter(|c| c.operation == "create" && !c.rejected)
+        self.creates.iter()
     }
 
     fn updates_to<'a>(&'a self, todo: &'a Event) -> impl Iterator<Item = &'a CalendarChange> {
-        self.changes.iter().rev().filter(move |c| {
-            !c.rejected
-                && c.undone_by.is_none()
-                && c.operation == "update"
-                && applied(c).is_some_and(|after| same_revision(after, todo))
-        })
+        let matched = todo.revision.as_ref().and_then(|revision| {
+            self.updates.get(&TodoRevision {
+                uid: todo.uid.clone(),
+                calendar: todo.calendar.clone(),
+                id: todo.id.clone(),
+                revision: revision.clone(),
+            })
+        });
+        matched.into_iter().flat_map(|rows| rows.iter().rev())
     }
 
     // A recovered edit can arrive before its mail metadata commits. Match both ends.
@@ -100,23 +169,33 @@ pub(super) fn applied(change: &CalendarChange) -> Option<&Event> {
 
 // The stable matter id follows every transfer step, including steps whose metadata commit
 // never ran. A cancelled or removed copy drops out of a complete census naturally.
-fn transfer_copies(
-    changes: &[CalendarChange],
+fn resolve_transfer_copies(
+    store: &OpLockGuard<'_>,
+    transfers: &[CalendarChange],
     todos: &BTreeMap<String, Event>,
     complete: bool,
     roles: &BTreeMap<String, MatterKind>,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let committed: BTreeSet<_> = changes
+) -> Result<BTreeMap<String, BTreeSet<String>>, CalendarError> {
+    let candidate_ids: Vec<i64> = transfers
         .iter()
-        .filter_map(|c| match &c.undo {
-            Some(CalendarUndo::Matter { steps: ids, .. }) => Some(ids),
-            _ => None,
+        .filter(|change| {
+            change.transfer_matter.is_some()
+                && !change.rejected
+                && change.proposed.is_some()
+                && change.undone_by.is_none()
+                && (!complete
+                    || !roles.contains_key(&change.calendar)
+                    || !matches!(change.mutation, Some(CalendarMutation::Applied { .. })))
         })
-        .flatten()
-        .copied()
+        .map(|change| change.id)
         .collect();
+    let committed = if candidate_ids.is_empty() {
+        BTreeSet::new()
+    } else {
+        store.committed_matter_step_ids(&candidate_ids)?
+    };
     let mut copies = BTreeMap::new();
-    for change in changes {
+    for change in transfers {
         let (Some(owner), Some(proposal)) = (&change.transfer_matter, &change.proposed) else {
             continue;
         };
@@ -139,5 +218,5 @@ fn transfer_copies(
                 .insert(uid.clone());
         }
     }
-    copies
+    Ok(copies)
 }

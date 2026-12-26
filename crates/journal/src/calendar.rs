@@ -79,11 +79,8 @@ fn restored_target(
         return Ok(None);
     };
     let mut id = event.id.clone();
-    let changes = store.calendar_changes()?;
-    for later in changes
-        .iter()
-        .filter(|c| c.id > original.id && c.set_id.as_ref() == Some(set) && c.reverses.is_none())
-    {
+    let changes = store.calendar_changes_in_set_after(set, original.id)?;
+    for later in changes.iter().filter(|c| c.reverses.is_none()) {
         let Some(before) = &later.before else {
             continue;
         };
@@ -94,10 +91,10 @@ fn restored_target(
         {
             continue;
         }
-        let Some(reverse) = later
-            .undone_by
-            .and_then(|rid| changes.iter().find(|c| c.id == rid))
-        else {
+        let Some(rid) = later.undone_by else {
+            continue;
+        };
+        let Some(reverse) = store.calendar_change(rid)? else {
             continue;
         };
         if reverse.rejected || reverse.reverses != Some(later.id) {
@@ -230,7 +227,7 @@ fn prepare(
         Write::CopyTodo(_) | Write::Undo(_) => unreachable!(),
     }
     .clone();
-    let changes = store.calendar_changes()?;
+    let changes = store.pending_calendar_changes()?;
     if let Write::Create(event) = &write {
         if is_matter_todo(event) {
             check_pending_create(&changes, &event.uid)?;
@@ -480,7 +477,7 @@ mod tests {
     use stagecoach_calendula::testing::FakeCalendar;
     use stagecoach_store::SqliteStore;
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    fn event() -> Event {
+    pub(super) fn event() -> Event {
         Event {
             id: String::new(),
             uid: "durable-test".into(),
@@ -954,6 +951,142 @@ mod todo_tests {
         let mut third = todo(None);
         third.uid = "todo-third".into();
         assert!(execute(&backend, &store, Write::Create(third)).is_err());
+    }
+
+    #[test]
+    fn prepare_detects_interrupted_queued_and_unconfirmed_writes() {
+        use super::tests::event;
+        for mode in ["interrupted", "queued", "unconfirmed"] {
+            let store = SqliteStore::in_memory().unwrap();
+            let backend = backend();
+            // Seed unrelated applied history so pending_calendar_changes must filter it out.
+            let mut other = event();
+            other.uid = "unrelated-applied".into();
+            execute(&backend, &store, Write::Create(other)).unwrap();
+
+            let mut target = event();
+            target.uid = format!("pending-{mode}");
+            let mut change = CalendarChange {
+                matter_edit: false,
+                matter_origin: None,
+                transfer_matter: None,
+                restore_origin: None,
+                at: None,
+                set_id: Some("set-pending".into()),
+                id: 0,
+                calendar: "test".into(),
+                operation: "create".into(),
+                before: None,
+                proposed: Some(CalendarSnapshot {
+                    event: target.clone(),
+                    source: source::render(&target, None).unwrap(),
+                }),
+                mutation: None,
+                undo: None,
+                reverses: None,
+                undone_by: None,
+                rejected: false,
+            };
+            change.id = store.begin_calendar(&change).unwrap();
+            match mode {
+                "interrupted" => {
+                    // Leave finished = 0 to simulate a crash between begin and finish.
+                }
+                "queued" => {
+                    change.mutation = Some(CalendarMutation::Queued {
+                        object_id: "queued-obj".into(),
+                    });
+                    store.finish_calendar(&change).unwrap();
+                }
+                "unconfirmed" => {
+                    change.mutation = Some(CalendarMutation::Unconfirmed { object_id: None });
+                    store.finish_calendar(&change).unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let mut next = event();
+            next.uid = "conflicting-write".into();
+            let err = execute(&backend, &store, Write::Create(next)).unwrap_err();
+            match err {
+                CalendarError::Unverified {
+                    receipt_id,
+                    description,
+                } => {
+                    assert_eq!(receipt_id, change.id, "wrong receipt id for {mode}");
+                    assert_eq!(
+                        description,
+                        format!(
+                            "unverified calendar write to test/pending-{mode} in set set-pending"
+                        )
+                    );
+                }
+                other => panic!("expected Unverified for {mode}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn restored_target_follows_multistep_reversals_in_same_set() {
+        use super::tests::event;
+        let store = SqliteStore::in_memory().unwrap();
+        let backend = backend();
+
+        // Seed unrelated set history before and after to ensure set_id scoping.
+        let mut noise = event();
+        noise.uid = "noise-before".into();
+        execute_in_set(&backend, &store, Write::Create(noise), Some("other-set")).unwrap();
+
+        let created =
+            execute_in_set(&backend, &store, Write::Create(event()), Some("set-multi")).unwrap();
+        let e1 = applied(&created);
+
+        let mut e2 = e1.clone();
+        e2.title = "Step 1".into();
+        let u1 = execute_in_set(
+            &backend,
+            &store,
+            Write::Update {
+                event: e2,
+                revision: e1.revision.clone().unwrap(),
+            },
+            Some("set-multi"),
+        )
+        .unwrap();
+        let e2_applied = applied(&u1);
+
+        let mut e3 = e2_applied.clone();
+        e3.title = "Step 2".into();
+        let u2 = execute_in_set(
+            &backend,
+            &store,
+            Write::Update {
+                event: e3,
+                revision: e2_applied.revision.clone().unwrap(),
+            },
+            Some("set-multi"),
+        )
+        .unwrap();
+
+        // Reverse u2, then u1, restoring the object to created's content at a new revision.
+        execute_in_set(&backend, &store, Write::Undo(u2.id), Some("undo-set")).unwrap();
+        let rev_u1 =
+            execute_in_set(&backend, &store, Write::Undo(u1.id), Some("undo-set")).unwrap();
+        let restored = applied(&rev_u1);
+
+        let target = restored_target(&store, &created).unwrap();
+        assert_eq!(
+            target,
+            Some((restored.id.clone(), restored.revision.clone().unwrap()))
+        );
+
+        // Undoing the original create must succeed using the followed (id, revision).
+        let undone_create =
+            execute_in_set(&backend, &store, Write::Undo(created.id), Some("undo-set")).unwrap();
+        assert!(matches!(
+            undone_create.mutation,
+            Some(CalendarMutation::Applied { .. })
+        ));
     }
 }
 

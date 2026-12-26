@@ -45,7 +45,12 @@ impl<'a> Session<'a> {
         if confirm_absences && !first_absences.is_empty() {
             read = ListedTodos::read(backend, &roles).map_err(fail)?;
         }
-        let mut history = History::read(&lock, &read, &roles, dry).map_err(fail)?;
+        let outcome_receipts: Vec<i64> = records
+            .iter()
+            .flat_map(|r| r.cache.outcomes.iter().filter_map(|o| o.receipt))
+            .collect();
+        let mut history =
+            History::read(&lock, &read, &roles, &outcome_receipts, dry).map_err(fail)?;
         let mut session = Self {
             backend,
             store: lock,

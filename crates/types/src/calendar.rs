@@ -206,6 +206,15 @@ pub struct RestoreOrigin {
     pub matter: String,
     pub question: String,
 }
+/// Identifies a specific applied VTODO revision for filtered history lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TodoRevision {
+    pub uid: String,
+    pub calendar: String,
+    pub id: String,
+    pub revision: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CalendarChange {
     #[serde(default)]
