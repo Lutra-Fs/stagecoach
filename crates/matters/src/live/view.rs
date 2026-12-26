@@ -47,6 +47,35 @@ impl CalendarMatters {
             .remove(list)
             .unwrap_or_else(|| backend.todos(list))
     }
+
+    pub fn take_todos_batch(
+        &mut self,
+        backend: &dyn CalendarBackend,
+        lists: &[&str],
+    ) -> Vec<Result<super::Census, CalendarError>> {
+        let mut results: Vec<Option<Result<super::Census, CalendarError>>> =
+            Vec::with_capacity(lists.len());
+        let mut missing_indices = Vec::new();
+        let mut missing_lists = Vec::new();
+        for (idx, &list) in lists.iter().enumerate() {
+            if let Some(page) = self.pages.remove(list) {
+                results.push(Some(page));
+            } else {
+                results.push(None);
+                missing_indices.push(idx);
+                missing_lists.push(list);
+            }
+        }
+        if !missing_lists.is_empty() {
+            for (idx, page) in missing_indices
+                .into_iter()
+                .zip(backend.todos_batch(&missing_lists))
+            {
+                results[idx] = Some(page);
+            }
+        }
+        results.into_iter().map(Option::unwrap).collect()
+    }
 }
 
 pub fn calendar_projection(
@@ -64,17 +93,19 @@ pub fn calendar_projection(
             let roles = groups
                 .resolve(&calendars, action, waiting)
                 .map_err(CalendarError::Other)?;
-            let mut page = |list: &str| {
-                let result = backend.todos(list);
-                snapshot.pages.insert(list.to_owned(), result.clone());
-                result
+            let mut pages = |lists: &[&str]| {
+                let results = backend.todos_batch(lists);
+                for (list, result) in lists.iter().zip(&results) {
+                    snapshot.pages.insert((*list).to_owned(), result.clone());
+                }
+                results
             };
-            let live = ListedTodos::read_with(&roles, &mut page, |_| {})?;
+            let live = ListedTodos::read_with(&roles, &mut pages, |_| {})?;
             let missing = records
                 .iter()
                 .any(|r| !live.todos.contains_key(r.todo_uid()));
             let (outside, readable) = if missing {
-                scan_outside(&calendars, &roles, page)
+                scan_outside(&calendars, &roles, pages)
             } else {
                 (BTreeMap::new(), true)
             };

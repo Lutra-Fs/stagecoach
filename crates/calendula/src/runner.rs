@@ -35,21 +35,24 @@ impl CommandRunner for ProcessRunner {
     }
 }
 
-#[derive(Default)]
-pub struct SessionRunner(stagecoach_process::JsonSession);
+#[derive(Clone, Default)]
+pub struct SessionRunner(std::sync::Arc<stagecoach_process::JsonSession>);
 impl CommandRunner for SessionRunner {
     fn run(&self, binary: &Path, args: &[String], timeout: Duration) -> io::Result<CommandOutput> {
         let mut command = args.iter().skip_while(|a| a.starts_with("--"));
         let family = command.next().map(String::as_str);
         let verb = command.next().map(String::as_str);
-        if matches!(family, Some("calendar" | "item" | "event"))
+        let is_caldav_list = matches!((family, verb), (Some("caldav"), Some("list")));
+        if (matches!(family, Some("calendar" | "item" | "event")) || is_caldav_list)
             && !args
                 .iter()
                 .any(|a| matches!(a.as_str(), "-" | "-i" | "--interactive"))
         {
             let start = std::time::Instant::now();
             match self.0.run(binary, args, timeout, 16 * 1024 * 1024) {
-                Ok(Some((success, stdout))) => {
+                Ok(Some((success, stdout)))
+                    if success || !is_caldav_list || start.elapsed() >= timeout =>
+                {
                     return Ok(CommandOutput {
                         success,
                         stdout,

@@ -312,11 +312,28 @@ pub trait CalendarBackend {
     /// returned here; use `todos`. Unsupported recurrence/time semantics must error, never
     /// silently omit busy time.
     fn events(&self, calendar: &str, from: &str, to: &str) -> Result<Vec<Event>, CalendarError>;
+    fn events_batch(
+        &self,
+        calendars: &[&str],
+        from: &str,
+        to: &str,
+    ) -> Vec<Result<Vec<Event>, CalendarError>> {
+        calendars
+            .iter()
+            .map(|calendar| self.events(calendar, from, to))
+            .collect()
+    }
     /// Every VTODO of one calendar as a complete census from one response: open, completed
     /// and cancelled alike, never silently truncated. The caller filters by due and
     /// status. An item that cannot be read does not fail the census: it is counted in
     /// `unreadable` so nothing disappears silently.
     fn todos(&self, calendar: &str) -> Result<Census, CalendarError>;
+    fn todos_batch(&self, calendars: &[&str]) -> Vec<Result<Census, CalendarError>> {
+        calendars
+            .iter()
+            .map(|calendar| self.todos(calendar))
+            .collect()
+    }
     fn get(&self, calendar: &str, id: &str) -> Result<Event, CalendarError>;
     /// Return every component and the lossless private source of one server object.
     fn get_object(&self, calendar: &str, id: &str) -> Result<CalendarObject, CalendarError>;

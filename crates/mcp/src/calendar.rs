@@ -367,11 +367,32 @@ fn agenda(
     // Calendars the server says accept no VEVENT are not read for events, and the to-do
     // census runs only where a VTODO can live: when the backend says nothing about a
     // calendar's components, everything is read (never a silent loss).
-    for calendar in matters.take_directory(backend).map_err(calendar_error)? {
+    let calendars = matters.take_directory(backend).map_err(calendar_error)?;
+    let event_ids: Vec<_> = calendars
+        .iter()
+        .filter(|calendar| calendar.accepts(Component::Event))
+        .map(|calendar| calendar.id.as_str())
+        .collect();
+    let mut event_batches = backend
+        .events_batch(&event_ids, &from, &to)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(calendar_error)?
+        .into_iter();
+    let todo_ids: Vec<_> = calendars
+        .iter()
+        .filter(|calendar| calendar.accepts(Component::Todo))
+        .map(|calendar| calendar.id.as_str())
+        .collect();
+    let mut todo_batches = matters
+        .take_todos_batch(backend, &todo_ids)
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(calendar_error)?
+        .into_iter();
+    for calendar in calendars {
         let rows = if calendar.accepts(Component::Event) {
-            backend
-                .events(&calendar.id, &from, &to)
-                .map_err(calendar_error)?
+            event_batches.next().unwrap()
         } else {
             Vec::new()
         };
@@ -399,9 +420,7 @@ fn agenda(
         // routine is not a task list). An item that cannot be read is counted, never
         // dropped silently.
         if calendar.accepts(Component::Todo) {
-            let census = matters
-                .take_todos(backend, &calendar.id)
-                .map_err(calendar_error)?;
+            let census = todo_batches.next().unwrap();
             unreadable += census.unreadable.len();
             for todo in census.todos {
                 let open = todo
@@ -912,10 +931,11 @@ pub(crate) fn read(
                     .map(|c| c.id)
                     .collect(),
             };
+            let list_ids: Vec<_> = lists.iter().map(String::as_str).collect();
             let mut rows = Vec::new();
             let mut unreadable = Vec::new();
-            for list in lists {
-                let page = snapshot.take_todos(&**b, &list).map_err(calendar_error)?;
+            for page in snapshot.take_todos_batch(&**b, &list_ids) {
+                let page = page.map_err(calendar_error)?;
                 rows.extend(page.todos);
                 unreadable.extend(page.unreadable);
             }
