@@ -1317,32 +1317,109 @@ fn targeted_queries_use_indexes_without_table_scans_and_keep_read_only_clean() {
         );
     }
 
-    // Existing v2 database lacking outbox_subject_pending: open_read_only must not write DDL,
-    // and open() must add the index while keeping user_version == 2.
-    store
-        .db()
-        .unwrap()
-        .execute("DROP INDEX outbox_subject_pending", [])
+    assert_eq!(
+        super::encode(&MoveState::Intent).unwrap(),
+        "\"intent\"",
+        "OPEN_INTENTS_SQL and move_open_intents partial index predicate assume MoveState::Intent encodes as JSON \"intent\""
+    );
+    let open_intents_plan = query_plan(&store, super::OPEN_INTENTS_SQL, []);
+    let open_intents_text = open_intents_plan.join("\n");
+    assert!(
+        open_intents_text.contains("USING INDEX move_open_intents"),
+        "expected move_open_intents in plan:\n{open_intents_text}"
+    );
+    assert!(
+        !open_intents_text.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort:\n{open_intents_text}"
+    );
+
+    let settled_id = store
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &MailKey("m-settled".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 10,
+                set_id: Some("s1"),
+                label: None,
+            },
+            None,
+        )
         .unwrap();
+    store.finish_move(settled_id, MoveState::Executed).unwrap();
+    let open_first = store
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &MailKey("m-open-1".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 11,
+                set_id: Some("s1"),
+                label: None,
+            },
+            None,
+        )
+        .unwrap();
+    let open_second = store
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &MailKey("m-open-2".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 12,
+                set_id: Some("s1"),
+                label: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    // Existing v2 database lacking outbox_subject_pending and move_open_intents:
+    // open_read_only must not write DDL, and open() must recreate both indexes
+    // while keeping user_version == 2.
+    {
+        let db = store.db().unwrap();
+        db.execute("DROP INDEX outbox_subject_pending", []).unwrap();
+        db.execute("DROP INDEX move_open_intents", []).unwrap();
+    }
     drop(store);
 
     let ro = SqliteStore::open_read_only(&path).unwrap();
-    let has_index = |s: &SqliteStore| -> bool {
+    let has_index = |s: &SqliteStore, name: &str| -> bool {
         s.db()
             .unwrap()
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='outbox_subject_pending')",
-                [],
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [name],
                 |r| r.get(0),
             )
             .unwrap()
     };
-    assert!(!has_index(&ro));
+    assert!(!has_index(&ro, "outbox_subject_pending"));
+    assert!(!has_index(&ro, "move_open_intents"));
     assert!(ro.pending_outbox(None, "owner", 0).unwrap().is_empty());
+    let ro_open_ids: Vec<i64> = ro
+        .open_intents()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ro_open_ids, vec![open_first, open_second]);
     drop(ro);
 
     let rw = SqliteStore::open(&path).unwrap();
-    assert!(has_index(&rw));
+    assert!(has_index(&rw, "outbox_subject_pending"));
+    assert!(has_index(&rw, "move_open_intents"));
+    let rw_open_ids: Vec<i64> = rw
+        .open_intents()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(rw_open_ids, vec![open_first, open_second]);
     let version: i64 = rw
         .db()
         .unwrap()
