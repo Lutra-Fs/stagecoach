@@ -942,3 +942,63 @@ test("row-level Undo reverses one move or calendar change without undoing the wh
   assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", change_id: 21 } });
   assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
 });
+
+test("fragmented payloads are cached across rerenders, evicted on failure, and guarded against stale draws", async () => {
+  const payload = JSON.stringify({
+    view: "changes",
+    set_id: "cal:cache",
+    incomplete: false,
+    changes: f.page([]),
+    items: f.page([]),
+    calendar: f.page([{ set_id: "cal:cache", operation: "update", subject: "StaleFragmentSubject", state: "executed", calendar: "Personal", undo_available: false, incomplete: false, undo_instructions: "" }]),
+  });
+  const first: Data = {
+    view: "fragment",
+    value: payload.slice(0, 12),
+    shown: 12,
+    total: payload.length,
+    truncated: true,
+    next: { tool: "changes", args: { _page: "p:12" } },
+  };
+  let failOnce = true;
+  answer = () => {
+    if (failOnce) {
+      failOnce = false;
+      throw Error("transient failure");
+    }
+    return frag(payload.slice(12), payload.length);
+  };
+  // Initial failure is evicted so a subsequent render retries the continuation fetch.
+  await assert.rejects(renderCard(root, first, bridge));
+  assert.equal(calls.length, 1);
+  await renderCard(root, first, bridge);
+  assert.equal(calls.length, 2);
+  assert.match(root.textContent!, /StaleFragmentSubject/);
+  // Re-rendering the same payload (e.g. after locale/displayMode change) reuses the cached assembly.
+  host.locale = "zh-CN";
+  await renderCard(root, first, bridge);
+  assert.equal(calls.length, 2, "cached fragment must not repeat bridge.callServerTool");
+  assert.match(root.textContent!, /StaleFragmentSubject/);
+
+  // Stale async draw: an older slow fragment must not overwrite a newer result rendered later.
+  let resolveSlow!: (v: Data) => void;
+  const slow: Data = {
+    view: "fragment",
+    value: payload.slice(0, 10),
+    shown: 10,
+    total: payload.length,
+    truncated: true,
+    next: { tool: "changes", args: { _page: "slow" } },
+  };
+  bridge.callServerTool = async (p) => {
+    calls.push(p);
+    return new Promise((r) => { resolveSlow = r; });
+  };
+  const slowRender = renderCard(root, slow, bridge);
+  await renderCard(root, structuredClone(f.agendaFixture), bridge);
+  assert.match(root.textContent!, /Project catch-up/);
+  resolveSlow(frag(payload.slice(10), payload.length));
+  await slowRender;
+  assert.match(root.textContent!, /Project catch-up/, "newer card remains intact");
+  assert.doesNotMatch(root.textContent!, /StaleFragmentSubject/, "stale fragment must not overwrite newer card");
+});
