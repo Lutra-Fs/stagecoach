@@ -3990,7 +3990,14 @@ fn targeted_matter_lookups_agree_with_the_census() {
         unset!(calendar_change(&self, _: i64) -> StoreResult<Option<CalendarChange>>);
         unset!(matter_deliveries(&self) -> StoreResult<Vec<matter::Delivery>>);
         unset!(claim_matter_delivery(&self, _: &str, _: &str) -> StoreResult<bool>);
-        unset!(finish_matter_delivery(&self, _: &matter::Delivery, _: &str, _: &str) -> StoreResult<()>);
+        unset!(
+            finish_matter_delivery(
+                &self,
+                _: &matter::Delivery,
+                _: &str,
+                _: &str,
+            ) -> StoreResult<()>
+        );
         unset!(publish_judgment(&self, _: &Verdict, _: Option<&Message>) -> StoreResult<()>);
         unset!(matter_mail_location(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>>);
         unset!(matter_inputs(&self) -> StoreResult<Vec<MatterInput>>);
@@ -3998,17 +4005,57 @@ fn targeted_matter_lookups_agree_with_the_census() {
         unset!(cache_sent_header(&self, _: &Message) -> StoreResult<()>);
         unset!(has_sent_receipt(&self, _: &str, _: &MailKey) -> StoreResult<bool>);
         unset!(finish_matter_mail(&self, _: &MailKey) -> StoreResult<()>);
-        unset!(commit_matter_changes(&self, _: &str, _: Option<&matter::Record>, _: &CalendarChange, _: &[i64]) -> StoreResult<CalendarChange>);
-        unset!(publish_matter_census(&self, _: &[matter::Record], _: &BTreeSet<String>) -> StoreResult<()>);
+        unset!(
+            commit_matter_changes(
+                &self,
+                _: &str,
+                _: Option<&matter::Record>,
+                _: &CalendarChange,
+                _: &[i64],
+            ) -> StoreResult<CalendarChange>
+        );
+        unset!(
+            publish_matter_census(
+                &self,
+                _: &[matter::Record],
+                _: &BTreeSet<String>,
+            ) -> StoreResult<()>
+        );
         unset!(changes(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<ChangeRecord>>);
         unset!(close_set(&self, _: &str, _: &str, _: i64) -> StoreResult<()>);
         unset!(set_is_closed(&self, _: &str) -> StoreResult<bool>);
         unset!(insert_outbox(&self, _: &OutboxRecord) -> StoreResult<()>);
-        unset!(replace_pending_mail(&self, _: &str, _: &[u8], _: i64, _: &OutboxRecord) -> StoreResult<()>);
+        unset!(
+            replace_pending_mail(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: i64,
+                _: &OutboxRecord,
+            ) -> StoreResult<()>
+        );
         unset!(outbox(&self, _: &str) -> StoreResult<Option<OutboxRecord>>);
         unset!(list_outbox(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<OutboxRecord>>);
-        unset!(claim_outbox(&self, _: &str, _: &str, _: &[u8], _: i64, _: OutboxState) -> StoreResult<bool>);
-        unset!(finish_outbox(&self, _: &str, _: OutboxState, _: OutboxState, _: Option<&str>, _: Option<&str>) -> StoreResult<()>);
+        unset!(
+            claim_outbox(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: i64,
+                _: OutboxState,
+            ) -> StoreResult<bool>
+        );
+        unset!(
+            finish_outbox(
+                &self,
+                _: &str,
+                _: OutboxState,
+                _: OutboxState,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> StoreResult<()>
+        );
         unset!(begin_calendar(&self, _: &CalendarChange) -> StoreResult<i64>);
         unset!(finish_calendar(&self, _: &CalendarChange) -> StoreResult<()>);
         unset!(confirm_matter_step(&self, _: &CalendarChange) -> StoreResult<()>);
