@@ -3,7 +3,7 @@ use crate::registry::FunctionError;
 use chrono::{Days, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use stagecoach_calendula::time;
+use stagecoach_caldav::time;
 use stagecoach_journal::calendar::{self as writes, Write};
 use stagecoach_types::{self as core_types, calendar::*, Store};
 use std::sync::Mutex;

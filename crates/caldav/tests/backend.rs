@@ -1,5 +1,5 @@
-use stagecoach_calendula::{
-    dav, source, time, Calendula, Config, DavError, DavResponse, DavTransport,
+use stagecoach_caldav::{
+    dav, source, time, CalDavClient, Config, DavError, DavResponse, DavTransport,
 };
 use stagecoach_types::calendar::*;
 use std::{
@@ -83,9 +83,9 @@ impl DavTransport for Stub {
     }
 }
 
-fn adapter() -> (Calendula<Stub>, Stub) {
+fn adapter() -> (CalDavClient<Stub>, Stub) {
     let stub = Stub::default();
-    let client = Calendula::with_transport(
+    let client = CalDavClient::with_transport(
         Config {
             home: "https://caldav.example.test/dav/user/".into(),
             secret_file: "unused.secret".into(),
@@ -190,7 +190,7 @@ fn events_expand_and_free_busy_handle_all_day_transparent_cancelled_and_expanded
     assert_eq!(busy[1].end, "2026-11-15T03:30:00+00:00");
     // Unexpanded recurring series still fails closed in busy_events.
     let unexpanded_ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:rrule-1\r\nSUMMARY:Weekly\r\nDTSTART:20261115T010000Z\r\nDTEND:20261115T020000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-    let ev = stagecoach_calendula::event::vevents(
+    let ev = stagecoach_caldav::event::vevents(
         unexpanded_ics,
         "work",
         "r.ics",
@@ -394,7 +394,7 @@ fn sync_collection_multiget_and_secret_file_checks() {
 
 #[test]
 fn lossless_source_patch_preserves_unknown_properties_and_free_gaps_starts_at_thirty_minutes() {
-    let ev = stagecoach_calendula::event::vevents(
+    let ev = stagecoach_caldav::event::vevents(
         EVENT_ICS,
         "work",
         "a.ics",

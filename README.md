@@ -29,7 +29,7 @@ cp skill/policy.md ~/.config/stagecoach/skill/policy.md
 Place API keys in `0600` regular files beside the config (never in TOML or argv). All relative paths resolve against the config file (`~` is not expanded). Unknown config fields are rejected.
 
 Use one `[mail]` section for sync, undo, MCP and IMAP IDLE. When upgrading, remove
-`[himalaya]` and rename `[imap]` to `[mail]`, changing `host` and `port` to
+the old mail CLI section and rename `[imap]` to `[mail]`. Rename `host` and `port` to
 `imap_host` and `imap_port`. Set `secret_file` to a regular 0600 file with the
 login address on the first line and app password on the second. Symlinks are
 rejected. IMAP uses implicit TLS on port 993 by default. Configure `smtp_host`
@@ -82,6 +82,8 @@ Enable `[watch]` in the example configuration after checking a dry run. Use one
 sync-collection and IMAP IDLE.
 
 The first scan reads Inbox, the latest 60 Sent headers and the configured lists.
+Watch applies `[auto_move]` to newly judged mail as soon as intake finishes.
+Moves have undo receipts. Flagged mail and pending event reviews stay in Inbox.
 Subsequent scans compare UIDs and DAV revisions. A removed Inbox UID triggers
 a check of Archive and monitored folders before any cancellation. Deleting a
 to-do triggers the existing list and transfer checks. Phone completion clears

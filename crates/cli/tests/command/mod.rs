@@ -945,8 +945,7 @@ fn handle_caldav(stream: &mut std::net::TcpStream, dir: &Path) {
                 for row in arr {
                     let id = row["id"].as_str().unwrap();
                     let tag = row["etag"].as_str().unwrap();
-                    let raw =
-                        stagecoach_calendula::dav::xml_escape(row["contents"].as_str().unwrap());
+                    let raw = stagecoach_caldav::dav::xml_escape(row["contents"].as_str().unwrap());
                     xml.push_str(&format!(
                         r#"<d:response><d:href>/dav/{cal}/{id}</d:href><d:propstat><d:prop><d:getetag>"{tag}"</d:getetag><c:calendar-data>{raw}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
                     ));
@@ -1005,7 +1004,7 @@ fn handle_caldav(stream: &mut std::net::TcpStream, dir: &Path) {
 
 #[test]
 fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
-    use stagecoach_calendula::testing::FakeCalendar;
+    use stagecoach_caldav::testing::FakeCalendar;
     use stagecoach_journal::calendar::{execute_in_set, Write};
     let dir = setup(false);
     let path = dir.path();
@@ -1041,7 +1040,7 @@ fn public_undo_walks_calendar_receipt_and_mail_before_metadata_commit() {
     fs::write(
         path.join("calendar.json"),
         json!({
-            "Tasks": [{"id": made.id, "etag": stagecoach_calendula::dav::normalize_etag(made.revision.as_deref().unwrap()), "contents": made.source.unwrap()}],
+            "Tasks": [{"id": made.id, "etag": stagecoach_caldav::dav::normalize_etag(made.revision.as_deref().unwrap()), "contents": made.source.unwrap()}],
             "Waiting": []
         })
         .to_string(),

@@ -265,7 +265,7 @@ pub fn observe_delta(
         // so the feeder will compare the latest remote version next time.
         return Err("local revision changed while fetching the delta".into());
     }
-    // Calendula's object id need not be the DAV href.
+    // CalDavClient's object id need not be the DAV href.
     todo.id = old.id.clone();
     let role = record.matter.kind;
     let read = ListedTodos {

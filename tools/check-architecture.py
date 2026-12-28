@@ -32,7 +32,7 @@ ADAPTER_FORBIDDEN_DEPS = {
 ASYNC_SYNTAX = re.compile(r"\basync\s+(?:fn\b|move\b|\{)|\.await\b")
 IMPLICIT_SQLITE_TX = re.compile(r"\.(?:unchecked_)?transaction\s*\(")
 CALENDAR_DELETE_CALL = re.compile(r"\.delete\s*\(")
-HIMALAYA_SEEN_FLAG = re.compile(r'"--seen"')
+MAIL_SEEN_FLAG = re.compile(r'"--seen"')
 
 
 def strip_rust_comments_and_strings(source: str, keep_strings: bool = False) -> str:
@@ -138,8 +138,8 @@ def check_source_invariants(name: str, rel: str, text: str) -> list[str]:
             f"{rel}: matters must never delete a to-do; mark CANCELLED via conditional update"
         )
 
-    if name == "stagecoach-himalaya" and HIMALAYA_SEEN_FLAG.search(code_with_strings):
-        errors.append(f"{rel}: himalaya production code must never pass --seen")
+    if name == "stagecoach-mail" and MAIL_SEEN_FLAG.search(code_with_strings):
+        errors.append(f"{rel}: mail production code must never pass --seen")
 
     return errors
 
@@ -188,7 +188,7 @@ def check_repo(root: Path) -> list[str]:
                     f"{name}: sandbox direct dependency {dep['name']} violates isolation "
                     f"(allowed: {sorted(SANDBOX_ALLOWED_DEPS)})"
                 )
-            if name in {"stagecoach-calendula", "stagecoach-himalaya"} and dep["name"] in ADAPTER_FORBIDDEN_DEPS:
+            if name in {"stagecoach-caldav", "stagecoach-mail"} and dep["name"] in ADAPTER_FORBIDDEN_DEPS:
                 errors.append(f"{name}: backend adapter depends on application crate {dep['name']}")
             if name == "stagecoach-matters" and dep["name"] in {"rusqlite", "stagecoach-store"}:
                 errors.append(f"{name}: domain logic depends on concrete persistence {dep['name']}")

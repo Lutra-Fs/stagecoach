@@ -16,7 +16,7 @@ stagecoach-journal = { path = "../journal" }
 stagecoach-types.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 regex = "1"
-stagecoach-calendula = { path = "../calendula" }
+stagecoach-caldav = { path = "../caldav" }
 rand = "0.8"
 thiserror.workspace = true
 serde.workspace = true
@@ -25,6 +25,6 @@ serde_json.workspace = true
 [dev-dependencies]
 stagecoach-store = { workspace = true, features = ["testing"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-stagecoach-calendula = { path = "../calendula", features = ["testing"] }
+stagecoach-caldav = { path = "../caldav", features = ["testing"] }
 stagecoach-journal = { path = "../journal", features = ["testing"] }
 tempfile = "3"

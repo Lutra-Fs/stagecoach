@@ -2717,7 +2717,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "stagecoach-calendula"
+name = "stagecoach-caldav"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
@@ -2730,7 +2730,6 @@ dependencies = [
  "stagecoach-journal",
  "stagecoach-matters",
  "stagecoach-mcp",
- "stagecoach-secret",
  "stagecoach-store",
  "stagecoach-sync",
  "stagecoach-types",
@@ -2752,14 +2751,13 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "stagecoach-calendula",
- "stagecoach-himalaya",
+ "stagecoach-caldav",
  "stagecoach-journal",
  "stagecoach-judge",
+ "stagecoach-mail",
  "stagecoach-matters",
  "stagecoach-mcp",
  "stagecoach-notify",
- "stagecoach-secret",
  "stagecoach-store",
  "stagecoach-sync",
  "stagecoach-types",
@@ -2772,27 +2770,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "stagecoach-himalaya"
-version = "0.0.1"
-dependencies = [
- "base64 0.22.1",
- "chrono",
- "html2text",
- "imap-proto",
- "lettre",
- "mail-parser",
- "rand 0.8.8",
- "rustls",
- "serde",
- "sha2 0.10.9",
- "stagecoach-himalaya",
- "stagecoach-secret",
- "stagecoach-types",
- "tempfile",
- "webpki-roots 1.0.12",
-]
-
-[[package]]
 name = "stagecoach-journal"
 version = "0.0.1"
 dependencies = [
@@ -2800,7 +2777,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "stagecoach-calendula",
+ "stagecoach-caldav",
  "stagecoach-store",
  "stagecoach-types",
  "tempfile",
@@ -2823,6 +2800,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "stagecoach-mail"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "html2text",
+ "imap-proto",
+ "lettre",
+ "mail-parser",
+ "rand 0.8.8",
+ "rustls",
+ "serde",
+ "sha2 0.10.9",
+ "stagecoach-mail",
+ "stagecoach-types",
+ "tempfile",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "stagecoach-matters"
 version = "0.0.1"
 dependencies = [
@@ -2832,7 +2829,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "stagecoach-calendula",
+ "stagecoach-caldav",
  "stagecoach-journal",
  "stagecoach-process",
  "stagecoach-store",
@@ -2860,9 +2857,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "stagecoach-calendula",
- "stagecoach-himalaya",
+ "stagecoach-caldav",
  "stagecoach-journal",
+ "stagecoach-mail",
  "stagecoach-matters",
  "stagecoach-sandbox",
  "stagecoach-store",
@@ -2905,13 +2902,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "stagecoach-secret"
-version = "0.0.1"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "stagecoach-store"
 version = "0.0.1"
 dependencies = [
@@ -2931,7 +2921,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
- "stagecoach-calendula",
+ "stagecoach-caldav",
  "stagecoach-journal",
  "stagecoach-matters",
  "stagecoach-store",
@@ -2943,6 +2933,7 @@ name = "stagecoach-types"
 version = "0.0.1"
 dependencies = [
  "chrono",
+ "libc",
  "schemars",
  "serde",
  "serde_json",

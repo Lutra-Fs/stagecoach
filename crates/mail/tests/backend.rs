@@ -1,5 +1,5 @@
 use crate::{server::Imap, smtp::smtp};
-use stagecoach_himalaya::{mail_key, parse_message};
+use stagecoach_mail::{mail_key, parse_message};
 use stagecoach_types::*;
 #[test]
 fn mail_key_normalizes_parseable_ids_to_the_exact_identity() {
@@ -283,10 +283,10 @@ fn defaults_custom_sent_and_non_ascii_mailbox_names() {
     let mail = server.backend();
     assert_eq!(mail.recent_sent(1).unwrap().0[0].at.folder, "Outbox");
     assert_eq!(
-        stagecoach_himalaya::encode_mailbox("A&B/台北").unwrap(),
+        stagecoach_mail::encode_mailbox("A&B/台北").unwrap(),
         "A&-B/&U,BTFw-"
     );
-    assert!(stagecoach_himalaya::encode_mailbox("x\r\ny").is_err());
+    assert!(stagecoach_mail::encode_mailbox("x\r\ny").is_err());
     assert!(mail.list(INBOX, 0).unwrap().is_empty());
     assert_eq!(
         server

@@ -10,7 +10,7 @@ use std::{
 pub struct Config {
     pub database: PathBuf,
     pub watch: Watch,
-    pub mail: Option<stagecoach_himalaya::Config>,
+    pub mail: Option<stagecoach_mail::Config>,
     pub allow_writes: bool,
     pub classifier: Option<ClassifierConfig>,
     pub decider: Option<stagecoach_judge::DeciderConfig>,
@@ -107,8 +107,8 @@ pub struct CalendarConfig {
     pub mail_link: Option<String>,
 }
 impl CalendarConfig {
-    pub fn backend(&self) -> stagecoach_calendula::Config {
-        stagecoach_calendula::Config {
+    pub fn backend(&self) -> stagecoach_caldav::Config {
+        stagecoach_caldav::Config {
             home: self.home.clone(),
             secret_file: self.secret_file.clone(),
             timezone: self.timezone.clone(),
@@ -236,11 +236,11 @@ impl Config {
     pub(crate) fn build_watched_core(
         &self,
         store: stagecoach_store::SqliteStore,
-        shared_calendar: Option<stagecoach_calendula::Calendula>,
+        shared_calendar: Option<stagecoach_caldav::CalDavClient>,
     ) -> Result<stagecoach_mcp::core::Core, String> {
         self.validate()?;
         let mut core = stagecoach_mcp::core::Core::new(
-            stagecoach_himalaya::Himalaya::new(self.backend()),
+            stagecoach_mail::MailClient::new(self.backend()),
             store,
             self.folders.clone(),
         )
@@ -263,7 +263,7 @@ impl Config {
             let lists = calendar.lists();
             let backend = match shared_calendar {
                 Some(client) => client,
-                None => stagecoach_calendula::Calendula::new(calendar.backend())
+                None => stagecoach_caldav::CalDavClient::new(calendar.backend())
                     .map_err(|e| e.to_string())?,
             };
             core = core
@@ -404,7 +404,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn backend(&self) -> stagecoach_himalaya::Config {
+    pub fn backend(&self) -> stagecoach_mail::Config {
         self.mail.clone().unwrap_or_default()
     }
     pub fn sync(&self) -> stagecoach_sync::run::Config {

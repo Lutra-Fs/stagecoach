@@ -1,4 +1,4 @@
-use crate::{dav, source, time, Calendula, DavTransport};
+use crate::{dav, source, time, CalDavClient, DavTransport};
 use stagecoach_types::calendar::*;
 use std::time::Duration;
 
@@ -50,7 +50,7 @@ pub fn single_with(object: CalendarObject, confirmed: bool) -> Result<Event, Cal
     Ok(event)
 }
 
-impl<T: DavTransport> Calendula<T> {
+impl<T: DavTransport> CalDavClient<T> {
     pub(crate) fn checked_current_with(
         &self,
         calendar: &str,

@@ -1,5 +1,5 @@
 [package]
-name = "stagecoach-himalaya"
+name = "stagecoach-mail"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,7 +15,6 @@ stagecoach-types.workspace = true
 serde.workspace = true
 sha2 = "0.10"
 html2text = "0.14"
-stagecoach-secret = { path = "../secret" }
 chrono = "0.4"
 mail-parser = "0.11"
 imap-proto = "0.17"
@@ -30,4 +29,4 @@ testing = []
 
 [dev-dependencies]
 tempfile = "3"
-stagecoach-himalaya = { path = ".", features = ["testing"] }
+stagecoach-mail = { path = ".", features = ["testing"] }

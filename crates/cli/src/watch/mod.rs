@@ -4,8 +4,10 @@ mod imap;
 use crate::config::Config;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use stagecoach_calendula::Calendula;
+use stagecoach_caldav::CalDavClient;
+use stagecoach_journal::{MoveError, Mover};
 use stagecoach_mcp::core::Core;
+use stagecoach_sync::{reviews, rules};
 use stagecoach_types::{calendar::Event, *};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -13,7 +15,7 @@ use tokio::{
     task::{spawn_blocking, JoinSet},
 };
 
-use stagecoach_secret::read_secret as secret;
+use stagecoach_types::secret::read_secret as secret;
 fn load<T: serde::de::DeserializeOwned + Default>(store: &dyn Store, key: &str) -> Result<T> {
     Ok(store
         .get_setting(key)?
@@ -43,7 +45,7 @@ async fn emit(tx: &Sender, event: DomainEvent) -> Result<()> {
     );
     Ok(())
 }
-pub fn prepare(cfg: Arc<Config>) -> Result<Option<Calendula>> {
+pub fn prepare(cfg: Arc<Config>) -> Result<Option<CalDavClient>> {
     if !cfg.watch.enabled {
         return Ok(None);
     }
@@ -59,8 +61,8 @@ pub fn prepare(cfg: Arc<Config>) -> Result<Option<Calendula>> {
         i.validate().map_err(anyhow::Error::msg)?;
     }
     if let Some(c) = &cfg.calendar {
-        stagecoach_calendula::dav::read_secret(&c.secret_file).map_err(anyhow::Error::msg)?;
-        let client = Calendula::new(c.backend()).map_err(anyhow::Error::msg)?;
+        stagecoach_caldav::dav::read_secret(&c.secret_file).map_err(anyhow::Error::msg)?;
+        let client = CalDavClient::new(c.backend()).map_err(anyhow::Error::msg)?;
         return Ok(Some(client));
     }
     Ok(None)
@@ -73,38 +75,82 @@ struct Reducer {
     reconcile: mpsc::Sender<()>,
 }
 fn archive(store: &dyn Store, mail: &dyn MailBackend, keys: Vec<MailKey>) -> Result<()> {
-    use stagecoach_journal::{MoveError, Mover};
     let (id, label) = stagecoach_sync::change_set::new("Reminder completed", now());
     let mover = Mover::new(mail, store, Vec::<String>::new()).with_set(Some(&id), Some(&label));
     for key in keys {
         if store.is_hands_off(&key)?
-            || stagecoach_sync::reviews::pending(store)?.contains(&key)
+            || reviews::pending(store)?.contains(&key)
             || mail.find_envelope(INBOX, &key)?.is_none_or(|e| e.flagged)
         {
             continue;
         }
-        mover.move_authorized(
-            &key,
-            INBOX,
-            ARCHIVE,
-            "watch",
-            &mut || -> Result<Location, MoveError> {
-                let env = mail
-                    .find_envelope(INBOX, &key)?
-                    .filter(|e| !e.flagged && e.key == key && e.at.folder == INBOX);
-                if store.is_hands_off(&key)?
-                    || stagecoach_sync::reviews::pending(store)?.contains(&key)
-                {
-                    return Err(BackendError::Other("protected mail".into()).into());
-                }
-                Ok(env
-                    .ok_or_else(|| BackendError::Other("mail changed".into()))?
-                    .at)
-            },
-        )?;
+        mover.move_authorized(&key, INBOX, ARCHIVE, "watch", &mut || {
+            authorize_filing(store, mail, &key, false)
+        })?;
     }
     Ok(())
 }
+// Called under the mover's operation lock, immediately before recording intent.
+fn authorize_filing(
+    store: &dyn Store,
+    mail: &dyn MailBackend,
+    key: &MailKey,
+    require_seen: bool,
+) -> Result<Location, MoveError> {
+    let env = mail
+        .find_envelope(INBOX, key)?
+        .filter(|e| {
+            !e.flagged && e.key == *key && e.at.folder == INBOX && (!require_seen || e.seen)
+        })
+        .ok_or_else(|| BackendError::Other("mail changed".into()))?;
+    if store.is_hands_off(key)? || reviews::pending(store)?.contains(key) {
+        return Err(BackendError::Other("protected mail".into()).into());
+    }
+    Ok(env.at)
+}
+
+fn auto_move(
+    cfg: &Config,
+    store: &dyn Store,
+    mail: &dyn MailBackend,
+    m: &Message,
+    v: &Verdict,
+    event_review: bool,
+) -> Result<()> {
+    let decision = rules::decide(rules::Input {
+        flagged: m.envelope.flagged,
+        hands_off: store.is_hands_off(&v.key)?,
+        seen: m.envelope.seen,
+        event_review,
+        verdict: Some(&v.body),
+        score: stagecoach_sync::run::stored_score(
+            Some(v),
+            cfg.scorer.is_some() || cfg.decider.is_some(),
+        ),
+        auto_move: &cfg.auto_move,
+    });
+    if let Decision::Move { to } = decision {
+        let (id, label) = stagecoach_sync::change_set::new("Watch auto-move", now());
+        let mover = Mover::new(mail, store, cfg.folders.clone()).with_set(Some(&id), Some(&label));
+        let result = mover.move_authorized(&v.key, INBOX, &to, "watch", &mut || {
+            authorize_filing(store, mail, &v.key, cfg.auto_move.require_seen)
+        });
+        match result {
+            Ok(outcome) if outcome.state == MoveState::Executed => (),
+            Ok(_) => eprintln!("watch: auto-move incomplete, check move receipts"),
+            Err(err) => {
+                let category = match err {
+                    MoveError::Store(_) => "storage or lock",
+                    MoveError::Backend(BackendError::Service(_)) => "mail service",
+                    MoveError::Backend(_) => "mail conflict or protection",
+                };
+                eprintln!("watch: auto-move deferred for one message ({category})");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -262,11 +308,9 @@ impl Reducer {
                     return Ok(());
                 }
                 store.publish_judgment(&v, Some(&m))?;
-                stagecoach_sync::reviews::replace(
-                    store,
-                    &v.key,
-                    stagecoach_sync::reviews::of(&v, &m.envelope, c.event_calendar.is_some(), v.at),
-                )?;
+                let fresh = reviews::of(&v, &m.envelope, c.event_calendar.is_some(), v.at);
+                let event_review = !fresh.is_empty();
+                reviews::replace(store, &v.key, fresh)?;
                 let today =
                     stagecoach_matters::local_day(v.at, &c.timezone).map_err(anyhow::Error::msg)?;
                 let owners = &cfg.classifier.as_ref().unwrap().owner_addresses;
@@ -280,6 +324,9 @@ impl Reducer {
                 };
                 if outcome == IntakeOutcome::Applied && events == IntakeOutcome::Applied {
                     store.finish_matter_mail(&v.key)?;
+                    // Mover acquires the same non-reentrant operation lock.
+                    drop(session);
+                    auto_move(cfg, store, mail, &m, &v, event_review)?;
                 }
             }
             _ => unreachable!(),
@@ -288,7 +335,7 @@ impl Reducer {
     }
 }
 
-pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<Calendula>) -> JoinSet<()> {
+pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<CalDavClient>) -> JoinSet<()> {
     let mut tasks = JoinSet::new();
     if !cfg.watch.enabled {
         return tasks;
@@ -307,11 +354,13 @@ pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<Calendula>) -> JoinS
     tasks.spawn(async move {
         while let Some((event, ack)) = rx.recv().await {
             let r = reducer.clone();
-            let ok = matches!(spawn_blocking(move || r.reduce(event)).await, Ok(Ok(())));
-            if !ok {
-                eprintln!("watch: event deferred")
+            let result = spawn_blocking(move || r.reduce(event)).await;
+            match &result {
+                Ok(Ok(())) => (),
+                Ok(Err(_)) => eprintln!("watch: event deferred by reducer"),
+                Err(_) => eprintln!("watch: event worker stopped before acknowledgement"),
             }
-            let _ = ack.send(ok);
+            let _ = ack.send(matches!(result, Ok(Ok(()))));
         }
     });
     let (c, s, t) = (cfg.clone(), core.clone(), tx.clone());

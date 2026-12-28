@@ -1,5 +1,5 @@
 [package]
-name = "stagecoach-calendula"
+name = "stagecoach-caldav"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -21,7 +21,6 @@ ureq = "2.12"
 roxmltree = "0.21"
 base64 = "0.22"
 url = "2"
-stagecoach-secret = { path = "../secret" }
 
 [features]
 testing = []

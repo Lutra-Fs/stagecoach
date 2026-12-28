@@ -1,6 +1,6 @@
-//! Delta CalDAV polling using the shared native `stagecoach_calendula::Calendula` client.
+//! Delta CalDAV polling using the shared native `stagecoach_caldav::CalDavClient`.
 use super::*;
-use stagecoach_calendula::{Calendula, DavError, DavTransport};
+use stagecoach_caldav::{CalDavClient, DavError, DavTransport};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -37,7 +37,7 @@ pub(super) fn watched_lists(cfg: &Config) -> Vec<String> {
 }
 
 fn poll<T: DavTransport>(
-    client: &Calendula<T>,
+    client: &CalDavClient<T>,
     list: &str,
     store: &dyn Store,
     old: &Cursor,
@@ -140,7 +140,7 @@ fn poll<T: DavTransport>(
             };
             // One unreadable to-do must never stall the rest of the list.
             let Ok(mut todo) =
-                stagecoach_calendula::todo::todo(&raw, list, &id, Some(client.timezone()))
+                stagecoach_caldav::todo::todo(&raw, list, &id, Some(client.timezone()))
             else {
                 continue;
             };
@@ -173,7 +173,7 @@ fn poll<T: DavTransport>(
     Ok(Some((next, events)))
 }
 
-pub(super) async fn run(client: Calendula, list: String, core: Arc<Core>, tx: Sender) {
+pub(super) async fn run(client: CalDavClient, list: String, core: Arc<Core>, tx: Sender) {
     let key = format!("watch.dav.{list}");
     let mut delay = 15u64;
     loop {
@@ -216,7 +216,7 @@ pub(super) async fn run(client: Calendula, list: String, core: Arc<Core>, tx: Se
 mod tests {
     use super::*;
     use crate::watch::tests::{credentials, ICS};
-    use stagecoach_calendula::{DavResponse, DavTransport};
+    use stagecoach_caldav::{DavResponse, DavTransport};
     use stagecoach_types::calendar::CalendarError;
     use std::sync::Mutex;
 
@@ -308,8 +308,8 @@ mod tests {
             ]
             .into(),
         ));
-        let client = Calendula::with_transport(
-            stagecoach_calendula::Config {
+        let client = CalDavClient::with_transport(
+            stagecoach_caldav::Config {
                 home: "http://127.0.0.1:9/dav/".into(),
                 secret_file: file.path().into(),
                 timezone: "UTC".into(),
@@ -330,7 +330,7 @@ mod tests {
         ));
         assert!(poll(&client, "Tasks", &store, &first).unwrap().is_none());
         let mut updated =
-            stagecoach_calendula::todo::todo(ICS, "Tasks", "x.ics", Some("UTC")).unwrap();
+            stagecoach_caldav::todo::todo(ICS, "Tasks", "x.ics", Some("UTC")).unwrap();
         updated.revision = Some("one".into());
         use stagecoach_types::calendar::CalendarBackend;
         assert!(client.update(&updated, "one", false).is_ok());

@@ -1,5 +1,5 @@
 //! Synthetic loopback IMAP server shared with the CLI integration tests.
-use stagecoach_himalaya::{Config, Himalaya};
+use stagecoach_mail::{Config, MailClient};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
@@ -177,8 +177,8 @@ impl Imap {
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
     }
-    pub fn backend(&self) -> Himalaya {
-        Himalaya::new(self.config.clone())
+    pub fn backend(&self) -> MailClient {
+        MailClient::new(self.config.clone())
     }
     pub fn add(&self, id: u32, folder: &str, key: &str) {
         let raw = format!(

@@ -846,7 +846,7 @@ fn the_todo_continuation_is_walked_to_the_last_row() {
 fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
     // {id:"shared", name:"admin"} comes first; the exact id "admin" must win over the
     // earlier row's display name, so the mail details land in the right calendar.
-    let b = stagecoach_calendula::testing::FakeCalendar::new(
+    let b = stagecoach_caldav::testing::FakeCalendar::new(
         vec![
             Calendar {
                 id: "shared".into(),
@@ -886,7 +886,7 @@ fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
     assert_eq!(items["items"][0]["calendar"], "admin", "the exact id wins");
 
     // A display name shared by two calendars refuses instead of picking by order.
-    let b = stagecoach_calendula::testing::FakeCalendar::new(
+    let b = stagecoach_caldav::testing::FakeCalendar::new(
         vec![
             Calendar {
                 id: "one".into(),
@@ -923,7 +923,7 @@ fn a_configured_id_is_never_shadowed_and_ambiguous_names_refuse() {
     assert!(error.to_string().contains("more than one"), "{error}");
 
     // A unique name still resolves to its id.
-    let b = stagecoach_calendula::testing::FakeCalendar::new(
+    let b = stagecoach_caldav::testing::FakeCalendar::new(
         vec![Calendar {
             id: "cal-9".into(),
             name: "Tasks".into(),

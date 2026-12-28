@@ -18,12 +18,12 @@ path = "src/main.rs"
 [dependencies]
 stagecoach-store.workspace = true
 stagecoach-matters = { path="../matters" }
-stagecoach-calendula = { path = "../calendula" }
+stagecoach-caldav = { path = "../caldav" }
 stagecoach-types.workspace = true
 stagecoach-judge = { path = "../judge" }
 stagecoach-notify = { path = "../notify" }
 stagecoach-journal = { path = "../journal" }
-stagecoach-himalaya = { path = "../himalaya" }
+stagecoach-mail = { path = "../mail" }
 stagecoach-sync = { path = "../sync" }
 stagecoach-mcp = { path = "../mcp" }
 tokio = { version = "1", features = ["rt-multi-thread", "signal", "sync", "time", "net", "io-util", "macros"] }
@@ -38,14 +38,13 @@ webpki-roots = "1"
 futures-util = "0.3"
 rand = "0.8"
 anyhow = "1"
-stagecoach-secret = { path = "../secret" }
 chrono = "0.4"
 
 [dev-dependencies]
 libc = "0.2"
-stagecoach-himalaya = { path = "../himalaya", features = ["testing"] }
+stagecoach-mail = { path = "../mail", features = ["testing"] }
 stagecoach-store = { workspace = true, features = ["testing"] }
-stagecoach-calendula = { path="../calendula", features=["testing"] }
+stagecoach-caldav = { path="../caldav", features=["testing"] }
 stagecoach-journal = { path = "../journal", features = ["testing"] }
 tempfile = "3"
 

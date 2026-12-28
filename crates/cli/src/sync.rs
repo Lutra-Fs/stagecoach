@@ -19,7 +19,7 @@ pub fn sync_matters(
         .calendar
         .as_ref()
         .ok_or("configure the matter calendars")?;
-    let calendar = stagecoach_calendula::Calendula::new(c.backend()).map_err(|e| e.to_string())?;
+    let calendar = stagecoach_caldav::CalDavClient::new(c.backend()).map_err(|e| e.to_string())?;
     let owners = cfg
         .classifier
         .as_ref()
@@ -66,7 +66,7 @@ pub fn configured_sync_with_rejudge(
     dry: bool,
     rejudge: bool,
 ) -> Report {
-    let mail = stagecoach_himalaya::Himalaya::new(cfg.backend());
+    let mail = stagecoach_mail::MailClient::new(cfg.backend());
     let mut cadence = cfg.notify.clone();
     cadence.window_seconds = 0;
     cadence.state_file.as_mut_os_string().push(".classifier");

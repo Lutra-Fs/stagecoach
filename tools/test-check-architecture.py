@@ -49,10 +49,10 @@ class ArchitectureInvariantTests(unittest.TestCase):
         errs_sync = ARCH.check_source_invariants("stagecoach-sync", "crates/sync/src/matters.rs", "cal.delete(c, id, rev);")
         self.assertTrue(errs_sync)
 
-    def test_himalaya_forbids_seen_flag_in_production_source(self):
+    def test_mail_forbids_seen_flag_in_production_source(self):
         good = '// Never pass "--seen"\npub fn args() -> [&str; 1] { ["--json"] }'
-        self.assertEqual(ARCH.check_source_invariants("stagecoach-himalaya", "crates/himalaya/src/lib.rs", good), [])
-        errs = ARCH.check_source_invariants("stagecoach-himalaya", "crates/himalaya/src/lib.rs", 'args.push("--seen");')
+        self.assertEqual(ARCH.check_source_invariants("stagecoach-mail", "crates/mail/src/lib.rs", good), [])
+        errs = ARCH.check_source_invariants("stagecoach-mail", "crates/mail/src/lib.rs", 'args.push("--seen");')
         self.assertTrue(errs)
 
     def test_current_repo_passes(self):

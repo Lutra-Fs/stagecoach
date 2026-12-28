@@ -110,7 +110,7 @@ pub fn configured(
         Target::Set(set) => execute_set(&cfg.build_core(store)?, set),
         Target::Change(id) => execute_change(&cfg.build_core(store)?, *id),
         Target::Move(id) => execute(
-            &stagecoach_himalaya::Himalaya::new(cfg.backend()),
+            &stagecoach_mail::MailClient::new(cfg.backend()),
             &store,
             &cfg.folders,
             *id,

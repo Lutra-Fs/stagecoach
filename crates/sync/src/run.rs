@@ -1060,7 +1060,8 @@ fn decide_current(
     })
 }
 
-fn stored_score(verdict: Option<&Verdict>, enabled: bool) -> Score {
+/// A configured second opinion must supply a score before mail can move.
+pub fn stored_score(verdict: Option<&Verdict>, enabled: bool) -> Score {
     if !enabled {
         Score::Disabled
     } else {

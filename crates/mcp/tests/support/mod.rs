@@ -70,8 +70,8 @@ pub fn call(core: &Arc<Core>, name: &str, args: Value, ctx: &Ctx) -> Result<Valu
 pub fn event() -> stagecoach_types::calendar::Event {
     serde_json::from_value(json!({"id":"","uid":"fixture","recurring":false,"sequence":0,"calendar":"personal","title":"Event","start":{"kind":"date_time","value":"2026-11-15T10:00:00Z"},"end":{"kind":"date_time","value":"2026-11-15T11:00:00Z"},"attendees":[],"busy":true})).unwrap()
 }
-pub fn calendar() -> stagecoach_calendula::testing::FakeCalendar {
-    stagecoach_calendula::testing::FakeCalendar::new(
+pub fn calendar() -> stagecoach_caldav::testing::FakeCalendar {
+    stagecoach_caldav::testing::FakeCalendar::new(
         vec![stagecoach_types::calendar::Calendar {
             id: "personal".into(),
             name: "Personal".into(),

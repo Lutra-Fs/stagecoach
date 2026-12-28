@@ -65,7 +65,7 @@ impl HttpTransport {
 /// Read a private 0600 regular file (never following symlinks) containing
 /// two LF-terminated lines: account login and app password.
 pub fn read_secret(path: &Path) -> Result<(String, String), CalendarError> {
-    stagecoach_secret::read_secret(path)
+    stagecoach_types::secret::read_secret(path)
         .map_err(|_| CalendarError::Service("invalid CalDAV secret file".into()))
 }
 

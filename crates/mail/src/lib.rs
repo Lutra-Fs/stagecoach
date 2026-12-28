@@ -100,15 +100,15 @@ impl Config {
     }
     fn credentials(&self) -> Result<(String, String)> {
         self.validate().map_err(BackendError::Service)?;
-        stagecoach_secret::read_secret(&self.secret_file)
+        stagecoach_types::secret::read_secret(&self.secret_file)
             .map_err(|_| BackendError::Service("invalid mail secret file".into()))
     }
 }
 
-pub struct Himalaya {
+pub struct MailClient {
     config: Config,
 }
-impl Himalaya {
+impl MailClient {
     pub fn new(config: Config) -> Self {
         Self { config }
     }
@@ -130,7 +130,7 @@ impl Himalaya {
         s.page(folder, criteria, limit, tolerant, count)
     }
 }
-impl MailBackend for Himalaya {
+impl MailBackend for MailClient {
     fn folders(&self) -> Result<Vec<String>> {
         self.session()?.folders()
     }

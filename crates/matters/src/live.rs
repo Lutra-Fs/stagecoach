@@ -357,7 +357,7 @@ impl<'a> Session<'a> {
                 event.revision = None;
                 event.uid = format!("stagecoach-step-{}", id());
                 event.source = Some(
-                    stagecoach_calendula::source::render(&event, r.cache.source.as_deref())
+                    stagecoach_caldav::source::render(&event, r.cache.source.as_deref())
                         .map_err(fail)?,
                 );
                 r.cache.todo = Some(event);
@@ -476,9 +476,8 @@ fn proposed_update(old: &Event, mut event: Event, dry: bool) -> Result<Event> {
         event.uid = format!("stagecoach-step-{}", id());
         event.id.clear();
         event.revision = None;
-        event.source = Some(
-            stagecoach_calendula::source::render(&event, old.source.as_deref()).map_err(fail)?,
-        );
+        event.source =
+            Some(stagecoach_caldav::source::render(&event, old.source.as_deref()).map_err(fail)?);
     }
     Ok(event)
 }

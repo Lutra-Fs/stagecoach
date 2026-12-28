@@ -38,7 +38,7 @@ fn fixture(school: Vec<Value>, waiting: Vec<Value>, outside: Vec<Value>) -> Fixt
 }
 
 fn seed(path: &Path, uid: &str, calendar: &str, row: &Value) {
-    let mut todo = stagecoach_calendula::todo::todo(
+    let mut todo = stagecoach_caldav::todo::todo(
         row["contents"].as_str().unwrap(),
         calendar,
         row["id"].as_str().unwrap(),
@@ -433,7 +433,7 @@ fn completion_checks_the_live_status_of_the_former_transfer_step() {
         let proposal = item("former", "");
         let source = proposal["contents"].as_str().unwrap();
         let mut event =
-            stagecoach_calendula::todo::todo(source, "Waiting", "former.ics", Some("UTC")).unwrap();
+            stagecoach_caldav::todo::todo(source, "Waiting", "former.ics", Some("UTC")).unwrap();
         event.source = None;
         let store = SqliteStore::open(path.join("state.db")).unwrap();
         let mut change = CalendarChange {

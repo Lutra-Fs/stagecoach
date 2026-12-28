@@ -1258,7 +1258,7 @@ fn published_inputs_keep_their_set_across_connections_and_handoff_when_full() {
     let path = dir.path().join("db");
     let publisher = SqliteStore::open(&path).unwrap();
     let consumer = SqliteStore::open(&path).unwrap();
-    let cal = stagecoach_calendula::testing::FakeCalendar::new(
+    let cal = stagecoach_caldav::testing::FakeCalendar::new(
         ["Tasks", "Waiting"]
             .map(|id| calendar::Calendar {
                 id: id.into(),
@@ -1346,7 +1346,7 @@ fn sent_failure_reports_the_verified_matter_and_undo_set() {
         score: None,
     };
     s.publish_matter_mail(&m, &v).unwrap();
-    let cal = stagecoach_calendula::testing::FakeCalendar::new(
+    let cal = stagecoach_caldav::testing::FakeCalendar::new(
         ["Tasks", "Waiting"]
             .map(|id| calendar::Calendar {
                 id: id.into(),
@@ -1407,7 +1407,7 @@ fn matter_preview_has_a_separate_budget_and_replaces_old_pending_judgments() {
     s.publish_matter_mail(&m, &old).unwrap();
     drop(s);
     let s = SqliteStore::open(&db).unwrap();
-    let cal = stagecoach_calendula::testing::FakeCalendar::new(
+    let cal = stagecoach_caldav::testing::FakeCalendar::new(
         ["Tasks", "Waiting"]
             .map(|id| calendar::Calendar {
                 id: id.into(),
@@ -1533,8 +1533,8 @@ fn repaired_imap_read_retries_the_same_sent_page() {
     assert_eq!(r.matter.mails[1].key.0, "garden-1@example.test");
 }
 
-fn matter_calendar() -> stagecoach_calendula::testing::FakeCalendar {
-    stagecoach_calendula::testing::FakeCalendar::new(
+fn matter_calendar() -> stagecoach_caldav::testing::FakeCalendar {
+    stagecoach_caldav::testing::FakeCalendar::new(
         ["Tasks", "Waiting"]
             .map(|name| calendar::Calendar {
                 id: name.into(),
@@ -2471,7 +2471,7 @@ fn event_intake_skips_backend_without_valid_candidates_and_retries_transient_err
 
     // Transient errors on calendars() or event_uids() must not be cached across mails.
     struct FlakyCalendar {
-        inner: stagecoach_calendula::testing::FakeCalendar,
+        inner: stagecoach_caldav::testing::FakeCalendar,
         fail_first_calendars: Cell<bool>,
         fail_first_uids: Cell<bool>,
     }

@@ -22,7 +22,7 @@ impl Session<'_> {
             .map_err(|e| CalendarError::Other(e.into()))?,
         );
         if wanted.source.is_some() {
-            wanted.source = Some(stagecoach_calendula::source::render(
+            wanted.source = Some(stagecoach_caldav::source::render(
                 &wanted,
                 wanted.source.as_deref(),
             )?);

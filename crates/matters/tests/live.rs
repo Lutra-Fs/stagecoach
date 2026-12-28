@@ -1,5 +1,5 @@
 use serde_json::json;
-use stagecoach_calendula::testing::FakeCalendar;
+use stagecoach_caldav::testing::FakeCalendar;
 use stagecoach_journal::calendar::{execute_in_set, Write};
 use stagecoach_journal::testing::FakeMail;
 use stagecoach_matters::{
@@ -226,7 +226,7 @@ fn intake_links_reopens_and_corrects_a_whole_set_once() {
     drop(run);
     let mut edited = b.events.borrow()[0].clone();
     edited.completed = Some("2026-11-25T00:00:00Z".into());
-    edited.source = Some(stagecoach_calendula::source::render(&edited, None).unwrap());
+    edited.source = Some(stagecoach_caldav::source::render(&edited, None).unwrap());
     b.events.borrow_mut()[0] = edited;
     let mut run = session(&b, &s, "reopen", false);
     intake(&mut run, &fixture("news", Some("first")), Kind::Reference);
@@ -246,7 +246,7 @@ fn phone_fields_turn_and_deletion_answers_survive_a_sync() {
     event.description = Some("Owner notes".into());
     event.due = None;
     event.calendar = "waiting".into();
-    event.source = Some(stagecoach_calendula::source::render(&event, None).unwrap());
+    event.source = Some(stagecoach_caldav::source::render(&event, None).unwrap());
     b.events.borrow_mut()[0] = event;
     drop(session(&b, &s, "two", false));
     let view = briefing(&s).unwrap();

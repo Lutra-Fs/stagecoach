@@ -9,7 +9,7 @@ license.workspace = true
 stagecoach-store.workspace = true
 stagecoach-matters = { path="../matters" }
 stagecoach-sync = { path = "../sync" }
-stagecoach-calendula = { path = "../calendula" }
+stagecoach-caldav = { path = "../caldav" }
 chrono = "0.4"
 stagecoach-types = { path = "../types" }
 stagecoach-journal = { path = "../journal" }
@@ -33,7 +33,7 @@ stagecoach-store = { workspace = true, features = ["testing"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rmcp = { version = "3.10", features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 tempfile = "3"
-stagecoach-calendula = { path = "../calendula", features = ["testing"] }
+stagecoach-caldav = { path = "../caldav", features = ["testing"] }
 tokio = { version = "1", features = ["test-util"] }
 stagecoach-journal = { path = "../journal", features = ["testing"] }
 rsa = "0.10"
@@ -42,7 +42,7 @@ base64 = "0.22"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 p256 = { version = "0.13", features = ["pem", "pkcs8"] }
-stagecoach-himalaya = { path = "../himalaya", features = ["testing"] }
+stagecoach-mail = { path = "../mail", features = ["testing"] }
 
 [[test]]
 name = "main"

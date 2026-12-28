@@ -6,7 +6,7 @@ use stagecoach_types::{
 };
 use std::collections::{HashMap, HashSet};
 
-// Himalaya scans an entire folder to find a key. Index each needed folder once per pass.
+// MailClient scans an entire folder to find a key. Index each needed folder once per pass.
 struct MailLocations<'a> {
     backend: &'a dyn MailBackend,
     inbox: &'a HashSet<MailKey>,
@@ -77,9 +77,10 @@ fn create_not_visible(
         Err(CalendarError::NotFound(_)) => true,
         Ok(found) => change.proposed.as_ref().is_some_and(|proposed| {
             found.events.iter().any(|e| e.uid == proposed.event.uid)
-                && found.source.as_deref().is_some_and(|raw| {
-                    stagecoach_calendula::source::equivalent(raw, &proposed.source)
-                })
+                && found
+                    .source
+                    .as_deref()
+                    .is_some_and(|raw| stagecoach_caldav::source::equivalent(raw, &proposed.source))
         }),
         Err(_) => false,
     })

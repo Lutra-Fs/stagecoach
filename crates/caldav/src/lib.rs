@@ -73,14 +73,14 @@ const MULTIGET_CHUNK: usize = 50;
 type QueryRow = (String, Option<String>, Option<String>);
 
 #[derive(Clone)]
-pub struct Calendula<T = HttpTransport> {
+pub struct CalDavClient<T = HttpTransport> {
     config: Config,
     home: Url,
     transport: T,
     written: Arc<Mutex<HashMap<(String, String), String>>>,
 }
 
-impl Calendula<HttpTransport> {
+impl CalDavClient<HttpTransport> {
     pub fn new(config: Config) -> Result<Self, CalendarError> {
         config.validate()?;
         let transport = HttpTransport::new(config.secret_file.clone(), config.timeout);
@@ -88,7 +88,7 @@ impl Calendula<HttpTransport> {
     }
 }
 
-impl<T: DavTransport> Calendula<T> {
+impl<T: DavTransport> CalDavClient<T> {
     pub fn with_transport(config: Config, transport: T) -> Result<Self, CalendarError> {
         config.validate()?;
         let home = dav::validate_home_url(&config.home)?;
@@ -344,7 +344,7 @@ pub(crate) fn nonempty(value: &str) -> Result<(), CalendarError> {
     }
 }
 
-impl<T: DavTransport> CalendarBackend for Calendula<T> {
+impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
     fn calendars(&self) -> Result<Vec<Calendar>, CalendarError> {
         const BODY: &str = r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:displayname/><d:resourcetype/><c:supported-calendar-component-set/></d:prop></d:propfind>"#;
         let resp = self

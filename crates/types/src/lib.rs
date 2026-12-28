@@ -389,7 +389,7 @@ pub struct MoveRecord {
     pub key: MailKey,
     pub from: String,
     pub to: String,
-    /// "sync", "mcp", "cli": who asked.
+    /// "sync", "watch", "mcp", "cli": who asked.
     pub via: String,
     pub state: MoveState,
     /// The id of the move that reversed this one.
@@ -1025,7 +1025,7 @@ pub trait Notify {
     fn notify(&self, title: &str, body: &str);
 }
 
-/// What the configuration allows `sync` to do without asking (a standing authorization).
+/// What the configuration allows `sync` and `watch` to do without asking (a standing authorization).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AutoMove {
@@ -1060,3 +1060,4 @@ impl Default for AutoMove {
 pub mod calendar;
 pub mod mail_event;
 pub mod matter;
+pub mod secret;

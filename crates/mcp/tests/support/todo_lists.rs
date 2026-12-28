@@ -12,8 +12,8 @@ pub(crate) fn lists() -> stagecoach_mcp::calendar::Lists {
         mail_link: Some("https://mail.example/{folder}/{key}".into()),
     }
 }
-pub(crate) fn two_calendars() -> stagecoach_calendula::testing::FakeCalendar {
-    stagecoach_calendula::testing::FakeCalendar::new(
+pub(crate) fn two_calendars() -> stagecoach_caldav::testing::FakeCalendar {
+    stagecoach_caldav::testing::FakeCalendar::new(
         vec![
             Calendar {
                 id: "personal".into(),

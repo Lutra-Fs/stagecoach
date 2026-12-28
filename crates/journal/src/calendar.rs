@@ -1,5 +1,5 @@
 //! Durable write-ahead calendar changes; interrupted calls are never replayed.
-use stagecoach_calendula::{allow_delete, source, time, validate_revision, writable_event};
+use stagecoach_caldav::{allow_delete, source, time, validate_revision, writable_event};
 use stagecoach_types::{calendar::*, OpLockGuard, Store};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -39,8 +39,8 @@ fn current(
     if object
         .revision
         .as_deref()
-        .map(stagecoach_calendula::dav::normalize_etag)
-        != Some(stagecoach_calendula::dav::normalize_etag(revision))
+        .map(stagecoach_caldav::dav::normalize_etag)
+        != Some(stagecoach_caldav::dav::normalize_etag(revision))
     {
         return Err(CalendarError::Conflict(
             "event changed; refresh it before writing".into(),
@@ -95,8 +95,8 @@ fn restored_target(
                 .event
                 .revision
                 .as_deref()
-                .map(stagecoach_calendula::dav::normalize_etag)
-                != Some(stagecoach_calendula::dav::normalize_etag(&revision))
+                .map(stagecoach_caldav::dav::normalize_etag)
+                != Some(stagecoach_caldav::dav::normalize_etag(&revision))
             || !source::equivalent(&before.source, &expected.source)
         {
             continue;
@@ -484,7 +484,7 @@ pub fn reconcile_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use stagecoach_calendula::testing::FakeCalendar;
+    use stagecoach_caldav::testing::FakeCalendar;
     use stagecoach_store::SqliteStore;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     pub(super) fn event() -> Event {

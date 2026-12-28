@@ -1,15 +1,15 @@
 use serde_json::json;
-use stagecoach_himalaya::{Config, Himalaya};
+use stagecoach_mail::{Config, MailClient};
 use stagecoach_mcp::core::{Core, Ctx};
 use stagecoach_store::SqliteStore;
-#[path = "../../himalaya/tests/smtp.rs"]
+#[path = "../../mail/tests/smtp.rs"]
 mod smtp;
 #[test]
 fn configured_backend_sends_exact_edited_content_once_after_confirmation() {
     let secret = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(secret.path(), "owner@example.test\nfixture\n").unwrap();
     let (smtp_port, calls) = smtp::smtp(false);
-    let backend = Himalaya::new(Config {
+    let backend = MailClient::new(Config {
         imap_host: "127.0.0.1".into(),
         smtp_host: Some("127.0.0.1".into()),
         smtp_port,

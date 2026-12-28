@@ -145,6 +145,7 @@ enabled = false
 
 # Optional native feeds in serve. Requires allow_writes, classifier, calendar,
 # matters.enabled and at least one of [mail] and [calendar]. Both feeds reuse those settings.
+# Newly judged mail follows [auto_move] immediately, independently of phone completion.
 [watch]
 enabled = false
 archive_mail_on_todo_done = false

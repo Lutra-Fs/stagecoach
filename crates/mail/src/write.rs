@@ -1,6 +1,6 @@
 //! Build the exact approved content. No write is retried on a lost acknowledgement.
 use super::{
-    identity, imap, BackendError, Himalaya, MailBackend, MailComposition, MailKey, Result,
+    identity, imap, BackendError, MailBackend, MailClient, MailComposition, MailKey, Result,
     SavedDraft,
 };
 use lettre::{
@@ -17,7 +17,7 @@ fn uncertain() -> BackendError {
         "mail write outcome uncertain, inspect the mailbox before taking further action".into(),
     )
 }
-impl Himalaya {
+impl MailClient {
     fn build(&self, mail: &MailComposition, user: &str) -> Result<(Message, MailKey)> {
         if mail.to.trim().is_empty()
             || mail.to.contains(['\r', '\n', '\0'])

@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use stagecoach_calendula::testing::FakeCalendar;
+use stagecoach_caldav::testing::FakeCalendar;
 use stagecoach_journal::testing::FakeMail;
 use stagecoach_store::SqliteStore;
 use stagecoach_types::{

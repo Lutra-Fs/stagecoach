@@ -55,8 +55,7 @@ impl<'a> EventIntake<'a> {
             .backend
             .get_object(calendar, id)
             .map_err(|_| receipt.unverified_error().to_string())?;
-        let event =
-            stagecoach_calendula::writable_event(object, false).map_err(|e| e.to_string())?;
+        let event = stagecoach_caldav::writable_event(object, false).map_err(|e| e.to_string())?;
         if !stagecoach_journal::calendar::reconcile_proposal(&mut receipt, &event, false) {
             return Err(receipt.unverified_error().to_string());
         }

@@ -1,7 +1,7 @@
 use super::*;
 use async_imap::{types::Flag, Client};
 use futures_util::TryStreamExt;
-pub(super) use stagecoach_himalaya::parse_message as parse;
+pub(super) use stagecoach_mail::parse_message as parse;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -83,7 +83,7 @@ impl MailFeeder {
                 .await
                 .map_err(|_| anyhow::anyhow!("login refused"))?;
             let mailbox = session
-                .examine(stagecoach_himalaya::encode_mailbox(folder)?)
+                .examine(stagecoach_mail::encode_mailbox(folder)?)
                 .await?;
             Ok::<_, anyhow::Error>((
                 session,
@@ -341,7 +341,7 @@ mod tests {
     async fn idle_disconnect_then_catch_up_by_uid() {
         let file = credentials();
         let mut cfg = config();
-        cfg.mail = Some(stagecoach_himalaya::Config {
+        cfg.mail = Some(stagecoach_mail::Config {
             imap_host: "localhost".into(),
             imap_port: 993,
             secret_file: file.path().into(),
