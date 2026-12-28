@@ -942,3 +942,57 @@ test("row-level Undo reverses one move or calendar change without undoing the wh
   assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", change_id: 21 } });
   assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
 });
+
+test("sticky action bars sync --sticky-h via ResizeObserver, disconnect on redraw, and reset to 0px without .sticky", async () => {
+  const originalRO = globalThis.ResizeObserver;
+  const observers: { cb: ResizeObserverCallback; targets: Element[]; disconnected: boolean }[] = [];
+  class FakeResizeObserver {
+    record: { cb: ResizeObserverCallback; targets: Element[]; disconnected: boolean };
+    constructor(cb: ResizeObserverCallback) {
+      this.record = { cb, targets: [], disconnected: false };
+      observers.push(this.record);
+    }
+    observe(target: Element) { this.record.targets.push(target); }
+    unobserve() {}
+    disconnect() { this.record.disconnected = true; }
+  }
+  const emitResize = (record: (typeof observers)[number], blockSize: number) => {
+    const target = record.targets[0];
+    record.cb([{ target, borderBoxSize: [{ blockSize, inlineSize: 390 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+  };
+  try {
+    // 1. With ResizeObserver: deck observes its sticky bar and updates --sticky-h.
+    (globalThis as any).ResizeObserver = FakeResizeObserver;
+    show(f.deckFixture);
+    assert.equal(observers.length, 1);
+    assert.ok(observers[0].targets[0].classList.contains("sticky"));
+    emitResize(observers[0], 48);
+    assert.equal(document.documentElement.style.getPropertyValue("--sticky-h"), "48px");
+
+    // 2. Switching to list disconnects deck's observer and observes list's sticky bar.
+    await list();
+    assert.equal(observers[0].disconnected, true);
+    assert.equal(observers.length, 2);
+    emitResize(observers[1], 88);
+    assert.equal(document.documentElement.style.getPropertyValue("--sticky-h"), "88px");
+
+    // 3. Wrapped chips / viewport resize updates --sticky-h without reload.
+    emitResize(observers[1], 132.4);
+    assert.equal(document.documentElement.style.getPropertyValue("--sticky-h"), "133px");
+
+    // 4. Switching to a view without .sticky disconnects the observer and resets --sticky-h to 0px.
+    show(f.agendaFixture);
+    assert.equal(observers[1].disconnected, true);
+    assert.equal(document.documentElement.style.getPropertyValue("--sticky-h"), "0px");
+
+    // 5. Without ResizeObserver (JSDOM default), rendering falls back cleanly to 0px / offsetHeight.
+    delete (globalThis as any).ResizeObserver;
+    show(f.mailFixture);
+    await list();
+    assert.equal(document.documentElement.style.getPropertyValue("--sticky-h"), "0px");
+  } finally {
+    if (originalRO === undefined) delete (globalThis as any).ResizeObserver;
+    else globalThis.ResizeObserver = originalRO;
+  }
+});
+

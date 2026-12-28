@@ -63,6 +63,9 @@ test("style.css enforces host styling, touch targets, focus visibility, and no f
   assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*--tap:\s*44px/, "44px touch targets on coarse pointers");
   assert.match(css, /:focus-visible\s*\{/, "visible keyboard focus style");
   assert.match(css, /--safe-top[\s\S]*--safe-right[\s\S]*--safe-bottom[\s\S]*--safe-left/, "root honors safeAreaInsets");
+  assert.match(css, /--sticky-h:\s*0px/, "root defines --sticky-h default");
+  assert.match(css, /scroll-padding-bottom:\s*calc\(var\(--sticky-h,\s*0px\)\s*\+\s*var\(--safe-bottom,\s*0px\)\s*\+\s*8px\)/, "html reserves bottom scroll padding for sticky bar");
+  assert.match(css, /scroll-margin-bottom:\s*calc\(var\(--sticky-h,\s*0px\)\s*\+\s*var\(--safe-bottom,\s*0px\)\s*\+\s*8px\)/, "interactive rows reserve bottom scroll margin for sticky bar");
 });
 
 test("fallback light and dark palettes meet WCAG AA contrast (>= 4.5:1) and match test snapshots", () => {
