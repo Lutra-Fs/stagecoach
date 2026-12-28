@@ -64,8 +64,8 @@ button, textarea {
   border: var(--border-width-regular, 1px) solid var(--edge); border-radius: var(--radius);
 }
 button { min-height: var(--tap); padding: 4px 12px; cursor: pointer; font-weight: var(--font-weight-medium, 500); }
-button:disabled, [data-stale] button, [aria-busy] button { opacity: 0.5; cursor: default; }
-[data-stale] button, [data-stale] input { pointer-events: none; }
+button:disabled, input:disabled, textarea:disabled, [data-stale] button, [data-stale] input, [data-stale] textarea, [aria-busy] button { opacity: 0.5; cursor: default; }
+[data-stale] button, [data-stale] input, [data-stale] textarea { pointer-events: none; }
 .primary { background: var(--strong); color: var(--on-strong); border-color: var(--strong); }
 .chip { border-radius: var(--border-radius-full, 999px); }
 .segmented { gap: 0; }

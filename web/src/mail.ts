@@ -343,12 +343,13 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
         }, "link subject");
         v.add(main, "p", [e.from_name || e.from_addr, v.when(e.date), e.reason].filter(Boolean).join(" · "), "meta");
         pick.onchange = () => {
+          if (v.stale || pick.disabled) return;
           pick.checked ? selected.add(e.key) : selected.delete(e.key);
           controls.forEach((f) => f());
           tell(v);
         };
         row.onclick = (event) => {
-          if ((event.target as HTMLElement).closest("button,input,label")) return;
+          if (v.stale || pick.disabled || (event.target as HTMLElement).closest("button,input,label")) return;
           pick.checked = !pick.checked;
           pick.onchange!(event);
         };
