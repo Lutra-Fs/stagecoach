@@ -3199,3 +3199,81 @@ fn batch_intake_scales_with_hundreds_of_matters_and_create_receipts() {
         "batch_intake_scales_with_hundreds_of_matters_and_create_receipts: {existing} existing + {incoming} incoming in {elapsed:?}"
     );
 }
+
+#[test]
+fn observe_delta_follows_a_recovered_binding_without_a_census() {
+    use stagecoach_matters::live::{new_record, observe_delta};
+    use stagecoach_types::matter::MatterKind;
+    // No calendar is needed: a delta reads one record and its receipts.
+    let s = SqliteStore::in_memory().unwrap();
+    let item = |uid: &str, calendar: &str, status: Option<&str>| -> Event {
+        serde_json::from_value(json!({
+            "id": "step.ics", "uid": uid, "recurring": false, "sequence": 0,
+            "component": "todo", "calendar": calendar, "title": "Pay",
+            "description": "Owner step", "attendees": [], "busy": false,
+            "status": status, "revision": "\"1\""
+        }))
+        .unwrap()
+    };
+    // matter-1 keeps its own uid while its to-do was replaced by Stagecoach-ID: the
+    // binding lives only in the cached snapshot. step-9 is also a matter uid of its own,
+    // bound to a different to-do; neither may be confused for the other.
+    let mut record = new_record(
+        item("step-9", "action", None),
+        MatterKind::UserAction,
+        vec![],
+    );
+    record.matter.uid = "matter-1".into();
+    let mut namesake = new_record(item("other-1", "action", None), MatterKind::Waiting, vec![]);
+    namesake.matter.uid = "step-9".into();
+    s.publish_matter_census(
+        &[record, namesake],
+        &["action".into(), "waiting".into()].into(),
+    )
+    .unwrap();
+
+    // Out of scope, or bound to nothing: nothing is read or written.
+    assert!(
+        observe_delta(&s, item("step-9", "elsewhere", Some("COMPLETED")), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        observe_delta(&s, item("nobody", "action", Some("COMPLETED")), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.matter("matter-1").unwrap().unwrap().matter.state,
+        State::Open
+    );
+    assert_eq!(
+        s.matter("step-9").unwrap().unwrap().matter.state,
+        State::Open
+    );
+
+    // The phone completed the to-do matter-1 is bound to.
+    let keys = observe_delta(
+        &s,
+        {
+            let mut done = item("step-9", "action", Some("COMPLETED"));
+            done.revision = Some("\"2\"".into());
+            done
+        },
+        Some("\"1\""),
+    )
+    .unwrap();
+    assert!(keys.is_empty(), "no mail is linked yet");
+    let updated = s.matter("matter-1").unwrap().unwrap();
+    assert_eq!(updated.matter.state, State::Done);
+    assert_eq!(
+        updated.cache.todo.as_ref().unwrap().revision.as_deref(),
+        Some("\"2\"")
+    );
+    assert_eq!(updated.matter.uid, "matter-1");
+    assert_eq!(
+        s.matter("step-9").unwrap().unwrap().matter.state,
+        State::Open
+    );
+    assert_eq!(s.matter("step-9").unwrap().unwrap().todo_uid(), "other-1");
+}

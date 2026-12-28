@@ -154,11 +154,27 @@ fn auto_move(
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
-fn classify(cfg: &Config, store: &dyn Store, m: Message) -> Result<Option<DomainEvent>> {
-    let judge = cfg
-        .judge()
-        .map_err(anyhow::Error::msg)?
-        .context("no judge")?;
+/// One judge and scorer for the whole watcher. The policy is read, hashed and validated a
+/// single time and the HTTP connection pools stay open between mails; a policy edit on disk
+/// takes effect at the next start, like every other setting.
+struct Classifier {
+    judge: Box<dyn Judge + Send + Sync>,
+    scorer: Box<dyn Scorer + Send + Sync>,
+}
+impl Classifier {
+    fn new(cfg: &Config) -> Result<Self> {
+        let judge = cfg
+            .judge()
+            .map_err(anyhow::Error::msg)?
+            .context("no judge")?;
+        Ok(Self {
+            judge,
+            scorer: cfg.scorer(),
+        })
+    }
+}
+fn classify(c: &Classifier, store: &dyn Store, m: Message) -> Result<Option<DomainEvent>> {
+    let judge = c.judge.as_ref();
     let key = m.envelope.key.clone();
     let old = store.verdict(&key)?;
     let policy = judge.policy_hash();
@@ -176,7 +192,7 @@ fn classify(cfg: &Config, store: &dyn Store, m: Message) -> Result<Option<Domain
     {
         *attachment_unread |= m.has_unread_attachments();
         if score.is_none() {
-            if let Score::Ok(s) = cfg.scorer().score(&m) {
+            if let Score::Ok(s) = c.scorer.score(&m) {
                 score = Some(s)
             }
         }
@@ -190,6 +206,42 @@ fn classify(cfg: &Config, store: &dyn Store, m: Message) -> Result<Option<Domain
         at: now(),
     };
     Ok(Some(DomainEvent::MailJudged(Box::new((m, v, old)))))
+}
+/// Whether publishing this verdict must go through the calendar: a step the person owes or
+/// waits for becomes a to-do, an event candidate may be written, a known matter claims the
+/// mail by thread or business key, or Stagecoach created a to-do from this mail or one of its
+/// parents that no record has adopted yet. Anything else — promotions, newsletters, notices
+/// — is published and filed without one calendar call.
+fn needs_calendar(
+    store: &dyn Store,
+    m: &Message,
+    v: &Verdict,
+    event_calendar: bool,
+) -> Result<bool> {
+    let VerdictBody::Judged { kind, events, .. } = &v.body else {
+        return Ok(false);
+    };
+    if matches!(kind, Kind::UserAction | Kind::Waiting) || (event_calendar && !events.is_empty()) {
+        return Ok(true);
+    }
+    if !store
+        .matters_with_keys(&stagecoach_matters::keys(m, v))?
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    let identities: Vec<String> = std::iter::once(&m.envelope.key)
+        .chain(&m.in_reply_to)
+        .chain(&m.references)
+        .flat_map(|key| {
+            let mid = key.0.trim_matches(['<', '>']);
+            [
+                format!("stagecoach-mail-{mid}"),
+                format!("stagecoach-matter-{mid}"),
+            ]
+        })
+        .collect();
+    Ok(store.has_verified_todo_create(&identities)?)
 }
 impl Reducer {
     fn reduce(&self, event: DomainEvent) -> Result<()> {
@@ -244,16 +296,12 @@ impl Reducer {
                 }
             }
             DomainEvent::TodoDeletedOnPhone(uid) => {
-                if store.matters()?.iter().any(|r| r.todo_uid() == uid) {
+                if !store.matters_for_todo(&uid)?.is_empty() {
                     open()?;
                 }
             }
             DomainEvent::MailMovedOrDeleted(key) => {
-                if store
-                    .matters()?
-                    .iter()
-                    .any(|r| r.matter.mails.iter().any(|m| m.key == key))
-                {
+                if store.matter_for_mail(&key)?.is_some() {
                     open()?
                         .reconcile_mail_locations_for(&key, |k| {
                             for folder in [INBOX, ARCHIVE].into_iter().chain(
@@ -285,26 +333,43 @@ impl Reducer {
                         .in_reply_to
                         .iter()
                         .chain(&m.references)
+                        .map(|parent| stagecoach_matters::MatterKey {
+                            kind: stagecoach_matters::KeyKind::Mid,
+                            value: parent.0.clone(),
+                        })
                         .collect::<Vec<_>>();
-                    if store.matters()?.iter().any(|r| {
-                        r.matter.state == matter::State::Open
-                            && r.matter.keys.iter().any(|k| {
-                                k.kind == matter::KeyKind::Mid
-                                    && parents.iter().any(|p| p.0 == k.value)
-                            })
-                    }) {
+                    if store
+                        .matters_with_keys(&parents)?
+                        .iter()
+                        .any(|(_, state)| *state == matter::State::Open)
+                    {
                         open()?.apply_sent(vec![*m]).map_err(anyhow::Error::msg)?;
                     }
                 }
             }
             DomainEvent::MailJudged(data) => {
                 let (m, v, old) = *data;
+                // Another writer published this mail, or it left the Inbox: nothing to publish.
+                let current = |store: &dyn Store| -> Result<bool> {
+                    Ok(store.verdict(&v.key)? == old
+                        && mail
+                            .find_envelope(INBOX, &v.key)?
+                            .is_some_and(|e| e.at == m.envelope.at))
+                };
+                let lock = OpLockGuard::acquire(store).map_err(anyhow::Error::msg)?;
+                if !current(&*lock)? {
+                    return Ok(());
+                }
+                if !needs_calendar(&*lock, &m, &v, c.event_calendar.is_some())? {
+                    // No pending matter input: nothing will read it. No calendar: no census.
+                    store.publish_judgment(&v, None)?;
+                    reviews::replace(store, &v.key, Vec::new())?;
+                    drop(lock);
+                    return auto_move(cfg, store, mail, &m, &v, false);
+                }
+                drop(lock);
                 let mut session = open()?;
-                if store.verdict(&v.key)? != old
-                    || mail
-                        .find_envelope(INBOX, &v.key)?
-                        .is_none_or(|e| e.at != m.envelope.at)
-                {
+                if !current(&**session.guard())? {
                     return Ok(());
                 }
                 store.publish_judgment(&v, Some(&m))?;
@@ -365,14 +430,40 @@ pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<CalDavClient>) -> Jo
     });
     let (c, s, t) = (cfg.clone(), core.clone(), tx.clone());
     tasks.spawn(async move {
+        // Built on the first mail and reused for every later one, so the policy and the key
+        // file are read once and the HTTP pools stay warm. A failed construction leaves it
+        // unset: the mail waits for reconciliation and the next one tries again.
+        let mut classifier: Option<Arc<Classifier>> = None;
         while let Some(m) = jobs.recv().await {
-            let (c, s) = (c.clone(), s.clone());
-            match spawn_blocking(move || classify(&c, s.store(), *m)).await {
-                Ok(Ok(Some(event))) => {
+            let (c, s, ready) = (c.clone(), s.clone(), classifier.take());
+            let (ready, judged) = match spawn_blocking(
+                move || -> (Option<Arc<Classifier>>, Result<Option<DomainEvent>>) {
+                    let classifier = match ready {
+                        Some(ready) => ready,
+                        None => match Classifier::new(&c) {
+                            Ok(classifier) => Arc::new(classifier),
+                            Err(error) => return (None, Err(error)),
+                        },
+                    };
+                    let event = classify(&classifier, s.store(), *m);
+                    (Some(classifier), event)
+                },
+            )
+            .await
+            {
+                Ok(judged) => judged,
+                Err(_) => (
+                    None,
+                    Err(anyhow::anyhow!("watch worker stopped before the judgment")),
+                ),
+            };
+            classifier = ready;
+            match judged {
+                Ok(Some(event)) => {
                     let _ = emit(&t, event).await;
                 }
-                Ok(Ok(None)) => {}
-                _ => eprintln!("watch: judgment deferred to reconciliation"),
+                Ok(None) => {}
+                Err(_) => eprintln!("watch: judgment deferred to reconciliation"),
             }
         }
     });

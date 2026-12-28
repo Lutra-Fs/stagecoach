@@ -477,7 +477,8 @@ impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
         );
         let rows = self.calendar_query(calendar, &body)?;
         let mut seen = HashSet::new();
-        let mut events = Vec::new();
+        // Bounds are computed once per event here and reused for the ordering.
+        let mut events: Vec<(chrono::DateTime<chrono::FixedOffset>, Event)> = Vec::new();
         for (id, etag, raw) in rows {
             let raw = raw.ok_or_else(|| time::invalid("calendar event missing iCalendar data"))?;
             for ev in event::vevents(&raw, calendar, &id, etag, &self.config.timezone, false)? {
@@ -488,19 +489,15 @@ impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
                 }
                 let (start, end) = time::event_bounds(&ev, Some(&self.config.timezone))?;
                 if start < to_time && end > from_time {
-                    events.push(ev);
+                    events.push((start, ev));
                 }
             }
         }
         if events.len() > 1000 {
             return Err(time::invalid("too many events; narrow the requested range"));
         }
-        events.sort_by_key(|e| {
-            time::event_bounds(e, Some(&self.config.timezone))
-                .unwrap()
-                .0
-        });
-        Ok(events)
+        events.sort_by_key(|(start, _)| *start);
+        Ok(events.into_iter().map(|(_, ev)| ev).collect())
     }
 
     fn events_batch(
@@ -542,6 +539,7 @@ impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
         }
         let revision = resp.etag;
         let raw = resp.body;
+        // One parse serves the component checks and the typed projection alike.
         let parsed_cal = todo::calendar_object(&raw)?;
         if !parsed_cal.journals.is_empty()
             || (!parsed_cal.todos.is_empty() && !parsed_cal.events.is_empty())
@@ -550,11 +548,12 @@ impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
                 "object mixes components; only VEVENT and VTODO are understood",
             ));
         }
+        let zone = self.config.timezone.as_str();
         if !parsed_cal.todos.is_empty() {
-            let mut master = todo::todo(&raw, calendar, id, Some(self.config.timezone.as_str()))?;
+            let parsed = todo::Parsed::from(parsed_cal);
+            let mut master = todo::todo_parsed(&parsed, &raw, calendar, id, Some(zone))?;
             master.revision = revision.clone();
-            let mut overrides =
-                todo::overrides(&raw, calendar, Some(self.config.timezone.as_str()))?;
+            let mut overrides = todo::overrides_parsed(&parsed, calendar, Some(zone))?;
             for item in &mut overrides {
                 item.revision = revision.clone();
             }
@@ -569,12 +568,13 @@ impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
             });
         }
         if !parsed_cal.events.is_empty() {
-            let events = event::vevents(
+            let events = event::vevents_parsed(
+                &parsed_cal,
                 &raw,
                 calendar,
                 id,
                 revision.clone(),
-                &self.config.timezone,
+                zone,
                 true,
             )?;
             return Ok(CalendarObject {
@@ -599,13 +599,24 @@ impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
                 unreadable.push(id);
                 continue;
             };
-            if todo::known_non_todo(&raw) {
+            // One parse decides what the object is and reads the to-do.
+            let Ok(object) = todo::calendar_object(&raw) else {
+                unreadable.push(id);
+                continue;
+            };
+            if todo::is_known_non_todo(&object) {
                 continue;
             }
-            match todo::todo(&raw, calendar, &id, Some(self.config.timezone.as_str())) {
-                Ok(mut parsed) => {
-                    parsed.revision = etag;
-                    todos.push(parsed);
+            match todo::todo_parsed(
+                &object.into(),
+                &raw,
+                calendar,
+                &id,
+                Some(self.config.timezone.as_str()),
+            ) {
+                Ok(mut todo) => {
+                    todo.revision = etag;
+                    todos.push(todo);
                 }
                 Err(_) => unreadable.push(id),
             }

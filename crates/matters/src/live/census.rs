@@ -240,14 +240,16 @@ pub fn observe_delta(
     prior: Option<&str>,
 ) -> Result<Vec<MailKey>> {
     let lock = OpLockGuard::acquire(store).map_err(fail)?;
-    let census = store.matter_census().map_err(fail)?;
-    if !census.calendars.contains(&todo.calendar) {
+    // One changed to-do: read its calendar scope and its own record, not the whole census.
+    let calendars = lock.matter_calendars().map_err(fail)?;
+    if !calendars.contains(&todo.calendar) {
         return Ok(vec![]);
     }
-    let mut matches = census
-        .records
+    let mut matches = lock
+        .matters_for_todo(&todo.uid)
+        .map_err(fail)?
         .into_iter()
-        .filter(|r| r.calendar == todo.calendar && r.todo_uid() == todo.uid);
+        .filter(|r| r.calendar == todo.calendar);
     let Some(mut record) = matches.next() else {
         return Ok(vec![]);
     };
@@ -286,7 +288,7 @@ pub fn observe_delta(
         && history.closure_receipt(&todo).is_none();
     observe(&mut record, todo, role, &history, &mut vec![]);
     store
-        .publish_matter_census(std::slice::from_ref(&record), &census.calendars)
+        .publish_matter_census(std::slice::from_ref(&record), &calendars)
         .map_err(fail)?;
     Ok(if completed {
         record.matter.mails.into_iter().map(|m| m.key).collect()

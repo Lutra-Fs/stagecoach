@@ -315,6 +315,28 @@ pub fn vevents(
     if cal.events.is_empty() {
         return Err(time::invalid("object holds no VEVENT"));
     }
+    vevents_parsed(
+        &cal,
+        raw,
+        calendar,
+        id,
+        revision,
+        calendar_zone,
+        keep_source,
+    )
+}
+
+/// [`vevents`] over an object the caller already parsed (see [`todo::calendar_object`]).
+/// The caller has checked that the object holds VEVENTs and nothing else.
+pub(crate) fn vevents_parsed(
+    cal: &ical::parser::ical::component::IcalCalendar,
+    raw: &str,
+    calendar: &str,
+    id: &str,
+    revision: Option<String>,
+    calendar_zone: &str,
+    keep_source: bool,
+) -> Result<Vec<Event>, CalendarError> {
     let src = keep_source.then(|| raw.to_owned());
     cal.events
         .iter()

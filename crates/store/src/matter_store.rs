@@ -1,7 +1,7 @@
-use super::{decode, encode, err, write_transaction, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use super::{decode, encode, err, placeholders, write_transaction, Result};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use stagecoach_types::{matter::*, MailKey};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(super) const SELECT_MATTER_KEYS_BY_UID_SQL: &str =
     "SELECT key FROM matter_keys WHERE uid=? ORDER BY rowid";
@@ -205,12 +205,8 @@ pub(super) fn save(db: &mut Connection, record: &Record) -> Result<()> {
 
 const LIST_SCOPE: &str = "matters.list_scope";
 
-pub(super) fn census(db: &mut Connection) -> Result<MatterCensus> {
-    // A briefing can read while a live refresh commits on another connection.
-    let tx = db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
-        .map_err(err)?;
-    let raw: Option<String> = tx
+pub(super) fn list_scope(db: &Connection) -> Result<BTreeSet<String>> {
+    let raw: Option<String> = db
         .query_row(
             "SELECT value FROM settings WHERE key=?",
             [LIST_SCOPE],
@@ -218,14 +214,113 @@ pub(super) fn census(db: &mut Connection) -> Result<MatterCensus> {
         )
         .optional()
         .map_err(err)?;
-    let calendars = raw
-        .map(|raw| serde_json::from_str(&raw))
+    raw.map(|raw| serde_json::from_str(&raw))
         .transpose()
-        .map_err(|e| err(format!("cannot read matter list scope: {e}")))?
-        .unwrap_or_default();
+        .map_err(|e| err(format!("cannot read matter list scope: {e}")))
+        .map(|calendars| calendars.unwrap_or_default())
+}
+
+pub(super) fn census(db: &mut Connection) -> Result<MatterCensus> {
+    // A briefing can read while a live refresh commits on another connection.
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(err)?;
+    let calendars = list_scope(&tx)?;
     let records = read(&tx)?;
     tx.commit().map_err(err)?;
     Ok(MatterCensus { records, calendars })
+}
+
+/// Records bound to one to-do uid. The to-do uid lives inside the cached snapshot, which no
+/// index covers: one pass over that column narrows the candidates, then each record is read by
+/// its key. The Rust filter decides; the SQL only keeps the pass from loading keys and mails.
+pub(super) fn matters_for_todo(db: &mut Connection, todo_uid: &str) -> Result<Vec<Record>> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
+        .map_err(err)?;
+    let uids = tx
+        .prepare_cached(
+            "SELECT uid FROM matters WHERE COALESCE(json_extract(cache,'$.todo.uid'), uid)=?",
+        )
+        .map_err(err)?
+        .query_map([todo_uid], |r| r.get::<_, String>(0))
+        .map_err(err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(err)?;
+    let mut records = Vec::with_capacity(uids.len());
+    for uid in &uids {
+        if let Some(record) = read_one(&tx, uid)? {
+            records.push(record);
+        }
+    }
+    tx.commit().map_err(err)?;
+    Ok(records)
+}
+
+pub(super) fn matter_for_mail(db: &Connection, key: &MailKey) -> Result<Option<String>> {
+    db.query_row(
+        "SELECT uid FROM matter_mails WHERE mail_key=?",
+        [&key.0],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(err)
+}
+
+pub(super) fn matters_with_keys(
+    db: &Connection,
+    keys: &[MatterKey],
+) -> Result<Vec<(String, State)>> {
+    let unique: BTreeSet<String> = keys.iter().map(ToString::to_string).collect();
+    let unique: Vec<&String> = unique.iter().collect();
+    // One entry per matter, across every key and chunk that found it.
+    let mut out: BTreeMap<String, State> = BTreeMap::new();
+    for chunk in unique.chunks(500) {
+        let sql = format!(
+            "SELECT m.uid, m.state FROM matter_keys k JOIN matters m ON m.uid=k.uid WHERE k.key IN ({})",
+            placeholders(chunk.len())
+        );
+        let mut stmt = db.prepare(&sql).map_err(err)?;
+        let rows = stmt
+            .query_map(params_from_iter(chunk), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(err)?;
+        for row in rows {
+            let (uid, state) = row.map_err(err)?;
+            out.insert(uid, from_token(state)?);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// Whether an applied, standing to-do create exists for one of these uids. Receipt bodies are
+/// JSON without an index on the to-do uid, so this is one pass over the receipts: the uid is
+/// compared against the whole identity list at once, so a long thread costs the same.
+pub(super) fn has_verified_todo_create(db: &Connection, uids: &[String]) -> Result<bool> {
+    let unique: BTreeSet<&String> = uids.iter().collect();
+    let unique: Vec<&String> = unique.into_iter().collect();
+    for chunk in unique.chunks(500) {
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM calendar_changes \
+             WHERE json_extract(body,'$.mutation.event.uid') IN ({}) \
+               AND json_extract(body,'$.operation')='create' \
+               AND json_extract(body,'$.proposed.event.component')='todo' \
+               AND json_extract(body,'$.mutation.state')='applied' \
+               AND json_extract(body,'$.undone_by') IS NULL \
+               AND COALESCE(json_extract(body,'$.rejected'),0)=0)",
+            placeholders(chunk.len())
+        );
+        let found: bool = db
+            .prepare(&sql)
+            .map_err(err)?
+            .query_row(params_from_iter(chunk), |r| r.get(0))
+            .map_err(err)?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn publish_census(

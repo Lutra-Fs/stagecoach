@@ -195,7 +195,9 @@ pub(super) async fn run(client: CalDavClient, list: String, core: Arc<Core>, tx:
                     }
                 }
                 if success {
-                    let _ = save(core.store(), &key, &next);
+                    // The cursor is durable state: SQLite is written off the worker threads.
+                    let (core, key) = (core.clone(), key.clone());
+                    let _ = spawn_blocking(move || save(core.store(), &key, &next)).await;
                 }
                 delay = 15;
             }

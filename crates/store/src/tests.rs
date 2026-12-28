@@ -3705,3 +3705,549 @@ fn unscoped_changes_and_summaries_scale_at_50k_rows() {
         median(summary_times),
     );
 }
+
+#[test]
+fn targeted_matter_lookups_agree_with_the_census() {
+    use serde_json::json;
+    use stagecoach_types::anyhow_free::Result as StoreResult;
+    use stagecoach_types::calendar::*;
+    use stagecoach_types::matter::*;
+    use std::collections::BTreeSet;
+
+    let event = |uid: &str, calendar: &str, component: &str| -> Event {
+        serde_json::from_value(json!({
+            "id": "object.ics", "uid": uid, "recurring": false, "sequence": 0,
+            "component": component, "calendar": calendar, "title": "Title",
+            "attendees": [], "busy": false, "revision": "\"r1\""
+        }))
+        .unwrap()
+    };
+    let record = |uid: &str, calendar: &str, todo: Option<Event>, keys: Vec<MatterKey>| Record {
+        matter: Matter {
+            uid: uid.into(),
+            title: "Title".into(),
+            kind: MatterKind::UserAction,
+            state: State::Open,
+            keys,
+            mails: vec![LinkedMail {
+                key: MailKey(format!("mail-{uid}@example.test")),
+                message_id: None,
+                ask: None,
+                sender_domain: None,
+                sent_at: None,
+            }],
+        },
+        calendar: calendar.into(),
+        question: None,
+        mem_pointer: None,
+        cache: Cache {
+            todo,
+            ..Cache::default()
+        },
+    };
+    let key = |kind: KeyKind, value: &str| MatterKey {
+        kind,
+        value: value.into(),
+    };
+    // A key belongs to one matter: the primary key keeps the first writer.
+    let order = |value: &str| key(KeyKind::Order, value);
+    let parent_key = || key(KeyKind::Mid, "parent@example.test");
+    let store = SqliteStore::in_memory().unwrap();
+    let scope = BTreeSet::from(["Tasks".to_owned(), "Waiting".to_owned()]);
+    store
+        .publish_matter_census(
+            &[
+                // Bound to the to-do that carries its own uid.
+                record(
+                    "step-1",
+                    "Tasks",
+                    Some(event("step-1", "Tasks", "todo")),
+                    vec![order("111-111-111")],
+                ),
+                // A binding recovered by Stagecoach-ID: the matter keeps its uid while the
+                // to-do has a new one, so a matter-uid lookup alone would miss it.
+                record(
+                    "matter-2",
+                    "Waiting",
+                    Some(event("step-2", "Waiting", "todo")),
+                    vec![order("222-222-222"), parent_key()],
+                ),
+                // No snapshot yet: bound to its own uid.
+                record("matter-3", "Tasks", None, vec![]),
+            ],
+            &scope,
+        )
+        .unwrap();
+
+    let bound = |store: &dyn Store, todo_uid: &str| {
+        let mut uids: Vec<String> = store
+            .matters_for_todo(todo_uid)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.matter.uid)
+            .collect();
+        uids.sort();
+        uids
+    };
+    assert_eq!(store.matter_calendars().unwrap(), scope);
+    assert_eq!(
+        store.matter_census().unwrap().records.len(),
+        3,
+        "the fixture is published"
+    );
+    for (todo_uid, expected) in [
+        ("step-1", vec!["step-1"]),
+        ("step-2", vec!["matter-2"]),
+        ("matter-2", Vec::<&str>::new()),
+        ("matter-3", vec!["matter-3"]),
+        ("nobody", vec![]),
+    ] {
+        let census: Vec<String> = store
+            .matter_census()
+            .unwrap()
+            .records
+            .into_iter()
+            .filter(|r| r.todo_uid() == todo_uid)
+            .map(|r| r.matter.uid)
+            .collect();
+        let expected: Vec<String> = expected.into_iter().map(String::from).collect();
+        assert_eq!(census, expected, "census for {todo_uid}");
+        assert_eq!(bound(&store, todo_uid), expected, "targeted for {todo_uid}");
+    }
+    assert_eq!(
+        store.matters_for_todo("step-2").unwrap()[0].matter.keys,
+        vec![order("222-222-222"), parent_key()],
+        "a full record, keys included"
+    );
+    assert_eq!(
+        store
+            .matter_for_mail(&MailKey("mail-matter-2@example.test".into()))
+            .unwrap()
+            .as_deref(),
+        Some("matter-2")
+    );
+    assert_eq!(
+        store
+            .matter_for_mail(&MailKey("unlinked@example.test".into()))
+            .unwrap(),
+        None
+    );
+    let wanted = || [order("111-111-111"), order("222-222-222"), parent_key()];
+    let mut found = store.matters_with_keys(&wanted()).unwrap();
+    found.sort_by_key(|(uid, _)| uid.clone());
+    assert_eq!(
+        found,
+        [
+            ("matter-2".to_owned(), State::Open),
+            ("step-1".to_owned(), State::Open)
+        ]
+    );
+    assert!(store.matters_with_keys(&[]).unwrap().is_empty());
+
+    // Only an applied, standing VTODO create verifies its to-do.
+    let receipt = |operation: &str, event: &Event| CalendarChange {
+        matter_edit: false,
+        matter_origin: None,
+        transfer_matter: None,
+        restore_origin: None,
+        at: None,
+        set_id: None,
+        id: 0,
+        calendar: event.calendar.clone(),
+        operation: operation.into(),
+        before: None,
+        proposed: Some(CalendarSnapshot {
+            event: event.clone(),
+            source: "BEGIN:VCALENDAR".into(),
+        }),
+        mutation: None,
+        undo: None,
+        reverses: None,
+        undone_by: None,
+        rejected: false,
+    };
+    let parent = event("stagecoach-mail-parent", "Tasks", "todo");
+    let mut create = receipt("create", &parent);
+    create.id = store.begin_calendar(&create).unwrap();
+    let uid = || vec!["stagecoach-mail-parent".to_owned()];
+    assert!(!store.has_verified_todo_create(&uid()).unwrap());
+    create.undo = Some(CalendarUndo::Created {
+        calendar: "Tasks".into(),
+        id: "object.ics".into(),
+        revision: "\"r1\"".into(),
+    });
+    create.mutation = Some(CalendarMutation::Applied {
+        object_id: "object.ics".into(),
+        event: Some(parent.clone()),
+    });
+    store.finish_calendar(&create).unwrap();
+    assert!(store.has_verified_todo_create(&uid()).unwrap());
+    assert!(!store.has_verified_todo_create(&[]).unwrap());
+    let invite = event("stagecoach-mail-event-1", "Tasks", "event");
+    let mut event_create = receipt("create", &invite);
+    event_create.id = store.begin_calendar(&event_create).unwrap();
+    event_create.mutation = Some(CalendarMutation::Applied {
+        object_id: "invite.ics".into(),
+        event: Some(invite),
+    });
+    store.finish_calendar(&event_create).unwrap();
+    assert!(!store
+        .has_verified_todo_create(&["stagecoach-mail-event-1".to_owned()])
+        .unwrap());
+
+    // The trait defaults, over a store that answers only the census-level questions.
+    struct Fallback<'a>(&'a SqliteStore);
+    macro_rules! unset {
+        ($($signature:tt)*) => { fn $($signature)* { unimplemented!() } };
+    }
+    impl Store for Fallback<'_> {
+        fn matters(&self) -> StoreResult<Vec<matter::Record>> {
+            self.0.matters()
+        }
+        fn matter_census(&self) -> StoreResult<matter::MatterCensus> {
+            self.0.matter_census()
+        }
+        fn calendar_changes(&self) -> StoreResult<Vec<CalendarChange>> {
+            self.0.calendar_changes()
+        }
+        unset!(calendar_change(&self, _: i64) -> StoreResult<Option<CalendarChange>>);
+        unset!(matter_deliveries(&self) -> StoreResult<Vec<matter::Delivery>>);
+        unset!(claim_matter_delivery(&self, _: &str, _: &str) -> StoreResult<bool>);
+        unset!(finish_matter_delivery(&self, _: &matter::Delivery, _: &str, _: &str) -> StoreResult<()>);
+        unset!(publish_judgment(&self, _: &Verdict, _: Option<&Message>) -> StoreResult<()>);
+        unset!(matter_mail_location(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>>);
+        unset!(matter_inputs(&self) -> StoreResult<Vec<MatterInput>>);
+        unset!(sent_header(&self, _: &MailKey) -> StoreResult<Option<Message>>);
+        unset!(cache_sent_header(&self, _: &Message) -> StoreResult<()>);
+        unset!(has_sent_receipt(&self, _: &str, _: &MailKey) -> StoreResult<bool>);
+        unset!(finish_matter_mail(&self, _: &MailKey) -> StoreResult<()>);
+        unset!(commit_matter_changes(&self, _: &str, _: Option<&matter::Record>, _: &CalendarChange, _: &[i64]) -> StoreResult<CalendarChange>);
+        unset!(publish_matter_census(&self, _: &[matter::Record], _: &BTreeSet<String>) -> StoreResult<()>);
+        unset!(changes(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<ChangeRecord>>);
+        unset!(close_set(&self, _: &str, _: &str, _: i64) -> StoreResult<()>);
+        unset!(set_is_closed(&self, _: &str) -> StoreResult<bool>);
+        unset!(insert_outbox(&self, _: &OutboxRecord) -> StoreResult<()>);
+        unset!(replace_pending_mail(&self, _: &str, _: &[u8], _: i64, _: &OutboxRecord) -> StoreResult<()>);
+        unset!(outbox(&self, _: &str) -> StoreResult<Option<OutboxRecord>>);
+        unset!(list_outbox(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<OutboxRecord>>);
+        unset!(claim_outbox(&self, _: &str, _: &str, _: &[u8], _: i64, _: OutboxState) -> StoreResult<bool>);
+        unset!(finish_outbox(&self, _: &str, _: OutboxState, _: OutboxState, _: Option<&str>, _: Option<&str>) -> StoreResult<()>);
+        unset!(begin_calendar(&self, _: &CalendarChange) -> StoreResult<i64>);
+        unset!(finish_calendar(&self, _: &CalendarChange) -> StoreResult<()>);
+        unset!(confirm_matter_step(&self, _: &CalendarChange) -> StoreResult<()>);
+        unset!(get_setting(&self, _: &str) -> StoreResult<Option<String>>);
+        unset!(put_setting(&self, _: &str, _: &str) -> StoreResult<()>);
+        unset!(verdict(&self, _: &MailKey) -> StoreResult<Option<Verdict>>);
+        unset!(put_verdict(&self, _: &Verdict) -> StoreResult<()>);
+        unset!(unjudgeable(&self) -> StoreResult<Vec<Verdict>>);
+        unset!(begin_move(&self, _: MoveIntent<'_>, _: Option<i64>) -> StoreResult<i64>);
+        unset!(finish_move(&self, _: i64, _: MoveState) -> StoreResult<()>);
+        unset!(record_rejected(&self, _: MoveIntent<'_>) -> StoreResult<i64>);
+        unset!(open_intents(&self) -> StoreResult<Vec<MoveRecord>>);
+        unset!(get_move(&self, _: i64) -> StoreResult<Option<MoveRecord>>);
+        unset!(last_move(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>>);
+        unset!(recent_moves(&self, _: usize) -> StoreResult<Vec<MoveRecord>>);
+        unset!(set_hands_off(&self, _: &MailKey, _: i64) -> StoreResult<()>);
+        unset!(is_hands_off(&self, _: &MailKey) -> StoreResult<bool>);
+        unset!(recent_corrections(&self, _: usize) -> StoreResult<Vec<Correction>>);
+        unset!(mem_lock(&self) -> StoreResult<Box<dyn Send>>);
+        unset!(lock(&self) -> StoreResult<Box<dyn Send>>);
+    }
+    let fallback = Fallback(&store);
+    assert_eq!(fallback.matter_calendars().unwrap(), scope);
+    for todo_uid in ["step-1", "step-2", "matter-2", "matter-3", "nobody"] {
+        assert_eq!(
+            bound(&fallback, todo_uid),
+            bound(&store, todo_uid),
+            "{todo_uid}"
+        );
+    }
+    assert_eq!(
+        fallback
+            .matter_for_mail(&MailKey("mail-matter-2@example.test".into()))
+            .unwrap()
+            .as_deref(),
+        Some("matter-2")
+    );
+    assert_eq!(
+        fallback
+            .matter_for_mail(&MailKey("unlinked@example.test".into()))
+            .unwrap(),
+        None
+    );
+    let mut found_by_default = fallback.matters_with_keys(&wanted()).unwrap();
+    found_by_default.sort_by_key(|(uid, _)| uid.clone());
+    assert_eq!(found_by_default, found);
+    assert!(fallback.has_verified_todo_create(&uid()).unwrap());
+    assert!(!fallback.has_verified_todo_create(&[]).unwrap());
+    assert!(!fallback
+        .has_verified_todo_create(&["stagecoach-mail-event-1".to_owned()])
+        .unwrap());
+
+    // Once undone, the create verifies nothing.
+    let mut undo = receipt("delete", &parent);
+    undo.proposed = None;
+    undo.before = Some(CalendarSnapshot {
+        event: parent,
+        source: "BEGIN:VCALENDAR".into(),
+    });
+    undo.reverses = Some(create.id);
+    undo.id = store.begin_calendar(&undo).unwrap();
+    undo.mutation = Some(CalendarMutation::Applied {
+        object_id: "object.ics".into(),
+        event: None,
+    });
+    store.finish_calendar(&undo).unwrap();
+    assert!(!store.has_verified_todo_create(&uid()).unwrap());
+    assert!(!fallback.has_verified_todo_create(&uid()).unwrap());
+}
+
+#[test]
+#[ignore = "manual targeted-lookup micro-benchmark"]
+fn targeted_lookups_benchmark() {
+    use stagecoach_types::calendar::*;
+    use stagecoach_types::matter::*;
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+    let source = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//stagecoach//EN\r\nBEGIN:VTODO\r\nUID:x\r\nSUMMARY:Pay the invoice before the deadline\r\nDUE;VALUE=DATE:20300101\r\nDESCRIPTION:Owner step\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
+    let item = |uid: &str, revision: &str| Event {
+        id: format!("{uid}.ics"),
+        uid: uid.into(),
+        recurrence_id: None,
+        recurring: false,
+        component: Component::Todo,
+        timezone: Some("UTC".into()),
+        organizer: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        calendar: "Tasks".into(),
+        title: "Pay the invoice before the deadline".into(),
+        start: None,
+        end: None,
+        due: Some(EventTime::Date("2030-01-01".into())),
+        completed: None,
+        priority: None,
+        location: None,
+        description: Some("Owner step".into()),
+        attendees: vec![],
+        recurrence: None,
+        revision: Some(revision.into()),
+        source: None,
+        busy: false,
+    };
+    let receipt = |operation: &str, before: Option<Event>, after: Event| CalendarChange {
+        matter_edit: true,
+        matter_origin: Some(MatterOrigin {
+            mail: MailKey(format!("mail-{}", after.uid)),
+            keys: vec![MatterKey {
+                kind: KeyKind::Mid,
+                value: format!("mid-{}", after.uid),
+            }],
+        }),
+        transfer_matter: None,
+        restore_origin: None,
+        at: None,
+        set_id: None,
+        id: 0,
+        calendar: "Tasks".into(),
+        operation: operation.into(),
+        before: before.map(|event| CalendarSnapshot {
+            event,
+            source: source.into(),
+        }),
+        proposed: Some(CalendarSnapshot {
+            event: after.clone(),
+            source: source.into(),
+        }),
+        mutation: None,
+        undo: None,
+        reverses: None,
+        undone_by: None,
+        rejected: false,
+    };
+    let store = SqliteStore::in_memory().unwrap();
+    let count = 500;
+    let mut records = Vec::with_capacity(count);
+    for i in 0..count {
+        let uid = format!("stagecoach-matter-{i:04}@example.test");
+        let mut create = receipt("create", None, item(&uid, "\"r1\""));
+        create.id = store.begin_calendar(&create).unwrap();
+        create.mutation = Some(CalendarMutation::Applied {
+            object_id: format!("{uid}.ics"),
+            event: Some(item(&uid, "\"r1\"")),
+        });
+        store.finish_calendar(&create).unwrap();
+        for revision in ["\"r2\"", "\"r3\""] {
+            let previous = item(
+                &uid,
+                if revision == "\"r2\"" {
+                    "\"r1\""
+                } else {
+                    "\"r2\""
+                },
+            );
+            let mut update = receipt("update", Some(previous), item(&uid, revision));
+            update.id = store.begin_calendar(&update).unwrap();
+            update.mutation = Some(CalendarMutation::Applied {
+                object_id: format!("{uid}.ics"),
+                event: Some(item(&uid, revision)),
+            });
+            store.finish_calendar(&update).unwrap();
+        }
+        let mut record = Record {
+            matter: Matter {
+                uid: uid.clone(),
+                title: "Pay the invoice before the deadline".into(),
+                kind: MatterKind::UserAction,
+                state: State::Open,
+                keys: vec![
+                    MatterKey {
+                        kind: KeyKind::Mid,
+                        value: format!("mid-{uid}"),
+                    },
+                    MatterKey {
+                        kind: KeyKind::Order,
+                        value: format!("111-222-{:07}", i),
+                    },
+                ],
+                mails: (0..2)
+                    .map(|j| LinkedMail {
+                        key: MailKey(format!("mail-{i:04}-{j}@example.test")),
+                        message_id: Some(format!("mail-{i:04}-{j}@example.test")),
+                        ask: Some("Pay".into()),
+                        sender_domain: Some("example.test".into()),
+                        sent_at: None,
+                    })
+                    .collect(),
+            },
+            calendar: "Tasks".into(),
+            question: None,
+            mem_pointer: None,
+            cache: Cache {
+                todo: Some(Event {
+                    source: Some(source.into()),
+                    ..item(&uid, "\"r3\"")
+                }),
+                mails: vec![],
+                outcomes: vec![],
+                ..Cache::default()
+            },
+        };
+        // A few bindings recovered by Stagecoach-ID: the to-do uid differs from the matter uid.
+        if i % 50 == 0 {
+            record.cache.todo = Some(Event {
+                source: Some(source.into()),
+                ..item(&format!("stagecoach-step-{i:032x}"), "\"r3\"")
+            });
+        }
+        records.push(record);
+    }
+    store
+        .publish_matter_census(&records, &BTreeSet::from(["Tasks".to_owned()]))
+        .unwrap();
+    assert_eq!(
+        store.calendar_changes().unwrap().len(),
+        count * 3,
+        "three receipts per matter"
+    );
+
+    let median = |mut v: Vec<Instant>| {
+        v.sort();
+        v[v.len() / 2]
+    };
+    let timed = |samples: usize, f: &mut dyn FnMut()| {
+        let starts: Vec<Instant> = (0..samples)
+            .map(|_| {
+                let start = Instant::now();
+                f();
+                start
+            })
+            .collect();
+        let mid = median(starts);
+        mid.elapsed()
+    };
+    let uid = &records[7].matter.uid;
+    let recovered = records[50].cache.todo.as_ref().unwrap().uid.clone();
+    eprintln!(
+        "census: matter_census()={:?}",
+        timed(7, &mut || {
+            assert_eq!(store.matter_census().unwrap().records.len(), count);
+        })
+    );
+    eprintln!(
+        "targeted: matters_for_todo(own uid)={:?}, matters_for_todo(recovered uid)={:?}, matter(uid)={:?}",
+        timed(11, &mut || {
+            assert_eq!(store.matters_for_todo(uid).unwrap().len(), 1)
+        }),
+        timed(11, &mut || {
+            assert_eq!(store.matters_for_todo(&recovered).unwrap().len(), 1)
+        }),
+        timed(11, &mut || {
+            assert!(store.matter(uid).unwrap().is_some())
+        })
+    );
+    eprintln!(
+        "mail: matters()+scan={:?}, matter_for_mail={:?}",
+        timed(7, &mut || {
+            assert!(store.matters().unwrap().iter().any(|r| r
+                .matter
+                .mails
+                .iter()
+                .any(|m| m.key.0 == "mail-0007-1@example.test")))
+        }),
+        timed(11, &mut || {
+            assert_eq!(
+                store
+                    .matter_for_mail(&MailKey("mail-0007-1@example.test".into()))
+                    .unwrap()
+                    .as_deref(),
+                Some(uid.as_str())
+            )
+        })
+    );
+    let keys = [MatterKey {
+        kind: KeyKind::Order,
+        value: "111-222-0000007".into(),
+    }];
+    eprintln!(
+        "keys: matters()+scan={:?}, matters_with_keys={:?}",
+        timed(7, &mut || {
+            assert!(store.matters().unwrap().iter().any(|r| r
+                .matter
+                .keys
+                .iter()
+                .any(|k| k == &keys[0])))
+        }),
+        timed(11, &mut || {
+            assert_eq!(store.matters_with_keys(&keys).unwrap().len(), 1)
+        })
+    );
+    let mail_key = "0007@example.test";
+    let identities = [
+        "stagecoach-mail-nobody@example.test".to_owned(),
+        "stagecoach-matter-nobody@example.test".to_owned(),
+        // The to-do Stagecoach created from that mail: `stagecoach-matter-<mail key>`.
+        uid.clone(),
+    ];
+    assert_eq!(identities[2], format!("stagecoach-matter-{mail_key}"));
+    // A mail with three parents names eight identities; the cost must not follow.
+    let mut thread = Vec::new();
+    for mid in ["a", "b", "c", mail_key] {
+        thread.push(format!("stagecoach-mail-{mid}"));
+        thread.push(format!("stagecoach-matter-{mid}"));
+    }
+    eprintln!(
+        "verified create ({} receipts): has_verified_todo_create(3 identities)={:?}, (8 identities)={:?}, (none)={:?}",
+        count * 3,
+        timed(11, &mut || {
+            assert!(store.has_verified_todo_create(&identities).unwrap())
+        }),
+        timed(11, &mut || {
+            assert!(store.has_verified_todo_create(&thread).unwrap())
+        }),
+        timed(11, &mut || {
+            assert!(!store.has_verified_todo_create(&thread[..6]).unwrap())
+        })
+    );
+}

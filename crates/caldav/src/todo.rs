@@ -80,9 +80,19 @@ pub fn todo(
     id: &str,
     zone: Option<&str>,
 ) -> Result<Event, CalendarError> {
+    todo_parsed(&object(raw)?, raw, calendar, id, zone)
+}
+
+/// [`todo`] over an object the caller already parsed (see [`calendar_object`]).
+pub(crate) fn todo_parsed(
+    object: &Parsed,
+    raw: &str,
+    calendar: &str,
+    id: &str,
+    zone: Option<&str>,
+) -> Result<Event, CalendarError> {
     nonempty(calendar)?;
     nonempty(id)?;
-    let object = object(raw)?;
     if object.events != 0 || object.journals != 0 {
         return Err(time::invalid(
             "object mixes components; only VEVENT and VTODO are understood",
@@ -110,14 +120,22 @@ pub fn overrides(
     calendar: &str,
     zone: Option<&str>,
 ) -> Result<Vec<Event>, CalendarError> {
-    let object = object(raw)?;
+    overrides_parsed(&object(raw)?, calendar, zone)
+}
+
+/// [`overrides`] over an object the caller already parsed (see [`calendar_object`]).
+pub(crate) fn overrides_parsed(
+    object: &Parsed,
+    calendar: &str,
+    zone: Option<&str>,
+) -> Result<Vec<Event>, CalendarError> {
     let master = master(&object.todos)?;
     let mut rest = Vec::new();
-    for (at, component) in object.todos.into_iter().enumerate() {
+    for (at, component) in object.todos.iter().enumerate() {
         if at == master {
             continue;
         }
-        let mut event = todo_item(&component, calendar, zone)?;
+        let mut event = todo_item(component, calendar, zone)?;
         // Overrides refine occurrences; they are not independently addressable items.
         event.source = None;
         rest.push(event);
@@ -155,27 +173,47 @@ fn master(todos: &[ical::parser::ical::component::IcalTodo]) -> Result<usize, Ca
     }
 }
 
-struct Parsed {
+/// One parsed iCalendar object: what its components are, and the ETag a test transport
+/// may carry as a property.
+pub(crate) struct Parsed {
     todos: Vec<ical::parser::ical::component::IcalTodo>,
     events: usize,
     journals: usize,
     revision: Option<String>,
 }
 
-pub(super) fn known_non_todo(raw: &str) -> bool {
-    use ical::parser::Component as _;
-    calendar_object(raw).is_ok_and(|c| {
-        c.todos.is_empty()
-            && !(c.events.is_empty() && c.journals.is_empty())
-            && c.events
+impl From<ical::parser::ical::component::IcalCalendar> for Parsed {
+    fn from(calendar: ical::parser::ical::component::IcalCalendar) -> Self {
+        Self {
+            todos: calendar.todos,
+            events: calendar.events.len(),
+            journals: calendar.journals.len(),
+            revision: calendar
+                .properties
                 .iter()
-                .map(|e| e.get_property("UID"))
-                .chain(c.journals.iter().map(|j| j.get_property("UID")))
-                .all(|p| {
-                    p.and_then(|p| p.value.as_deref())
-                        .is_some_and(|uid| !uid.trim().is_empty())
+                .find(|p| {
+                    p.name.eq_ignore_ascii_case("ETAG") || p.name.eq_ignore_ascii_case("X-ETAG")
                 })
-    })
+                .and_then(|p| p.value.clone()),
+        }
+    }
+}
+
+/// Whether a parsed object is a readable VEVENT or VJOURNAL: a to-do census skips it
+/// without counting it unreadable.
+pub(crate) fn is_known_non_todo(calendar: &ical::parser::ical::component::IcalCalendar) -> bool {
+    use ical::parser::Component as _;
+    calendar.todos.is_empty()
+        && !(calendar.events.is_empty() && calendar.journals.is_empty())
+        && calendar
+            .events
+            .iter()
+            .map(|e| e.get_property("UID"))
+            .chain(calendar.journals.iter().map(|j| j.get_property("UID")))
+            .all(|p| {
+                p.and_then(|p| p.value.as_deref())
+                    .is_some_and(|uid| !uid.trim().is_empty())
+            })
 }
 
 pub(super) fn calendar_object(
@@ -194,17 +232,7 @@ pub(super) fn calendar_object(
 }
 
 fn object(raw: &str) -> Result<Parsed, CalendarError> {
-    let calendar = calendar_object(raw)?;
-    Ok(Parsed {
-        todos: calendar.todos,
-        events: calendar.events.len(),
-        journals: calendar.journals.len(),
-        revision: calendar
-            .properties
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case("ETAG") || p.name.eq_ignore_ascii_case("X-ETAG"))
-            .and_then(|p| p.value.clone()),
-    })
+    Ok(calendar_object(raw)?.into())
 }
 
 /// Build the typed item from one parsed VTODO. The server object id and ETag are attached

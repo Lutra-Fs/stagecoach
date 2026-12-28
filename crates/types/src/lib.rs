@@ -581,6 +581,50 @@ pub trait Store {
         Ok(self.matters()?.into_iter().find(|r| r.matter.uid == uid))
     }
     fn matter_census(&self) -> anyhow_free::Result<matter::MatterCensus>;
+    /// The calendars the published census observed, by name, without its records.
+    fn matter_calendars(&self) -> anyhow_free::Result<std::collections::BTreeSet<String>> {
+        Ok(self.matter_census()?.calendars)
+    }
+    /// Records bound to one to-do, whatever their calendar. A binding recovered by
+    /// Stagecoach-ID keeps the matter's own uid, so the to-do uid is not always a matter uid.
+    fn matters_for_todo(&self, todo_uid: &str) -> anyhow_free::Result<Vec<matter::Record>> {
+        Ok(self
+            .matters()?
+            .into_iter()
+            .filter(|r| r.todo_uid() == todo_uid)
+            .collect())
+    }
+    /// The matter carrying this mail as linked evidence, if any, whatever its state.
+    fn matter_for_mail(&self, key: &MailKey) -> anyhow_free::Result<Option<String>> {
+        Ok(self
+            .matters()?
+            .into_iter()
+            .find(|r| r.matter.mails.iter().any(|m| &m.key == key))
+            .map(|r| r.matter.uid))
+    }
+    /// Every matter carrying any of these keys, as (uid, state).
+    fn matters_with_keys(
+        &self,
+        keys: &[matter::MatterKey],
+    ) -> anyhow_free::Result<Vec<(String, matter::State)>> {
+        Ok(self
+            .matters()?
+            .into_iter()
+            .filter(|r| r.matter.keys.iter().any(|k| keys.contains(k)))
+            .map(|r| (r.matter.uid, r.matter.state))
+            .collect())
+    }
+    /// Whether Stagecoach created a to-do with one of these uids and that create stands
+    /// (applied, not undone, not rejected): mail of that thread may still be adopted by it.
+    fn has_verified_todo_create(&self, uids: &[String]) -> anyhow_free::Result<bool> {
+        Ok(self.matter_history_calendar_changes(&[])?.iter().any(|c| {
+            c.operation == "create"
+                && !c.rejected
+                && c.undone_by.is_none()
+                && c.proposed.as_ref().is_some_and(|p| p.event.component == calendar::Component::Todo)
+                && matches!(&c.mutation, Some(calendar::CalendarMutation::Applied { event: Some(event), .. }) if uids.contains(&event.uid))
+        }))
+    }
     /// Publish observed records and their calendar scope as one offline snapshot.
     fn publish_matter_census(
         &self,

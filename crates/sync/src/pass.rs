@@ -34,7 +34,7 @@ impl Pass<'_> {
     pub fn execute(
         &self,
         cfg: &Config,
-        classifier: Result<Option<Box<dyn Judge>>, String>,
+        classifier: Result<Option<Box<dyn Judge + Send + Sync>>, String>,
         dry: bool,
         matters: impl FnOnce(&mut Report) -> Result<(), String>,
     ) -> Report {

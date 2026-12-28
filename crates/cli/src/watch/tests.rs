@@ -128,25 +128,64 @@ fn phone_completion_clears_question_once_and_archives_only_safe_mail() {
     }
 }
 
-fn judgment(mut cfg: Config, kind: Kind) -> (Reducer, FakeMail, Message, Verdict) {
-    use stagecoach_caldav::testing::FakeCalendar;
+fn judgment(cfg: Config, kind: Kind) -> (Reducer, FakeMail, Message, Verdict) {
+    let m = message("judged", &[]);
+    judged(cfg, kind, m, lists(vec![]))
+}
+/// A mail in Inbox from `example.test`, answering the given parents.
+fn message(id: &str, parents: &[&str]) -> Message {
+    let references = parents
+        .iter()
+        .map(|parent| format!("References: <{parent}@example.test>\r\n"))
+        .collect::<String>();
+    imap::parse(
+        format!("Message-ID: <{id}@example.test>\r\n{references}Subject: Test\r\n\r\nBody")
+            .as_bytes(),
+        INBOX,
+        1,
+        true,
+        false,
+    )
+    .unwrap()
+}
+/// One plain open to-do of the Tasks list.
+fn todo(uid: &str) -> Event {
+    stagecoach_caldav::todo::todo(
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:{uid}\r\nSUMMARY:Pay\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+        )
+        .as_str(),
+        "Tasks",
+        &format!("{uid}.ics"),
+        Some("UTC"),
+    )
+    .unwrap()
+}
+/// The two configured lists as a fixture calendar holding these items.
+fn lists(events: Vec<Event>) -> stagecoach_caldav::testing::FakeCalendar {
     use stagecoach_types::calendar::Calendar;
-    let store = SqliteStore::in_memory().unwrap();
     let calendars = ["Tasks", "Waiting"].map(|id| Calendar {
         id: id.into(),
         name: id.into(),
         components: None,
         timezone: None,
     });
-    let cal = FakeCalendar::new(calendars.to_vec(), vec![]);
-    let m = imap::parse(
-        b"Message-ID: <judged@example.test>\r\nSubject: Test\r\n\r\nBody",
-        INBOX,
-        1,
-        true,
-        false,
-    )
-    .unwrap();
+    stagecoach_caldav::testing::FakeCalendar::new(calendars.to_vec(), events)
+}
+/// A calendar that refuses every call, so a census cannot go unnoticed.
+fn refusing() -> stagecoach_caldav::testing::FakeCalendar {
+    let mut cal = lists(vec![]);
+    cal.failing = true;
+    cal
+}
+/// One mail in Inbox and a verdict for it, over the given calendar.
+fn judged(
+    mut cfg: Config,
+    kind: Kind,
+    m: Message,
+    cal: stagecoach_caldav::testing::FakeCalendar,
+) -> (Reducer, FakeMail, Message, Verdict) {
+    let store = SqliteStore::in_memory().unwrap();
     let key = m.envelope.key.clone();
     let mail = FakeMail::new([m.clone()]);
     let core = Arc::new(
@@ -380,4 +419,221 @@ fn watch_auto_move_failure_keeps_the_judgment_and_the_mail_in_inbox() {
         assert!(store.open_intents().unwrap().is_empty(), "{fault:?}");
         assert!(mail.find(INBOX, &v.key).unwrap().is_some(), "{fault:?}");
     }
+}
+
+#[test]
+fn disposable_mail_is_filed_without_consulting_the_calendar() {
+    use stagecoach_types::calendar::*;
+    // Promotions, newsletters and notices neither create a to-do nor join a matter: their
+    // verdict is published and they are filed with the calendar never read. The fixture
+    // refuses every call, so a census would fail the event.
+    for kind in [Kind::OptionalReading, Kind::Reference] {
+        let (r, mail, m, v) = judged(config(), kind, message("promo", &[]), refusing());
+        apply_judgment(&r, m, &v);
+        let store = r.core.store();
+        assert!(mail.find(ARCHIVE, &v.key).unwrap().is_some(), "{kind:?}");
+        assert_eq!(store.recent_moves(10).unwrap()[0].via, "watch");
+        assert!(!reviews::pending(store).unwrap().contains(&v.key));
+    }
+    // A mail that could not be judged is published the same way and stays put.
+    let (r, mail, m, mut v) = judged(
+        config(),
+        Kind::Reference,
+        message("broken", &[]),
+        refusing(),
+    );
+    v.body = VerdictBody::Unjudgeable {
+        error: "unreadable".into(),
+        fail_count: 1,
+        retry_after: 0,
+    };
+    r.reduce(DomainEvent::MailJudged(Box::new((m, v.clone(), None))))
+        .unwrap();
+    assert_eq!(r.core.store().verdict(&v.key).unwrap(), Some(v.clone()));
+    assert!(r
+        .core
+        .store()
+        .pending_matter_inputs()
+        .unwrap()
+        .next()
+        .is_none());
+    assert!(mail.find(INBOX, &v.key).unwrap().is_some());
+    assert!(mail.find(ARCHIVE, &v.key).unwrap().is_none());
+
+    // Whatever needs the calendar does consult it, and here that fails the event before
+    // anything is published: a step to create, an event candidate, a known thread, and a
+    // to-do Stagecoach created earlier that no record has adopted yet.
+    for case in ["step", "event", "thread", "card"] {
+        let mut cfg = config();
+        if case == "event" {
+            cfg.calendar.as_mut().unwrap().event_calendar = Some("Events".into());
+        }
+        let parents: &[&str] = if matches!(case, "thread" | "card") {
+            &["parent"]
+        } else {
+            &[]
+        };
+        let (r, _, m, mut v) = judged(cfg, Kind::UserAction, message("reply", parents), refusing());
+        let store = r.core.store();
+        if case != "step" {
+            let VerdictBody::Judged { kind, events, .. } = &mut v.body else {
+                unreachable!()
+            };
+            *kind = Kind::Reference;
+            if case == "event" {
+                events.push(MailEventCandidate {
+                    title: "Dentist".into(),
+                    start: "2030-01-01".into(),
+                    end: None,
+                    location: None,
+                    confirmed: false,
+                    has_attendees: false,
+                    change_kind: EventChangeKind::Create,
+                });
+            }
+        }
+        if case == "thread" {
+            let row = stagecoach_matters::live::new_record(
+                todo("ask"),
+                MatterKind::UserAction,
+                vec![stagecoach_matters::MatterKey {
+                    kind: stagecoach_matters::KeyKind::Mid,
+                    value: "parent@example.test".into(),
+                }],
+            );
+            store
+                .publish_matter_census(std::slice::from_ref(&row), &["Tasks".into()].into())
+                .unwrap();
+        }
+        if case == "card" {
+            // The stored intent carries no source, so the fixture drops it too.
+            let mut item = stagecoach_caldav::todo::todo(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:stagecoach-mail-parent@example.test\r\nSUMMARY:Card\r\nEND:VTODO\r\nEND:VCALENDAR\r\n",
+                "Tasks",
+                "card.ics",
+                Some("UTC"),
+            )
+            .unwrap();
+            item.source = None;
+            let mut create = CalendarChange {
+                matter_edit: false,
+                matter_origin: None,
+                transfer_matter: None,
+                restore_origin: None,
+                at: None,
+                set_id: None,
+                id: 0,
+                calendar: "Tasks".into(),
+                operation: "create".into(),
+                before: None,
+                proposed: Some(CalendarSnapshot {
+                    event: item.clone(),
+                    source: "BEGIN:VCALENDAR".into(),
+                }),
+                mutation: None,
+                undo: None,
+                reverses: None,
+                undone_by: None,
+                rejected: false,
+            };
+            create.id = store.begin_calendar(&create).unwrap();
+            create.mutation = Some(CalendarMutation::Applied {
+                object_id: "card.ics".into(),
+                event: Some(item),
+            });
+            store.finish_calendar(&create).unwrap();
+        }
+        let refused = r
+            .reduce(DomainEvent::MailJudged(Box::new((m, v.clone(), None))))
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("fixture outage"),
+            "{case}: {refused}"
+        );
+        assert_eq!(store.verdict(&v.key).unwrap(), None, "{case}");
+        assert!(
+            !store
+                .recent_moves(10)
+                .unwrap()
+                .iter()
+                .any(|m| m.key == v.key),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn unlinked_calendar_and_mail_events_skip_the_census() {
+    // Nothing in the store refers to these, so no census is taken: the refusing fixture
+    // fails every event that still opened a session.
+    let (r, mail, _, _) = judged(config(), Kind::Reference, message("x", &[]), refusing());
+    let store = r.core.store();
+    mail.insert(
+        imap::parse(
+            b"Message-ID: <unlinked@example.test>\r\nSubject: Test\r\n\r\nBody",
+            ARCHIVE,
+            7,
+            true,
+            false,
+        )
+        .unwrap(),
+    );
+    r.reduce(DomainEvent::MailMovedOrDeleted(MailKey(
+        "unlinked@example.test".into(),
+    )))
+    .unwrap();
+    r.reduce(DomainEvent::TodoDeletedOnPhone("unknown".into()))
+        .unwrap();
+    let reply = imap::parse(
+        b"Message-ID: <reply@example.test>\r\nIn-Reply-To: <nobody@example.test>\r\nSubject: Re: Test\r\n\r\nBody",
+        "Sent",
+        1,
+        true,
+        false,
+    )
+    .unwrap();
+    r.reduce(DomainEvent::SentMailObserved(Box::new(reply.clone())))
+        .unwrap();
+    // The sent header is cached; nothing else happened.
+    assert!(store.sent_header(&reply.envelope.key).unwrap().is_some());
+    assert!(store.matters().unwrap().is_empty());
+    assert!(store.calendar_changes().unwrap().is_empty());
+
+    // A sent reply into an open matter's thread is linked to it.
+    let item = todo("step");
+    let row = stagecoach_matters::live::new_record(
+        item.clone(),
+        MatterKind::UserAction,
+        vec![stagecoach_matters::MatterKey {
+            kind: stagecoach_matters::KeyKind::Mid,
+            value: "ask@example.test".into(),
+        }],
+    );
+    let (r, _, _, _) = judged(
+        config(),
+        Kind::Reference,
+        message("x", &[]),
+        lists(vec![item.clone()]),
+    );
+    let store = r.core.store();
+    store
+        .publish_matter_census(std::slice::from_ref(&row), &["Tasks".into()].into())
+        .unwrap();
+    let reply = imap::parse(
+        b"Message-ID: <answer@example.test>\r\nIn-Reply-To: <ask@example.test>\r\nReferences: <ask@example.test>\r\nSubject: Re: Pay\r\n\r\nDone",
+        "Sent",
+        2,
+        true,
+        false,
+    )
+    .unwrap();
+    r.reduce(DomainEvent::SentMailObserved(Box::new(reply)))
+        .unwrap();
+    let linked = store.matter(&item.uid).unwrap().unwrap();
+    assert_eq!(linked.matter.mails.len(), 1);
+    assert!(linked
+        .matter
+        .keys
+        .iter()
+        .any(|k| k.value == "answer@example.test"));
 }

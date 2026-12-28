@@ -791,6 +791,29 @@ impl Store for SqliteStore {
     fn matter_census(&self) -> Result<matter::MatterCensus> {
         matter_store::census(&mut *self.db()?)
     }
+    fn matter_calendars(&self) -> Result<std::collections::BTreeSet<String>> {
+        matter_store::list_scope(&*self.db()?)
+    }
+    fn matters_for_todo(&self, todo_uid: &str) -> Result<Vec<matter::Record>> {
+        let records = matter_store::matters_for_todo(&mut *self.db()?, todo_uid)?;
+        // The SQL narrows; the record's own binding decides.
+        Ok(records
+            .into_iter()
+            .filter(|r| r.todo_uid() == todo_uid)
+            .collect())
+    }
+    fn matter_for_mail(&self, key: &MailKey) -> Result<Option<String>> {
+        matter_store::matter_for_mail(&*self.db()?, key)
+    }
+    fn matters_with_keys(
+        &self,
+        keys: &[matter::MatterKey],
+    ) -> Result<Vec<(String, matter::State)>> {
+        matter_store::matters_with_keys(&*self.db()?, keys)
+    }
+    fn has_verified_todo_create(&self, uids: &[String]) -> Result<bool> {
+        matter_store::has_verified_todo_create(&*self.db()?, uids)
+    }
     fn publish_matter_census(
         &self,
         records: &[matter::Record],

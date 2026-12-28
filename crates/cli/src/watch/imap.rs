@@ -13,7 +13,7 @@ use tokio_rustls::{
     TlsConnector,
 };
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct Cursor {
     uidvalidity: u32,
     known_uids: BTreeMap<u32, Option<MailKey>>,
@@ -24,6 +24,49 @@ struct Cursor {
     displaced: BTreeSet<MailKey>,
 }
 
+/// Files, SQLite and MIME parsing run off the runtime's two worker threads; only the IMAP
+/// stream is driven from them.
+async fn offload<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    spawn_blocking(f)
+        .await
+        .map_err(|_| anyhow::anyhow!("watch worker stopped"))?
+}
+
+/// One fetched row, copied out of the stream so a blocking worker can parse it.
+struct Fetched {
+    uid: u32,
+    bytes: Vec<u8>,
+    seen: bool,
+    flagged: bool,
+}
+
+/// Header peeks of one chunk: mail whose verdict is already final is known at once, the
+/// rest need their bodies. One blocking hop answers a whole chunk.
+#[derive(Default)]
+struct Peeks {
+    judged: Vec<(u32, MailKey)>,
+    need_body: Vec<u32>,
+}
+
+fn peeked(store: &dyn Store, folder: &str, fetched: Vec<Fetched>) -> Result<Peeks> {
+    let mut peeks = Peeks::default();
+    for row in fetched {
+        let Ok(peek) = parse(&row.bytes, folder, row.uid, row.seen, row.flagged) else {
+            peeks.need_body.push(row.uid);
+            continue;
+        };
+        if store
+            .verdict(&peek.envelope.key)?
+            .is_some_and(|v| matches!(v.body, VerdictBody::Judged { .. }))
+        {
+            peeks.judged.push((row.uid, peek.envelope.key));
+        } else {
+            peeks.need_body.push(row.uid);
+        }
+    }
+    Ok(peeks)
+}
+
 pub(super) struct MailFeeder {
     pub cfg: Arc<Config>,
     pub core: Arc<Core>,
@@ -32,6 +75,31 @@ pub(super) struct MailFeeder {
 }
 
 impl MailFeeder {
+    async fn load_cursor(&self, key: &str) -> Result<Cursor> {
+        let core = self.core.clone();
+        let key = key.to_owned();
+        offload(move || load::<Cursor>(core.store(), &key)).await
+    }
+    async fn save_cursor(&self, key: &str, cursor: &Cursor) -> Result<()> {
+        let core = self.core.clone();
+        let key = key.to_owned();
+        let cursor = cursor.clone();
+        offload(move || save(core.store(), &key, &cursor)).await
+    }
+    /// Uids whose mail was accepted into the queue but never published, for restart recovery.
+    async fn unjudged(&self, known: Vec<(u32, MailKey)>) -> Result<Vec<u32>> {
+        let core = self.core.clone();
+        offload(move || {
+            let mut missing = Vec::new();
+            for (uid, key) in known {
+                if core.store().verdict(&key)?.is_none() {
+                    missing.push(uid)
+                }
+            }
+            Ok(missing)
+        })
+        .await
+    }
     pub async fn run(self) {
         let cfg = self.cfg.mail.as_ref().unwrap();
         let io_timeout = Duration::from_secs(cfg.timeout_seconds);
@@ -73,7 +141,8 @@ impl MailFeeder {
         let cfg = self.cfg.mail.as_ref().unwrap();
         let io_timeout = Duration::from_secs(cfg.timeout_seconds);
         let folder = if self.sent { cfg.sent.as_str() } else { INBOX };
-        let (user, password) = secret(&cfg.secret_file)?;
+        let secret_file = cfg.secret_file.clone();
+        let (user, password) = offload(move || Ok(secret(&secret_file)?)).await?;
         let key = format!("watch.imap.{}.{}", cfg.imap_host, folder);
         let (mut session, validity) = timeout(io_timeout, async {
             let mut client = Client::new(stream);
@@ -91,18 +160,28 @@ impl MailFeeder {
             ))
         })
         .await??;
-        let mut cursor = load::<Cursor>(self.core.store(), &key)?;
+        let mut cursor = self.load_cursor(&key).await?;
         let unsolicited = session.unsolicited_responses.clone();
         loop {
             // The next search covers updates already received. Anything later,
             // including during IDLE setup, must trigger another comparison.
             while unsolicited.try_recv().is_ok() {}
             let remote = timeout(io_timeout, session.uid_search("ALL")).await??;
-            let flagged = timeout(io_timeout, session.uid_search("FLAGGED")).await??;
+            // Sent is evidence, never filed: no FLAGGED search there.
+            let flagged = if self.sent {
+                BTreeSet::new()
+            } else {
+                timeout(io_timeout, session.uid_search("FLAGGED"))
+                    .await??
+                    .into_iter()
+                    .collect()
+            };
             let reset = cursor.uidvalidity != validity;
+            // The cursor is written back only when it no longer matches its saved form.
+            let saved = cursor.clone();
             let mut next = Cursor {
                 uidvalidity: validity,
-                flagged: flagged.into_iter().collect(),
+                flagged,
                 ..Default::default()
             };
             next.displaced = std::mem::take(&mut cursor.displaced);
@@ -113,15 +192,16 @@ impl MailFeeder {
             // Classification is asynchronous. On daemon restart, recover mail
             // that was accepted into the queue but never published.
             if *recovering && !self.sent && !reset {
-                let mut missing = vec![];
-                for (&uid, k) in &cursor.known_uids {
-                    if let Some(k) = k {
-                        if remote.contains(&uid) && self.core.store().verdict(k)?.is_none() {
-                            missing.push(uid)
-                        }
-                    }
-                }
-                for uid in missing {
+                let known: Vec<_> = cursor
+                    .known_uids
+                    .iter()
+                    .filter_map(|(&uid, key)| {
+                        key.as_ref()
+                            .filter(|_| remote.contains(&uid))
+                            .map(|key| (uid, key.clone()))
+                    })
+                    .collect();
+                for uid in self.unjudged(known).await? {
                     cursor.known_uids.remove(&uid);
                 }
             }
@@ -169,6 +249,7 @@ impl MailFeeder {
                         ),
                     )
                     .await??;
+                    let mut fetched = Vec::new();
                     while let Some(row) = timeout(io_timeout, rows.try_next()).await?? {
                         let Some(uid) = row.uid.filter(|u| chunk.contains(u)) else {
                             continue;
@@ -177,25 +258,24 @@ impl MailFeeder {
                             need_body.push(uid);
                             continue;
                         };
-                        if let Ok(peek) = parse(
-                            bytes,
-                            folder,
+                        fetched.push(Fetched {
                             uid,
-                            row.flags().any(|f| f == Flag::Seen),
-                            next.flagged.contains(&uid),
-                        ) {
-                            let mail_key = peek.envelope.key;
-                            if self
-                                .core
-                                .store()
-                                .verdict(&mail_key)?
-                                .is_some_and(|v| matches!(v.body, VerdictBody::Judged { .. }))
-                            {
-                                next.known_uids.insert(uid, Some(mail_key));
-                                continue;
-                            }
-                        }
-                        need_body.push(uid);
+                            bytes: bytes.to_vec(),
+                            seen: row.flags().any(|f| f == Flag::Seen),
+                            flagged: next.flagged.contains(&uid),
+                        });
+                    }
+                    // One blocking hop answers every peek of the chunk.
+                    let at = folder.to_owned();
+                    let peeks = if fetched.is_empty() {
+                        Peeks::default()
+                    } else {
+                        let core = self.core.clone();
+                        offload(move || peeked(core.store(), &at, fetched)).await?
+                    };
+                    need_body.extend(peeks.need_body);
+                    for (uid, mail_key) in peeks.judged {
+                        next.known_uids.insert(uid, Some(mail_key));
                     }
                 }
             }
@@ -218,13 +298,23 @@ impl MailFeeder {
                     let Some(bytes) = row.body().or_else(|| row.header()) else {
                         continue;
                     };
-                    let m = parse(
-                        bytes,
-                        folder,
+                    let fetched = Fetched {
                         uid,
-                        row.flags().any(|f| f == Flag::Seen),
-                        next.flagged.contains(&uid),
-                    )?;
+                        bytes: bytes.to_vec(),
+                        seen: row.flags().any(|f| f == Flag::Seen),
+                        flagged: next.flagged.contains(&uid),
+                    };
+                    let at = folder.to_owned();
+                    let m = offload(move || {
+                        Ok(parse(
+                            &fetched.bytes,
+                            &at,
+                            fetched.uid,
+                            fetched.seen,
+                            fetched.flagged,
+                        )?)
+                    })
+                    .await?;
                     let mail_key = m.envelope.key.clone();
                     let accepted = emit(
                         &self.tx,
@@ -238,7 +328,7 @@ impl MailFeeder {
                     if accepted.is_err() {
                         // A saturated judge queue must not replay every earlier
                         // chunk on reconnect. Never checkpoint the refused UID.
-                        save(self.core.store(), &key, &next)?;
+                        self.save_cursor(&key, &next).await?;
                         accepted?;
                     }
                     next.known_uids.insert(uid, Some(mail_key));
@@ -251,7 +341,10 @@ impl MailFeeder {
                 }
                 next.displaced.clear();
             }
-            save(self.core.store(), &key, &next)?;
+            // Every IDLE timeout without a mailbox change lands here with the same cursor.
+            if next != saved {
+                self.save_cursor(&key, &next).await?;
+            }
             cursor = next;
             if cursor.known_uids.len() != remote.len() {
                 // A UID vanished during FETCH. A new search disambiguates it.
@@ -308,7 +401,9 @@ mod tests {
             if cmd.starts_with("LOGIN ") {
             } else if cmd.starts_with("EXAMINE ") {
                 reply = "* 1 EXISTS\r\n* OK [UIDVALIDITY 42] stable\r\n".into();
-            } else if matches!(cmd, "UID SEARCH ALL" | "UID SEARCH FLAGGED") {
+            } else if cmd == "UID SEARCH ALL" || cmd == "UID SEARCH FLAGGED" {
+                // Sent is evidence, never filed: its feeder must not ask for flags.
+                assert!(cmd == "UID SEARCH ALL" || !sent, "FLAGGED search on Sent");
                 reply = format!("* SEARCH {uid}\r\n");
             } else if cmd.starts_with("UID FETCH ") {
                 assert!(!woke && cmd.contains("BODY.PEEK["));

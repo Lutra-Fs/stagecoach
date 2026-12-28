@@ -435,7 +435,10 @@ impl Config {
         Ok(())
     }
 
-    pub fn judge(&self) -> Result<Option<Box<dyn stagecoach_types::Judge>>, String> {
+    /// Built once per run: the judge reads and hashes the policy and validates the key file,
+    /// then keeps its HTTP connection pool open for every judgment. The key itself is
+    /// re-read per request, so rotations still apply.
+    pub fn judge(&self) -> Result<Option<Box<dyn stagecoach_types::Judge + Send + Sync>>, String> {
         let Some(c) = &self.classifier else {
             return Ok(None);
         };
@@ -460,15 +463,17 @@ impl Config {
                 )?;
                 return Ok(Some(
                     Box::new(stagecoach_judge::CascadeJudge::new(decider, judge))
-                        as Box<dyn stagecoach_types::Judge>,
+                        as Box<dyn stagecoach_types::Judge + Send + Sync>,
                 ));
             }
-            Ok(Some(Box::new(judge) as Box<dyn stagecoach_types::Judge>))
+            Ok(Some(
+                Box::new(judge) as Box<dyn stagecoach_types::Judge + Send + Sync>
+            ))
         })
         .map_err(|error| error.to_string())
     }
 
-    pub fn scorer(&self) -> Box<dyn stagecoach_types::Scorer> {
+    pub fn scorer(&self) -> Box<dyn stagecoach_types::Scorer + Send + Sync> {
         match &self.scorer {
             None => Box::new(crate::DisabledScorer),
             Some(c) => Box::new(stagecoach_judge::JevScorer::new(
