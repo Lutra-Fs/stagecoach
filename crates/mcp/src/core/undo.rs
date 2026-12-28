@@ -123,6 +123,59 @@ fn undo_move(
     })
 }
 
+fn undo_move_batch(
+    mail: &Mutex<Box<dyn MailBackend + Send>>,
+    store: &dyn Store,
+    folders: &[String],
+    moves: &[core::MoveRecord],
+    ctx: &Ctx,
+) -> Result<Result<(), String>, FunctionError> {
+    let mail = failed(mail.lock())?;
+    let mut to_undo: Vec<core::MoveRecord> = Vec::with_capacity(moves.len());
+    let mut trailing_uncertain: Option<String> = None;
+    for row in moves {
+        let m = failed(store.get_move(row.id))?.ok_or(FunctionError::OperationFailed)?;
+        match settled_move(&m) {
+            Some(Ok(())) => continue,
+            Some(Err(reason)) => {
+                trailing_uncertain = Some(reason);
+                break;
+            }
+            None => to_undo.push(m),
+        }
+    }
+    if !to_undo.is_empty() {
+        let ids: Vec<i64> = to_undo.iter().map(|m| m.id).collect();
+        let mover =
+            Mover::new(&**mail, store, folders.iter().cloned()).with_set(Some(&ctx.set_id), None);
+        match mover.undo_batch(&ids, ctx.via()) {
+            Ok(outcomes) => {
+                for (m, o) in to_undo.iter().zip(&outcomes) {
+                    if o.state != core::MoveState::Executed {
+                        return Ok(Err(format!("mail {} could not be moved back", m.key.0)));
+                    }
+                }
+                if outcomes.len() < to_undo.len() {
+                    return Ok(Err(format!(
+                        "mail {} could not be moved back",
+                        to_undo[outcomes.len()].key.0
+                    )));
+                }
+            }
+            Err(_) => {
+                return Ok(Err(format!(
+                    "mail {} could not be moved back",
+                    to_undo[0].key.0
+                )));
+            }
+        }
+    }
+    Ok(match trailing_uncertain {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    })
+}
+
 pub(super) fn walk(
     calendar: Option<&crate::calendar::Backend>,
     lists: &crate::calendar::Lists,
@@ -169,14 +222,41 @@ pub(super) fn walk(
     };
     let mut stop: Option<String> = None;
     let mut irreversible: Vec<String> = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        // One outcome per row. Ok = this row is settled and needs nothing. `Err(reason)`
-        // = the walk stops here: this row's outcome cannot be established, or a reversal
-        // it attempted was refused or itself became uncertain.
+    let mut index = 0;
+    while index < rows.len() {
+        let row = &rows[index];
+        let mut advance = 1;
+        // One outcome per row (or contiguous reversible move batch). Ok = this row is
+        // settled and needs nothing. `Err(reason)` = the walk stops here: this row's
+        // outcome cannot be established, or a reversal it attempted was refused or itself
+        // became uncertain.
         let step: Result<(), String> = match row {
             core::ChangeRecord::Move(m) => {
-                let m = failed(store.get_move(m.id))?.ok_or(FunctionError::OperationFailed)?;
-                undo_move(mail, store, folders, &m, ctx)?
+                let first = failed(store.get_move(m.id))?.ok_or(FunctionError::OperationFailed)?;
+                if let Some(outcome) = settled_move(&first) {
+                    outcome
+                } else {
+                    let mut batch = vec![first];
+                    let mut seen_keys = std::collections::HashSet::new();
+                    seen_keys.insert(batch[0].key.clone());
+                    for next_row in &rows[index + 1..] {
+                        let core::ChangeRecord::Move(next) = next_row else {
+                            break;
+                        };
+                        let fresh = failed(store.get_move(next.id))?
+                            .ok_or(FunctionError::OperationFailed)?;
+                        if settled_move(&fresh).is_some()
+                            || fresh.from != batch[0].from
+                            || fresh.to != batch[0].to
+                            || !seen_keys.insert(fresh.key.clone())
+                        {
+                            break;
+                        }
+                        batch.push(fresh);
+                    }
+                    advance = batch.len();
+                    undo_move_batch(mail, store, folders, &batch, ctx)?
+                }
             }
             core::ChangeRecord::Calendar(c) => {
                 let c =
@@ -302,6 +382,7 @@ pub(super) fn walk(
             stop = Some(reason);
             break;
         }
+        index += advance;
     }
     Ok(Walk { stop, irreversible })
 }
