@@ -19,28 +19,37 @@ const OPERATIONS: Record<string, Key> = {
 const kind = (id: string): Key =>
   id.startsWith("matters-") ? "Matter updated" : id.startsWith("events-") ? "Calendar change"
   : id.startsWith("local-") || id.startsWith("move-") ? "Mail moves" : "Change";
+let editIds = 0;
 /** Recent change sets, one change set, or one item waiting for confirmation. */
 export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?: string): void {
   const show = async (v: View, args: Data, nextFocus?: string): Promise<void> => changes(root, await v.call("changes", args), bridge, nextFocus);
   const v = new View(root, bridge, data, focusKey), t = v.t;
   const minutes = (epoch: number) => Math.max(0, Math.ceil((epoch * 1000 - Date.now()) / 60000));
+  const pendingContext = (p: Data, index: number, total: number, expiry = "") => {
+    if (p.subject) return p.subject;
+    const base = t("Waiting for your confirmation");
+    const extra = [total > 1 ? t("{0} of {1}", index + 1, total) : "", expiry].filter(Boolean).join(" · ");
+    return extra ? `${base} · ${extra}` : base;
+  };
   try {
   if (data.sets) {
     const waiting = items(data.pending), sets = items<ChangeSetRef>(data.sets);
     v.heading(sets.length || waiting.length ? t("Recent changes") : t("No recent changes"));
-    for (const p of waiting) {
+    for (const [i, p] of waiting.entries()) {
       const row = v.add(root, "article", "", "row");
       const main = v.add(row, "div", "", "grow");
       v.add(main, "span", t("Waiting for your confirmation"), "subject");
-      if (p.expires_at) v.add(main, "p", t("Expires in {0} min", minutes(p.expires_at)), "meta");
-      v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary");
+      const expiry = p.expires_at ? t("Expires in {0} min", minutes(p.expires_at)) : "";
+      if (expiry) v.add(main, "p", expiry, "meta");
+      v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(p, i, waiting.length, expiry)));
     }
     for (const set of v.full ? sets : sets.slice(0, 4)) {
       const id = set.set_id, row = v.add(root, "article", "", "row");
       const main = v.add(row, "div", "", "grow");
-      v.add(main, "span", set.label || t(kind(id)), "subject");
+      const subject = set.label || t(kind(id));
+      v.add(main, "span", subject, "subject");
       if (set.at) v.add(main, "p", v.when(set.at), "meta");
-      if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }));
+      if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }), "", undefined, t("{0}: {1}", t("Review"), subject));
     }
     if (v.full) {
       v.more(root, data.pending, t("More"), "pending", () => changes(root, data, bridge), "changes:more:pending");
@@ -75,10 +84,12 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
       });
     }
   } else if (data.incomplete) v.say(t("Some of this did not finish. Check the changes before trying again."), true);
-  for (const p of items(data.pending)) {
+  const pending = items(data.pending);
+  for (const [i, p] of pending.entries()) {
     const row = v.add(root, "article", "", "row");
     v.add(v.add(row, "div", "", "grow"), "span", t("Waiting for your confirmation"), "subject");
-    v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary");
+    const expiry = p.expires_at ? t("Expires in {0} min", minutes(p.expires_at)) : "";
+    v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(p, i, pending.length, expiry)));
   }
   const runUndo = async (args: Data) => {
     const r = await v.call("act", args);
@@ -90,20 +101,22 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
   };
   for (const m of items(data.changes)) {
     const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
-    v.add(main, "span", m.label ?? m.subject ?? t("Mail moves"), "subject");
+    const subject = m.label || m.subject || t("Mail moves");
+    v.add(main, "span", subject, "subject");
     v.add(main, "p", `${m.from} → ${m.to}`, "meta");
     v.state(row, m.undone_by ? "undone" : m.state);
     if (v.full && m.id && m.state === "executed" && !m.undone_by && !m.reverses)
-      v.button(row, t("Undo"), () => runUndo({ action: "undo_item", move_id: m.id }));
+      v.button(row, t("Undo"), () => runUndo({ action: "undo_item", move_id: m.id }), "", undefined, t("{0}: {1}", t("Undo"), subject));
   }
   v.more(root, data.changes, t("More"), "changes", redraw, "changes:more:changes");
   for (const c of items(data.calendar)) {
     const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
-    v.add(main, "span", c.subject || t("Calendar change"), "subject");
+    const subject = c.subject || t("Calendar change");
+    v.add(main, "span", subject, "subject");
     v.add(main, "p", [t(OPERATIONS[c.operation] ?? "updated"), c.calendar].filter(Boolean).join(" · "), "meta");
     v.state(row, c.undone_by ? "undone" : c.state);
     if (v.full && c.change_id && c.undo_available)
-      v.button(row, t("Undo"), () => runUndo({ action: "undo_item", change_id: c.change_id }));
+      v.button(row, t("Undo"), () => runUndo({ action: "undo_item", change_id: c.change_id }), "", undefined, t("{0}: {1}", t("Undo"), subject));
   }
   v.more(root, data.calendar, t("More"), "calendar", redraw, "changes:more:calendar");
   // A proposal too large for its page arrives as a shell first and whole later; the whole row replaces the shell.
@@ -175,7 +188,7 @@ function item(v: View, data: Data, refresh: (focusKey?: string) => Promise<void>
           : { action: "undo", set_id: data.set_id },
       );
       await refresh();
-    });
+    }, "", undefined, t("{0}: {1}", t("Undo"), data.subject || t(data.kind === "event" ? "Calendar change" : "Draft")));
   if (data.state !== "pending") return;
   // Nothing irreversible is confirmed from a part of it: the complete To, Subject, body and event details first.
   const missing = needs.filter((k) => !data[k]);
@@ -243,11 +256,16 @@ function item(v: View, data: Data, refresh: (focusKey?: string) => Promise<void>
   if (v.full && data.editable !== false && data.kind !== "event" && !data.truncated && !data.body_next)
     v.button(bar, t("Edit"), () => {
       bar.replaceChildren();
+      const id = `edit-message-${++editIds}`;
+      const label = document.createElement("label");
+      label.className = "field-label";
+      label.htmlFor = id;
+      label.textContent = t("Message");
       const box = document.createElement("textarea");
+      box.id = id;
       box.value = data.body ?? "";
-      box.setAttribute("aria-label", t("Edit"));
       v.focusKey(box, "changes:edit-box");
-      bar.before(box);
+      bar.before(label, box);
       box.focus();
       v.button(bar, t("Save"), () => apply("edit", box.value, "changes:edit"), "primary", "changes:save");
       v.button(bar, t("Cancel"), () => refresh("changes:edit"), "", "changes:cancel");
