@@ -5242,3 +5242,357 @@ fn benchmark_calendar_changes_scaling_2k_10k_50k() {
         );
     }
 }
+
+#[test]
+fn batched_verdicts_and_hands_off_keys_match_single_key_lookups() {
+    let store = SqliteStore::in_memory().unwrap();
+
+    // Empty inputs return empty collections immediately.
+    assert!(store.verdicts(&[]).unwrap().is_empty());
+    assert!(store.hands_off_keys(&[]).unwrap().is_empty());
+
+    // Populate > 500 keys (1,250 keys) with historical verdict rows, missing keys, and hands-off flags.
+    let total = 1_250usize;
+    let mut query_keys = Vec::with_capacity(total + 200);
+    for i in 0..total {
+        let k = MailKey(format!("mail-{i:04}@example.com"));
+        query_keys.push(k.clone());
+        if i % 7 == 0 {
+            // Duplicate keys in input should be deduplicated cleanly.
+            query_keys.push(k.clone());
+        }
+        if i % 5 == 0 {
+            // Leave every 5th key missing from verdicts.
+            continue;
+        }
+        let first = Verdict {
+            score: None,
+            key: k.clone(),
+            body: VerdictBody::Unjudgeable {
+                error: format!("old-{i}"),
+                fail_count: 1,
+                retry_after: i as i64,
+            },
+            model: "m1".into(),
+            policy: "p1".into(),
+            at: 100 + i as i64,
+        };
+        store.put_verdict(&first).unwrap();
+        if i % 3 == 0 {
+            // Write a newer historical verdict row to verify MAX(id) picks the latest.
+            let latest = Verdict {
+                score: Some(0.42),
+                key: k.clone(),
+                body: VerdictBody::Judged {
+                    kind: Kind::Reference,
+                    folder: Some("Work".into()),
+                    content_class: "general".into(),
+                    suggest_delete: false,
+                    next_step: format!("latest-{i}"),
+                    deadline: None,
+                    events: vec![],
+                    attachment_unread: false,
+                },
+                model: "m2".into(),
+                policy: "p2".into(),
+                at: 200 + i as i64,
+            };
+            store.put_verdict(&latest).unwrap();
+        }
+        if i % 4 == 0 {
+            store.set_hands_off(&k, 500 + i as i64).unwrap();
+        }
+    }
+    // Also mark a key hands-off that has no verdict.
+    let no_verdict_ho = MailKey("mail-0005@example.com".into());
+    store.set_hands_off(&no_verdict_ho, 999).unwrap();
+    // Add an unqueried hands-off key and verdict to ensure results are strictly filtered to `keys`.
+    let outside = MailKey("outside@example.com".into());
+    store.set_hands_off(&outside, 1000).unwrap();
+    store
+        .put_verdict(&Verdict {
+            score: Some(0.9),
+            key: outside.clone(),
+            body: VerdictBody::Unjudgeable {
+                error: "outside".into(),
+                fail_count: 1,
+                retry_after: 1,
+            },
+            model: "m".into(),
+            policy: "p".into(),
+            at: 1,
+        })
+        .unwrap();
+
+    let batched_verdicts = store.verdicts(&query_keys).unwrap();
+    let batched_hands_off = store.hands_off_keys(&query_keys).unwrap();
+
+    // Verify exact parity with single-key lookups.
+    let mut expected_verdicts = std::collections::HashMap::new();
+    let mut expected_hands_off = std::collections::HashSet::new();
+    for k in &query_keys {
+        if let Some(v) = store.verdict(k).unwrap() {
+            expected_verdicts.insert(k.clone(), v);
+        }
+        if store.is_hands_off(k).unwrap() {
+            expected_hands_off.insert(k.clone());
+        }
+    }
+    assert_eq!(batched_verdicts, expected_verdicts);
+    assert_eq!(batched_hands_off, expected_hands_off);
+    assert!(!batched_verdicts.contains_key(&outside));
+    assert!(!batched_hands_off.contains(&outside));
+    assert!(batched_hands_off.contains(&no_verdict_ho));
+
+    // Verify Store trait default fallback produces identical results.
+    struct FallbackBatchStore<'a>(&'a SqliteStore);
+    impl Store for FallbackBatchStore<'_> {
+        fn matter_deliveries(&self) -> anyhow_free::Result<Vec<matter::Delivery>> {
+            self.0.matter_deliveries()
+        }
+        fn claim_matter_delivery(&self, id: &str, space: &str) -> anyhow_free::Result<bool> {
+            self.0.claim_matter_delivery(id, space)
+        }
+        fn finish_matter_delivery(
+            &self,
+            delivery: &matter::Delivery,
+            space: &str,
+            pointer: &str,
+        ) -> anyhow_free::Result<()> {
+            self.0.finish_matter_delivery(delivery, space, pointer)
+        }
+        fn publish_judgment(
+            &self,
+            verdict: &Verdict,
+            input: Option<&Message>,
+        ) -> anyhow_free::Result<()> {
+            self.0.publish_judgment(verdict, input)
+        }
+        fn matter_mail_location(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>> {
+            self.0.matter_mail_location(key)
+        }
+        fn matter_inputs(&self) -> anyhow_free::Result<Vec<MatterInput>> {
+            self.0.matter_inputs()
+        }
+        fn finish_matter_mail(&self, key: &MailKey) -> anyhow_free::Result<()> {
+            self.0.finish_matter_mail(key)
+        }
+        fn commit_matter_changes(
+            &self,
+            uid: &str,
+            record: Option<&matter::Record>,
+            change: &calendar::CalendarChange,
+            settled: &[i64],
+        ) -> anyhow_free::Result<calendar::CalendarChange> {
+            self.0.commit_matter_changes(uid, record, change, settled)
+        }
+        fn matters(&self) -> anyhow_free::Result<Vec<matter::Record>> {
+            self.0.matters()
+        }
+        fn matter_census(&self) -> anyhow_free::Result<matter::MatterCensus> {
+            self.0.matter_census()
+        }
+        fn publish_matter_census(
+            &self,
+            records: &[matter::Record],
+            calendars: &std::collections::BTreeSet<String>,
+        ) -> anyhow_free::Result<()> {
+            self.0.publish_matter_census(records, calendars)
+        }
+        fn confirm_matter_step(
+            &self,
+            change: &calendar::CalendarChange,
+        ) -> anyhow_free::Result<()> {
+            self.0.confirm_matter_step(change)
+        }
+        fn mem_lock(&self) -> anyhow_free::Result<Box<dyn Send>> {
+            self.0.mem_lock()
+        }
+        fn changes(
+            &self,
+            set_id: Option<&str>,
+            subject: &str,
+        ) -> anyhow_free::Result<Vec<ChangeRecord>> {
+            self.0.changes(set_id, subject)
+        }
+        fn sent_header(&self, key: &MailKey) -> anyhow_free::Result<Option<Message>> {
+            self.0.sent_header(key)
+        }
+        fn cache_sent_header(&self, header: &Message) -> anyhow_free::Result<()> {
+            self.0.cache_sent_header(header)
+        }
+        fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> anyhow_free::Result<bool> {
+            self.0.has_sent_receipt(uid, key)
+        }
+        fn close_set(&self, set: &str, subject: &str, at: i64) -> anyhow_free::Result<()> {
+            self.0.close_set(set, subject, at)
+        }
+        fn set_is_closed(&self, set: &str) -> anyhow_free::Result<bool> {
+            self.0.set_is_closed(set)
+        }
+        fn insert_outbox(&self, record: &OutboxRecord) -> anyhow_free::Result<()> {
+            self.0.insert_outbox(record)
+        }
+        fn replace_pending_mail(
+            &self,
+            original: &str,
+            token_hash: &[u8],
+            now: i64,
+            record: &OutboxRecord,
+        ) -> anyhow_free::Result<()> {
+            self.0
+                .replace_pending_mail(original, token_hash, now, record)
+        }
+        fn outbox(&self, id: &str) -> anyhow_free::Result<Option<OutboxRecord>> {
+            self.0.outbox(id)
+        }
+        fn list_outbox(
+            &self,
+            set_id: Option<&str>,
+            subject: &str,
+        ) -> anyhow_free::Result<Vec<OutboxRecord>> {
+            self.0.list_outbox(set_id, subject)
+        }
+        fn claim_outbox(
+            &self,
+            id: &str,
+            subject: &str,
+            token_hash: &[u8],
+            now: i64,
+            state: OutboxState,
+        ) -> anyhow_free::Result<bool> {
+            self.0.claim_outbox(id, subject, token_hash, now, state)
+        }
+        fn finish_outbox(
+            &self,
+            id: &str,
+            expected: OutboxState,
+            state: OutboxState,
+            backend_id: Option<&str>,
+            result: Option<&str>,
+        ) -> anyhow_free::Result<()> {
+            self.0
+                .finish_outbox(id, expected, state, backend_id, result)
+        }
+        fn begin_calendar(&self, change: &calendar::CalendarChange) -> anyhow_free::Result<i64> {
+            self.0.begin_calendar(change)
+        }
+        fn finish_calendar(&self, change: &calendar::CalendarChange) -> anyhow_free::Result<()> {
+            self.0.finish_calendar(change)
+        }
+        fn calendar_change(
+            &self,
+            id: i64,
+        ) -> anyhow_free::Result<Option<calendar::CalendarChange>> {
+            self.0.calendar_change(id)
+        }
+        fn calendar_changes(&self) -> anyhow_free::Result<Vec<calendar::CalendarChange>> {
+            self.0.calendar_changes()
+        }
+        fn get_setting(&self, key: &str) -> anyhow_free::Result<Option<String>> {
+            self.0.get_setting(key)
+        }
+        fn put_setting(&self, key: &str, value: &str) -> anyhow_free::Result<()> {
+            self.0.put_setting(key, value)
+        }
+        fn verdict(&self, key: &MailKey) -> anyhow_free::Result<Option<Verdict>> {
+            self.0.verdict(key)
+        }
+        fn put_verdict(&self, v: &Verdict) -> anyhow_free::Result<()> {
+            self.0.put_verdict(v)
+        }
+        fn unjudgeable(&self) -> anyhow_free::Result<Vec<Verdict>> {
+            self.0.unjudgeable()
+        }
+        fn begin_move(
+            &self,
+            intent: MoveIntent<'_>,
+            reverses: Option<i64>,
+        ) -> anyhow_free::Result<i64> {
+            self.0.begin_move(intent, reverses)
+        }
+        fn finish_move(&self, id: i64, state: MoveState) -> anyhow_free::Result<()> {
+            self.0.finish_move(id, state)
+        }
+        fn record_rejected(&self, intent: MoveIntent<'_>) -> anyhow_free::Result<i64> {
+            self.0.record_rejected(intent)
+        }
+        fn open_intents(&self) -> anyhow_free::Result<Vec<MoveRecord>> {
+            self.0.open_intents()
+        }
+        fn get_move(&self, id: i64) -> anyhow_free::Result<Option<MoveRecord>> {
+            self.0.get_move(id)
+        }
+        fn last_move(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>> {
+            self.0.last_move(key)
+        }
+        fn recent_moves(&self, limit: usize) -> anyhow_free::Result<Vec<MoveRecord>> {
+            self.0.recent_moves(limit)
+        }
+        fn set_hands_off(&self, key: &MailKey, at: i64) -> anyhow_free::Result<()> {
+            self.0.set_hands_off(key, at)
+        }
+        fn is_hands_off(&self, key: &MailKey) -> anyhow_free::Result<bool> {
+            self.0.is_hands_off(key)
+        }
+        fn recent_corrections(&self, k: usize) -> anyhow_free::Result<Vec<Correction>> {
+            self.0.recent_corrections(k)
+        }
+        fn lock(&self) -> anyhow_free::Result<Box<dyn Send>> {
+            self.0.lock()
+        }
+    }
+    let fallback = FallbackBatchStore(&store);
+    assert_eq!(fallback.verdicts(&query_keys).unwrap(), expected_verdicts);
+    assert_eq!(
+        fallback.hands_off_keys(&query_keys).unwrap(),
+        expected_hands_off
+    );
+}
+
+#[test]
+fn batched_verdicts_and_hands_off_query_plans_use_indexes() {
+    let store = SqliteStore::in_memory().unwrap();
+
+    let verdicts_plan = query_plan(
+        &store,
+        &super::verdicts_sql(3),
+        rusqlite::params!["k1", "k2", "k3"],
+    );
+    let verdicts_text = verdicts_plan.join("\n");
+    assert!(
+        verdicts_text.contains("USING COVERING INDEX verdict_key"),
+        "expected verdict_key covering index in plan:\n{verdicts_text}"
+    );
+    assert!(
+        verdicts_text.contains("USING INTEGER PRIMARY KEY"),
+        "expected primary key lookup on verdicts in plan:\n{verdicts_text}"
+    );
+    assert!(
+        !verdicts_text.contains("SCAN verdicts"),
+        "unexpected full table scan on verdicts:\n{verdicts_text}"
+    );
+    assert!(
+        !verdicts_text.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree in verdicts plan:\n{verdicts_text}"
+    );
+
+    let hands_off_plan = query_plan(
+        &store,
+        &super::hands_off_keys_sql(3),
+        rusqlite::params!["k1", "k2", "k3"],
+    );
+    let hands_off_text = hands_off_plan.join("\n");
+    assert!(
+        hands_off_text.contains("sqlite_autoindex_hands_off_1"),
+        "expected hands_off primary key index in plan:\n{hands_off_text}"
+    );
+    assert!(
+        !hands_off_text.contains("SCAN hands_off"),
+        "unexpected full table scan on hands_off:\n{hands_off_text}"
+    );
+    assert!(
+        !hands_off_text.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree in hands_off plan:\n{hands_off_text}"
+    );
+}
