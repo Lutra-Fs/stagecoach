@@ -13,8 +13,11 @@ pub struct State {
     pub mail: BTreeMap<u32, (String, String)>,
     pub calls: Vec<String>,
     pub fail_read: bool,
+    pub disconnect_once: bool,
+    pub reject_search: bool,
     pub omit: bool,
     pub oversized: bool,
+    pub large: bool,
     pub no_move: bool,
     pub disconnect_append: bool,
 }
@@ -65,6 +68,15 @@ impl Imap {
                     let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
                     let mut s = state.lock().unwrap();
                     s.calls.push(cmd.to_owned());
+                    if std::mem::take(&mut s.disconnect_once) {
+                        break;
+                    }
+                    if s.reject_search && cmd.starts_with("UID SEARCH HEADER") {
+                        stream
+                            .write_all(format!("{tag} BAD unsupported\r\n").as_bytes())
+                            .unwrap();
+                        continue;
+                    }
                     let mut out = String::new();
                     if cmd.starts_with("LOGIN ") {
                         assert_eq!(cmd, "LOGIN \"owner@example.test\" \"fixture\"")
@@ -75,22 +87,43 @@ impl Imap {
                     } else if cmd.starts_with("UID SEARCH ") {
                         out = "* SEARCH".into();
                         for (id, (f, _)) in &s.mail {
-                            if f == &folder {
+                            let matches = cmd
+                                .strip_prefix("UID SEARCH HEADER Message-ID ")
+                                .is_none_or(|query| {
+                                    s.mail[id].1.lines().any(|line| {
+                                        line.to_ascii_lowercase().starts_with("message-id:")
+                                            && line.to_ascii_lowercase().contains(
+                                                &query.trim_matches('"').to_ascii_lowercase(),
+                                            )
+                                    })
+                                });
+                            if f == &folder && matches {
                                 out.push_str(&format!(" {id}"))
                             }
                         }
                         out.push_str("\r\n");
                     } else if let Some(args) = cmd.strip_prefix("UID FETCH ") {
-                        let headers = args.contains("HEADER.FIELDS");
-                        if !headers && s.fail_read {
+                        let headers = args.contains("HEADER");
+                        if !args.contains("HEADER.FIELDS") && s.fail_read {
                             break;
                         }
-                        assert!(args.contains("BODY.PEEK["));
+
                         for id in args.split_whitespace().next().unwrap().split(',') {
                             let Some((f, raw)) = s.mail.get(&id.parse::<u32>().unwrap()) else {
                                 continue;
                             };
                             if f != &folder || s.omit {
+                                continue;
+                            }
+                            if args.contains("RFC822.SIZE") {
+                                let size = if s.large { 20_000_000 } else { raw.len() };
+                                out.push_str(&format!(
+                                    "* {id} FETCH (UID {id} RFC822.SIZE {size})\r\n"
+                                ));
+                                continue;
+                            }
+                            if args.contains("BODYSTRUCTURE") {
+                                out.push_str(&format!("* {id} FETCH (UID {id} BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" NIL NIL NIL \"BASE64\" 8 1)(\"APPLICATION\" \"PDF\" NIL NIL NIL \"BASE64\" 19000000 NIL (\"ATTACHMENT\" (\"FILENAME\" \"invoice.pdf\"))) \"MIXED\"))\r\n"));
                                 continue;
                             }
                             let section = args
@@ -99,7 +132,9 @@ impl Imap {
                                 .1
                                 .strip_suffix("])")
                                 .unwrap();
-                            let data = if headers {
+                            let data = if section == "1" {
+                                "Ym9keQ==".into()
+                            } else if headers {
                                 raw.split_once("\r\n\r\n")
                                     .map(|(h, _)| format!("{h}\r\n\r\n"))
                                     .unwrap_or(raw.clone())

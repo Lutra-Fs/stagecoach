@@ -158,6 +158,9 @@ impl<T: DavTransport> CalDavClient<T> {
             )
         };
 
+        if let Ok(mut cache) = self.todo_cache.lock() {
+            cache.remove(&event.calendar);
+        }
         let resp =
             match resp {
                 Ok(r) if (200..300).contains(&r.status) => r,

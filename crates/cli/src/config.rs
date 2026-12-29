@@ -56,6 +56,7 @@ pub struct ClassifierConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScorerConfig {
+    pub max_workers: Option<std::num::NonZeroUsize>,
     pub base_url: String,
     pub key_file: PathBuf,
     #[serde(default = "scorer_model")]
@@ -304,6 +305,9 @@ impl Config {
         if let Some(mail) = &self.mail {
             mail.validate()?;
         }
+        if !(1..=256).contains(&self.watch.classify_concurrency) {
+            return Err("watch.classify_concurrency must be between 1 and 256".into());
+        }
         if self.batch_cap == 0 {
             return Err("configure a positive batch_cap".into());
         }
@@ -398,6 +402,24 @@ impl Config {
         {
             return Err("every auto_move folder must also appear in folders".into());
         }
+        if self
+            .auto_move
+            .allow_unread_attachments_for_folders
+            .iter()
+            .any(|f| {
+                f.eq_ignore_ascii_case(stagecoach_types::TRASH)
+                    || self
+                        .mail
+                        .as_ref()
+                        .is_some_and(|m| m.trash.eq_ignore_ascii_case(f))
+                    || (f != stagecoach_types::ARCHIVE && !self.auto_move.folders.contains(f))
+            })
+        {
+            return Err(
+                "unread attachments require Archive or an authorized non-trash auto_move folder"
+                    .into(),
+            );
+        }
         if !stagecoach_sync::rules::valid_score_thresholds(&self.auto_move) {
             return Err("configure 0 <= score_low <= score_high <= 1".into());
         }
@@ -478,6 +500,7 @@ impl Config {
             None => Box::new(crate::DisabledScorer),
             Some(c) => Box::new(stagecoach_judge::JevScorer::new(
                 stagecoach_judge::JevConfig {
+                    max_workers: c.max_workers,
                     base_url: c.base_url.clone(),
                     model: c.model.clone(),
                     key_file: c.key_file.clone(),
@@ -520,6 +543,7 @@ fn validate_service(
 pub struct Watch {
     pub enabled: bool,
     pub archive_mail_on_todo_done: bool,
+    pub classify_concurrency: usize,
     pub reconcile_seconds: u64,
 }
 impl Default for Watch {
@@ -527,6 +551,7 @@ impl Default for Watch {
         Self {
             enabled: false,
             archive_mail_on_todo_done: false,
+            classify_concurrency: 4,
             reconcile_seconds: 3600,
         }
     }

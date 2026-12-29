@@ -29,6 +29,7 @@ mod lists;
 mod mail_locations;
 pub use lists::{mail_todo, resolve_list, ListGroups};
 pub use lists::{outside_locations, ListedTodos};
+pub use mail_locations::other_folder;
 mod view;
 pub use view::{calendar_projection, CalendarMatters};
 mod sent;

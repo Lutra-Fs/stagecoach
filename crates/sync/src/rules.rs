@@ -47,7 +47,18 @@ pub fn decide(input: Input<'_>) -> Decision {
     if *kind == Kind::Waiting {
         return stay(Waiting);
     }
-    if *attachment_unread {
+    let destination = folder
+        .as_ref()
+        .filter(|f| input.auto_move.folders.contains(f))
+        .map_or(ARCHIVE, String::as_str);
+    if *attachment_unread
+        && (destination.eq_ignore_ascii_case(TRASH)
+            || !input
+                .auto_move
+                .allow_unread_attachments_for_folders
+                .iter()
+                .any(|f| f == destination))
+    {
         return stay(AttachmentUnread);
     }
     match input.score {
@@ -60,7 +71,8 @@ pub fn decide(input: Input<'_>) -> Decision {
     }
     let in_scope = input.auto_move.classes.contains(content_class)
         && (!input.auto_move.require_seen || input.seen);
-    if input.auto_move.allow_trash
+    if !*attachment_unread
+        && input.auto_move.allow_trash
         && *suggest_delete
         && folder.is_none()
         && events.is_empty()
@@ -78,10 +90,6 @@ pub fn decide(input: Input<'_>) -> Decision {
         return stay(OutOfScope);
     }
     Decision::Move {
-        to: folder
-            .as_ref()
-            .filter(|f| input.auto_move.folders.contains(f))
-            .cloned()
-            .unwrap_or_else(|| ARCHIVE.into()),
+        to: destination.into(),
     }
 }

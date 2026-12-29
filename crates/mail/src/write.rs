@@ -72,8 +72,7 @@ impl MailClient {
         let (user, _) = self.config.credentials()?;
         let (message, key) = self.build(mail, &user)?;
         let folder = self.config.drafts.clone();
-        self.session()?
-            .append(&folder, &message.formatted())
+        self.session(false, |s| s.append(&folder, &message.formatted()))
             .map_err(|_| uncertain())?;
         Ok(SavedDraft { folder, key })
     }
@@ -82,19 +81,20 @@ impl MailClient {
             return Err(invalid());
         }
         // Keep resolution and mutation in the same selected UID namespace.
-        let mut session = self.session()?;
-        let count = session.open(&draft.folder, true)?;
-        let (rows, _) = session.page(&draft.folder, "ALL", usize::MAX, false, count)?;
-        let mut matches = rows.iter().filter(|e| e.key == draft.key);
-        let Some(row) = matches.next() else {
-            return Ok(());
-        };
-        if matches.next().is_some() {
-            return Err(BackendError::Other("ambiguous draft identity".into()));
-        }
-        session
-            .move_ids(&[imap::uid(&row.at.id)?], &self.config.trash)
-            .map_err(|_| uncertain())
+        self.session(false, |session| {
+            let count = session.open(&draft.folder, true)?;
+            let (rows, _) = session.page(&draft.folder, "ALL", usize::MAX, false, count)?;
+            let mut matches = rows.iter().filter(|e| e.key == draft.key);
+            let Some(row) = matches.next() else {
+                return Ok(());
+            };
+            if matches.next().is_some() {
+                return Err(BackendError::Other("ambiguous draft identity".into()));
+            }
+            session
+                .move_ids(&[imap::uid(&row.at.id)?], &self.config.trash)
+                .map_err(|_| uncertain())
+        })
     }
     pub(super) fn submit(&self, mail: &MailComposition) -> Result<()> {
         let cfg = &self.config;

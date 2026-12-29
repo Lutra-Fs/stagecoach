@@ -16,6 +16,10 @@ use tokio_rustls::{
 #[derive(Default, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct Cursor {
     uidvalidity: u32,
+    #[serde(default)]
+    last_uid: u32,
+    #[serde(default)]
+    unseen: BTreeSet<u32>,
     known_uids: BTreeMap<u32, Option<MailKey>>,
     flagged: BTreeSet<u32>,
     // Keep identities from the old namespace until the new one is complete,
@@ -72,6 +76,7 @@ pub(super) struct MailFeeder {
     pub core: Arc<Core>,
     pub sent: bool,
     pub tx: Sender,
+    pub judge: mpsc::Sender<Box<Message>>,
 }
 
 impl MailFeeder {
@@ -166,7 +171,37 @@ impl MailFeeder {
             // The next search covers updates already received. Anything later,
             // including during IDLE setup, must trigger another comparison.
             while unsolicited.try_recv().is_ok() {}
-            let remote = timeout(io_timeout, session.uid_search("ALL")).await??;
+            let reset = cursor.uidvalidity != validity;
+            let last_uid = if self.sent && !reset {
+                cursor.last_uid.max(
+                    cursor
+                        .known_uids
+                        .keys()
+                        .next_back()
+                        .copied()
+                        .unwrap_or_default(),
+                )
+            } else {
+                0
+            };
+            let criteria = if self.sent {
+                format!("UID {}:*", last_uid.saturating_add(1))
+            } else {
+                "ALL".into()
+            };
+            let mut remote = timeout(io_timeout, session.uid_search(criteria)).await??;
+            // IMAP ranges are symmetric: n:* can include the last UID below n.
+            if self.sent {
+                remote.retain(|uid| *uid > last_uid);
+            }
+            let unseen = if self.sent {
+                BTreeSet::new()
+            } else {
+                timeout(io_timeout, session.uid_search("UNSEEN"))
+                    .await??
+                    .into_iter()
+                    .collect()
+            };
             // Sent is evidence, never filed: no FLAGGED search there.
             let flagged = if self.sent {
                 BTreeSet::new()
@@ -176,11 +211,13 @@ impl MailFeeder {
                     .into_iter()
                     .collect()
             };
-            let reset = cursor.uidvalidity != validity;
+
             // The cursor is written back only when it no longer matches its saved form.
             let saved = cursor.clone();
             let mut next = Cursor {
                 uidvalidity: validity,
+                unseen,
+                last_uid,
                 flagged,
                 ..Default::default()
             };
@@ -215,6 +252,13 @@ impl MailFeeder {
             if !reset {
                 for (&uid, k) in &cursor.known_uids {
                     if remote.contains(&uid) {
+                        if let Some(key) = k {
+                            if (cursor.unseen.contains(&uid) && !next.unseen.contains(&uid))
+                                || (cursor.flagged.contains(&uid) && !next.flagged.contains(&uid))
+                            {
+                                emit(&self.tx, DomainEvent::MailFlagsChanged(key.clone())).await?;
+                            }
+                        }
                         next.known_uids.insert(uid, k.clone());
                     } else if !self.sent {
                         if let Some(k) = k {
@@ -224,14 +268,14 @@ impl MailFeeder {
                 }
             }
             // Sent history is evidence, never replay the entire account on first use.
-            if self.sent && reset && added.len() > SENT_PAGE_SIZE {
-                for uid in added.drain(SENT_PAGE_SIZE..) {
-                    next.known_uids.insert(uid, None);
-                }
+            if self.sent && reset {
+                added.truncate(SENT_PAGE_SIZE);
             }
+            let expected = if self.sent { added.len() } else { remote.len() };
             // For Inbox, peek lightweight headers first so already-judged mail never
             // downloads full bodies and attachments on cold start.
             let mut need_body = Vec::new();
+            let mut large = BTreeSet::new();
             if self.sent {
                 need_body = added;
             } else {
@@ -245,7 +289,7 @@ impl MailFeeder {
                         io_timeout,
                         session.uid_fetch(
                             ids,
-                            "(UID FLAGS BODY.PEEK[HEADER.FIELDS (Message-ID Date From Subject)])",
+                            "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (Message-ID Date From Subject)])",
                         ),
                     )
                     .await??;
@@ -254,6 +298,12 @@ impl MailFeeder {
                         let Some(uid) = row.uid.filter(|u| chunk.contains(u)) else {
                             continue;
                         };
+                        if row
+                            .size
+                            .is_some_and(|n| n as usize > stagecoach_mail::MAX_MESSAGE)
+                        {
+                            large.insert(uid);
+                        }
                         let Some(bytes) = row.header().or_else(|| row.body()) else {
                             need_body.push(uid);
                             continue;
@@ -279,6 +329,22 @@ impl MailFeeder {
                     }
                 }
             }
+            for &uid in need_body.iter().filter(|uid| large.contains(uid)) {
+                let config = cfg.clone();
+                let m = offload(move || {
+                    Ok(stagecoach_mail::MailClient::new(config).read(&Location {
+                        folder: INBOX.into(),
+                        id: uid.to_string(),
+                    })?)
+                })
+                .await?;
+                next.known_uids.insert(uid, Some(m.envelope.key.clone()));
+                self.judge
+                    .send(Box::new(m))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("judge stopped"))?;
+            }
+            need_body.retain(|uid| !large.contains(uid));
             for chunk in need_body.chunks(16) {
                 let ids = chunk
                     .iter()
@@ -316,20 +382,13 @@ impl MailFeeder {
                     })
                     .await?;
                     let mail_key = m.envelope.key.clone();
-                    let accepted = emit(
-                        &self.tx,
-                        if self.sent {
-                            DomainEvent::SentMailObserved(Box::new(m))
-                        } else {
-                            DomainEvent::MailArrived(Box::new(m))
-                        },
-                    )
-                    .await;
-                    if accepted.is_err() {
-                        // A saturated judge queue must not replay every earlier
-                        // chunk on reconnect. Never checkpoint the refused UID.
-                        self.save_cursor(&key, &next).await?;
-                        accepted?;
+                    if self.sent {
+                        emit(&self.tx, DomainEvent::SentMailObserved(Box::new(m))).await?;
+                    } else {
+                        self.judge
+                            .send(Box::new(m))
+                            .await
+                            .map_err(|_| anyhow::anyhow!("judge stopped"))?;
                     }
                     next.known_uids.insert(uid, Some(mail_key));
                 }
@@ -341,12 +400,21 @@ impl MailFeeder {
                 }
                 next.displaced.clear();
             }
+            let complete = next.known_uids.len() == expected;
+            if self.sent {
+                if complete {
+                    next.last_uid = remote.iter().copied().max().unwrap_or(last_uid);
+                }
+                next.known_uids.clear();
+            }
             // Every IDLE timeout without a mailbox change lands here with the same cursor.
-            if next != saved {
+            if (!self.sent || complete) && next != saved {
                 self.save_cursor(&key, &next).await?;
             }
-            cursor = next;
-            if cursor.known_uids.len() != remote.len() {
+            if !self.sent || complete {
+                cursor = next;
+            }
+            if !complete {
                 // A UID vanished during FETCH. A new search disambiguates it.
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
@@ -401,10 +469,31 @@ mod tests {
             if cmd.starts_with("LOGIN ") {
             } else if cmd.starts_with("EXAMINE ") {
                 reply = "* 1 EXISTS\r\n* OK [UIDVALIDITY 42] stable\r\n".into();
-            } else if cmd == "UID SEARCH ALL" || cmd == "UID SEARCH FLAGGED" {
+            } else if cmd == "UID SEARCH ALL"
+                || cmd == "UID SEARCH FLAGGED"
+                || cmd == "UID SEARCH UNSEEN"
+                || cmd.starts_with("UID SEARCH UID ")
+            {
                 // Sent is evidence, never filed: its feeder must not ask for flags.
-                assert!(cmd == "UID SEARCH ALL" || !sent, "FLAGGED search on Sent");
-                reply = format!("* SEARCH {uid}\r\n");
+                assert!(
+                    cmd.starts_with("UID SEARCH UID ") || !sent,
+                    "FLAGGED search on Sent"
+                );
+                if sent {
+                    assert_eq!(
+                        cmd,
+                        if woke {
+                            "UID SEARCH UID 4:*"
+                        } else {
+                            "UID SEARCH UID 1:*"
+                        }
+                    );
+                }
+                reply = if woke && !sent && cmd != "UID SEARCH ALL" {
+                    "* SEARCH\r\n".into()
+                } else {
+                    format!("* SEARCH {uid}\r\n")
+                };
             } else if cmd.starts_with("UID FETCH ") {
                 assert!(!woke && cmd.contains("BODY.PEEK["));
                 let data = format!("Message-ID: <m{uid}@x>\r\nSubject: Check\r\n\r\n");
@@ -443,7 +532,9 @@ mod tests {
             ..Default::default()
         });
         let (tx, mut rx): (Sender, _) = mpsc::channel(8);
+        let (judge, mut judged) = mpsc::channel(32);
         let mut feeder = MailFeeder {
+            judge,
             cfg: Arc::new(cfg),
             core: Arc::new(Core::new(
                 stagecoach_journal::testing::FakeMail::default(),
@@ -457,10 +548,7 @@ mod tests {
             let mut events = vec![];
             while let Some((e, ack)) = rx.recv().await {
                 events.push(match e {
-                    DomainEvent::MailArrived(m) => {
-                        assert!(m.envelope.flagged);
-                        format!("new {}", m.envelope.key.0)
-                    }
+                    DomainEvent::MailFlagsChanged(k) => format!("flags {}", k.0),
                     DomainEvent::MailMovedOrDeleted(k) => format!("gone {}", k.0),
                     DomainEvent::SentMailObserved(m) => format!("sent {}", m.envelope.key.0),
                     _ => panic!(),
@@ -469,7 +557,7 @@ mod tests {
             }
             events
         });
-        for (sent, uid, wake) in [(false, 1, true), (false, 2, false), (true, 3, false)] {
+        for (sent, uid, wake) in [(false, 1, true), (false, 2, false), (true, 3, true)] {
             feeder.sent = sent;
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -483,10 +571,20 @@ mod tests {
             );
             server.await.unwrap();
         }
+        let first = judged.recv().await.unwrap();
+        assert!(first.envelope.flagged);
+        assert_eq!(first.envelope.key.0, "m1@x");
+        assert_eq!(judged.recv().await.unwrap().envelope.key.0, "m2@x");
+        let cursor = feeder
+            .load_cursor("watch.imap.localhost.Sent")
+            .await
+            .unwrap();
+        assert_eq!(cursor.last_uid, 3);
+        assert!(cursor.known_uids.is_empty());
         drop(feeder);
         assert_eq!(
             consumer.await.unwrap(),
-            ["new m1@x", "gone m1@x", "new m2@x", "sent m3@x"]
+            ["flags m1@x", "gone m1@x", "sent m3@x"]
         );
     }
 }

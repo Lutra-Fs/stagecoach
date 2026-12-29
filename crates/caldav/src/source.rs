@@ -5,15 +5,12 @@ use std::io::Cursor;
 
 /// The one canonical spelling of a typed datetime: UTC with a `Z` suffix, whole
 /// seconds. One spelling per instant, so a value submitted as `…Z` and the same instant
-/// read back as `…+00:00` (or any offset) compare equal. Fractional seconds are left
-/// untouched so `precision` refuses them rather than silently truncating them here.
+/// read back as …+00:00 compare equal. iCalendar stores whole seconds.
 pub(crate) fn canonical(text: &mut String) {
     if let Ok(at) = time::timestamp(text) {
-        if at.timestamp_subsec_nanos() == 0 {
-            *text = at
-                .with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        }
+        *text = at
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     }
 }
 
@@ -48,20 +45,11 @@ pub fn normalize(event: &mut Event) {
 pub fn precision(event: &Event) -> Result<(), CalendarError> {
     for value in [&event.start, &event.end, &event.due] {
         if let Some(EventTime::DateTime(value)) = value {
-            if time::timestamp(value)?.timestamp_subsec_nanos() != 0 {
-                return Err(time::invalid(
-                    "fractional seconds are unsupported; use whole-second times",
-                ));
-            }
+            time::timestamp(value)?;
         }
     }
     if let Some(done) = &event.completed {
-        let stamp = time::timestamp(done)?;
-        if stamp != stamp.with_timezone(&chrono::Utc) || stamp.timestamp_subsec_nanos() != 0 {
-            return Err(time::invalid(
-                "COMPLETED requires a UTC date-time with whole seconds",
-            ));
-        }
+        time::timestamp(done)?;
     }
     if event.priority.is_some_and(|p| p > 9) {
         return Err(time::invalid("PRIORITY must be 0..=9"));
@@ -582,21 +570,41 @@ fn flush_folded(raw: &mut String, generated: &mut Vec<String>) {
     }
 }
 
-/// Only transport line endings, RFC 5545 line folding and trailing whitespace on a line may differ. Unknown
-/// properties must match too: a later writer must never become our undo target.
+/// Compare multisets within each component. Preserve duplicates, nested component
+/// boundaries, unknown properties and values, including case-sensitive UIDs.
 pub fn equivalent(left: &str, right: &str) -> bool {
-    fn unfold(raw: &str) -> String {
-        raw.replace("\r\n", "\n")
-            .replace("\n ", "")
-            .replace("\n\t", "")
-            .trim_end_matches('\n')
-            .lines()
-            // Servers may drop trailing whitespace from a value (some do for SUMMARY).
-            .map(str::trim_end)
-            .collect::<Vec<_>>()
-            .join("\n")
+    fn properties(raw: &str) -> Option<Vec<String>> {
+        let logical = crate::unfold(raw);
+        let mut stack: Vec<(String, Vec<String>)> = vec![(String::new(), vec![])];
+        for line in logical.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+            let (name, value) = line.split_once(':')?;
+            let (name, params) = name.split_at(name.find(';').unwrap_or(name.len()));
+            let name = name.to_ascii_uppercase();
+            match name.as_str() {
+                "DTSTAMP" | "LAST-MODIFIED" | "CREATED" => continue,
+                "BEGIN" => stack.push((value.to_ascii_uppercase(), vec![])),
+                "END" => {
+                    let (component, mut items) = stack.pop()?;
+                    if !component.eq_ignore_ascii_case(value) {
+                        return None;
+                    }
+                    items.sort_unstable();
+                    stack.last_mut()?.1.push(format!(
+                        "BEGIN:{component}\n{}\nEND:{component}",
+                        items.join("\n")
+                    ));
+                }
+                _ => stack.last_mut()?.1.push(format!("{name}{params}:{value}")),
+            }
+        }
+        if stack.len() != 1 {
+            return None;
+        }
+        let mut items = stack.pop()?.1;
+        items.sort_unstable();
+        Some(items)
     }
-    unfold(left) == unfold(right)
+    left == right || properties(left).is_some_and(|a| Some(a) == properties(right))
 }
 
 fn attendees(raw: &str) -> Result<Vec<Attendee>, CalendarError> {

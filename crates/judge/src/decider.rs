@@ -18,6 +18,8 @@ pub struct DeciderConfig {
     pub key_file: PathBuf,
     pub timeout_seconds: u64,
     pub body_chars: usize,
+    #[serde(default, skip_serializing)]
+    pub max_workers: Option<std::num::NonZeroUsize>,
     #[serde(default)]
     pub folder_descriptions: BTreeMap<String, String>,
 }
@@ -197,7 +199,11 @@ impl Judge for CascadeJudge {
         items: &[(&Message, &[Correction])],
     ) -> Vec<Result<(VerdictBody, Option<f32>), JudgeError>> {
         // Keep decider burst concurrency gentle for free-tier rate limits.
-        crate::parallel_judgments_with(self, items, 3)
+        crate::parallel_judgments_with(
+            self,
+            items,
+            self.decider.config.max_workers.map_or(3, usize::from),
+        )
     }
 
     fn judge(&self, mail: &Message, examples: &[Correction]) -> Result<VerdictBody, JudgeError> {
@@ -221,7 +227,17 @@ impl Judge for CascadeJudge {
                 s.content_class.as_str(),
                 "merchant_promotion" | "newsletter" | "notification"
             );
-        let body = if s.owes_action < 0.3 && s.waiting_on_other < 0.3 && s.confirmed_event < 0.3 {
+        let corrected = !mail.envelope.from_addr.trim().is_empty()
+            && examples.iter().any(|c| {
+                c.from_addr
+                    .trim()
+                    .eq_ignore_ascii_case(mail.envelope.from_addr.trim())
+            });
+        let body = if !corrected
+            && s.owes_action < 0.3
+            && s.waiting_on_other < 0.3
+            && s.confirmed_event < 0.3
+        {
             VerdictBody::Judged {
                 kind: if matches!(
                     s.content_class.as_str(),
