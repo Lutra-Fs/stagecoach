@@ -11,11 +11,16 @@ use std::{
     sync::Arc,
 };
 
-trait Socket: Read + Write {}
-impl<T: Read + Write> Socket for T {}
+trait Socket: Read + Write + Send {}
+impl<T: Read + Write + Send> Socket for T {}
 pub(super) struct Session {
     stream: BufReader<Box<dyn Socket>>,
     tag: u64,
+    folders: Option<Vec<String>>,
+    capabilities: Option<HashSet<String>>,
+}
+pub(super) fn message_id_search(key: &str) -> Result<String> {
+    Ok(format!("HEADER Message-ID {}", quote(key)?))
 }
 fn quote(value: &str) -> Result<String> {
     if value.contains(['\0', '\r', '\n']) {
@@ -147,6 +152,8 @@ impl Session {
         let mut s = Self {
             stream: BufReader::new(Box::new(socket)),
             tag: 0,
+            folders: None,
+            capabilities: None,
         };
         if !matches!(
             s.response()?.0,
@@ -251,7 +258,11 @@ impl Session {
             .ok_or_else(service)
     }
     pub fn folders(&mut self) -> Result<Vec<String>> {
-        self.command("LIST \"\" \"*\"")?
+        if let Some(rows) = &self.folders {
+            return Ok(rows.clone());
+        }
+        let rows = self
+            .command("LIST \"\" \"*\"")?
             .into_iter()
             .filter_map(|r| match r {
                 Response::MailboxData(Data::List(l))
@@ -261,7 +272,9 @@ impl Session {
                 }
                 _ => None,
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        self.folders = Some(rows.clone());
+        Ok(rows)
     }
     fn search(&mut self, criteria: &str) -> Result<Vec<u32>> {
         let mut rows = self
@@ -282,13 +295,9 @@ impl Session {
         &mut self,
         folder: &str,
         ids: &[u32],
-        headers: bool,
+        section: &str,
     ) -> Result<HashMap<u32, Result<Message>>> {
-        let section = if headers {
-            "HEADER.FIELDS (Message-ID Date From Subject Content-Type Content-Disposition)"
-        } else {
-            ""
-        };
+        let headers = !section.is_empty();
         let mut messages = HashMap::new();
         let command = format!("UID FETCH {} (UID FLAGS BODY.PEEK[{section}])", set(ids));
         for row in self.command(&command)? {
@@ -312,12 +321,7 @@ impl Session {
                 }
             }
             // Servers can interleave unsolicited flags-only updates with FETCH.
-            let Some(body) = body else {
-                if uid.is_some_and(|n| ids.contains(&n)) && !headers {
-                    return Err(service());
-                }
-                continue;
-            };
+            let Some(body) = body else { continue };
             let id = uid.ok_or_else(service)?;
             if !ids.contains(&id) || messages.contains_key(&id) {
                 return Err(service());
@@ -348,7 +352,11 @@ impl Session {
         let mut skipped = 0;
         // One UID snapshot, fetched in bounded sets. Never combine offset pages.
         for chunk in ids.chunks(128) {
-            let mut messages = self.fetch(folder, chunk, true)?;
+            let mut messages = self.fetch(
+                folder,
+                chunk,
+                "HEADER.FIELDS (Message-ID Date From Subject Content-Type Content-Disposition)",
+            )?;
             for id in chunk {
                 match messages.remove(id).ok_or_else(service)? {
                     Ok(m) => rows.push(m.envelope),
@@ -362,10 +370,160 @@ impl Session {
         });
         Ok((rows, skipped))
     }
-    pub fn read(&mut self, folder: &str, id: u32) -> Result<Message> {
-        self.fetch(folder, &[id], false)?
-            .remove(&id)
-            .ok_or_else(|| BackendError::NotFound("message UID absent".into()))?
+    fn large(&mut self, folder: &str, id: u32) -> Result<Result<Message>> {
+        let mut headers = self.fetch(folder, &[id], "HEADER")?;
+        let mut message = match headers.remove(&id).ok_or_else(service)? {
+            Ok(m) => m,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut parts = Vec::new();
+        let mut found = false;
+        for attrs in self.uid_rows(id, "BODYSTRUCTURE")? {
+            for attr in attrs {
+                if let Attr::BodyStructure(body) = attr {
+                    if found {
+                        return Err(service());
+                    }
+                    found = true;
+                    if let Err(e) =
+                        parse::sections(&body, &mut vec![], &mut parts, &mut message.attachments)
+                    {
+                        return Ok(Err(e));
+                    }
+                }
+            }
+        }
+        if !found {
+            return Err(service());
+        }
+        message.envelope.has_attachment = !message.attachments.is_empty();
+        parts.sort_by_key(|part| part.html);
+        for part in parts {
+            if part.html && !message.body_text.trim().is_empty() {
+                break;
+            }
+            let path = part
+                .path
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(".");
+            let mut content = None;
+            for attrs in self.uid_rows(id, &format!("BODY.PEEK[{path}]"))? {
+                for attr in attrs {
+                    if let Attr::BodySection {
+                        section: Some(imap_proto::SectionPath::Part(p, None)),
+                        index: None,
+                        data: Some(data),
+                    } = attr
+                    {
+                        if part.path != p || content.is_some() {
+                            return Err(service());
+                        }
+                        content = Some(data);
+                    }
+                }
+            }
+            match part.decode(&content.ok_or_else(service)?) {
+                Ok(body) => {
+                    if !message.body_text.is_empty() {
+                        message.body_text.push('\n')
+                    }
+                    message.body_text.push_str(&body);
+                }
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Ok(Ok(message))
+    }
+    fn uid_rows(&mut self, id: u32, items: &str) -> Result<Vec<Vec<Attr<'static>>>> {
+        Ok(self
+            .command(&format!("UID FETCH {id} (UID {items})"))?
+            .into_iter()
+            .filter_map(|r| match r {
+                Response::Fetch(_, attrs)
+                    if attrs.iter().any(|a| matches!(a,Attr::Uid(n) if *n==id)) =>
+                {
+                    Some(attrs)
+                }
+                _ => None,
+            })
+            .collect())
+    }
+    pub fn batch(
+        &mut self,
+        folder: &str,
+        ids: &[u32],
+        headers: bool,
+    ) -> Result<Vec<Result<Message>>> {
+        let mut unique = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut messages = if headers {
+            self.fetch(folder, &unique, "HEADER")?
+        } else {
+            HashMap::new()
+        };
+        if !headers {
+            let mut sizes = HashMap::new();
+            for row in self.command(&format!("UID FETCH {} (UID RFC822.SIZE)", set(&unique)))? {
+                if let Response::Fetch(_, attrs) = row {
+                    let mut id = None;
+                    let mut size = None;
+                    for a in attrs {
+                        match a {
+                            Attr::Uid(n) => id = Some(n),
+                            Attr::Rfc822Size(n) => size = Some(n as usize),
+                            _ => {}
+                        }
+                    }
+                    if let Some(size) = size {
+                        let id = id.filter(|n| unique.contains(n)).ok_or_else(service)?;
+                        if sizes.insert(id, size).is_some() {
+                            return Err(service());
+                        }
+                    }
+                }
+            }
+            let mut group = vec![];
+            let mut bytes = 0;
+            for id in unique {
+                let Some(&size) = sizes.get(&id) else {
+                    continue;
+                };
+                if size > parse::MAX_MESSAGE {
+                    let message = self.large(folder, id)?;
+                    messages.insert(id, message);
+                    continue;
+                }
+                if bytes + size > parse::MAX_MESSAGE {
+                    messages.extend(self.fetch(folder, &group, "")?);
+                    bytes = 0;
+                    group.clear();
+                }
+                group.push(id);
+                bytes += size;
+            }
+            if !group.is_empty() {
+                messages.extend(self.fetch(folder, &group, "")?);
+            }
+        }
+        // Move each message out once. Only duplicate input locations need a copy.
+        let mut seen = HashSet::new();
+        let mut ordered = Vec::with_capacity(ids.len());
+        for id in ids {
+            let row = if seen.insert(id) {
+                messages.remove(id)
+            } else {
+                ids.iter()
+                    .position(|u| u == id)
+                    .and_then(|i| ordered.get(i).cloned())
+            };
+            ordered.push(
+                row.unwrap_or_else(|| Err(BackendError::NotFound("message UID absent".into()))),
+            );
+        }
+        Ok(ordered)
     }
     pub fn append(&mut self, folder: &str, data: &[u8]) -> Result<()> {
         self.request(
@@ -386,19 +544,23 @@ impl Session {
         {
             return Err(BackendError::NotFound("destination mailbox absent".into()));
         }
-        let caps = self
-            .command("CAPABILITY")?
-            .into_iter()
-            .filter_map(|r| match r {
-                Response::Capabilities(v) => Some(v),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|c| match c {
-                Capability::Atom(a) => Some(a.to_ascii_uppercase()),
-                _ => None,
-            })
-            .collect::<HashSet<_>>();
+        if self.capabilities.is_none() {
+            let caps = self
+                .command("CAPABILITY")?
+                .into_iter()
+                .filter_map(|r| match r {
+                    Response::Capabilities(v) => Some(v),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|c| match c {
+                    Capability::Atom(a) => Some(a.to_ascii_uppercase()),
+                    _ => None,
+                })
+                .collect::<HashSet<_>>();
+            self.capabilities = Some(caps);
+        }
+        let caps = self.capabilities.as_ref().unwrap();
         let uids = set(ids);
         let target = mailbox(to)?;
         if caps.contains("MOVE") {

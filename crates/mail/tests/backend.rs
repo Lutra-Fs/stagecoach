@@ -98,6 +98,26 @@ fn read_only_census_batch_and_search() {
     assert_eq!(rows[0].from_name, "Sender");
     let key = MailKey("one@example.test".into());
     assert_eq!(mail.find(INBOX, &key).unwrap(), Some(at("1")));
+    assert!(server
+        .state()
+        .calls
+        .last()
+        .unwrap()
+        .starts_with("UID FETCH 1 ("));
+    assert!(mail
+        .find(INBOX, &MailKey("ONE@example.test".into()))
+        .unwrap()
+        .is_none());
+    assert_eq!(mail.find(INBOX, &rows[2].key).unwrap(), Some(at("3")));
+    assert_eq!(
+        server
+            .state()
+            .calls
+            .iter()
+            .filter(|s| *s == "UID SEARCH ALL")
+            .count(),
+        2
+    );
     assert_eq!(mail.find("Sent", &key).unwrap(), None);
     let batch = mail.read_batch(&[at("2"), at("404"), at("1")]);
     assert_eq!(batch[0].as_ref().unwrap().body_text, "body");
@@ -110,6 +130,9 @@ fn read_only_census_batch_and_search() {
     assert!(mail.read(&at("1:*")).is_err());
     let calls = server.state().calls.join("\n");
     assert!(calls.contains("UID SEARCH FROM \"Alice\" TO \"Bob\" SUBJECT \"a\\\"b\" BEFORE 01-Jan-2026 SINCE 01-Jan-2025 BODY \"test\" TEXT \"words\""),"{calls}");
+    assert_eq!(calls.matches("LOGIN ").count(), 1);
+    assert!(calls.contains("UID SEARCH HEADER Message-ID \"one@example.test\""));
+    assert!(calls.contains("UID FETCH 1,2 (UID FLAGS BODY.PEEK[])"));
     assert!(!calls.contains("SELECT") && !calls.contains("STORE") && !calls.contains("BODY["));
     server.add(4, INBOX, "one");
     assert!(mail.find_envelope(INBOX, &key).is_err());
@@ -167,6 +190,8 @@ fn move_only_selected_uids_and_require_a_target() {
     assert!(m.move_mail(&at("1"), "Missing").is_err());
     m.move_mails(INBOX, &["1".into(), "2".into()], ARCHIVE)
         .unwrap();
+    drop(m);
+    let m = s.backend();
     s.state().no_move = true;
     m.move_mail(&at("3"), ARCHIVE).unwrap();
     let calls = s.state().calls.join("\n");
@@ -265,14 +290,24 @@ fn rejects_unsafe_credentials() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let mut s = Imap::new();
     let file = s.config.secret_file.clone();
-    let link = s.path().join("link");
+    let dir = s.path().to_path_buf();
+    let link = dir.join("link");
     symlink(&file, &link).unwrap();
-    s.config.secret_file = link;
+    // A symlink into a group-writable directory is rejected regardless of host umask.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    s.config.secret_file = link.clone();
     assert!(s.backend().folders().is_err());
+    assert!(s.state().calls.is_empty());
+    // A symlink into an owner-only-writable directory is accepted.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(s.backend().folders().is_ok());
+    let calls_after_allowed = s.state().calls.len();
+    assert!(calls_after_allowed > 0);
+    // Any group/other permission on the secret file itself is rejected before connecting.
     s.config.secret_file = file.clone();
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(s.backend().folders().is_err());
-    assert!(s.state().calls.is_empty());
+    assert_eq!(s.state().calls.len(), calls_after_allowed);
 }
 
 #[test]
@@ -311,4 +346,56 @@ fn read_rejects_excessive_structure_and_unfolds_html_alternative() {
         parse_message(large.as_bytes(), INBOX, 8, false, false),
         Err(BackendError::Unreadable(_))
     ));
+}
+#[test]
+fn large_mail_fetches_only_text_and_headers_preserve_threading() {
+    let s = Imap::new();
+    s.add(1, INBOX, "big");
+    s.state().large = true;
+    s.state()
+        .mail
+        .get_mut(&1)
+        .unwrap()
+        .1
+        .insert_str(0, "References: <prior@x>\r\n");
+    let m = s.backend();
+    let headers = m.read_headers_batch(INBOX, &[at("1")]).unwrap();
+    assert_eq!(headers[0].references[0].0, "prior@x");
+    assert!(headers[0].body_text.is_empty());
+    let mail = m.read(&at("1")).unwrap();
+    assert_eq!(mail.body_text, "body");
+    assert!(mail.has_unread_attachments());
+    assert_eq!(mail.attachments[0].filename, "invoice.pdf");
+    assert_eq!(mail.attachments[0].content_type, "application/pdf");
+    let calls = s.state().calls.join("\n");
+    assert!(!calls.contains("BODY.PEEK[]") && !calls.contains("BODY.PEEK[2]"));
+    assert_eq!(calls.matches("LOGIN ").count(), 1);
+}
+#[test]
+fn reuse_capabilities_reconnect_reads_and_fall_back_on_rejected_search() {
+    let server = Imap::new();
+    server.add(1, INBOX, "first");
+    server.add(2, INBOX, "second");
+    let m = server.backend();
+    m.move_mail(&at("1"), ARCHIVE).unwrap();
+    m.move_mail(&at("2"), ARCHIVE).unwrap();
+    let calls = server.state().calls.join("\n");
+    for command in ["LOGIN ", "LIST ", "CAPABILITY"] {
+        assert_eq!(calls.matches(command).count(), 1)
+    }
+    server.state().disconnect_once = true;
+    assert_eq!(m.list(ARCHIVE, 2).unwrap().len(), 2);
+    assert_eq!(server.state().calls.join("\n").matches("LOGIN ").count(), 2);
+    server.state().reject_search = true;
+    assert!(m
+        .find(ARCHIVE, &MailKey("first@example.test".into()))
+        .unwrap()
+        .is_some());
+    assert!(server
+        .state()
+        .calls
+        .iter()
+        .rev()
+        .take(2)
+        .any(|c| c == "UID SEARCH ALL"));
 }

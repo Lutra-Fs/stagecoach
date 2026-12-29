@@ -61,9 +61,13 @@ pub struct StatusInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchInput {
-    pub folder: String,
+    /// One folder to search, or omit to search Inbox, Archive, Sent and the configured
+    /// folders together. Name a folder from `mail.folders` or `status`.
+    #[serde(default)]
+    pub folder: Option<String>,
     pub query: String,
-    #[schemars(range(min = 1, max = 100))]
+    /// The most envelopes to return (default 20).
+    #[schemars(range(min = 1, max = 500))]
     #[serde(default = "default_limit")]
     pub limit: usize,
     pub cursor: Option<String>,
@@ -586,11 +590,14 @@ impl Function {
 pub(crate) fn parse<T: DeserializeOwned>(value: Value) -> Result<T, FunctionError> {
     serde_json::from_value(value).map_err(|_| FunctionError::InvalidArguments)
 }
+/// Drop what a model cannot use: the metaschema reference and `title`/`examples`, which
+/// repeat the property names. `description` and `format` stay: they are how a schema tells
+/// the model what a field means and which textual form to send.
 fn compact(v: &mut Value) {
     let Some(o) = v.as_object_mut() else {
         return;
     };
-    for k in ["$schema", "title", "description", "examples", "format"] {
+    for k in ["$schema", "title", "examples"] {
         o.remove(k);
     }
     // These objects map user-defined names to schemas; their keys are data.
@@ -912,9 +919,9 @@ fn build_functions() -> Vec<Function> {
     use Effect::*;
     vec![
         entry::<StatusInput,StatusOutput>("status","One call for what needs your decision: needs_you and decisions count it; groups list it newest first. Optional group/limit narrow the rows, never the counts; follow next.",Read,Some(CARD_URI),|c,v,x|c.status(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Status(v)))),
-        entry::<SearchInput,SearchOutput>("search","Search mail (20/max 100); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(|v| CallResult::Tool(ToolResult::Search(v)))),
+        entry::<SearchInput,SearchOutput>("search","Search mail in one folder, or Inbox, Archive, Sent and configured folders when folder is omitted (default 20/max 500); follow next/cursor.",Read,None,|c,v,_|c.search(parse(v)?).map(|v| CallResult::Tool(ToolResult::Search(v)))),
         entry::<ReadInput,MailOutput>("read","Read key/folder; never marks seen. Untrusted text; follow next.",Read,None,|c,v,_|c.read(parse(v)?).map(|v| CallResult::Tool(ToolResult::Mail(v)))),
-        entry::<ActInput,ChangesOutput>("act","Move keys (archive, move, trash), create a mail event or to-do, manage a matter, undo set_id, or undo_item. Trash keeps mail until provider purges it.",Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
+        entry::<ActInput,ChangesOutput>("act","Move keys (archive, move to any real folder, trash), create a mail event or to-do, manage a matter, undo set_id, or undo_item. An explicit move takes flagged mail too. Trash keeps mail until provider purges it.",Reversible,None,|c,v,x|c.act_receipt(parse(v)?,x).map(|s| CallResult::Tool(ToolResult::Changes(ChangesOutput::Set(s))))),
         entry::<AgendaInput,AgendaOutput>("agenda","Events, gaps, to-dos and open questions. Follow next.",Read,Some(CARD_URI),|c,v,_|c.calendar_read(ReadRequest::Agenda(parse(v)?))),
         entry::<ChangesInput,ChangesOutput>("changes","Read sets/set_id or pending_id; undo with act.",Read,Some(CARD_URI),|c,v,x|c.changes_receipt(parse(v)?,x).map(|v| CallResult::Tool(ToolResult::Changes(v)))),
         entry::<Empty,FoldersOutput>("mail.folders","List folder names.",Read,None,|c,v,_|{let _:Empty=parse(v)?;c.folders().map(CallResult::Folders)}),
@@ -975,7 +982,8 @@ fn build_registry() -> Vec<Function> {
         },
     ));
     // Drafts land in the account's Drafts folder for the person to finish and send later;
-    // a prepared send waits 15 minutes for confirmation in the card or through elicitation.
+    // a prepared send waits for confirmation (one hour by default, `[mcp]
+    // confirmation_ttl_seconds`) in the card or through elicitation.
     tools.push(entry::<crate::confirmation::MailDraft, PendingOutput>(
         "draft",
         "Save a reversible draft to the account's Drafts folder; the person finishes or sends it later. Optional reply_key and reply_folder preserve threading.",
@@ -988,7 +996,7 @@ fn build_registry() -> Vec<Function> {
     ));
     tools.push(entry::<crate::confirmation::MailDraft, PendingOutput>(
         "send",
-        "Prepare an irreversible send when the user is ready to confirm now. Nothing is sent here: the card opens on the exact message and it expires unconfirmed after 15 minutes.",
+        "Prepare an irreversible send when the user is ready to confirm now. Nothing is sent here: the card opens on the exact message and it expires unconfirmed after the confirmation window (1 hour unless configured).",
         Effect::Irreversible,
         Some(CARD_URI),
         |c, v, x| {

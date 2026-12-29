@@ -27,7 +27,15 @@ pub fn read_sent(
     }
     for wave in misses.chunks(READ_WAVE_SIZE) {
         let locations: Vec<_> = wave.iter().map(|(_, env)| env.at.clone()).collect();
-        let reads = backend.read_batch(&locations);
+        let reads = match backend.read_headers_batch(&locations[0].folder, &locations) {
+            Ok(rows) => rows.into_iter().map(Ok).collect::<Vec<_>>(),
+            Err(stagecoach_types::BackendError::PartialHeaders(rows)) => rows.0,
+            Err(stagecoach_types::BackendError::Service(e)) => return Err(e),
+            Err(_) => {
+                unreadable += wave.len();
+                continue;
+            }
+        };
         if reads.len() != wave.len() {
             return Err("incomplete mail read batch".into());
         }

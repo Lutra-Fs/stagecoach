@@ -77,6 +77,7 @@ pub struct CalDavClient<T = HttpTransport> {
     config: Config,
     home: Url,
     transport: T,
+    todo_cache: Arc<Mutex<HashMap<String, (CollectionState, Census)>>>,
     written: Arc<Mutex<HashMap<(String, String), String>>>,
 }
 
@@ -96,6 +97,7 @@ impl<T: DavTransport> CalDavClient<T> {
             config,
             home,
             transport,
+            todo_cache: Default::default(),
             written: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -279,6 +281,49 @@ impl<T: DavTransport> CalDavClient<T> {
             }
         }
         Ok(out)
+    }
+
+    // Only merge a complete delta for the exact token we just observed.
+    // A missing or newer multiget row, expired token or partial response
+    // falls back to the ordinary full query.
+    fn todo_delta(
+        &self,
+        calendar: &str,
+        old: &CollectionState,
+        new: &CollectionState,
+        mut prior: Census,
+    ) -> Option<(Census, Vec<QueryRow>)> {
+        let token = old.sync_token.as_deref().filter(|v| !v.is_empty())?;
+        let expected = new
+            .sync_token
+            .as_deref()
+            .filter(|v| !v.is_empty() && *v != token)?;
+        let delta = self.sync_collection(calendar, token).ok()?;
+        if delta.sync_token != expected {
+            return None;
+        }
+        let mut touched: HashSet<_> = delta.deleted.into_iter().collect();
+        let mut revisions = HashMap::new();
+        for (id, etag) in delta.changed {
+            if !touched.insert(id.clone()) {
+                return None;
+            }
+            revisions.insert(id, etag);
+        }
+        let ids = revisions.keys().cloned().collect::<Vec<_>>();
+        let mut rows = vec![];
+        for (id, etag, raw) in self.multiget(calendar, &ids).ok()? {
+            if revisions.remove(&id)? != *etag.as_ref()? {
+                return None;
+            }
+            rows.push((id, etag, Some(raw)));
+        }
+        if !revisions.is_empty() {
+            return None;
+        }
+        prior.todos.retain(|todo| !touched.contains(&todo.id));
+        prior.unreadable.retain(|id| !touched.contains(id));
+        Some((prior, rows))
     }
 
     fn calendar_query(&self, calendar: &str, body: &str) -> Result<Vec<QueryRow>, CalendarError> {
@@ -591,9 +636,33 @@ impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
     fn todos(&self, calendar: &str) -> Result<Census, CalendarError> {
         nonempty(calendar)?;
         const BODY: &str = r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VTODO"/></c:comp-filter></c:filter></c:calendar-query>"#;
-        let items = self.calendar_query(calendar, BODY)?;
-        let mut todos = Vec::new();
-        let mut unreadable = Vec::new();
+        // Sample before REPORT so a concurrent edit cannot label stale rows with a newer token.
+        let state = self.propfind_ctag(calendar).ok().filter(|s| {
+            [&s.ctag, &s.sync_token]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.trim().is_empty())
+        });
+        let cached = self
+            .todo_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(calendar).cloned());
+        let delta = match (cached, state.as_ref()) {
+            (Some((old, census)), Some(new)) if &old == new => return Ok(census),
+            (Some((old, census)), Some(new)) => self.todo_delta(calendar, &old, new, census),
+            _ => None,
+        };
+        let (
+            Census {
+                mut todos,
+                mut unreadable,
+            },
+            items,
+        ) = match delta {
+            Some(merged) => merged,
+            None => (Census::default(), self.calendar_query(calendar, BODY)?),
+        };
         for (id, etag, raw) in items {
             let Some(raw) = raw else {
                 unreadable.push(id);
@@ -622,7 +691,15 @@ impl<T: DavTransport> CalendarBackend for CalDavClient<T> {
             }
         }
         todos.sort_by(|a, b| a.uid.cmp(&b.uid));
-        Ok(Census { todos, unreadable })
+        let census = Census { todos, unreadable };
+        if let Ok(mut cache) = self.todo_cache.lock() {
+            if let Some(state) = state {
+                cache.insert(calendar.into(), (state, census.clone()));
+            } else {
+                cache.remove(calendar);
+            }
+        }
+        Ok(census)
     }
 
     fn todos_batch(&self, calendars: &[&str]) -> Vec<Result<Census, CalendarError>> {

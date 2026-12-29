@@ -70,6 +70,46 @@ fn exact_tools_annotations_and_budgets() {
             f.name
         );
     }
+    // Field descriptions and formats survive compaction: they are how a schema tells the
+    // model what a field means and which textual form to send. `title` and `examples` go.
+    {
+        let tools: Vec<_> = f.iter().map(|f| f.tool()).collect();
+        let search = tools.iter().find(|t| t.name == "search").unwrap();
+        let folder = &search.input_schema["properties"]["folder"];
+        assert!(
+            folder["description"]
+                .as_str()
+                .unwrap()
+                .contains("omit to search Inbox, Archive, Sent"),
+            "{folder}"
+        );
+        assert_eq!(search.input_schema["properties"]["limit"]["maximum"], 500);
+        fn keys(value: &serde_json::Value, out: &mut Vec<String>) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    for (key, child) in map {
+                        out.push(key.clone());
+                        keys(child, out);
+                    }
+                }
+                serde_json::Value::Array(rows) => rows.iter().for_each(|row| keys(row, out)),
+                _ => (),
+            }
+        }
+        let mut schema_keys = Vec::new();
+        let response = serde_json::to_value(&response).unwrap();
+        keys(&response, &mut schema_keys);
+        assert!(
+            schema_keys.iter().any(|k| k == "format"),
+            "format keywords are kept"
+        );
+        assert!(
+            !schema_keys
+                .iter()
+                .any(|k| k == "examples" || k == "$schema"),
+            "noisy metaschema keys are dropped"
+        );
+    }
     let run = f.iter().find(|f| f.name == "run").unwrap();
     let query = f.iter().find(|f| f.name == "query").unwrap();
     assert!(run.description.len() <= 10000);
@@ -220,7 +260,7 @@ fn exact_tools_annotations_and_budgets() {
         assert!(act["description"]
             .as_str()
             .unwrap()
-            .contains("Move keys (archive, move, trash)"));
+            .contains("Move keys (archive, move to any real folder, trash)"));
         // Trash is a first-class action and says what it risks.
         let trash = act["inputSchema"]["oneOf"]
             .as_array()

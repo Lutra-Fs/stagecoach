@@ -1445,6 +1445,122 @@ test("in-place redraws keep preventScroll while explicit Back navigation targets
   }
 });
 
+test("fallback focus transitions allow scrolling while preserved in-place redraws keep preventScroll", async () => {
+  const focusCalls: { tag: string; text: string | null; key: string | undefined; options: FocusOptions | undefined }[] = [];
+  const origFocus = window.HTMLElement.prototype.focus;
+  window.HTMLElement.prototype.focus = function (this: HTMLElement, options?: FocusOptions) {
+    focusCalls.push({ tag: this.tagName, text: this.textContent, key: this.dataset.focusKey, options });
+    return origFocus.call(this, options);
+  };
+  try {
+    // 1. Opening a message from Mail List falls back to h1[tabindex="-1"] without preventScroll.
+    await show(f.mailFixture);
+    await activate("List");
+    answer = () => ({ structuredContent: f.readFixture });
+    focusCalls.length = 0;
+    await activate("A quick decision on Friday");
+    const mailOpenRestore = focusCalls.at(-1);
+    assert.equal(mailOpenRestore?.tag, "H1");
+    assert.notEqual(mailOpenRestore?.options?.preventScroll, true);
+
+    // 2. Activating Review from Mail or Recent changes falls back to destination h1 without preventScroll.
+    await show(f.recentFixture);
+    answer = () => ({ structuredContent: f.moveFixture });
+    focusCalls.length = 0;
+    await activate("Review");
+    const reviewRestore = focusCalls.at(-1);
+    assert.equal(reviewRestore?.tag, "H1");
+    assert.notEqual(reviewRestore?.options?.preventScroll, true);
+
+    // 3. Preserved in-place redraws in Agenda and Changes still use preventScroll: true.
+    await show(f.agendaFixture);
+    answer = () => ({ structuredContent: f.weekFixture });
+    focusCalls.length = 0;
+    await activate("Week");
+    const weekRestore = focusCalls.at(-1);
+    assert.equal(weekRestore?.key, "agenda:view:week");
+    assert.equal(weekRestore?.options?.preventScroll, true);
+
+    await show(f.todoFixture);
+    answer = () => ({ structuredContent: { set_id: "cal-9", incomplete: false, calendar: f.page([{ set_id: "cal-9", state: "executed", operation: "update" }]) } });
+    focusCalls.length = 0;
+    await activate("Done");
+    const todoRestore = focusCalls.at(-1);
+    assert.equal(todoRestore?.key, "agenda:todo:todo-1.ics");
+    assert.equal(todoRestore?.options?.preventScroll, true);
+
+    const setWithRefresh = {
+      view: "changes",
+      set_id: "moves:refresh-scroll",
+      incomplete: false,
+      changes: f.page([{ id: 1, key: "<r@x>", from: "Inbox", to: "Archive", state: "executed", label: "Moved mail" }]),
+      calendar: f.page([]),
+      items: f.page([]),
+    };
+    await show(setWithRefresh);
+    answer = () => ({ structuredContent: setWithRefresh });
+    focusCalls.length = 0;
+    await activate("Refresh");
+    const refreshRestore = focusCalls.at(-1);
+    assert.equal(refreshRestore?.key, "changes:refresh");
+    assert.equal(refreshRestore?.options?.preventScroll, true);
+
+    // 4. Agenda More: intermediate page preserves More with preventScroll: true; final page falls back to h1 without preventScroll.
+    const pagedAgenda = structuredClone(f.agendaFixture);
+    pagedAgenda.events.next = { tool: "agenda", args: { _page: "p:2" } };
+    await show(pagedAgenda);
+    answer = (p) => ({
+      structuredContent: {
+        view: "row",
+        value: { id: `event-${p.arguments._page}`, calendar: "Personal", title: `Event ${p.arguments._page}`, start: "2026-11-16T08:00:00Z", end: "2026-11-16T09:00:00Z", attendees: [], busy: true },
+        shown: 1,
+        ...(p.arguments._page === "p:2"
+          ? { next: { tool: "agenda", args: { _page: "p:last" } }, truncated: true }
+          : { truncated: false }),
+      },
+    });
+    focusCalls.length = 0;
+    await activate("More");
+    const agendaMidMore = focusCalls.at(-1);
+    assert.equal(agendaMidMore?.key, "agenda:more:events");
+    assert.equal(agendaMidMore?.options?.preventScroll, true);
+
+    focusCalls.length = 0;
+    await activate("More");
+    const agendaFinalMore = focusCalls.at(-1);
+    assert.equal(agendaFinalMore?.tag, "H1");
+    assert.notEqual(agendaFinalMore?.options?.preventScroll, true);
+
+    // 5. Changes More: intermediate page preserves More with preventScroll: true; final page falls back to h1 without preventScroll.
+    const pagedChanges = structuredClone(f.recentFixture);
+    pagedChanges.sets.next = { tool: "changes", args: { _page: "c:2" } };
+    await show(pagedChanges);
+    answer = (p) => ({
+      structuredContent: {
+        view: "row",
+        value: { set_id: `local-${p.arguments._page}`, label: `Batch ${p.arguments._page}`, at: "2026-11-16T10:00:00Z" },
+        shown: 1,
+        ...(p.arguments._page === "c:2"
+          ? { next: { tool: "changes", args: { _page: "c:last" } }, truncated: true }
+          : { truncated: false }),
+      },
+    });
+    focusCalls.length = 0;
+    await activate("More");
+    const changesMidMore = focusCalls.at(-1);
+    assert.equal(changesMidMore?.key, "changes:more:sets");
+    assert.equal(changesMidMore?.options?.preventScroll, true);
+
+    focusCalls.length = 0;
+    await activate("More");
+    const changesFinalMore = focusCalls.at(-1);
+    assert.equal(changesFinalMore?.tag, "H1");
+    assert.notEqual(changesFinalMore?.options?.preventScroll, true);
+  } finally {
+    window.HTMLElement.prototype.focus = origFocus;
+  }
+});
+
 test("sticky action bars sync --sticky-h via ResizeObserver, disconnect on redraw, and reset to 0px without .sticky", async () => {
   const originalRO = globalThis.ResizeObserver;
   const observers: { cb: ResizeObserverCallback; targets: Element[]; options: (ResizeObserverOptions | undefined)[]; disconnected: boolean }[] = [];

@@ -1,11 +1,11 @@
-//! Synchronous native mail. Each operation owns its session and writes never reconnect.
+//! Synchronous native mail. Reuse authenticated connections. Never replay a write.
 mod identity;
 mod imap;
 mod parse;
 mod write;
 pub use imap::encode_mailbox;
 use imap::{uid, Session};
-pub use parse::{mail_key, parse_message};
+pub use parse::{mail_key, parse_message, MAX_MESSAGE};
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
 use stagecoach_types::{
@@ -106,14 +106,37 @@ impl Config {
 }
 
 pub struct MailClient {
+    cached: std::sync::Mutex<Option<Session>>,
     config: Config,
 }
 impl MailClient {
     pub fn new(config: Config) -> Self {
-        Self { config }
+        Self {
+            config,
+            cached: Default::default(),
+        }
     }
-    fn session(&self) -> Result<Session> {
-        Session::connect(&self.config)
+    fn session<T>(
+        &self,
+        read_only: bool,
+        mut run: impl FnMut(&mut Session) -> Result<T>,
+    ) -> Result<T> {
+        let mut cached = self.cached.lock().map_err(|_| service())?;
+        let reused = cached.is_some();
+        let mut s = match cached.take() {
+            Some(s) => s,
+            None => Session::connect(&self.config)?,
+        };
+        let mut result = run(&mut s);
+        if reused && read_only && matches!(result, Err(BackendError::Service(_))) {
+            drop(s);
+            s = Session::connect(&self.config)?;
+            result = run(&mut s);
+        }
+        if result.is_ok() || matches!(result, Err(BackendError::NotFound(_))) {
+            *cached = Some(s);
+        }
+        result
     }
     fn page(
         &self,
@@ -125,14 +148,18 @@ impl MailClient {
         if limit == 0 {
             return Ok((vec![], 0));
         }
-        let mut s = self.session()?;
-        let count = s.open(folder, false)?;
-        s.page(folder, criteria, limit, tolerant, count)
+        self.session(true, |s| {
+            let count = s.open(folder, false)?;
+            s.page(folder, criteria, limit, tolerant, count)
+        })
     }
 }
 impl MailBackend for MailClient {
+    fn is_trash(&self, folder: &str) -> bool {
+        folder.eq_ignore_ascii_case(&self.config.trash)
+    }
     fn folders(&self) -> Result<Vec<String>> {
-        self.session()?.folders()
+        self.session(true, Session::folders)
     }
     fn list(&self, folder: &str, limit: usize) -> Result<Vec<Envelope>> {
         Ok(self.page(folder, "ALL", limit, false)?.0)
@@ -146,33 +173,86 @@ impl MailBackend for MailClient {
     fn find(&self, folder: &str, key: &MailKey) -> Result<Option<Location>> {
         Ok(self.find_envelope(folder, key)?.map(|e| e.at))
     }
+    fn find_envelope(&self, folder: &str, key: &MailKey) -> Result<Option<Envelope>> {
+        let rows = if key.0.starts_with("sha256:") {
+            self.list(folder, usize::MAX)?
+        } else {
+            let criteria = imap::message_id_search(&key.0)?;
+            match self.page(folder, &criteria, usize::MAX, false) {
+                Ok((rows, _)) => rows,
+                Err(BackendError::Service(_)) => self.list(folder, usize::MAX)?,
+                Err(e) => return Err(e),
+            }
+        };
+        let mut matches = rows.into_iter().filter(|e| e.key == *key);
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(BackendError::Other(
+                "multiple messages have this MailKey".into(),
+            ));
+        }
+        Ok(first)
+    }
     fn read(&self, at: &Location) -> Result<Message> {
-        let id = uid(&at.id)?;
-        let mut s = self.session()?;
-        s.open(&at.folder, false)?;
-        s.read(&at.folder, id)
+        self.read_batch(std::slice::from_ref(at)).pop().unwrap()
+    }
+    fn read_headers_batch(&self, folder: &str, locs: &[Location]) -> Result<Vec<Message>> {
+        if locs.is_empty() {
+            return Ok(vec![]);
+        }
+        if locs.iter().any(|at| at.folder != folder) {
+            return Err(BackendError::Other("mixed header batch".into()));
+        }
+        let ids = locs
+            .iter()
+            .map(|at| uid(&at.id))
+            .collect::<Result<Vec<_>>>()?;
+        self.session(true, |s| {
+            s.open(folder, false)?;
+            let mut rows = Vec::new();
+            for chunk in ids.chunks(64) {
+                rows.extend(s.batch(folder, chunk, true)?);
+            }
+            Ok(rows)
+        })
+        .and_then(stagecoach_types::HeaderResults::collect)
     }
     fn read_batch(&self, locations: &[Location]) -> Vec<Result<Message>> {
-        let mut active = None;
-        locations
-            .iter()
-            .map(|at| {
-                let id = uid(&at.id)?;
-                let mut session = match active.take() {
-                    Some((folder, s)) if folder == &at.folder => s,
-                    _ => {
-                        let mut s = self.session()?;
-                        s.open(&at.folder, false)?;
-                        s
+        let mut results = vec![];
+        for group in locations.chunk_by(|a, b| a.folder == b.folder) {
+            let folder = &group[0].folder;
+            for chunk in group.chunks(64) {
+                let ids = chunk
+                    .iter()
+                    .filter_map(|a| uid(&a.id).ok())
+                    .collect::<Vec<_>>();
+                if ids.is_empty() {
+                    results.extend(
+                        chunk
+                            .iter()
+                            .map(|_| Err(BackendError::Other("invalid IMAP UID".into()))),
+                    );
+                    continue;
+                }
+                let batch = self.session(true, |s| {
+                    s.open(folder, false)?;
+                    s.batch(folder, &ids, false)
+                });
+                let mut rows = match batch {
+                    Ok(rows) => rows.into_iter(),
+                    Err(e) => {
+                        results.extend(chunk.iter().map(|_| Err(e.clone())));
+                        continue;
                     }
                 };
-                let result = session.read(&at.folder, id);
-                if result.is_ok() || matches!(result, Err(BackendError::NotFound(_))) {
-                    active = Some((&at.folder, session))
-                }
-                result
-            })
-            .collect()
+                results.extend(
+                    chunk
+                        .iter()
+                        .map(|a| uid(&a.id).and_then(|_| rows.next().unwrap())),
+                );
+            }
+        }
+        results
     }
     fn move_mail(&self, at: &Location, to: &str) -> Result<()> {
         self.move_mails(&at.folder, std::slice::from_ref(&at.id), to)
@@ -182,9 +262,10 @@ impl MailBackend for MailClient {
             return Ok(());
         }
         let ids = ids.iter().map(|s| uid(s)).collect::<Result<Vec<_>>>()?;
-        let mut s = self.session()?;
-        s.open(from, true)?;
-        s.move_ids(&ids, to)
+        self.session(false, |s| {
+            s.open(from, true)?;
+            s.move_ids(&ids, to)
+        })
     }
     fn save_draft(&self, mail: &MailComposition) -> Result<SavedDraft> {
         self.save(mail)

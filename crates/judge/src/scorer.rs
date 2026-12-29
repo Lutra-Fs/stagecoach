@@ -12,6 +12,7 @@ pub struct JevConfig {
     pub key_file: PathBuf,
     pub model: String,
     pub timeout: Duration,
+    pub max_workers: Option<std::num::NonZeroUsize>,
     pub body_chars: usize,
 }
 pub struct JevScorer {
@@ -27,12 +28,26 @@ impl JevScorer {
 impl Scorer for JevScorer {
     fn score_batch(&self, items: &[&Message]) -> Vec<Score> {
         // Align /systemone burst concurrency with CascadeJudge to avoid upstream 429s.
-        crate::parallel_scores_with(self, items, 3)
+        crate::parallel_scores_with(self, items, self.config.max_workers.map_or(3, usize::from))
     }
 
     fn score(&self, mail: &Message) -> Score {
-        let body = mail.body_text.trim();
-        if body.is_empty() || self.config.body_chars == 0 || self.config.timeout.is_zero() {
+        let mut body = mail.body_text.trim();
+        if body.is_empty() {
+            body = mail
+                .attachments
+                .iter()
+                .filter_map(|a| a.text.as_deref())
+                .map(str::trim)
+                .find(|t| !t.is_empty())
+                .unwrap_or_default();
+        }
+        if (body.is_empty()
+            && mail.envelope.subject.trim().is_empty()
+            && mail.envelope.from_addr.trim().is_empty())
+            || self.config.body_chars == 0
+            || self.config.timeout.is_zero()
+        {
             return Score::Failing;
         }
         let envelope = &mail.envelope;

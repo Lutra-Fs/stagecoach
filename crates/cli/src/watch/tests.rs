@@ -87,7 +87,7 @@ fn phone_completion_clears_question_once_and_archives_only_safe_mail() {
         let r = Reducer {
             core: core.clone(),
             cfg: Arc::new(cfg),
-            judge: mpsc::channel(1).0,
+            mail_only: None,
             flush: mpsc::channel(1).0,
             reconcile: mpsc::channel(1).0,
         };
@@ -200,7 +200,7 @@ fn judged(
     let r = Reducer {
         core,
         cfg: Arc::new(cfg),
-        judge: mpsc::channel(1).0,
+        mail_only: None,
         flush: mpsc::channel(1).0,
         reconcile: mpsc::channel(1).0,
     };
@@ -239,7 +239,12 @@ fn orphan_cancellation_requires_absence_and_rechecks_when_the_folder_is_unavaila
     r.reduce(DomainEvent::MailMovedOrDeleted(key.clone()))
         .unwrap();
     assert_eq!(core.store().matters().unwrap()[0].matter.state, State::Open);
-    mail.remove(&mail.find(ARCHIVE, &key).unwrap().unwrap());
+    mail.move_mail(&mail.find(ARCHIVE, &key).unwrap().unwrap(), "Unconfigured")
+        .unwrap();
+    r.reduce(DomainEvent::MailMovedOrDeleted(key.clone()))
+        .unwrap();
+    assert_eq!(core.store().matters().unwrap()[0].matter.state, State::Open);
+    mail.remove(&mail.find("Unconfigured", &key).unwrap().unwrap());
     mail.fail_find_after(1);
     assert!(r
         .reduce(DomainEvent::MailMovedOrDeleted(key.clone()))
@@ -636,4 +641,104 @@ fn unlinked_calendar_and_mail_events_skip_the_census() {
         .keys
         .iter()
         .any(|k| k.value == "answer@example.test"));
+}
+
+#[test]
+fn flags_trigger_filing_of_a_stored_verdict_without_classification() {
+    let (r, mail, mut m, v) = judgment(config(), Kind::Reference);
+    m.envelope.flagged = true;
+    m.envelope.seen = false;
+    mail.insert(m.clone());
+    apply_judgment(&r, m.clone(), &v);
+    m.envelope.flagged = false;
+    mail.insert(m.clone());
+    r.reduce(DomainEvent::MailFlagsChanged(v.key.clone()))
+        .unwrap();
+    assert!(mail.find(INBOX, &v.key).unwrap().is_some());
+    m.envelope.seen = true;
+    mail.insert(m);
+    r.reduce(DomainEvent::MailFlagsChanged(v.key.clone()))
+        .unwrap();
+    assert!(mail.find(ARCHIVE, &v.key).unwrap().is_some());
+}
+
+#[test]
+fn mail_only_needs_no_calendar_or_matter_lists() {
+    let mut cfg = config();
+    cfg.calendar = None;
+    cfg.matters.enabled = false;
+    let (r, mail, m, v) = judgment(cfg, Kind::Reference);
+    r.apply(
+        DomainEvent::MailJudged(Box::new((m, v.clone(), None))),
+        &mail,
+        None,
+    )
+    .unwrap();
+    assert!(mail.find(ARCHIVE, &v.key).unwrap().is_some());
+    assert!(r.core.store().matter_inputs().unwrap().is_empty());
+    assert_eq!(r.cfg.watch.classify_concurrency, 4);
+}
+
+#[tokio::test]
+async fn classifier_pool_backpressures_bursts_without_blocking_publication() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    struct Probe {
+        active: AtomicUsize,
+        peak: Arc<AtomicUsize>,
+        body: VerdictBody,
+    }
+    impl Judge for Probe {
+        fn judge(
+            &self,
+            _: &Message,
+            _: &[Correction],
+        ) -> std::result::Result<VerdictBody, JudgeError> {
+            let active = self.active.fetch_add(1, SeqCst) + 1;
+            self.peak.fetch_max(active, SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            self.active.fetch_sub(1, SeqCst);
+            Ok(self.body.clone())
+        }
+        fn model(&self) -> String {
+            "probe".into()
+        }
+        fn policy_hash(&self) -> String {
+            "fixture".into()
+        }
+    }
+    let mut cfg = config();
+    cfg.watch.classify_concurrency = 2;
+    let (r, _, _, v) = judgment(cfg, Kind::Reference);
+    let peak = Arc::new(AtomicUsize::new(0));
+    let classifier = Arc::new(Classifier {
+        judge: Box::new(Probe {
+            active: AtomicUsize::new(0),
+            peak: peak.clone(),
+            body: v.body,
+        }),
+        scorer: Box::new(crate::DisabledScorer),
+    });
+    let (tx, mut events) = mpsc::channel(1);
+    let (input, jobs) = mpsc::channel(32);
+    let pool = tokio::spawn(classifier_pool(r.cfg, r.core, tx, jobs, Some(classifier)));
+    let producer = tokio::spawn(async move {
+        for i in 0..80 {
+            input
+                .send(Box::new(message(&format!("burst-{i}"), &[])))
+                .await
+                .unwrap();
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..80 {
+            let (event, ack) = events.recv().await.unwrap();
+            assert!(matches!(event, DomainEvent::MailJudged(_)));
+            ack.send(true).unwrap();
+        }
+        producer.await.unwrap();
+        pool.await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(peak.load(SeqCst), 2);
 }
