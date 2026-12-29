@@ -51,10 +51,19 @@ export function mount(
     };
     channel.postMessage({ id, seq, hello: true });
   }
-  app.ontoolinput = () => {
+  const reset = () => {
     current = undefined;
     renderedKey = undefined;
     cancelRender(root);
+  };
+  const close = app.close.bind(app);
+  app.close = () => {
+    channel?.close();
+    channel = undefined;
+    close();
+  };
+  app.ontoolinput = () => {
+    reset();
     skeleton();
   };
   app.ontoolresult = (result) => {
@@ -63,9 +72,7 @@ export function mount(
       compete(current);
       render();
     } catch {
-      current = undefined;
-      renderedKey = undefined;
-      cancelRender(root);
+      reset();
       say(t()("The request did not go through. Try again; if it keeps failing, ask in the conversation."));
     }
   };
@@ -74,16 +81,14 @@ export function mount(
     maybeRender(); // only display mode, available modes and language decide the DOM
   };
   app.ontoolcancelled = () => {
-    current = undefined;
-    renderedKey = undefined;
-    cancelRender(root);
+    reset();
     say(t()("Request cancelled."));
   };
   theme();
   skeleton();
   void app.connect().then(
     () => { theme(app.getHostContext()); maybeRender(); },
-    () => say(t()("Could not connect to the host. Reopen this card.")),
+    () => { reset(); say(t()("Could not connect to the host. Reopen this card.")); },
   );
   return app;
 }
