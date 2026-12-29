@@ -71,13 +71,11 @@ fn decode(mut name: &str) -> Result<String> {
             let bytes = STANDARD_NO_PAD
                 .decode(code.replace(',', "/"))
                 .map_err(|_| service())?;
-            if bytes.len() % 2 != 0 {
+            let (chunks, rest) = bytes.as_chunks::<2>();
+            if !rest.is_empty() {
                 return Err(service());
             }
-            let units: Vec<_> = bytes
-                .chunks_exact(2)
-                .map(|b| u16::from_be_bytes([b[0], b[1]]))
-                .collect();
+            let units: Vec<_> = chunks.iter().map(|&b| u16::from_be_bytes(b)).collect();
             out.push_str(&String::from_utf16(&units).map_err(|_| service())?);
         }
         name = tail;
