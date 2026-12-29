@@ -50,6 +50,22 @@ const suggested = (s: Suggestion, t: T): { label: string; args: (e: Data) => Dat
   }
 };
 const unfinished = (t: T) => t("Some of this did not finish. Check the changes before trying again.");
+let chipGroupId = 0;
+
+/** Renders folder move chips inside a labeled `role="group"` container. */
+function folderChips(
+  v: View,
+  parent: HTMLElement,
+  folders: readonly string[],
+  onMove: (folder: string) => Promise<void> | void,
+  labelledBy?: string,
+): HTMLButtonElement[] {
+  const group = v.add(parent, "div", "", "chips");
+  group.setAttribute("role", "group");
+  if (labelledBy) group.setAttribute("aria-labelledby", labelledBy);
+  else group.setAttribute("aria-label", v.t("Move to"));
+  return folders.map((f) => v.button(group, f, () => onMove(f), "chip", undefined, v.t("Move to {0}", f)));
+}
 
 /**
  * Mail that needs the person (status), a search result, or one opened mail (read).
@@ -310,7 +326,8 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     const chips = v.actions();
     if (s?.action !== "archive") v.button(chips, t("Archive"), () => file(v, [item], "archive"));
     if (s?.action !== "trash") v.button(chips, t("Trash"), () => file(v, [item], "trash"));
-    if (s?.action !== "move") for (const f of (data.folders as string[] | undefined) ?? []) v.button(chips, f, () => file(v, [item], "move", f), "chip");
+    const folders = (data.folders as string[] | undefined) ?? [];
+    if (s?.action !== "move" && folders.length) folderChips(v, chips, folders, (f) => file(v, [item], "move", f));
     const side = v.actions();
     if (data.todo_available && s?.action !== "todo") v.button(side, t("Add to to-dos"), () => later(v, item));
     v.button(side, t("Reply"), () => reply(v, item));
@@ -405,8 +422,9 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
       v.button(bar, t("Trash"), () => file(v, targets(), "trash")),
     ];
     if (data.folders?.length) {
-      v.add(bar, "span", t("Move to"), "meta");
-      for (const f of data.folders as string[]) movers.push(v.button(bar, f, () => file(v, targets(), "move", f), "chip"));
+      const moveLabel = v.add(bar, "span", t("Move to"), "meta");
+      moveLabel.id = `mail-move-to-${++chipGroupId}`;
+      movers.push(...folderChips(v, bar, data.folders as string[], (f) => file(v, targets(), "move", f), moveLabel.id));
     }
     const replyOne = v.button(bar, t("Reply"), async () => {
       const e = targets()[0];

@@ -1791,3 +1791,95 @@ test("repeated row buttons carry distinct aria-label values starting with their 
   );
 });
 
+test("folder chips expose localized move labels and labeled group semantics across deck, list, and reading views", async () => {
+  const folders = ["Work", "Receipts", "Travel"];
+
+  // Deck view (en): aria-label="Move to" on group, bare textContent + "Move to {0}" aria-label on chips.
+  show(f.mailFixture);
+  const deckGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
+  assert.ok(deckGroup, "deck renders folder chip group");
+  assert.equal(deckGroup.getAttribute("aria-label"), "Move to");
+  assert.equal(deckGroup.getAttribute("aria-labelledby"), null);
+  const deckChips = [...deckGroup.querySelectorAll<HTMLButtonElement>("button.chip")];
+  assert.deepEqual(deckChips.map((b) => b.textContent), folders);
+  assert.deepEqual(deckChips.map((b) => b.getAttribute("aria-label")), folders.map((name) => `Move to ${name}`));
+
+  // List view (en): aria-labelledby resolves to the visible "Move to" span id; disabled state toggles all chips.
+  await list();
+  const listGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
+  assert.ok(listGroup, "list renders folder chip group");
+  const listLabelId = listGroup.getAttribute("aria-labelledby");
+  assert.ok(listLabelId, "list group uses aria-labelledby");
+  assert.equal(listGroup.getAttribute("aria-label"), null);
+  const listLabel = document.getElementById(listLabelId!);
+  assert.ok(listLabel && listLabel.matches("span.meta") && listLabel.textContent === "Move to");
+  const listChips = [...listGroup.querySelectorAll<HTMLButtonElement>("button.chip")];
+  assert.deepEqual(listChips.map((b) => b.textContent), folders);
+  assert.deepEqual(listChips.map((b) => b.getAttribute("aria-label")), folders.map((name) => `Move to ${name}`));
+  assert.ok(listChips.every((b) => b.disabled), "all list folder chips start disabled until mail is selected");
+  await pick(0);
+  assert.ok(listChips.every((b) => !b.disabled), "selecting mail enables all list folder chips");
+
+  // Reading view (en): opened from list so data.folders is present; aria-labelledby resolves to the visible "Move to" span id.
+  answer = () => ({ structuredContent: f.readFixture });
+  await click("A quick decision on Friday");
+  const readGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
+  assert.ok(readGroup, "reading view renders folder chip group");
+  const readLabelId = readGroup.getAttribute("aria-labelledby");
+  assert.ok(readLabelId, "reading group uses aria-labelledby");
+  assert.notEqual(readLabelId, listLabelId, "each render generates a unique aria-labelledby id");
+  const readLabel = document.getElementById(readLabelId!);
+  assert.ok(readLabel && readLabel.matches("span.meta") && readLabel.textContent === "Move to");
+  const readChips = [...readGroup.querySelectorAll<HTMLButtonElement>("button.chip")];
+  assert.deepEqual(readChips.map((b) => b.textContent), folders);
+  assert.deepEqual(readChips.map((b) => b.getAttribute("aria-label")), folders.map((name) => `Move to ${name}`));
+  assert.ok(readChips.every((b) => !b.disabled));
+
+  // zh-CN localization across deck, list, and reading views.
+  host.locale = "zh-CN";
+  show(f.mailFixture);
+  const zhDeckGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
+  assert.equal(zhDeckGroup.getAttribute("aria-label"), "移到");
+  assert.deepEqual([...zhDeckGroup.querySelectorAll("button.chip")].map((b) => b.textContent), folders);
+  assert.deepEqual([...zhDeckGroup.querySelectorAll("button.chip")].map((b) => b.getAttribute("aria-label")), folders.map((name) => `移到${name}`));
+
+  await click("列表");
+  const zhListGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
+  const zhListLabel = document.getElementById(zhListGroup.getAttribute("aria-labelledby")!);
+  assert.equal(zhListLabel?.textContent, "移到");
+  assert.deepEqual([...zhListGroup.querySelectorAll("button.chip")].map((b) => b.textContent), folders);
+  assert.deepEqual([...zhListGroup.querySelectorAll("button.chip")].map((b) => b.getAttribute("aria-label")), folders.map((name) => `移到${name}`));
+
+  await click("A quick decision on Friday");
+  const zhReadGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
+  const zhReadLabel = document.getElementById(zhReadGroup.getAttribute("aria-labelledby")!);
+  assert.equal(zhReadLabel?.textContent, "移到");
+  assert.deepEqual([...zhReadGroup.querySelectorAll("button.chip")].map((b) => b.textContent), folders);
+  assert.deepEqual([...zhReadGroup.querySelectorAll("button.chip")].map((b) => b.getAttribute("aria-label")), folders.map((name) => `移到${name}`));
+
+  // Multiple simultaneous cards produce distinct aria-labelledby IDs.
+  host.locale = "en";
+  root.replaceChildren();
+  const cardA = document.createElement("div");
+  const cardB = document.createElement("div");
+  root.append(cardA, cardB);
+  await renderCard(cardA, structuredClone({ ...f.readFixture, folders }), bridge);
+  await renderCard(cardB, structuredClone({ ...f.readFixture, folders }), bridge);
+  const idA = cardA.querySelector('.chips[role="group"]')?.getAttribute("aria-labelledby");
+  const idB = cardB.querySelector('.chips[role="group"]')?.getAttribute("aria-labelledby");
+  assert.ok(idA && idB && idA !== idB, "simultaneous cards must not duplicate aria-labelledby ids");
+  assert.equal(document.querySelectorAll(`#${idA}`).length, 1);
+  assert.equal(document.querySelectorAll(`#${idB}`).length, 1);
+
+  // Edge cases: never render an empty role="group" when folders are empty or deck suggestion is already "move".
+  show({ ...f.mailFixture, folders: [] });
+  assert.equal(root.querySelector('.chips[role="group"]'), null, "deck omits empty folder group");
+  await list();
+  assert.equal(root.querySelector('.chips[role="group"]'), null, "list omits empty folder group");
+  show(f.readFixture);
+  assert.equal(root.querySelector('.chips[role="group"]'), null, "reading omits folder group when folders missing");
+  const moveSuggested = structuredClone(f.mailFixture);
+  moveSuggested.groups.todos.items[0].suggestion = { action: "move", folder: "Work", reason: "Project mail" };
+  show(moveSuggested);
+  assert.equal(root.querySelector('.chips[role="group"]'), null, "deck omits folder group when suggestion is move");
+});
