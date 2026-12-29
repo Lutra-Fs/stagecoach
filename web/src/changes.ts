@@ -20,9 +20,10 @@ const kind = (id: string): Key =>
   id.startsWith("matters-") ? "Matter updated" : id.startsWith("events-") ? "Calendar change"
   : id.startsWith("local-") || id.startsWith("move-") ? "Mail moves" : "Change";
 /** Recent change sets, one change set, or one item waiting for confirmation. */
-export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?: string): void {
-  const show = async (v: View, args: Data, nextFocus?: string): Promise<void> => changes(root, await v.call("changes", args), bridge, nextFocus);
-  const v = new View(root, bridge, data, focusKey), t = v.t;
+export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?: string, statusMsg?: string): void {
+  const show = async (v: View, args: Data, nextFocus?: string, nextStatus?: string): Promise<void> =>
+    changes(root, await v.call("changes", args), bridge, nextFocus, nextStatus);
+  const v = new View(root, bridge, data, focusKey, statusMsg), t = v.t;
   const minutes = (epoch: number) => Math.max(0, Math.ceil((epoch * 1000 - Date.now()) / 60000));
   try {
   if (data.sets) {
@@ -50,7 +51,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
     return;
   }
 
-  if (data.state) return item(v, data, (nextFocus) => show(v, { set_id: data.set_id }, nextFocus));
+  if (data.state) return item(v, data, (nextFocus, nextStatus) => show(v, { set_id: data.set_id }, nextFocus, nextStatus));
   // A single-item set (as `send` returns directly on the wire) renders that item without an
   // outer "Changes" heading or extra "Refresh" button, keeping inline confirmations <= 2 buttons.
   const only =
@@ -60,7 +61,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
       ? items(data.items)[0] : undefined;
   if (only) {
     const single: Data = { ...only, card_tokens: only.card_tokens ?? data.card_tokens, inline_ok: only.inline_ok === true && !data.next };
-    return item(v, single, (nextFocus) => show(v, { set_id: single.set_id ?? data.set_id }, nextFocus));
+    return item(v, single, (nextFocus, nextStatus) => show(v, { set_id: single.set_id ?? data.set_id }, nextFocus, nextStatus));
   }
   const redraw = () => changes(root, data, bridge);
 
@@ -84,7 +85,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
     const r = await v.call("act", args);
     if (r.undo_note || items(r.calendar).some(c => c.operation === "undo_matter"))
       return changes(root, r, bridge);
-    await show(v, { set_id: data.set_id });
+    await show(v, { set_id: data.set_id }, undefined, r.incomplete || r.tool_error ? undefined : t("Undone."));
     if (r.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
     v.failure(r);
   };
@@ -129,7 +130,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
 }
 
 /** One draft, outgoing mail or calendar change: what it is, its state, and the confirmation when it waits for one. */
-function item(v: View, data: Data, refresh: (focusKey?: string) => Promise<void>): void {
+function item(v: View, data: Data, refresh: (focusKey?: string, statusMsg?: string) => Promise<void>): void {
   const t = v.t, root = v.root;
   try {
   const head = v.heading(data.subject || t(data.kind === "event" ? "Calendar change" : "Draft"));
@@ -168,13 +169,15 @@ function item(v: View, data: Data, refresh: (focusKey?: string) => Promise<void>
     v.say(t("The outcome is uncertain. Check the mailbox or calendar; do not repeat it."), true);
   if (data.state === "saved")
     v.button(v.actions(), t("Undo"), async () => {
-      await v.call(
+      const r = await v.call(
         "act",
         data.pending_id
           ? { action: "undo_item", pending_id: data.pending_id }
           : { action: "undo", set_id: data.set_id },
       );
-      await refresh();
+      if (r.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
+      await refresh(undefined, r.tool_error ? undefined : t("Undone."));
+      v.failure(r);
     });
   if (data.state !== "pending") return;
   // Nothing irreversible is confirmed from a part of it: the complete To, Subject, body and event details first.
@@ -198,14 +201,14 @@ function item(v: View, data: Data, refresh: (focusKey?: string) => Promise<void>
     return;
   }
   const token = data.card_token ?? data.card_tokens?.[data.pending_id];
-  const apply = async (action: string, body?: string, nextFocus?: string) => {
+  const apply = async (action: string, body?: string, nextFocus?: string, nextStatus?: string) => {
     const r = await v.call("apply", { pending_id: data.pending_id, card_token: token, action, ...(body === undefined ? {} : { body }) });
-    await refresh(nextFocus);
+    await refresh(nextFocus, r.tool_error ? undefined : nextStatus);
     v.failure(r);
   };
   if (!data.confirmation_available) {
     v.add(root, "p", t("Confirmation is not available here."), "meta");
-    v.button(v.actions(), t("Discard"), () => apply("discard"));
+    v.button(v.actions(), t("Discard"), () => apply("discard", undefined, undefined, t("Discarded.")));
     return;
   }
   if (inline) {
@@ -228,17 +231,17 @@ function item(v: View, data: Data, refresh: (focusKey?: string) => Promise<void>
         v.say(again);
         return;
       }
-      await apply("confirm");
+      await apply("confirm", undefined, undefined, t(event ? "Confirmed." : "Sent."));
     }, "primary");
-    const secondary = v.button(bar, discard, () => (armed ? standDown() : apply("discard")));
+    const secondary = v.button(bar, discard, () => (armed ? standDown() : apply("discard", undefined, undefined, t("Discarded."))));
     return;
   }
   if (!v.full) return void v.expand(v.actions(), () => item(new View(root, v.bridge, data), data, refresh));
   if (!token) return void v.add(root, "p", t("Confirmation is not available here."), "meta");
   v.add(root, "p", [t("This cannot be undone."), data.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((data.expires_at * 1000 - Date.now()) / 60000))) : ""].filter(Boolean).join(" "), "meta");
   const bar = v.actions();
-  v.button(bar, t(data.kind === "event" ? "Confirm" : "Send"), () => apply("confirm"), "primary", "changes:confirm");
-  v.button(bar, t("Discard"), () => apply("discard"), "", "changes:discard");
+  v.button(bar, t(data.kind === "event" ? "Confirm" : "Send"), () => apply("confirm", undefined, undefined, t(event ? "Confirmed." : "Sent.")), "primary", "changes:confirm");
+  v.button(bar, t("Discard"), () => apply("discard", undefined, undefined, t("Discarded.")), "", "changes:discard");
   // A quick correction only, and only of the whole text: a clipped preview must never be saved as the message.
   if (v.full && data.editable !== false && data.kind !== "event" && !data.truncated && !data.body_next)
     v.button(bar, t("Edit"), () => {
@@ -249,7 +252,7 @@ function item(v: View, data: Data, refresh: (focusKey?: string) => Promise<void>
       v.focusKey(box, "changes:edit-box");
       bar.before(box);
       box.focus();
-      v.button(bar, t("Save"), () => apply("edit", box.value, "changes:edit"), "primary", "changes:save");
+      v.button(bar, t("Save"), () => apply("edit", box.value, "changes:edit", t("Draft saved.")), "primary", "changes:save");
       v.button(bar, t("Cancel"), () => refresh("changes:edit"), "", "changes:cancel");
     }, "apart", "changes:edit");
   } finally {

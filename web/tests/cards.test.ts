@@ -12,7 +12,7 @@ import type { Bridge, Data } from "../src/ui";
 
 let root: HTMLElement, calls: Data[], host: Data, answer: (p: Data) => Data, bridge: Bridge;
 beforeEach(() => {
-  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p></div><main id="app"></main></body></html>');
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p><p id="live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p></div><main id="app"></main></body></html>');
   Object.assign(globalThis, { window: dom.window, document: dom.window.document });
   root = document.querySelector("main")!;
   calls = [];
@@ -30,6 +30,7 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const show = (data: Data) => renderCard(root, structuredClone(data), bridge);
 const statusEl = () => document.getElementById("status")!;
 const alertEl = () => document.getElementById("alert")!;
+const liveEl = () => document.getElementById("live")!;
 const buttons = () => [...root.querySelectorAll("button")];
 const button = (label: string) => buttons().find((b) => b.textContent === label)!;
 async function click(label: string) {
@@ -1731,4 +1732,337 @@ test("folder chips expose localized move labels and labeled group semantics acro
   moveSuggested.groups.todos.items[0].suggestion = { action: "move", folder: "Work", reason: "Project mail" };
   show(moveSuggested);
   assert.equal(root.querySelector('.chips[role="group"]'), null, "deck omits folder group when suggestion is move");
+});
+
+test("mail deck, list, and compact card announce filing, to-do, and list undo outcomes in live regions", async () => {
+  // Fullscreen Mail Deck: Archive, Trash, Move, Add to to-dos populate #live while keeping inline moved.text
+  const mailData = structuredClone(f.mailFixture);
+  mailData.todo_available = true;
+  show(mailData);
+  assert.equal(liveEl().textContent, "");
+  assert.equal(statusEl().textContent, "");
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:10",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: p.arguments.to ?? "Archive", state: "executed", set_id: "moves:10" }))),
+    },
+  });
+  await click("Archive");
+  assert.equal(liveEl().textContent, "1 moved to Archive");
+  assert.equal(statusEl().textContent, "");
+  assert.equal(alertEl().textContent, "");
+  assert.match(root.textContent!, /1 moved to Archive/);
+
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:11",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Trash", state: "executed", set_id: "moves:11" }))),
+    },
+  });
+  await click("Trash");
+  assert.equal(liveEl().textContent, "1 moved to Trash");
+  assert.equal(statusEl().textContent, "");
+
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:12",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: p.arguments.to, state: "executed", set_id: "moves:12" }))),
+    },
+  });
+  await click("Work");
+  assert.equal(liveEl().textContent, "1 moved to Work");
+  assert.equal(statusEl().textContent, "");
+
+  answer = () => ({
+    structuredContent: {
+      set_id: "cal:13",
+      incomplete: false,
+      calendar: f.page([{ set_id: "cal:13", state: "executed" }]),
+    },
+  });
+  await click("Add to to-dos");
+  assert.equal(liveEl().textContent, "Added to to-dos");
+  assert.equal(statusEl().textContent, "");
+  assert.match(root.textContent!, /Added to to-dos/);
+
+  // Fullscreen Mail List: filing announces in #live; Undo reloads from server and announces in #status
+  show(f.mailFixture);
+  await list();
+  await pick(0, 1);
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:14",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:14" }))),
+    },
+  });
+  await click("Archive");
+  assert.equal(liveEl().textContent, "2 moved to Archive");
+  assert.equal(statusEl().textContent, "");
+  assert.match(root.textContent!, /2 moved to Archive/);
+
+  answer = (p) => ({ structuredContent: p.name === "status" ? f.mailFixture : { incomplete: false, changes: f.page([]) } });
+  await click("Undo");
+  assert.equal(statusEl().textContent, "Moved back");
+  assert.equal(liveEl().textContent, "");
+  assert.equal(alertEl().textContent, "");
+
+  // Compact Mail Card (inline): primary suggested action announces in #live and keeps inline moved.text
+  inline();
+  show(f.mailFixture);
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:15",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:15" }))),
+    },
+  });
+  await click("Archive");
+  assert.equal(liveEl().textContent, "1 moved to Archive");
+  assert.equal(statusEl().textContent, "");
+  assert.match(root.textContent!, /1 moved to Archive/);
+
+  // zh-CN localization for filing and list-mode Undo
+  host.displayMode = "fullscreen";
+  host.locale = "zh-CN";
+  show(f.mailFixture);
+  await click("列表");
+  await pick(0);
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:16",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:16" }))),
+    },
+  });
+  await click("归档");
+  assert.equal(liveEl().textContent, "1 封已移到 Archive");
+  answer = (p) => ({ structuredContent: p.name === "status" ? f.mailFixture : { incomplete: false, changes: f.page([]) } });
+  await click("撤销");
+  assert.equal(statusEl().textContent, "已移回");
+  assert.equal(liveEl().textContent, "");
+});
+
+test("mail list selection hints announce changes in #live without speaking on initial mount", async () => {
+  const multiFolder = structuredClone(f.mailFixture);
+  multiFolder.groups.todos.items[1].folder = "Work";
+  show(multiFolder);
+  await list();
+  // Silent on initial mount even though visual hint shows "Select mail first."
+  assert.equal(root.querySelector(".hint")?.textContent, "Select mail first.");
+  assert.equal(liveEl().textContent, "");
+  assert.equal(statusEl().textContent, "");
+
+  const boxes = [...root.querySelectorAll<HTMLInputElement>("input[type=checkbox]")];
+  const toggle = async (i: number, checked: boolean) => {
+    boxes[i].checked = checked;
+    boxes[i].dispatchEvent(new window.Event("change"));
+    await tick();
+  };
+
+  // Select 1 mail -> hint clears -> #live stays empty
+  await toggle(0, true);
+  assert.equal(root.querySelector(".hint")?.textContent, "");
+  assert.equal(liveEl().textContent, "");
+
+  // Select 2nd mail from different folder -> "Select mail from one folder."
+  await toggle(1, true);
+  assert.equal(liveEl().textContent, "Select mail from one folder.");
+  assert.equal(statusEl().textContent, "");
+
+  // Uncheck different-folder mail, check another INBOX mail -> "Select one mail to reply."
+  await toggle(1, false);
+  await toggle(2, true);
+  assert.equal(liveEl().textContent, "Select one mail to reply.");
+
+  // Uncheck all -> "Select mail first."
+  await toggle(0, false);
+  await toggle(2, false);
+  assert.equal(liveEl().textContent, "Select mail first.");
+
+  // zh-CN localized selection hint
+  host.locale = "zh-CN";
+  show(multiFolder);
+  await click("列表");
+  assert.equal(liveEl().textContent, "");
+  const zhBoxes = [...root.querySelectorAll<HTMLInputElement>("input[type=checkbox]")];
+  zhBoxes[0].checked = true;
+  zhBoxes[0].dispatchEvent(new window.Event("change"));
+  zhBoxes[1].checked = true;
+  zhBoxes[1].dispatchEvent(new window.Event("change"));
+  await tick();
+  assert.equal(liveEl().textContent, "请只选择同一文件夹的邮件。");
+});
+
+test("agenda to-do Done and Undo announce localized confirmations in #status while restoring focus", async () => {
+  show(f.todoFixture);
+  const doneBtn = button("Done");
+  doneBtn.focus();
+  answer = () => ({
+    structuredContent: { set_id: "cal:50", incomplete: false, calendar: f.page([{ set_id: "cal:50", state: "executed" }]) },
+  });
+  await click("Done");
+  assert.equal(statusEl().textContent, "To-do marked done.");
+  assert.equal(liveEl().textContent, "");
+  assert.equal(alertEl().textContent, "");
+  assert.equal(document.activeElement?.textContent, "Undo");
+
+  answer = (p) => ({
+    structuredContent: p.name === "agenda" ? f.todoFixture : { set_id: "undo:50", incomplete: false, calendar: f.page([]) },
+  });
+  await click("Undo");
+  assert.equal(statusEl().textContent, "To-do restored.");
+  assert.equal(liveEl().textContent, "");
+  assert.equal(alertEl().textContent, "");
+  assert.equal(document.activeElement?.textContent, "Done");
+
+  // zh-CN localization
+  host.locale = "zh-CN";
+  show(f.todoFixture);
+  button("完成").focus();
+  answer = () => ({
+    structuredContent: { set_id: "cal:51", incomplete: false, calendar: f.page([{ set_id: "cal:51", state: "executed" }]) },
+  });
+  await click("完成");
+  assert.equal(statusEl().textContent, "待办已标记完成。");
+  answer = (p) => ({
+    structuredContent: p.name === "agenda" ? f.todoFixture : { set_id: "undo:51", incomplete: false, calendar: f.page([]) },
+  });
+  await click("撤销");
+  assert.equal(statusEl().textContent, "待办已恢复。");
+});
+
+test("changes draft Save, Send, Confirm, Discard, and Undo announce localized status while restoring focus", async () => {
+  // Draft Edit -> Save restores focus to Edit and announces "Draft saved."
+  show(f.pendingFixture);
+  button("Edit").focus();
+  await click("Edit");
+  const box = root.querySelector("textarea")!;
+  box.value = "Updated draft body.";
+  answer = (p) => ({
+    structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, body: "Updated draft body." },
+  });
+  await click("Save");
+  assert.equal(statusEl().textContent, "Draft saved.");
+  assert.equal(liveEl().textContent, "");
+  assert.equal(alertEl().textContent, "");
+  assert.equal(document.activeElement?.textContent, "Edit");
+
+  // Send announces "Sent."
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "confirmed" } });
+  await click("Send");
+  assert.equal(statusEl().textContent, "Sent.");
+  assert.equal(alertEl().textContent, "");
+
+  // Discard announces "Discarded."
+  show(f.pendingFixture);
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "discarded" } });
+  await click("Discard");
+  assert.equal(statusEl().textContent, "Discarded.");
+
+  // Event Confirm announces "Confirmed."
+  const eventPending = {
+    ...f.pendingFixture,
+    kind: "event",
+    operation: "create",
+    proposed: { title: "Sync", calendar: "Work", start: { kind: "date_time", value: "2026-11-20T10:00:00Z" }, end: { kind: "date_time", value: "2026-11-20T11:00:00Z" }, attendees: [] },
+  };
+  show(eventPending);
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...eventPending, state: "confirmed" } });
+  await click("Confirm");
+  assert.equal(statusEl().textContent, "Confirmed.");
+
+  // Change set Undo all announces "Undone."
+  show(f.moveFixture);
+  answer = (p) => ({
+    structuredContent: p.name === "changes" ? { ...f.moveFixture, changes: f.page([]) } : { set_id: "undo:1", incomplete: false, changes: f.page([]) },
+  });
+  await click("Undo all");
+  assert.equal(statusEl().textContent, "Undone.");
+
+  // zh-CN localization for Draft Save
+  host.locale = "zh-CN";
+  show(f.pendingFixture);
+  await click("修改");
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, body: "已更新" } });
+  await click("保存");
+  assert.equal(statusEl().textContent, "草稿已保存。");
+});
+
+test("partial failure and server errors populate #alert and clear both #status and #live", async () => {
+  // Populate #live first via a successful archive
+  show(f.mailFixture);
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:20",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:20" }))),
+    },
+  });
+  await click("Archive");
+  assert.equal(liveEl().textContent, "1 moved to Archive");
+
+  // Next action has a partial failure (incomplete: true) -> #alert gets error, #status and #live are cleared
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:21",
+      incomplete: true,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Trash", state: "executed", set_id: "moves:21" }))),
+    },
+  });
+  await click("Trash");
+  assert.match(alertEl().textContent!, /Some of this did not finish/);
+  assert.equal(statusEl().textContent, "");
+  assert.equal(liveEl().textContent, "");
+
+  // Server tool_error on reload overrides post-redraw status
+  show(f.mailFixture);
+  await list();
+  await pick(0);
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:22",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:22" }))),
+    },
+  });
+  await click("Archive");
+  assert.equal(liveEl().textContent, "1 moved to Archive");
+  answer = (p) =>
+    p.name === "status"
+      ? { isError: true, content: [{ type: "text", text: "Mailbox offline." }], structuredContent: f.mailFixture }
+      : { structuredContent: { incomplete: false, changes: f.page([]) } };
+  await click("Undo");
+  assert.equal(alertEl().textContent, "Mailbox offline.");
+  assert.equal(statusEl().textContent, "");
+  assert.equal(liveEl().textContent, "");
+});
+
+test("preview-card containers isolate sayInline() announcements without touching document #live", async () => {
+  const card = document.createElement("div");
+  card.className = "preview-card";
+  card.dataset.open = "1";
+  root.append(card);
+  await renderCard(card, structuredClone(f.mailFixture), bridge);
+  answer = (p) => ({
+    structuredContent: {
+      set_id: "moves:30",
+      incomplete: false,
+      changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: "Archive", state: "executed", set_id: "moves:30" }))),
+    },
+  });
+  const archiveBtn = [...card.querySelectorAll("button")].find((b) => b.textContent === "Archive")!;
+  archiveBtn.click();
+  await tick();
+  assert.equal(liveEl().textContent, "", "document #live remains untouched");
+  assert.equal(statusEl().textContent, "", "document #status remains untouched");
+  assert.equal(alertEl().textContent, "", "document #alert remains untouched");
+  const scopedLive = card.querySelector<HTMLElement>(":scope > .sr-only[role='status']")!;
+  assert.ok(scopedLive, "preview-card creates its own scoped sr-only status element");
+  assert.equal(scopedLive.getAttribute("aria-live"), "polite");
+  assert.equal(scopedLive.getAttribute("aria-atomic"), "true");
+  assert.equal(scopedLive.textContent, "1 moved to Archive");
 });

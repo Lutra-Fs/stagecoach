@@ -74,7 +74,7 @@ function folderChips(
  * opened mail returns to (the agenda it was opened from); acting on it keeps that way back.
  * `asList` opens on the whole list instead of the deck, for whoever chose it.
  */
-export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () => void, asList = false) {
+export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () => void, asList = false, initialStatus?: string) {
   const status = !!data.groups;
   const groups: Group[] = GROUPS.map(([field, label, decision]) => ({
     field, label, decision, rows: items(data.groups?.[field]),
@@ -137,8 +137,8 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     removed = [];
   };
 
-  const draw = (focusKey?: string) => {
-    const v = new View(root, bridge, data, focusKey);
+  const draw = (focusKey?: string, statusMsg?: string) => {
+    const v = new View(root, bridge, data, focusKey, statusMsg);
     try {
       if (!v.full) return compact(v);
       const t = v.t;
@@ -151,15 +151,14 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
           if (r.incomplete) throw new Notice(unfinished(t));
           const back = moved?.back;
           moved = undefined;
-          if (back) { restore(); draw(mode === "deck" && !reading ? "mail:primary" : undefined); return v.say(t(back)); }
+          if (back) { restore(); return draw(mode === "deck" && !reading ? "mail:primary" : undefined, t(back)); }
           // The list reloads from the server; the deck and an opened mail keep their place.
           // The deck's index is where the undone mail returns to: it had moved on to the next one.
           if (!status || mode === "deck" || reading) {
             restore();
-            draw(mode === "deck" && !reading ? "mail:primary" : undefined);
-            return v.say(t("Moved back"));
+            return draw(mode === "deck" && !reading ? "mail:primary" : undefined, t("Moved back"));
           }
-          mail(root, await v.call("status", {}), bridge, onBack, mode === "list");
+          mail(root, await v.call("status", {}), bridge, onBack, mode === "list", t("Moved back"));
         }, "", "mail:undo");
       }
       if (reading) return open(v);
@@ -190,6 +189,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     if (r.incomplete || (!done.length && skipped))
       throw new Notice(r.incomplete ? unfinished(t) : t("{0} skipped", skipped));
     v.failure(r);
+    if (moved) v.sayInline(moved.text);
   };
   const file = async (v: View, chosen: Data[], action: "archive" | "move" | "trash", to?: string) => {
     if (!chosen.length) return;
@@ -206,6 +206,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     moved = { text: t("Added to to-dos"), set_id: c.set_id ?? r.set_id, back: "Removed from to-dos" };
     draw(mode === "deck" && !reading ? (queue()[at] ? "mail:primary" : "mail:start-over") : "mail:undo");
     v.failure(r);
+    v.sayInline(moved.text);
   };
   /** Do what the verdict recommends, for the one mail in front of the person. */
   const accept = async (v: View, item: Data, args: Data) =>
@@ -435,10 +436,12 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     // Mail that needs doing later becomes a to-do in the configured list; undone like any other change.
     const laterOne = data.todo_available ? v.button(bar, t("Add to to-dos"), async () => later(v, targets()[0]), "apart") : undefined;
     const why = (hint.node = v.add(root, "p", "", "meta hint"));
-    const refresh = () => {
+    let lastHint = "";
+    const refresh = (announceChange = false) => {
       if (v.stale) {
         [...movers, replyOne, ...(laterOne ? [laterOne] : [])].forEach(disableControl);
         why.textContent = "";
+        lastHint = "";
         return;
       }
       // The opened mail may have just been filed: its row above says so, and nothing more is offered on it.
@@ -447,10 +450,13 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
       movers.forEach((b) => (b.disabled = !movable));
       replyOne.disabled = filed || chosen.length !== 1;
       if (laterOne) laterOne.disabled = filed || chosen.length !== 1;
-      why.textContent = filed ? "" : !chosen.length ? t("Select mail first.") : !movable ? t("Select mail from one folder.") : chosen.length > 1 ? t("Select one mail to reply.") : "";
+      const nextHint = filed ? "" : !chosen.length ? t("Select mail first.") : !movable ? t("Select mail from one folder.") : chosen.length > 1 ? t("Select one mail to reply.") : "";
+      why.textContent = nextHint;
+      if (announceChange && nextHint !== lastHint) v.sayInline(nextHint);
+      lastHint = nextHint;
     };
-    controls.push(refresh);
-    refresh();
+    controls.push(() => refresh(true));
+    refresh(false);
   };
-  draw();
+  draw(undefined, initialStatus);
 }

@@ -154,6 +154,13 @@ const zh = {
   "Tap again to send": "再点一次发送",
   "Tap again to confirm": "再点一次确认",
   "Answer recorded.": "已记录你的回答。",
+  "To-do marked done.": "待办已标记完成。",
+  "To-do restored.": "待办已恢复。",
+  "Draft saved.": "草稿已保存。",
+  "Sent.": "已发送。",
+  "Confirmed.": "已确认。",
+  "Discarded.": "已丢弃。",
+  "Undone.": "已撤销。",
   "Asked in the conversation: review the event.": "已在对话中请求处理这个日程。",
   "Review the event “{0}” at {1} from the mail “{2}” ({3}): create it, update the calendar, or tell me it is not ready.":
     "请处理邮件「{2}」（{3}）中提到的日程「{0}」（{1}）：创建、更新日历，或告诉我它还没定。",

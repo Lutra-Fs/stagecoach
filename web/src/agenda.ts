@@ -11,9 +11,9 @@ const HOUR = 3600000;
 /** The shortest free gap worth a line: the server already dropped anything shorter. */
 const FREE_GAP = 30 * 60_000;
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
-export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFocus?: string) {
-  const draw = (focusKey?: string) => {
-    const v = new View(root, bridge, data, focusKey), t = v.t, zone = data.time_zone ?? "UTC";
+export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFocus?: string, initialStatus?: string) {
+  const draw = (focusKey?: string, statusMsg?: string) => {
+    const v = new View(root, bridge, data, focusKey, statusMsg), t = v.t, zone = data.time_zone ?? "UTC";
     try {
     if (data.configured === false) return void v.heading(t("Calendar not configured"));
     if (data.message) v.add(root, "p", t("Some matter links need review. Ask to inspect the conflicting to-dos."), "warning");
@@ -57,9 +57,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
           if (result.incomplete || result.memory_pending) return changes(root, result, bridge);
           v.failure(result);
           const fresh = await v.call("agenda", { date:data.date, view:week ? "week" : "day" });
-          agenda(root, fresh, bridge);
-          // Said after the redraw, so it is the one message the person reads.
-          v.say(v.t("Answer recorded."));
+          agenda(root, fresh, bridge, undefined, t("Answer recorded."));
         });
       }
     };
@@ -123,7 +121,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
           d.done = d.revision = undefined;
           draw();
           v.failure(x);
-          agenda(root, await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), bridge, todoKey);
+          agenda(root, await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), bridge, todoKey, t("To-do restored."));
         }, "", todoKey);
       }
       if (!v.full || d.completable === false || !d.revision) return;
@@ -137,7 +135,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
           return v.failure(x);
         }
         d.done = c.set_id ?? x.set_id;
-        draw();
+        draw(undefined, x.tool_error ? undefined : t("To-do marked done."));
         v.failure(x);
       }, "", todoKey);
     };
@@ -203,5 +201,5 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
       v.restoreFocus();
     }
   };
-  draw(initialFocus);
+  draw(initialFocus, initialStatus);
 }
