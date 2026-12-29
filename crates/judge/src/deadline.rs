@@ -8,8 +8,18 @@ pub(crate) fn normalized(value: &str) -> Option<String> {
         return (date.format("%Y-%m-%d").to_string() == value).then(|| value.into());
     }
     let value = value.to_ascii_uppercase();
-    (value.as_bytes()[10] == b'T' && chrono::DateTime::parse_from_rfc3339(&value).is_ok())
-        .then_some(value)
+    (value.as_bytes()[10] == b'T' && chrono::DateTime::parse_from_rfc3339(&value).is_ok()).then(
+        || {
+            if let Some((head, fraction)) = value.split_once('.') {
+                format!(
+                    "{head}{}",
+                    fraction.trim_start_matches(|c: char| c.is_ascii_digit())
+                )
+            } else {
+                value
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -24,8 +34,6 @@ mod tests {
             "2026-11-30T23:59:59Z",
             "2026-11-30T09:00:00+11:00",
             "2026-11-30T09:00:00-05:30",
-            "2026-11-30T09:00:00.5Z",
-            "2026-11-30T09:00:00.123456+10:00",
             "2026-11-30T00:00:00+23:59",
         ] {
             assert_eq!(normalized(good).as_deref(), Some(good));
@@ -33,6 +41,14 @@ mod tests {
         assert_eq!(
             normalized("2026-11-30t09:00:00z").as_deref(),
             Some("2026-11-30T09:00:00Z")
+        );
+        assert_eq!(
+            normalized("2026-11-30T09:00:00.123Z").unwrap(),
+            "2026-11-30T09:00:00Z"
+        );
+        assert_eq!(
+            normalized("2026-11-30T09:00:00.5+10:00").unwrap(),
+            "2026-11-30T09:00:00+10:00"
         );
         for bad in [
             "2026-11-30T09:00",       // no seconds: floating, not RFC 3339

@@ -1641,6 +1641,157 @@ test("preview-card containers scope notices locally without colliding with sibli
   assert.equal(cardB.querySelector(".notice"), null, "healthy sibling card has no notice");
 });
 
+test("Edit mode associates a visible localized label with the textarea and keeps IDs unique", async () => {
+  show(f.pendingFixture);
+  await click("Edit");
+  const label = root.querySelector<HTMLLabelElement>("label.field-label")!;
+  const box = root.querySelector<HTMLTextAreaElement>("textarea")!;
+  assert.ok(label, "expected visible label for edit textarea");
+  assert.equal(label.textContent, "Message");
+  assert.ok(box.id, "textarea must have an id");
+  assert.equal(label.htmlFor, box.id, "label for must match textarea id");
+  assert.equal(box.getAttribute("aria-label"), null, "textarea must not carry aria-label='Edit'");
+  assert.equal(label.nextElementSibling, box, "label sits directly before textarea");
+
+  // Multi-item change set with two editable pending replies produces unique textarea IDs.
+  show({
+    view: "changes", set_id: "multi-edit", incomplete: false, changes: f.page([]), calendar: f.page([]),
+    items: f.page([
+      { ...f.pendingFixture, pending_id: "p1", subject: "First reply" },
+      { ...f.pendingFixture, pending_id: "p2", subject: "Second reply" },
+    ]),
+  });
+  for (const editBtn of buttons().filter((b) => b.textContent === "Edit")) editBtn.click();
+  await tick();
+  const labels = [...root.querySelectorAll<HTMLLabelElement>("label.field-label")];
+  const boxes = [...root.querySelectorAll<HTMLTextAreaElement>("textarea")];
+  assert.equal(labels.length, 2);
+  assert.equal(boxes.length, 2);
+  assert.notEqual(boxes[0].id, boxes[1].id, "textarea IDs must be unique across sections");
+  assert.equal(labels[0].htmlFor, boxes[0].id);
+  assert.equal(labels[1].htmlFor, boxes[1].id);
+
+  // Chinese locale uses the localized Message label.
+  host.locale = "zh-CN";
+  show(f.pendingFixture);
+  await click("修改");
+  assert.equal(root.querySelector("label.field-label")!.textContent, "正文");
+  assert.equal(root.querySelector("textarea")!.getAttribute("aria-label"), null);
+});
+
+test("repeated row buttons carry distinct aria-label values starting with their visible text", async () => {
+  const assertDistinct = (list: HTMLButtonElement[], visible: string, context: string) => {
+    assert.ok(list.length >= 2, `${context}: expected multiple "${visible}" buttons, got ${list.length}`);
+    const names = list.map((b) => b.getAttribute("aria-label") ?? "");
+    for (const name of names) {
+      assert.ok(name.startsWith(visible), `${context}: aria-label "${name}" must start with "${visible}"`);
+      assert.ok(!/[:：]\s*$/.test(name), `${context}: aria-label "${name}" must not end with a dangling colon`);
+    }
+    assert.equal(new Set(names).size, names.length, `${context}: duplicate aria-labels ${JSON.stringify(names)}`);
+    return names;
+  };
+
+  // Recent changes: pending + set rows, including duplicate pending rows without subjects
+  // and unlabeled sets sharing the same kind at different times.
+  const recentMulti = structuredClone(f.recentFixture);
+  recentMulti.pending = f.page([
+    { pending_id: "pending-1", set_id: "draft-1", expires_at: Math.floor(Date.now() / 1000) + 600 },
+    { pending_id: "pending-2", set_id: "draft-2", expires_at: Math.floor(Date.now() / 1000) + 600 },
+  ]);
+  recentMulti.sets = f.page([
+    ...recentMulti.sets.items,
+    { set_id: "local-01jd2a", label: null, at: 1794800000 },
+    { set_id: "local-01jd1b", label: null, at: 1794700000 },
+  ]);
+  show(recentMulti);
+  const reviewNames = assertDistinct(buttons().filter((b) => b.textContent === "Review"), "Review", "recentFixture");
+  assert.ok(reviewNames.includes("Review: 3 mails archived"));
+  assert.ok(reviewNames.includes("Review: Review with Alex added"));
+  assert.ok(reviewNames.includes("Review: Matter updated"));
+  assert.equal(reviewNames.filter((n) => n.startsWith("Review: Mail moves · ")).length, 2);
+
+  // Mail deck and list views: multiple pending confirmations carry distinct contextual Review labels.
+  const mailMultiPending = {
+    ...structuredClone(f.mailFixture),
+    pending: [
+      { pending_id: "pending-1", set_id: "draft-1", expires_at: Math.floor(Date.now() / 1000) + 600 },
+      { pending_id: "pending-2", set_id: "draft-2", expires_at: Math.floor(Date.now() / 1000) + 600 },
+    ],
+  };
+  show(mailMultiPending);
+  const deckReviewNames = assertDistinct(buttons().filter((b) => b.textContent === "Review"), "Review", "mail deck pending");
+  assert.ok(deckReviewNames[0].includes("1 of 2"));
+  assert.ok(deckReviewNames[1].includes("2 of 2"));
+  await list();
+  const listReviewNames = assertDistinct(buttons().filter((b) => b.textContent === "Review"), "Review", "mail list pending");
+  assert.deepEqual(listReviewNames, deckReviewNames);
+
+  // Change set: executed mail moves + undoable calendar change + multiple pending rows.
+  const setWithPending = {
+    ...structuredClone(f.moveFixture),
+    pending: f.page([
+      { pending_id: "p1", set_id: "draft-1" },
+      { pending_id: "p2", set_id: "draft-2" },
+    ]),
+  };
+  show(setWithPending);
+  assertDistinct(buttons().filter((b) => b.textContent === "Review"), "Review", "change set pending");
+  const undoNames = assertDistinct(buttons().filter((b) => b.textContent === "Undo"), "Undo", "moveFixture");
+  assert.deepEqual(undoNames, [
+    "Undo: A quick decision on Friday",
+    "Undo: Lease renewal: signature needed by 30 November",
+    "Undo: Review with Alex",
+  ]);
+
+  // Blank subjects fall back to localized item type labels without dangling colons.
+  show({
+    ...structuredClone(f.moveFixture),
+    changes: f.page([{ id: 1, set_id: "s", key: "k1", label: "", subject: "", from: "INBOX", to: "Archive", state: "executed" }]),
+    calendar: f.page([{ set_id: "s", change_id: 2, subject: "", calendar: "Work", operation: "create", state: "executed", undo_available: true }]),
+  });
+  assert.deepEqual(
+    buttons().filter((b) => b.textContent === "Undo").map((b) => b.getAttribute("aria-label")),
+    ["Undo: Mail moves", "Undo: Calendar change"],
+  );
+
+  // Agenda to-dos: Done and Undo buttons carry row titles.
+  show(f.todoFixture);
+  const doneNames = assertDistinct(buttons().filter((b) => b.textContent === "Done"), "Done", "todoFixture");
+  assert.deepEqual(doneNames, ["Done: Pay the invoice", "Done: Book the car service"]);
+  answer = () => ({ structuredContent: { set_id: "cal-9", incomplete: false, calendar: f.page([{ set_id: "cal-9", state: "executed", operation: "update" }]) } });
+  await click("Done");
+  assert.equal(button("Undo").getAttribute("aria-label"), "Undo: Pay the invoice");
+
+  // Agenda event reviews: Review in conversation buttons carry distinct event titles.
+  const multiReview = structuredClone(f.reviewFixture);
+  multiReview.event_reviews = f.page([
+    ...multiReview.event_reviews.items,
+    { ...multiReview.event_reviews.items[0], key: "second@example.test", title: "Team offsite" },
+  ]);
+  show(multiReview);
+  const revConvNames = assertDistinct(
+    buttons().filter((b) => b.textContent === "Review in conversation"),
+    "Review in conversation",
+    "reviewFixture",
+  );
+  assert.deepEqual(revConvNames, [
+    "Review in conversation: Dentist",
+    "Review in conversation: Team offsite",
+  ]);
+
+  // Chinese locale uses localized action verbs and full-width colon separator.
+  host.locale = "zh-CN";
+  show(f.moveFixture);
+  assert.deepEqual(
+    buttons().filter((b) => b.textContent === "撤销").map((b) => b.getAttribute("aria-label")),
+    [
+      "撤销：A quick decision on Friday",
+      "撤销：Lease renewal: signature needed by 30 November",
+      "撤销：Review with Alex",
+    ],
+  );
+});
+
 test("folder chips expose localized move labels and labeled group semantics across deck, list, and reading views", async () => {
   const folders = ["Work", "Receipts", "Travel"];
 

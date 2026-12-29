@@ -15,6 +15,7 @@ fn verdict(kind: Kind, folder: Option<&str>, unread: bool) -> VerdictBody {
 }
 fn scope() -> AutoMove {
     AutoMove {
+        allow_unread_attachments_for_folders: vec![],
         folders: vec!["Finance".into()],
         classes: vec!["voucher".into()],
         allow_trash: false,
@@ -206,6 +207,7 @@ fn unread_optional_reading_stays_only_while_seen_mail_is_required() {
     // The default scope requires seen mail: unread optional reading stays, named as such.
     let strict = AutoMove {
         classes: vec!["voucher".into()],
+        allow_unread_attachments_for_folders: vec![],
         folders: vec!["Finance".into()],
         ..AutoMove::default()
     };
@@ -482,4 +484,41 @@ fn a_pending_event_review_keeps_the_mail_in_place_even_from_trash() {
     let mut hands_off = input(true);
     hands_off.hands_off = true;
     assert_eq!(decide(hands_off), Decision::HandsOff);
+}
+
+#[test]
+fn unread_permission_is_specific_to_safe_destinations() {
+    let mut policy = scope();
+    policy.allow_trash = true;
+    policy.folders.push(TRASH.into());
+    policy.allow_unread_attachments_for_folders = vec![ARCHIVE.into(), TRASH.into()];
+    for (folder, expected) in [
+        (None, Decision::Move { to: ARCHIVE.into() }),
+        (
+            Some("Finance"),
+            Decision::Stay {
+                reason: StayReason::AttachmentUnread,
+            },
+        ),
+        (
+            Some(TRASH),
+            Decision::Stay {
+                reason: StayReason::AttachmentUnread,
+            },
+        ),
+    ] {
+        let body = verdict(Kind::Reference, folder, true);
+        assert_eq!(
+            decide(Input {
+                auto_move: &policy,
+                verdict: Some(&body),
+                score: Score::Disabled,
+                flagged: false,
+                hands_off: false,
+                seen: true,
+                event_review: false
+            }),
+            expected
+        );
+    }
 }

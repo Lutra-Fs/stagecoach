@@ -481,7 +481,7 @@ fn a_full_status_is_one_typed_view_inside_its_wire_budget() {
 }
 
 #[test]
-fn trash_is_a_move_with_the_same_protections_and_undo() {
+fn trash_is_a_move_with_the_same_undo_and_flagged_mail_goes_when_a_person_asks() {
     let mut flagged = message(2);
     flagged.envelope.flagged = true;
     let mail = Arc::new(FakeMail::new([message(1), flagged]));
@@ -498,10 +498,9 @@ fn trash_is_a_move_with_the_same_protections_and_undo() {
         .unwrap();
     let raw = (f.handler)(&c, args.clone(), &x).unwrap();
     let shown = f.outcome_scoped(&args, raw, "").unwrap();
-    assert!(!shown.ok, "a refused mail makes the call incomplete");
-    assert!(shown
-        .content("act")
-        .contains("flagged mail must stay in Inbox"));
+    // Flagged mail stays in Inbox for automation only; a person's explicit request by key
+    // moves it like any other mail.
+    assert!(shown.ok, "{:?}", shown.content("act"));
     let v = serde_json::to_value(&shown).unwrap();
     let row = |key: &str| {
         v["changes"]["items"]
@@ -514,21 +513,25 @@ fn trash_is_a_move_with_the_same_protections_and_undo() {
     };
     assert_eq!(row("1@fixture")["state"], "executed");
     assert_eq!(row("1@fixture")["to"], "Trash");
-    assert_eq!(row("2@fixture")["state"], "rejected");
-    assert_eq!(row("2@fixture")["outcome"], "refused");
+    assert_eq!(row("2@fixture")["state"], "executed");
+    assert_eq!(row("2@fixture")["outcome"], "done");
     assert!(mail
         .find(TRASH, &message(1).envelope.key)
         .unwrap()
         .is_some());
     assert!(mail
-        .find(INBOX, &message(2).envelope.key)
+        .find(TRASH, &message(2).envelope.key)
         .unwrap()
         .is_some());
-    // Undone like any move: the mail is back in Inbox.
+    // Undone like any move: both mails are back in Inbox, flagged one included.
     let undone = call(&c, "act", json!({"action":"undo","set_id":v["set_id"]}), &x).unwrap();
     assert_eq!(undone["incomplete"], false);
     assert!(mail
         .find(INBOX, &message(1).envelope.key)
+        .unwrap()
+        .is_some());
+    assert!(mail
+        .find(INBOX, &message(2).envelope.key)
         .unwrap()
         .is_some());
     assert!(mail
@@ -632,7 +635,8 @@ fn filing_a_mail_or_creating_its_event_resolves_its_review() {
     )
     .unwrap();
     assert_eq!(reviews(), ["4@fixture"]);
-    // The flagged mail was refused, so its question is still open.
+    // Filing the flagged mail on request resolves its question too: the person dealt
+    // with it by filing it.
     c.act(
         registry::ActInput::Archive {
             keys: vec!["4@fixture".into()],
@@ -641,7 +645,7 @@ fn filing_a_mail_or_creating_its_event_resolves_its_review() {
         &x,
     )
     .unwrap();
-    assert_eq!(reviews(), ["4@fixture"]);
+    assert_eq!(reviews(), Vec::<String>::new());
     let events = c
         .calendar_read(stagecoach_mcp::calendar::ReadRequest::Events(
             serde_json::from_value(json!({"calendar":"personal","from":"2026-12-11T00:00:00Z","to":"2026-12-12T00:00:00Z"})).unwrap(),
@@ -964,7 +968,7 @@ fn server_instructions_name_the_one_call_check_in_and_the_draft_or_send_choice()
         "needs_you",
         "draft",
         "send",
-        "15 minutes",
+        "1 hour",
         "trash",
         "undo",
     ] {

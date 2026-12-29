@@ -5,8 +5,10 @@ use stagecoach_mcp::{
     core::{Core, Ctx},
     registry::{self, FunctionError},
 };
+use stagecoach_types::calendar::{Calendar, Event};
 use stagecoach_types::*;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 pub struct Mail(pub Arc<FakeMail>);
 impl MailBackend for Mail {
     fn send(&self, m: &MailComposition) -> Result<(), BackendError> {
@@ -190,5 +192,109 @@ pub fn rows_of(page: &Value) -> Vec<Value> {
         Some("row") => vec![page["value"].clone()],
         Some("rows") => page["values"].as_array().cloned().unwrap_or_default(),
         _ => Vec::new(),
+    }
+}
+
+/// A calendar fixture the test keeps a handle on after the Core took the backend, so a
+/// refusal can be scripted between writes and the server state read back afterwards.
+pub struct SharedCalendar(pub Arc<Mutex<stagecoach_caldav::testing::FakeCalendar>>);
+impl SharedCalendar {
+    pub fn new(calendars: Vec<Calendar>) -> Self {
+        Self(Arc::new(Mutex::new(
+            stagecoach_caldav::testing::FakeCalendar::new(calendars, vec![]),
+        )))
+    }
+    fn with<T>(&self, f: impl FnOnce(&stagecoach_caldav::testing::FakeCalendar) -> T) -> T {
+        f(&self.0.lock().unwrap())
+    }
+}
+impl stagecoach_types::calendar::CalendarBackend for SharedCalendar {
+    fn calendars(&self) -> Result<Vec<Calendar>, stagecoach_types::calendar::CalendarError> {
+        self.with(|b| b.calendars())
+    }
+    fn has_event_uid(
+        &self,
+        calendar: &str,
+        uid: &str,
+    ) -> Result<bool, stagecoach_types::calendar::CalendarError> {
+        self.with(|b| b.has_event_uid(calendar, uid))
+    }
+    fn event_uids(
+        &self,
+        calendar: &str,
+    ) -> Result<HashSet<String>, stagecoach_types::calendar::CalendarError> {
+        self.with(|b| b.event_uids(calendar))
+    }
+    fn events(
+        &self,
+        calendar: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<Event>, stagecoach_types::calendar::CalendarError> {
+        self.with(|b| b.events(calendar, from, to))
+    }
+    fn todos(
+        &self,
+        calendar: &str,
+    ) -> Result<stagecoach_types::calendar::Census, stagecoach_types::calendar::CalendarError> {
+        self.with(|b| b.todos(calendar))
+    }
+    fn get(
+        &self,
+        calendar: &str,
+        id: &str,
+    ) -> Result<Event, stagecoach_types::calendar::CalendarError> {
+        self.with(|b| b.get(calendar, id))
+    }
+    fn get_object(
+        &self,
+        calendar: &str,
+        id: &str,
+    ) -> Result<stagecoach_types::calendar::CalendarObject, stagecoach_types::calendar::CalendarError>
+    {
+        self.with(|b| b.get_object(calendar, id))
+    }
+    fn create(
+        &self,
+        event: &Event,
+        confirmed: bool,
+    ) -> Result<
+        stagecoach_types::calendar::CalendarMutation,
+        stagecoach_types::calendar::CalendarError,
+    > {
+        self.with(|b| b.create(event, confirmed))
+    }
+    fn update(
+        &self,
+        event: &Event,
+        expected_revision: &str,
+        confirmed: bool,
+    ) -> Result<
+        stagecoach_types::calendar::CalendarMutation,
+        stagecoach_types::calendar::CalendarError,
+    > {
+        self.with(|b| b.update(event, expected_revision, confirmed))
+    }
+    fn delete(
+        &self,
+        calendar: &str,
+        id: &str,
+        expected_revision: &str,
+        confirmed: bool,
+    ) -> Result<
+        stagecoach_types::calendar::CalendarMutation,
+        stagecoach_types::calendar::CalendarError,
+    > {
+        self.with(|b| b.delete(calendar, id, expected_revision, confirmed))
+    }
+    fn free_busy(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<
+        Vec<stagecoach_types::calendar::BusyInterval>,
+        stagecoach_types::calendar::CalendarError,
+    > {
+        self.with(|b| b.free_busy(from, to))
     }
 }

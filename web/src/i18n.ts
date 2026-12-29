@@ -88,6 +88,8 @@ const zh = {
   Confirm: "确认",
   Discard: "丢弃",
   Edit: "修改",
+  Message: "正文",
+  "{0}: {1}": "{0}：{1}",
   Save: "保存",
   Cancel: "取消",
   "This cannot be undone.": "此操作无法撤销。",

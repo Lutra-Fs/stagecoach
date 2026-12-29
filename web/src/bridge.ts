@@ -16,7 +16,7 @@ export class App implements Bridge {
   private request(method: string, params: Data): Promise<any> {
     const id = ++this.next;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(Error("Host request timed out")); }, 30000);
+      const timer = setTimeout(() => { this.pending.delete(id); reject(Error("Host request timed out")); }, 90000);
       this.pending.set(id, { resolve, reject, timer });
       this.post({ id, method, params });
     });

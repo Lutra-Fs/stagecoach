@@ -94,19 +94,10 @@ impl Mover<'_> {
         if wanted.len() != keys.len() {
             return Err(BackendError::Other("duplicate move request".into()).into());
         }
-        if !self.allowed.contains(from) || !self.allowed.contains(to) {
+        if !self.folder_allowed(from) || !self.folder_allowed(to) {
             let outcomes = keys
                 .iter()
-                .map(|key| {
-                    self.reject(
-                        &guard,
-                        key,
-                        from,
-                        to,
-                        via,
-                        "folder is not allowed; configure it before moving mail",
-                    )
-                })
+                .map(|key| self.reject(&guard, key, from, to, via, NOT_ALLOWED))
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(BatchOutcome {
                 outcomes,
@@ -152,8 +143,8 @@ impl Mover<'_> {
                 Some(Some(e)) if e.at.folder != from || e.at.id.is_empty() => {
                     "mail location changed during authorization; refresh the plan".into()
                 }
-                Some(Some(e)) if from.eq_ignore_ascii_case(INBOX) && e.flagged => {
-                    "flagged mail must stay in Inbox".into()
+                Some(Some(e)) if from.eq_ignore_ascii_case(INBOX) && e.flagged && !self.flagged => {
+                    FLAGGED.into()
                 }
                 Some(Some(_)) if destination.wanted.contains_key(key) => {
                     "mail key already exists in destination; resolve the duplicate first".into()
@@ -245,75 +236,93 @@ impl Mover<'_> {
     }
 
     /// Reverse an ordered slice of move IDs under one operation lock using shared
-    /// folder-level snapshots and batched `move_mails` calls. Stops collecting at the
-    /// first invalid or preflight-failing move, processes contiguous `(from, to)` runs
-    /// sequentially, and stops before the next run if any item in the current run is
-    /// not `Executed`.
+    /// folder-level snapshots and batched `move_mails` calls. An invalid or preflight-failing
+    /// move stops the walk after the runs before it; the remaining moves stay untouched.
+    /// With [`Self::resilient_undo`], every independent move is reversed instead and each
+    /// refusal is journaled in its place, so one outcome is returned per requested move, in
+    /// request order. Contiguous `(from, to)` runs are processed sequentially. The folders of
+    /// an executed move are never checked against the allowlist: they were real when it ran.
     pub fn undo_batch(&self, move_ids: &[i64], via: &str) -> Result<Vec<MoveOutcome>, MoveError> {
         let guard = OpLockGuard::acquire(self.store)?;
         Self::require_reconciled(&guard)?;
         if move_ids.is_empty() {
             return Ok(Vec::new());
         }
+        let resilient = self.resilient_undo;
+        // One slot per requested move in request order; a reversal fills its own slot.
+        let mut settled: Vec<Option<MoveOutcome>> = vec![None; move_ids.len()];
         let mut candidates = Vec::new();
         let mut seen_keys = HashSet::new();
         let mut stop_rejection: Option<StopRejection> = None;
 
-        for &move_id in move_ids {
+        for (at, &move_id) in move_ids.iter().enumerate() {
             let Some(original) = guard.get_move(move_id)? else {
-                stop_rejection = Some(StopRejection::Missing(move_id));
-                break;
-            };
-            if original.state != MoveState::Executed || original.undone_by.is_some() {
-                stop_rejection = Some(StopRejection::Record {
-                    key: original.key,
-                    from: original.to,
-                    to: original.from,
-                    reason: "only an executed move that has not been undone can be undone".into(),
-                    mark_hands_off: false,
+                if !resilient {
+                    stop_rejection = Some(StopRejection::Missing(move_id));
+                    break;
+                }
+                settled[at] = Some(MoveOutcome {
+                    move_id: None,
+                    state: MoveState::Rejected,
+                    reason: Some(format!("move {move_id} does not exist")),
                 });
-                break;
+                continue;
+            };
+            let refusal = if original.state != MoveState::Executed || original.undone_by.is_some() {
+                Some((
+                    "only an executed move that has not been undone can be undone",
+                    false,
+                ))
+            } else if original.to == original.from {
+                Some((
+                    "source and destination are the same",
+                    original.from.eq_ignore_ascii_case(INBOX),
+                ))
+            } else {
+                None
+            };
+            if let Some((reason, mark_hands_off)) = refusal {
+                if !resilient {
+                    stop_rejection = Some(StopRejection::Record {
+                        key: original.key,
+                        from: original.to,
+                        to: original.from,
+                        reason: reason.into(),
+                        mark_hands_off,
+                    });
+                    break;
+                }
+                if mark_hands_off {
+                    guard.set_hands_off(&original.key, now())?;
+                }
+                settled[at] = Some(self.reject(
+                    &guard,
+                    &original.key,
+                    &original.to,
+                    &original.from,
+                    via,
+                    reason,
+                )?);
+                continue;
             }
             if !seen_keys.insert(original.key.clone()) {
                 return Err(BackendError::Other("duplicate move request".into()).into());
             }
-            if !self.allowed.contains(&original.to) || !self.allowed.contains(&original.from) {
-                let mark_hands_off = original.from.eq_ignore_ascii_case(INBOX);
-                stop_rejection = Some(StopRejection::Record {
-                    key: original.key,
-                    from: original.to,
-                    to: original.from,
-                    reason: "folder is not allowed; configure it before moving mail".into(),
-                    mark_hands_off,
-                });
-                break;
-            }
-            if original.to == original.from {
-                let mark_hands_off = original.from.eq_ignore_ascii_case(INBOX);
-                stop_rejection = Some(StopRejection::Record {
-                    key: original.key,
-                    from: original.to,
-                    to: original.from,
-                    reason: "source and destination are the same".into(),
-                    mark_hands_off,
-                });
-                break;
-            }
-            candidates.push(original);
+            candidates.push((at, original));
         }
 
         let mut ready = Vec::new();
         if !candidates.is_empty() {
-            let wanted: HashSet<&MailKey> = candidates.iter().map(|m| &m.key).collect();
+            let wanted: HashSet<&MailKey> = candidates.iter().map(|(_, m)| &m.key).collect();
             let mut pre_snapshots: HashMap<String, FolderSnapshot> = HashMap::new();
-            for candidate in &candidates {
+            for (_, candidate) in &candidates {
                 for folder in [&candidate.to, &candidate.from] {
                     if !pre_snapshots.contains_key(folder) {
                         pre_snapshots.insert(folder.clone(), snapshot(self.mail, folder, &wanted)?);
                     }
                 }
             }
-            for original in candidates {
+            for (at, original) in candidates {
                 let rev_from = &original.to;
                 let rev_to = &original.from;
                 let source = &pre_snapshots[rev_from];
@@ -326,37 +335,52 @@ impl Mover<'_> {
                     Some(Some(e)) if e.at.folder != *rev_from || e.at.id.is_empty() => {
                         "mail location changed during authorization; refresh the plan"
                     }
-                    Some(Some(e)) if rev_from.eq_ignore_ascii_case(INBOX) && e.flagged => {
-                        "flagged mail must stay in Inbox"
+                    Some(Some(e))
+                        if rev_from.eq_ignore_ascii_case(INBOX) && e.flagged && !self.flagged =>
+                    {
+                        FLAGGED
                     }
                     Some(Some(_)) if destination.wanted.contains_key(&original.key) => {
                         "mail key already exists in destination; resolve the duplicate first"
                     }
                     Some(Some(e)) => {
                         let backend_id = e.at.id.clone();
-                        ready.push((original, backend_id));
+                        ready.push((at, original, backend_id));
                         continue;
                     }
                 };
+                // Returning to Inbox protects the mail even when the reversal is refused.
                 let mark_hands_off = original.from.eq_ignore_ascii_case(INBOX);
-                stop_rejection = Some(StopRejection::Record {
-                    key: original.key,
-                    from: original.to,
-                    to: original.from,
-                    reason: reason.into(),
-                    mark_hands_off,
-                });
-                break;
+                if !resilient {
+                    stop_rejection = Some(StopRejection::Record {
+                        key: original.key,
+                        from: original.to,
+                        to: original.from,
+                        reason: reason.into(),
+                        mark_hands_off,
+                    });
+                    break;
+                }
+                if mark_hands_off {
+                    guard.set_hands_off(&original.key, now())?;
+                }
+                settled[at] = Some(self.reject(
+                    &guard,
+                    &original.key,
+                    &original.to,
+                    &original.from,
+                    via,
+                    reason,
+                )?);
             }
         }
 
-        let mut outcomes = Vec::with_capacity(ready.len() + usize::from(stop_rejection.is_some()));
         let mut start = 0;
         while start < ready.len() {
-            let rev_from = ready[start].0.to.as_str();
-            let rev_to = ready[start].0.from.as_str();
+            let rev_from = ready[start].1.to.as_str();
+            let rev_to = ready[start].1.from.as_str();
             let mut end = start + 1;
-            while end < ready.len() && ready[end].0.to == rev_from && ready[end].0.from == rev_to {
+            while end < ready.len() && ready[end].1.to == rev_from && ready[end].1.from == rev_to {
                 end += 1;
             }
             let run = &ready[start..end];
@@ -364,7 +388,7 @@ impl Mover<'_> {
             // Persist the person's request before the reverse move, so a crash or backend
             // refusal cannot expose returned inbox mail to another automatic tidy-up.
             let hands_off_at = now();
-            for (original, _) in run {
+            for (_, original, _) in run {
                 if original.from.eq_ignore_ascii_case(INBOX) {
                     guard.set_hands_off(&original.key, hands_off_at)?;
                 }
@@ -372,7 +396,7 @@ impl Mover<'_> {
 
             let mut intents = Vec::with_capacity(run.len());
             let mut ids = Vec::with_capacity(run.len());
-            for (original, backend_id) in run {
+            for (at, original, backend_id) in run {
                 let intent = MoveIntent {
                     key: &original.key,
                     from: rev_from,
@@ -384,7 +408,7 @@ impl Mover<'_> {
                 };
                 let id = guard.begin_move(intent, Some(original.id))?;
                 ids.push(backend_id.clone());
-                intents.push((&original.key, id));
+                intents.push((*at, &original.key, id));
             }
 
             let move_err = match self.mail.move_mails(rev_from, &ids, rev_to) {
@@ -392,12 +416,12 @@ impl Mover<'_> {
                 result => result.err().map(|e| e.to_string()),
             };
 
-            let run_keys: HashSet<&MailKey> = intents.iter().map(|(key, _)| *key).collect();
+            let run_keys: HashSet<&MailKey> = intents.iter().map(|(_, key, _)| *key).collect();
             let post_source = snapshot(self.mail, rev_from, &run_keys)?;
             let post_dest = snapshot(self.mail, rev_to, &run_keys)?;
 
             let mut run_all_executed = true;
-            for (key, id) in intents {
+            for (at, key, id) in intents {
                 let state = classify_state(post_source.wanted.get(key), post_dest.wanted.get(key));
                 guard.finish_move(id, state)?;
                 if state != MoveState::Executed {
@@ -413,19 +437,26 @@ impl Mover<'_> {
                     }),
                     MoveState::Intent => None,
                 };
-                outcomes.push(MoveOutcome {
+                settled[at] = Some(MoveOutcome {
                     move_id: Some(id),
                     state,
                     reason,
                 });
             }
 
-            if !run_all_executed {
+            if !run_all_executed && !resilient {
                 break;
             }
             start = end;
         }
 
+        if resilient {
+            return Ok(settled
+                .into_iter()
+                .map(|o| o.expect("every requested move has its outcome"))
+                .collect());
+        }
+        let mut outcomes: Vec<MoveOutcome> = settled.into_iter().flatten().collect();
         if outcomes.iter().all(|o| o.state == MoveState::Executed) {
             if let Some(rejection) = stop_rejection {
                 let outcome = match rejection {

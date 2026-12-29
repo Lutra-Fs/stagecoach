@@ -48,6 +48,7 @@ body_chars = 8000
 # Optional Jev second opinion. Omit the entire section to disable it.
 # When configured, failed scoring keeps affected mail in Inbox and raises an alert.
 # [scorer]
+# max_workers = 3
 # base_url = "https://scorer.example"
 # key_file = "scorer.key"
 # model = "jev-latest"
@@ -56,6 +57,7 @@ body_chars = 8000
 
 # Optional first layer for [classifier]. Its owes_action score supplies calibration.
 # [decider]
+# max_workers = 3
 # base_url = "https://gateway.example/v1"
 # model = "subq-decision/subq-snap-latest"
 # Alternative model: openrouter/~perplexity/pplx-decider-latest:free
@@ -67,6 +69,8 @@ body_chars = 8000
 # Finance = "Bank statements, tax documents, insurance, bills, and personal financial records."
 
 [auto_move]
+# Opt in by destination, e.g. ["Archive", "Finance"]. Never Trash.
+allow_unread_attachments_for_folders = []
 allow_trash = false
 # This scope applies even when scoring is disabled. No permanent deletions.
 folders = ["Finance"]
@@ -143,10 +147,11 @@ enabled = false
 # nmem = "nmem"
 # space = "personal"
 
-# Optional native feeds in serve. Requires allow_writes, classifier, calendar,
-# matters.enabled and at least one of [mail] and [calendar]. Both feeds reuse those settings.
+# Optional native feeds in serve. Requires allow_writes and [classifier].
+# [mail] can run alone. Sent and calendar feeds run when matters are enabled.
 # Newly judged mail follows [auto_move] immediately, independently of phone completion.
 [watch]
+classify_concurrency = 4
 enabled = false
 archive_mail_on_todo_done = false
 reconcile_seconds = 3600

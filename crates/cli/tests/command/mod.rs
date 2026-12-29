@@ -224,6 +224,11 @@ fn config_defaults_paths_validation_and_example_are_explicit() {
     assert_eq!(config.database, dir.path().join("state.db"));
     assert_eq!(config.batch_cap, 3);
     assert_eq!(config.auto_move.classes, ["merchant_promotion"]);
+    assert!(config
+        .auto_move
+        .allow_unread_attachments_for_folders
+        .is_empty());
+    assert_eq!(config.watch.classify_concurrency, 4);
     assert!(config.auto_move.require_seen);
     assert_eq!(config.backend().secret_file, dir.path().join("mail.secret"));
     for invalid in [
@@ -238,10 +243,20 @@ fn config_defaults_paths_validation_and_example_are_explicit() {
         "[auto_move]\nscore_low=0.9\nscore_high=0.2",
         "[auto_move]\nfolders=['Unknown']",
         "[auto_move]\nrequire_seem=false",
+        "[auto_move]\nallow_unread_attachments_for_folders=['Trash']",
+        "[auto_move]\nallow_unread_attachments_for_folders=['Unknown']",
+        "[watch]\nclassify_concurrency=0",
     ] {
         fs::write(&file, invalid).unwrap();
         assert!(Config::load(Some(&file)).is_err(), "{invalid}");
     }
+    fs::write(&file,"folders=['Orders']\n[auto_move]\nfolders=['Orders']\nallow_unread_attachments_for_folders=['Archive','Orders']\n[watch]\nclassify_concurrency=2").unwrap();
+    let parsed = Config::load(Some(&file)).unwrap();
+    assert_eq!(parsed.watch.classify_concurrency, 2);
+    assert_eq!(
+        parsed.auto_move.allow_unread_attachments_for_folders,
+        ["Archive", "Orders"]
+    );
     fs::write(&file, "[auto_move]\nrequire_seen=false\nclasses=[]").unwrap();
     let config = Config::load(Some(&file)).unwrap();
     assert!(!config.auto_move.require_seen);

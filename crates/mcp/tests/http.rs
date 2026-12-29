@@ -163,30 +163,66 @@ async fn metadata_is_public_on_both_paths() {
 }
 
 #[test]
-fn configuration_rejects_unsafe_bindings_and_urls() {
+fn configuration_rejects_unsafe_urls_and_bounds_the_confirmation_window() {
     let valid = config("https://auth.example/jwks".into());
     valid.validate().unwrap();
-    for addr in ["0.0.0.0:8080", "[::]:8080"] {
+    // A wildcard listener is the operator's choice behind a TLS proxy and a host firewall:
+    // the Host gate and the token gate hold either way.
+    for addr in ["0.0.0.0:8080", "[::]:8080", "127.0.0.1:8080"] {
         let mut config = valid.clone();
         config.listen = addr.parse().unwrap();
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
     }
+    // A public base URL may carry the path prefix a reverse proxy exposes the server under;
+    // its origin is what the browser sees, and the metadata URL follows the prefix.
+    let mut prefixed = valid.clone();
+    prefixed.public_base_url = "https://mail.example/stagecoach/".into();
+    prefixed.validate().unwrap();
+    assert_eq!(
+        prefixed.metadata_url(),
+        "https://mail.example/stagecoach/.well-known/oauth-protected-resource/mcp"
+    );
     for url in [
         "http://auth.example/jwks",
         "https://user:pass@auth.example.test/jwks",
         "file:///keys",
         "https://auth.example/jwks#fragment",
+        "https://auth.example/jwks?version=1",
     ] {
         let mut config = valid.clone();
         config.jwks_url = url.into();
-        assert!(config.validate().is_err());
+        let said = config.validate().unwrap_err();
+        assert!(said.contains("mcp.jwks_url"), "{said}");
     }
     let mut invalid = valid.clone();
     invalid.allowed_hosts = vec!["*.example".into()];
     assert!(invalid.validate().is_err());
-    let mut invalid = valid;
-    invalid.public_base_url = "https://mail.example/path".into();
-    assert!(invalid.validate().is_err());
+    let mut invalid = valid.clone();
+    invalid.issuer = "http://auth.example".into();
+    assert!(invalid
+        .validate()
+        .unwrap_err()
+        .contains("mcp.issuer requires HTTPS"));
+    // The confirmation window is one hour by default and bounded to a minute .. a day.
+    for ttl in [0, 59, 86_401, u64::MAX] {
+        let mut config = valid.clone();
+        config.confirmation_ttl_seconds = ttl;
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .contains("mcp.confirmation_ttl_seconds"));
+    }
+    for ttl in [60, 900, 3600, 86_400] {
+        let mut config = valid.clone();
+        config.confirmation_ttl_seconds = ttl;
+        config.validate().unwrap();
+    }
+    let omitted: stagecoach_mcp::config::Config = serde_json::from_value(json!({
+        "listen":"127.0.0.1:8080", "issuer":"https://auth.example",
+        "resource":"https://mail.example/mcp", "allowed_subjects":["owner"]
+    }))
+    .unwrap();
+    assert_eq!(omitted.confirmation_ttl_seconds, 3600);
     // subject allowlist is required and nonempty in configuration.
     {
         let good = serde_json::json!({"listen":"127.0.0.1:8080","public_base_url":"https://mail.example","issuer":"https://auth.example","jwks_url":"https://auth.example/keys","resource":"https://mail.example/mcp","allowed_hosts":["mail.example"],"allowed_subjects":["owner"]});

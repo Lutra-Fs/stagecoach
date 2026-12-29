@@ -12,7 +12,7 @@ pub fn mail_key(message_id: Option<&str>, date: &str, from: &str, subject: &str)
     ))
 }
 
-pub(crate) const MAX_MESSAGE: usize = 16 * 1024 * 1024;
+pub const MAX_MESSAGE: usize = 16 * 1024 * 1024;
 pub(crate) fn unreadable() -> BackendError {
     BackendError::Unreadable("invalid or oversized MIME message".into())
 }
@@ -143,4 +143,109 @@ pub(super) fn parse(
         references: ids(m.references()),
         in_reply_to: ids(m.in_reply_to()),
     })
+}
+
+/// An oversized message is represented by its headers and bounded text sections.
+pub(super) struct TextPart {
+    pub path: Vec<u32>,
+    pub octets: usize,
+    pub html: bool,
+    mime: String,
+}
+impl TextPart {
+    pub fn decode(&self, bytes: &[u8]) -> crate::Result<String> {
+        if bytes.len() != self.octets {
+            return Err(unreadable());
+        }
+        let mut raw = self.mime.as_bytes().to_vec();
+        raw.extend_from_slice(bytes);
+        Ok(parse_message(&raw, "", 1, false, false)?.body_text)
+    }
+}
+pub(super) fn sections(
+    body: &imap_proto::BodyStructure<'_>,
+    path: &mut Vec<u32>,
+    text: &mut Vec<TextPart>,
+    attachments: &mut Vec<Attachment>,
+) -> crate::Result<()> {
+    use imap_proto::{BodyStructure as B, ContentEncoding as E};
+    if path.len() > 32 || text.len() + attachments.len() >= 512 {
+        return Err(unreadable());
+    }
+    let (common, other) = match body {
+        B::Multipart { bodies, .. } => {
+            for (i, child) in bodies.iter().enumerate() {
+                path.push(i as u32 + 1);
+                sections(child, path, text, attachments)?;
+                path.pop();
+            }
+            return Ok(());
+        }
+        B::Basic { common, other, .. }
+        | B::Message { common, other, .. }
+        | B::Text { common, other, .. } => (common, other),
+    };
+    let ty = &common.ty;
+    let content_type = format!("{}/{}", ty.ty, ty.subtype).to_ascii_lowercase();
+    let disposition = common.disposition.as_ref();
+    let filename = disposition
+        .and_then(|d| d.params.as_ref())
+        .into_iter()
+        .flatten()
+        .find(|(k, _)| k.eq_ignore_ascii_case("filename"))
+        .or_else(|| {
+            ty.params
+                .iter()
+                .flatten()
+                .find(|(k, _)| k.eq_ignore_ascii_case("name"))
+        })
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_default();
+    let size = other.octets as usize;
+    if matches!(content_type.as_str(), "text/plain" | "text/html")
+        && filename.is_empty()
+        && !disposition.is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"))
+        && size <= 1024 * 1024
+        && text.len() < 16
+        && text.iter().map(|t| t.octets).sum::<usize>() + size <= 2 * 1024 * 1024
+    {
+        let encoding = match &other.transfer_encoding {
+            E::Base64 => "base64",
+            E::QuotedPrintable => "quoted-printable",
+            E::SevenBit => "7bit",
+            E::EightBit => "8bit",
+            E::Binary => "binary",
+            E::Other(_) => return Err(unreadable()),
+        };
+        let charset = ty
+            .params
+            .iter()
+            .flatten()
+            .find(|(k, _)| k.eq_ignore_ascii_case("charset"))
+            .map_or("utf-8", |(_, v)| v.as_ref());
+        if !charset
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return Err(unreadable());
+        }
+        let mime=format!("Content-Type: {content_type}; charset={charset}\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n");
+        text.push(TextPart {
+            path: if path.is_empty() {
+                vec![1]
+            } else {
+                path.clone()
+            },
+            octets: size,
+            html: content_type == "text/html",
+            mime,
+        });
+    } else {
+        attachments.push(Attachment {
+            filename,
+            content_type,
+            text: None,
+        });
+    }
+    Ok(())
 }
