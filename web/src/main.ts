@@ -1,5 +1,5 @@
 import { App } from "./bridge";
-import { renderCard, kindOf } from "./render";
+import { renderCard, cancelRender, kindOf } from "./render";
 import { theme } from "./theme";
 import { announce, el, toolData, disableControl, type Data } from "./ui";
 import { translator } from "./i18n";
@@ -8,11 +8,18 @@ export function disableStaleControls(root: HTMLElement) {
   for (const control of root.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>("button, input, textarea"))
     disableControl(control);
 }
+/** Only these host context fields affect the DOM; theme, variables, insets and dimensions apply in place. */
+export const hostKey = (context?: Data): string =>
+  JSON.stringify([
+    context?.locale ?? "en",
+    context?.displayMode ?? "inline",
+    Array.isArray(context?.availableDisplayModes) ? [...context.availableDisplayModes].sort() : [],
+  ]);
 export function mount(
   root: HTMLElement,
   app: App = new App({ name: "Stagecoach", version: "2.0.0" }, { availableDisplayModes: ["inline", "fullscreen"] }),
 ) {
-  let current: Data | undefined;
+  let current: Data | undefined, renderedKey: string | undefined;
   const t = () => translator(app.getHostContext()?.locale);
   const say = (message: string, warn = true) => {
     root.replaceChildren();
@@ -26,13 +33,20 @@ export function mount(
   };
   const render = () => {
     if (!current) return;
-    renderCard(root, current, app).then(
+    const data = current;
+    renderedKey = hostKey(app.getHostContext());
+    renderCard(root, data, app).then(
       () => {
-        root.removeAttribute("aria-busy");
-        disableStaleControls(root);
+        if (current === data) {
+          root.removeAttribute("aria-busy");
+          disableStaleControls(root);
+        }
       },
-      () => say(t()("The request did not go through. Try again; if it keeps failing, ask in the conversation.")),
+      () => { if (current === data) say(t()("The request did not go through. Try again; if it keeps failing, ask in the conversation.")); },
     );
+  };
+  const maybeRender = () => {
+    if (current && hostKey(app.getHostContext()) !== renderedKey) render();
   };
   // An older card of the same kind is a record, not a control. The server stamps results with `seq`; cards that share
   // an origin compare it. Where they do not, every card stays live, which is safe: the server checks each write.
@@ -66,28 +80,46 @@ export function mount(
     };
     channel.postMessage({ id, seq, hello: true });
   }
-  app.ontoolinput = skeleton;
+  const reset = () => {
+    current = undefined;
+    renderedKey = undefined;
+    cancelRender(root);
+  };
+  const close = app.close.bind(app);
+  app.close = () => {
+    channel?.close();
+    channel = undefined;
+    close();
+  };
+  app.ontoolinput = () => {
+    reset();
+    skeleton();
+  };
   app.ontoolresult = (result) => {
     try {
       current = toolData(result);
       compete(current);
       render();
     } catch {
+      reset();
       say(t()("The request did not go through. Try again; if it keeps failing, ask in the conversation."));
     }
   };
   app.onhostcontextchanged = () => {
     theme(app.getHostContext());
-    render(); // display mode, size and language decide the layout
+    maybeRender(); // only display mode, available modes and language decide the DOM
   };
-  app.ontoolcancelled = () => say(t()("Request cancelled."), false);
+  app.ontoolcancelled = () => {
+    reset();
+    say(t()("Request cancelled."), false);
+  };
   theme();
   skeleton();
   void app.connect().then(
-    () => { theme(app.getHostContext()); render(); },
-    () => say(t()("Could not connect to the host. Reopen this card.")),
+    () => { theme(app.getHostContext()); maybeRender(); },
+    () => { reset(); say(t()("Could not connect to the host. Reopen this card.")); },
   );
-  return { app, close: () => channel?.close() };
+  return app;
 }
 if (typeof document !== "undefined") {
   const root = document.getElementById("app");

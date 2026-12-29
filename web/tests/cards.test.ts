@@ -359,10 +359,12 @@ test("superseded cards disable buttons, checkboxes, and textareas, keep text rea
 
     // Trigger host context change redraw: newly rendered controls must stay disabled.
     calls = [];
-    app1.onhostcontextchanged!({ locale: "en", displayMode: "fullscreen" });
+    host.locale = "zh-CN";
+    app1.onhostcontextchanged!(host);
     await tick();
     assertAllDisabled(root);
     assert.equal(calls.length, 0);
+    host.locale = "en";
     mounted1.close();
     peerMail.close();
 
@@ -393,9 +395,11 @@ test("superseded cards disable buttons, checkboxes, and textareas, keep text rea
     assert.equal(textarea.tabIndex, -1);
 
     // Host context redraw on stale changes card keeps all controls disabled.
-    app2.onhostcontextchanged!({ locale: "en", displayMode: "fullscreen" });
+    host.locale = "zh-CN";
+    app2.onhostcontextchanged!(host);
     await tick();
     assertAllDisabled(root2);
+    host.locale = "en";
     mounted2.close();
     peerChanges.close();
     root2.remove();
@@ -1183,6 +1187,151 @@ test("row-level Undo reverses one move or calendar change without undoing the wh
   await tick();
   assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", change_id: 21 } });
   assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
+});
+
+test("sticky action bars sync --sticky-h via ResizeObserver, disconnect on redraw, and reset to 0px without .sticky", async () => {
+  const originalRO = globalThis.ResizeObserver;
+  const observers: { cb: ResizeObserverCallback; targets: Element[]; options: (ResizeObserverOptions | undefined)[]; disconnected: boolean }[] = [];
+  class FakeResizeObserver {
+    record: { cb: ResizeObserverCallback; targets: Element[]; options: (ResizeObserverOptions | undefined)[]; disconnected: boolean };
+    constructor(cb: ResizeObserverCallback) {
+      this.record = { cb, targets: [], options: [], disconnected: false };
+      observers.push(this.record);
+    }
+    observe(target: Element, options?: ResizeObserverOptions) {
+      this.record.targets.push(target);
+      this.record.options.push(options);
+    }
+    unobserve() {}
+    disconnect() { this.record.disconnected = true; }
+  }
+  const emitResize = (record: (typeof observers)[number], blockSize: number) => {
+    const target = record.targets[0];
+    record.cb([{ target, borderBoxSize: [{ blockSize, inlineSize: 390 }] } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+  };
+  const style = document.documentElement.style;
+  const origSetProperty = style.setProperty.bind(style);
+  const stickyWrites: string[] = [];
+  style.setProperty = (prop: string, val: string | null, priority?: string) => {
+    if (prop === "--sticky-h") stickyWrites.push(val ?? "");
+    return origSetProperty(prop, val, priority);
+  };
+  const origOffsetHeight = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, "offsetHeight");
+  try {
+    // 1. With ResizeObserver: deck observes its sticky bar with border-box and skips synchronous reflow/write.
+    (globalThis as any).ResizeObserver = FakeResizeObserver;
+    show(f.deckFixture);
+    assert.equal(observers.length, 1);
+    assert.ok(observers[0].targets[0].classList.contains("sticky"));
+    assert.deepEqual(observers[0].options[0], { box: "border-box" });
+    assert.deepEqual(stickyWrites, [], "no synchronous --sticky-h write before ResizeObserver fires");
+    emitResize(observers[0], 48);
+    assert.equal(style.getPropertyValue("--sticky-h"), "48px");
+    // Unchanged height must not redundantly write --sticky-h.
+    emitResize(observers[0], 48);
+    assert.deepEqual(stickyWrites, ["48px"]);
+
+    // 2. Switching to list disconnects deck's observer and observes list's sticky bar.
+    await list();
+    assert.equal(observers[0].disconnected, true);
+    assert.equal(observers.length, 2);
+    assert.deepEqual(observers[1].options[0], { box: "border-box" });
+    emitResize(observers[1], 88);
+    assert.equal(style.getPropertyValue("--sticky-h"), "88px");
+
+    // 3. Wrapped chips / viewport resize updates --sticky-h without reload.
+    emitResize(observers[1], 132.4);
+    assert.equal(style.getPropertyValue("--sticky-h"), "133px");
+
+    // 4. Switching to a view without .sticky disconnects the observer and resets --sticky-h to 0px.
+    show(f.agendaFixture);
+    assert.equal(observers[1].disconnected, true);
+    assert.equal(style.getPropertyValue("--sticky-h"), "0px");
+
+    // 5. Subsequent non-sticky views short-circuit clearSticky without touching --sticky-h.
+    const writesAfterAgenda = stickyWrites.length;
+    show(f.weekFixture);
+    assert.equal(stickyWrites.length, writesAfterAgenda);
+
+    // 6. Without ResizeObserver (JSDOM default), fallback defers offsetHeight read to a microtask after buttons are appended.
+    delete (globalThis as any).ResizeObserver;
+    Object.defineProperty(window.HTMLElement.prototype, "offsetHeight", {
+      configurable: true,
+      get(this: HTMLElement) { return this.children.length ? 64 : 12; },
+    });
+    show(f.deckFixture);
+    assert.equal(style.getPropertyValue("--sticky-h"), "0px", "does not read empty bar synchronously");
+    await Promise.resolve();
+    assert.equal(style.getPropertyValue("--sticky-h"), "64px", "reads populated bar height in microtask");
+
+    // 7. A queued fallback microtask is ignored if the view is cleared before it runs.
+    show(f.deckFixture);
+    show(f.agendaFixture);
+    await Promise.resolve();
+    assert.equal(style.getPropertyValue("--sticky-h"), "0px");
+  } finally {
+    style.setProperty = origSetProperty;
+    if (origOffsetHeight) Object.defineProperty(window.HTMLElement.prototype, "offsetHeight", origOffsetHeight);
+    else delete (window.HTMLElement.prototype as any).offsetHeight;
+    if (originalRO === undefined) delete (globalThis as any).ResizeObserver;
+    else globalThis.ResizeObserver = originalRO;
+  }
+});
+
+test("renderCard caches assembled fragments across rerenders, evicts failures, and drops stale draws", async () => {
+  const full = JSON.stringify({ view: "changes", set_id: "cal:9", incomplete: false, changes: f.page([]), items: f.page([]),
+    calendar: f.page([{ set_id: "cal:9", operation: "update", subject: "Cached dentist", state: "rejected", calendar: "Personal", undo_available: false, incomplete: false, undo_instructions: "" }]) });
+  const a = Math.floor(full.length / 3), b = Math.floor((2 * full.length) / 3);
+  const fragmented: Data = { view: "fragment", value: full.slice(0, a), shown: a, total: full.length, truncated: true, next: { tool: "changes", args: { _page: "p1" } } };
+  answer = (p) => p.arguments._page === "p1"
+    ? frag(full.slice(a, b), full.length, { tool: "changes", args: { _page: "p2" } })
+    : frag(full.slice(b), full.length);
+
+  // First render fetches the 2 continuation fragments (F - 1 = 2).
+  await renderCard(root, fragmented, bridge);
+  assert.equal(calls.length, 2);
+  assert.match(root.textContent!, /Cached dentist/);
+
+  // Re-rendering the same payload on locale / displayMode changes reuses the cached assembly with 0 RPCs.
+  host.locale = "zh-CN";
+  await renderCard(root, fragmented, bridge);
+  host.displayMode = "inline";
+  await renderCard(root, fragmented, bridge);
+  assert.equal(calls.length, 2);
+  assert.match(root.textContent!, /Cached dentist/);
+
+  // A failed assembly is evicted so a subsequent render retries and succeeds.
+  host.locale = "en";
+  host.displayMode = "fullscreen";
+  const flaky: Data = { view: "fragment", value: full.slice(0, a), shown: a, total: full.length, truncated: true, next: { tool: "changes", args: { _page: "p1" } } };
+  let failOnce = true;
+  answer = (p) => {
+    if (failOnce) { failOnce = false; throw Error("transient"); }
+    return p.arguments._page === "p1"
+      ? frag(full.slice(a, b), full.length, { tool: "changes", args: { _page: "p2" } })
+      : frag(full.slice(b), full.length);
+  };
+  calls = [];
+  await assert.rejects(() => renderCard(root, flaky, bridge));
+  assert.equal(calls.length, 1);
+  await renderCard(root, flaky, bridge);
+  assert.equal(calls.length, 3);
+  assert.match(root.textContent!, /Cached dentist/);
+
+  // A newer render supersedes an in-flight fragmented render so the stale result cannot overwrite the DOM.
+  let release!: (v: Data) => void;
+  const slow: Data = { view: "fragment", value: full.slice(0, 10), shown: 10, total: full.length, truncated: true, next: { tool: "changes", args: { _page: "slow" } } };
+  const slowBridge: Bridge = {
+    ...bridge,
+    callServerTool: () => new Promise((r) => { release = r; }),
+  };
+  const first = renderCard(root, slow, slowBridge);
+  await renderCard(root, structuredClone(f.agendaFixture), slowBridge);
+  assert.match(root.textContent!, /Monday, November 16/);
+  release(frag(full.slice(10), full.length));
+  await first;
+  assert.match(root.textContent!, /Monday, November 16/);
+  assert.doesNotMatch(root.textContent!, /Cached dentist/);
 });
 
 test("every card view exposes exactly one h1 and never skips heading levels", async () => {

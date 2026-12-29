@@ -17,11 +17,15 @@
   --head: var(--font-heading-md-size, 16px);
   --bold: var(--font-weight-semibold, 600);
   --tap: 32px;
+  --sticky-h: 0px;
 }
 @media (pointer: coarse) {
   :root { --tap: 44px; }
 }
 * { box-sizing: border-box; }
+html {
+  scroll-padding-bottom: calc(var(--sticky-h, 0px) + var(--safe-bottom, 0px) + 8px);
+}
 body {
   margin: 0;
   background: transparent;
@@ -67,6 +71,10 @@ h1 .state, h2 .state { margin-left: 8px; vertical-align: middle; }
 .actions:first-child { margin: 0 0 12px; }
 .actions .apart { margin-left: auto; }
 .sticky { position: sticky; bottom: var(--safe-bottom, 0px); background: var(--surface); padding: 8px 0; }
+.row, main button, main input, main textarea, main a, main [tabindex] {
+  scroll-margin-bottom: calc(var(--sticky-h, 0px) + var(--safe-bottom, 0px) + 8px);
+}
+.sticky :is(button, input, textarea, a, [tabindex]) { scroll-margin-bottom: 0; }
 button, textarea {
   font: inherit; color: inherit; background: transparent; max-width: 100%;
   border: var(--border-width-regular, 1px) solid var(--edge); border-radius: var(--radius);
