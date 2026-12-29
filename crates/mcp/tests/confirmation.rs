@@ -270,6 +270,8 @@ fn confirmation_reason_is_returned_once_and_never_written_to_storage() {
                 action: ApplyAction::Confirm,
                 card_token: token,
                 body: None,
+                to: None,
+                subject: None,
             },
             || 102,
             Some(&backend),
@@ -285,4 +287,146 @@ fn confirmation_reason_is_returned_once_and_never_written_to_storage() {
     let later = serde_json::to_value(later).unwrap();
     assert_eq!(later["state"], "rejected");
     assert!(later["result"].is_null());
+}
+
+/// A reply takes its recipient and subject from the mail it answers, but only where the
+/// caller left them empty: a recipient or subject the caller named is theirs to keep.
+#[test]
+fn a_reply_takes_recipient_and_subject_from_the_mail_only_where_they_are_empty() {
+    let mut original = message(7);
+    original.envelope.from_addr = "sender@example.test".into();
+    original.envelope.subject = "Kitchen bench quote".into();
+    let mail = Arc::new(FakeMail::new([original]));
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
+    let x = ctx();
+    let reply = |to: &str, subject: &str| {
+        c.send(
+            json!({"to":to,"subject":subject,"body":"Thanks","reply_key":"7@fixture","reply_folder":"Inbox"}),
+            &x,
+        )
+        .unwrap()
+    };
+    let derived = reply("", "");
+    assert_eq!(derived["to"], json!("sender@example.test"));
+    assert_eq!(derived["subject"], json!("Re: Kitchen bench quote"));
+    let named = reply("builder@example.test", "Bench: the measurements");
+    assert_eq!(named["to"], json!("builder@example.test"));
+    assert_eq!(named["subject"], json!("Bench: the measurements"));
+    // A subject that already is a reply is kept as it is.
+    let mut thread = message(8);
+    thread.envelope.from_addr = "sender@example.test".into();
+    thread.envelope.subject = "Re: Bench".into();
+    mail.insert(thread);
+    let again = c
+        .send(
+            json!({"to":"","subject":"","body":"Thanks","reply_key":"8@fixture","reply_folder":"Inbox"}),
+            &x,
+        )
+        .unwrap();
+    assert_eq!(again["subject"], json!("Re: Bench"));
+    // Confirming the named reply sends exactly what the caller chose.
+    let id = named["pending_id"].as_str().unwrap();
+    let token = c.confirmation_preview("owner", id).unwrap().1;
+    c.apply(
+        json!({"pending_id":id,"card_token":token,"action":"confirm"}),
+        &x,
+    )
+    .unwrap();
+    assert_eq!(mail.sent().last().unwrap().to, "builder@example.test");
+    assert_eq!(
+        mail.sent().last().unwrap().subject,
+        "Bench: the measurements"
+    );
+}
+
+/// An edit may change the recipient and the subject as well as the body, naming only what
+/// changes; the edited item is a fresh confirmation with a fresh token, and the old one is spent.
+#[test]
+fn edit_changes_recipient_subject_or_body_by_name_and_mints_a_fresh_confirmation() {
+    let mail = Arc::new(FakeMail::default());
+    let c = Core::new(
+        Mail(mail.clone()),
+        SqliteStore::in_memory().unwrap(),
+        vec![],
+    );
+    let x = ctx();
+    let (id, token) = prepare(&c, &x);
+    assert!(matches!(
+        c.apply(
+            json!({"pending_id":id,"card_token":token,"action":"edit"}),
+            &x,
+        ),
+        Err(stagecoach_mcp::registry::FunctionError::InvalidArguments)
+    ));
+    // The old token still works: nothing was consumed by the refused edit.
+    let edited = c
+        .apply(
+            json!({"pending_id":id,"card_token":token,"action":"edit","to":"other@example.test"}),
+            &x,
+        )
+        .unwrap();
+    let next = edited["pending_id"].as_str().unwrap();
+    assert_ne!(next, id);
+    assert_eq!(edited["to"], json!("other@example.test"));
+    assert_eq!(edited["subject"], json!("Hello"));
+    assert_eq!(edited["body"], json!("Exact body"));
+    assert!(c
+        .apply(
+            json!({"pending_id":id,"card_token":token,"action":"confirm"}),
+            &x,
+        )
+        .is_err());
+    // A second edit renames the subject and keeps the rest.
+    let token2 = c.confirmation_preview("owner", next).unwrap().1;
+    let edited = c
+        .apply(
+            json!({"pending_id":next,"card_token":token2,"action":"edit","subject":"Renamed"}),
+            &x,
+        )
+        .unwrap();
+    let last = edited["pending_id"].as_str().unwrap();
+    assert_eq!(edited["subject"], json!("Renamed"));
+    assert_eq!(edited["to"], json!("other@example.test"));
+    assert_eq!(edited["body"], json!("Exact body"));
+    // Recipient and subject are edit-only: they refuse confirm and discard outright.
+    let token3 = c.confirmation_preview("owner", last).unwrap().1;
+    for action in ["confirm", "discard"] {
+        assert!(matches!(
+            c.apply(
+                json!({"pending_id":last,"card_token":token3,"action":action,"to":"x@example.test"}),
+                &x,
+            ),
+            Err(stagecoach_mcp::registry::FunctionError::InvalidArguments)
+        ));
+    }
+    // An edit that names no field, or an empty recipient, changes nothing.
+    assert!(matches!(
+        c.apply(
+            json!({"pending_id":last,"card_token":token3,"action":"edit","to":"  "}),
+            &x,
+        ),
+        Err(stagecoach_mcp::registry::FunctionError::InvalidArguments)
+    ));
+    let token3 = c.confirmation_preview("owner", last).unwrap().1;
+    c.apply(
+        json!({"pending_id":last,"card_token":token3,"action":"confirm"}),
+        &x,
+    )
+    .unwrap();
+    let sent = mail.sent().last().cloned().unwrap();
+    assert_eq!(
+        (sent.to.as_str(), sent.subject.as_str(), sent.body.as_str()),
+        ("other@example.test", "Renamed", "Exact body")
+    );
+    // Only one of the three rows ever waited: each edit replaced its predecessor.
+    let waiting = c
+        .store()
+        .pending_outbox(None, "owner", i64::MAX)
+        .unwrap()
+        .len();
+    assert_eq!(waiting, 0);
 }

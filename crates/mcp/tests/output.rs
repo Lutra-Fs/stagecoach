@@ -455,7 +455,7 @@ fn reply_draft_recovers_the_full_authoritative_body() {
         ));
         let x = ctx();
         let args = if reply {
-            json!({"reply_key":"1@fixture","reply_folder":"Inbox","to":"wrong@example.test","subject":"clipped…","body":body})
+            json!({"reply_key":"1@fixture","reply_folder":"Inbox","to":"","subject":"","body":body})
         } else {
             json!({"to":"person@example.test","subject":"Hello","body":body})
         };
@@ -522,13 +522,25 @@ fn stale_moves_are_typed_noops_and_do_not_abort_the_batch() {
     flagged.envelope.flagged = true;
     let store = SqliteStore::in_memory().unwrap();
     store.set_hands_off(&message(3).envelope.key, 1).unwrap();
+    // Mail 5 already sits in Archive under the same key: a duplicate destination is the
+    // refusal (flagged mail moves on request; hands-off is a rule for automation only).
+    let mut duplicate = message(5);
+    duplicate.envelope.at.folder = "Archive".into();
+    duplicate.envelope.at.id = "dup-5".into();
     let c = Arc::new(Core::new(
-        FakeMail::new([archived, flagged, message(3), message(4)]),
+        FakeMail::new([
+            archived,
+            flagged,
+            message(3),
+            message(4),
+            message(5),
+            duplicate,
+        ]),
         store,
         vec![],
     ));
     let context = ctx();
-    let args = json!({"action":"archive","folder":"Inbox","keys":["1@fixture","gone@fixture","2@fixture","3@fixture","4@fixture"]});
+    let args = json!({"action":"archive","folder":"Inbox","keys":["1@fixture","gone@fixture","2@fixture","3@fixture","4@fixture","5@fixture"]});
     let f = stagecoach_mcp::registry::registry()
         .into_iter()
         .find(|f| f.name == "act")
@@ -538,14 +550,15 @@ fn stale_moves_are_typed_noops_and_do_not_abort_the_batch() {
         .outcome_scoped(&args, raw, &c.output_scope(&context.subject))
         .unwrap();
     assert!(!output.ok);
-    assert!(output.content("act").contains("flagged"));
+    assert!(output.content("act").contains("duplicate"));
     let v = serde_json::to_value(output).unwrap();
     for (key, state) in [
         ("1@fixture", "done"),
         ("gone@fixture", "skipped"),
-        ("2@fixture", "refused"),
+        ("2@fixture", "done"),
         ("3@fixture", "done"),
         ("4@fixture", "done"),
+        ("5@fixture", "refused"),
     ] {
         let row = v["changes"]["items"]
             .as_array()
@@ -685,13 +698,26 @@ fn clipped_search_fields_do_not_hide_the_next_backend_page() {
     let v = call(&c, "search", json!({"folder":"Inbox","query":""}), &x).unwrap();
     assert_eq!(v["items"].as_array().unwrap().len(), 20);
     assert_eq!(v["next"]["args"]["cursor"], "20");
+    // The limit is capped at 500; the output edge pages by bytes regardless.
     assert!(call(
         &c,
         "search",
-        json!({"folder":"Inbox","query":"","limit":101}),
+        json!({"folder":"Inbox","query":"","limit":501}),
         &x
     )
     .is_err());
+    let wide = call(
+        &c,
+        "search",
+        json!({"folder":"Inbox","query":"","limit":500}),
+        &x,
+    )
+    .unwrap();
+    let shown = wide["items"].as_array().unwrap().len();
+    assert!(
+        shown > 20 && shown <= 500 && wide["next"].is_object(),
+        "the edge packs rows to its byte budget and pages the rest: {shown}"
+    );
 }
 
 #[test]

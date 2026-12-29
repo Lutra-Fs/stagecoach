@@ -153,6 +153,43 @@ fn is_matter_todo(event: &Event) -> bool {
             .any(|prefix| event.uid.starts_with(prefix))
 }
 
+/// What a write targets on its calendar: a create names the UID its object will carry; an
+/// update names an existing object by the UID and server id its caller holds; a delete
+/// names one by server id alone.
+#[derive(Clone, Copy)]
+enum Target<'a> {
+    Uid(&'a str),
+    Object { uid: Option<&'a str>, id: &'a str },
+}
+
+/// Whether one unapplied change concerns the object a write targets. Blocking is scoped to
+/// the object: an interrupted write to one event never freezes a calendar for every other
+/// event. The change concerns the target when a snapshot carries the target's UID (or, for
+/// an existing object, its server id), or when its uncertain create receipt already knows the
+/// object's id. A change whose snapshots carry no UID could be anything, so it blocks every
+/// write to its calendar.
+fn concerns(change: &CalendarChange, target: Target<'_>) -> bool {
+    let snapshots: Vec<_> = change.before.iter().chain(&change.proposed).collect();
+    if snapshots.is_empty() || snapshots.iter().any(|s| s.event.uid.is_empty()) {
+        return true;
+    }
+    match target {
+        Target::Uid(uid) => snapshots.iter().any(|s| s.event.uid == uid),
+        Target::Object { uid, id } => {
+            snapshots
+                .iter()
+                .any(|s| uid.is_some_and(|uid| s.event.uid == uid) || s.event.id == id)
+                || matches!(
+                    &change.mutation,
+                    Some(CalendarMutation::Queued { object_id })
+                        | Some(CalendarMutation::Unconfirmed {
+                            object_id: Some(object_id),
+                        }) if object_id == id
+                )
+        }
+    }
+}
+
 fn prepare(
     backend: &dyn CalendarBackend,
     store: &dyn Store,
@@ -238,28 +275,23 @@ fn prepare(
     }
     .clone();
     let changes = store.pending_calendar_changes()?;
-    if let Write::Create(event) = &write {
-        if is_matter_todo(event) {
-            check_pending_create(&changes, &event.uid)?;
-        }
-    }
-    if let Some(pending) = changes.iter().find(|c| {
-        c.calendar == calendar
-            && match &write {
-                Write::Create(e) | Write::Update { event: e, .. } if is_matter_todo(e) => c
-                    .before
-                    .iter()
-                    .chain(&c.proposed)
-                    .any(|s| s.event.uid == e.uid),
-                _ => true,
-            }
-            && !c.rejected
-            && !matches!(c.mutation, Some(CalendarMutation::Applied { .. }))
-    }) {
-        return Err(pending.unverified_error());
-    }
+    // The first unapplied change on this calendar that concerns what the write targets.
+    let blocking = |target: Target<'_>| {
+        changes.iter().find(|c| {
+            c.calendar == calendar
+                && !c.rejected
+                && !matches!(c.mutation, Some(CalendarMutation::Applied { .. }))
+                && concerns(c, target)
+        })
+    };
     let (operation, before, proposed) = match &mut write {
         Write::Create(event) => {
+            if is_matter_todo(event) {
+                check_pending_create(&changes, &event.uid)?;
+            }
+            if let Some(pending) = blocking(Target::Uid(&event.uid)) {
+                return Err(pending.unverified_error());
+            }
             source::normalize(event);
             source::precision(event)?;
             source::allowed_with(event, confirmed)?;
@@ -279,6 +311,15 @@ fn prepare(
         Write::Update { event, revision } => {
             source::normalize(event);
             source::precision(event)?;
+            // Checked before the backend is asked: a replay of an interrupted update names
+            // the object whose outcome is uncertain, which the receipt says more precisely
+            // than the stale revision it also carries.
+            if let Some(pending) = blocking(Target::Object {
+                uid: Some(&event.uid),
+                id: &event.id,
+            }) {
+                return Err(pending.unverified_error());
+            }
             let old = current(backend, &event.calendar, &event.id, revision, confirmed)?;
             source::allowed_with(event, confirmed)?;
             if event.uid != old.event.uid {
@@ -294,11 +335,14 @@ fn prepare(
             )
         }
         Write::Delete {
-            calendar,
+            calendar: target,
             id,
             revision,
         } => {
-            let old = current(backend, calendar, id, revision, confirmed)?;
+            if let Some(pending) = blocking(Target::Object { uid: None, id }) {
+                return Err(pending.unverified_error());
+            }
+            let old = current(backend, target, id, revision, confirmed)?;
             allow_delete(&old.event)?;
             ("delete", Some(old), None)
         }
@@ -672,12 +716,10 @@ mod tests {
                 let backend = backend();
                 let created = execute(&backend, &store, Write::Create(event())).unwrap();
                 let e = applied(&created);
+                let mut second = event();
+                second.uid = "second".into();
                 let write = match operation {
-                    0 => {
-                        let mut e = event();
-                        e.uid = "second".into();
-                        Write::Create(e)
-                    }
+                    0 => Write::Create(second.clone()),
                     1 => Write::Update {
                         event: e.clone(),
                         revision: e.revision.clone().unwrap(),
@@ -688,11 +730,11 @@ mod tests {
                         revision: e.revision.clone().unwrap(),
                     },
                 };
-                let write = if undo {
-                    let c = execute(&backend, &store, write).unwrap();
-                    Write::Undo(c.id)
+                let (write, replay) = if undo {
+                    let c = execute(&backend, &store, write.clone()).unwrap();
+                    (Write::Undo(c.id), Write::Undo(c.id))
                 } else {
-                    write
+                    (write.clone(), write)
                 };
                 backend.panic_after_write.set(true);
                 assert!(
@@ -705,11 +747,229 @@ mod tests {
                 assert!(pending.mutation.is_none());
                 assert!(pending.undo.is_none());
                 assert!(pending.before.is_some() || pending.proposed.is_some());
-                assert!(execute(&backend, &store, Write::Create(event())).is_err());
+                assert_eq!(
+                    snapshots_uid(pending),
+                    if operation == 0 {
+                        "second"
+                    } else {
+                        "durable-test"
+                    },
+                    "the pending row names the object it touched"
+                );
+                // The same write again is the replay the receipt must block, naming that
+                // receipt; an independent object on the same calendar is not held hostage.
+                assert!(
+                    matches!(
+                        execute(&backend, &store, replay),
+                        Err(CalendarError::Unverified { receipt_id, .. }) if receipt_id == pending.id
+                    ),
+                    "{operation}/{undo}"
+                );
+                let mut independent = event();
+                independent.uid = "independent".into();
+                assert!(
+                    execute(&backend, &store, Write::Create(independent.clone())).is_ok(),
+                    "{operation}/{undo}: an unrelated UID goes through"
+                );
                 assert!(execute(&backend, &store, Write::Undo(pending.id)).is_err());
-                assert_eq!(store.calendar_changes().unwrap().len(), changes.len());
+                assert_eq!(
+                    store.calendar_changes().unwrap().len(),
+                    changes.len() + 1,
+                    "only the independent create was recorded"
+                );
+                // The applied independent object updates and deletes freely too.
+                let made = store
+                    .calendar_changes()
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| {
+                        c.proposed
+                            .as_ref()
+                            .is_some_and(|s| s.event.uid == "independent")
+                    })
+                    .unwrap();
+                let object = applied(&made);
+                let mut edited = object.clone();
+                edited.title = "Edited".into();
+                assert!(execute(
+                    &backend,
+                    &store,
+                    Write::Update {
+                        event: edited,
+                        revision: object.revision.clone().unwrap(),
+                    }
+                )
+                .is_ok());
+                let deleted = store
+                    .calendar_changes()
+                    .unwrap()
+                    .into_iter()
+                    .rev()
+                    .find(|c| {
+                        c.before
+                            .as_ref()
+                            .is_some_and(|s| s.event.uid == "independent")
+                    })
+                    .unwrap();
+                let current = applied(&deleted);
+                assert!(execute(
+                    &backend,
+                    &store,
+                    Write::Delete {
+                        calendar: current.calendar.clone(),
+                        id: current.id.clone(),
+                        revision: current.revision.clone().unwrap(),
+                    }
+                )
+                .is_ok());
             }
         }
+    }
+    fn snapshots_uid(change: &CalendarChange) -> &str {
+        change
+            .proposed
+            .as_ref()
+            .or(change.before.as_ref())
+            .map(|s| s.event.uid.as_str())
+            .unwrap()
+    }
+    #[test]
+    fn pending_changes_block_only_their_own_object_on_their_own_calendar() {
+        use stagecoach_caldav::testing::FakeCalendar;
+        let store = SqliteStore::in_memory().unwrap();
+        let backend = FakeCalendar::new(
+            vec![
+                Calendar {
+                    id: "test".into(),
+                    name: "Test".into(),
+                    timezone: Some("UTC".into()),
+                    components: None,
+                },
+                Calendar {
+                    id: "other".into(),
+                    name: "Other".into(),
+                    timezone: Some("UTC".into()),
+                    components: None,
+                },
+            ],
+            vec![],
+        );
+        // A queued create of one UID: its object id is known to the receipt.
+        let mut queued = event();
+        queued.uid = "queued".into();
+        *backend.next_mutation.borrow_mut() = Some(Ok(CalendarMutation::Queued {
+            object_id: "queued-obj".into(),
+        }));
+        let pending = execute(&backend, &store, Write::Create(queued.clone())).unwrap();
+        assert_eq!(pending.calendar, "test");
+        // Same UID on the same calendar: blocked, naming the receipt.
+        assert!(matches!(
+            execute(&backend, &store, Write::Create(queued.clone())),
+            Err(CalendarError::Unverified { receipt_id, .. }) if receipt_id == pending.id
+        ));
+        // Deleting the object that uncertain create made is held too, by its id alone.
+        assert!(matches!(
+            execute(
+                &backend,
+                &store,
+                Write::Delete {
+                    calendar: "test".into(),
+                    id: "queued-obj".into(),
+                    revision: "\"r\"".into(),
+                }
+            ),
+            Err(CalendarError::Unverified { receipt_id, .. }) if receipt_id == pending.id
+        ));
+        // Any other UID on the calendar goes through, and the same UID elsewhere too.
+        let mut other_uid = event();
+        other_uid.uid = "another".into();
+        assert!(execute(&backend, &store, Write::Create(other_uid)).is_ok());
+        let mut elsewhere = queued.clone();
+        elsewhere.calendar = "other".into();
+        assert!(execute(&backend, &store, Write::Create(elsewhere)).is_ok());
+        assert_eq!(store.calendar_changes().unwrap().len(), 3);
+        // An interrupted update holds its own object only: the same object at a fresh
+        // revision is refused (the uncertain write must be reconciled first), while another
+        // object on the calendar updates and deletes freely.
+        let store = SqliteStore::in_memory().unwrap();
+        let cal = self::backend();
+        let a = applied(&execute(&cal, &store, Write::Create(event())).unwrap());
+        let mut b = event();
+        b.uid = "b".into();
+        let b = applied(&execute(&cal, &store, Write::Create(b)).unwrap());
+        let mut edited = a.clone();
+        edited.title = "Edited".into();
+        cal.panic_after_write.set(true);
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            execute(
+                &cal,
+                &store,
+                Write::Update {
+                    event: edited.clone(),
+                    revision: a.revision.clone().unwrap(),
+                },
+            )
+        }))
+        .is_err());
+        let pending = store
+            .calendar_changes()
+            .unwrap()
+            .into_iter()
+            .last()
+            .unwrap();
+        assert_eq!(pending.operation, "update");
+        // Replayed with the revision it carried, or with the one the server now holds.
+        let fresh = cal.get(&a.calendar, &a.id).unwrap();
+        for revision in [a.revision.clone().unwrap(), fresh.revision.clone().unwrap()] {
+            assert!(
+                matches!(
+                    execute(
+                        &cal,
+                        &store,
+                        Write::Update {
+                            event: edited.clone(),
+                            revision,
+                        }
+                    ),
+                    Err(CalendarError::Unverified { receipt_id, .. }) if receipt_id == pending.id
+                ),
+                "the same object is held at any revision"
+            );
+        }
+        assert!(matches!(
+            execute(
+                &cal,
+                &store,
+                Write::Delete {
+                    calendar: a.calendar.clone(),
+                    id: a.id.clone(),
+                    revision: fresh.revision.clone().unwrap(),
+                }
+            ),
+            Err(CalendarError::Unverified { receipt_id, .. }) if receipt_id == pending.id
+        ));
+        let mut other = b.clone();
+        other.title = "Other".into();
+        assert!(execute(
+            &cal,
+            &store,
+            Write::Update {
+                event: other,
+                revision: b.revision.clone().unwrap(),
+            }
+        )
+        .is_ok());
+        let b = cal.get(&b.calendar, &b.id).unwrap();
+        assert!(execute(
+            &cal,
+            &store,
+            Write::Delete {
+                calendar: b.calendar.clone(),
+                id: b.id.clone(),
+                revision: b.revision.clone().unwrap(),
+            }
+        )
+        .is_ok());
     }
     #[test]
     fn attendees_recurrence_and_stale_revision_refuse_before_any_intent_in_precedence_order() {
@@ -950,7 +1210,7 @@ mod todo_tests {
         let mut second = todo(None);
         second.uid = "todo-second".into();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(&backend, &store, Write::Create(second))
+            execute(&backend, &store, Write::Create(second.clone()))
         }))
         .is_err());
         let changes = store.calendar_changes().unwrap();
@@ -958,9 +1218,15 @@ mod todo_tests {
         assert!(pending.mutation.is_none());
         drop(store);
         let store = SqliteStore::open(&path).unwrap();
+        // The same to-do again is the replay the open intent blocks, naming it...
+        assert!(matches!(
+            execute(&backend, &store, Write::Create(second)),
+            Err(CalendarError::Unverified { receipt_id, .. }) if receipt_id == pending.id
+        ));
+        // ...while a different to-do on the same calendar is independent and goes through.
         let mut third = todo(None);
         third.uid = "todo-third".into();
-        assert!(execute(&backend, &store, Write::Create(third)).is_err());
+        assert!(execute(&backend, &store, Write::Create(third)).is_ok());
     }
 
     #[test]
@@ -1015,8 +1281,9 @@ mod todo_tests {
                 _ => unreachable!(),
             }
 
+            // The same UID again is held by the pending change, whatever its state.
             let mut next = event();
-            next.uid = "conflicting-write".into();
+            next.uid = format!("pending-{mode}");
             let err = execute(&backend, &store, Write::Create(next)).unwrap_err();
             match err {
                 CalendarError::Unverified {
@@ -1033,6 +1300,11 @@ mod todo_tests {
                 }
                 other => panic!("expected Unverified for {mode}, got {other:?}"),
             }
+            // Any other UID on the calendar is independent of that change.
+            let mut independent = event();
+            independent.uid = "independent-write".into();
+            assert!(execute(&backend, &store, Write::Create(independent)).is_ok());
+            assert_eq!(store.calendar_changes().unwrap().len(), 3);
         }
     }
 

@@ -344,12 +344,14 @@ fn recent_sets_are_listed_in_words_with_their_last_time() {
             "two records over one mail are one mail in its final place"
         );
     }
-    // refused move sets keep a label.
+    // refused move sets keep a label. (Flagged mail is no longer a refusal for an explicit
+    // MCP move; a mail already present in the destination stays one.)
     {
-        let mut flagged = message(1);
-        flagged.envelope.flagged = true;
+        let mut duplicate = message(1);
+        duplicate.envelope.at.folder = "Archive".into();
+        duplicate.envelope.at.id = "dup".into();
         let c = Arc::new(Core::new(
-            FakeMail::new([flagged]),
+            FakeMail::new([message(1), duplicate]),
             SqliteStore::in_memory().unwrap(),
             vec![],
         ));

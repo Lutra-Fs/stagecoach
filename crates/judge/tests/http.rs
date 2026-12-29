@@ -174,6 +174,7 @@ impl Fixture {
     }
     fn scorer(&self) -> JevScorer {
         JevScorer::new(JevConfig {
+            max_workers: None,
             base_url: self.config.base_url.clone(),
             key_file: self.config.key_file.clone(),
             model: "jev-latest".into(),
@@ -463,7 +464,7 @@ fn http_errors_are_classified_without_echoing_the_response_or_the_key() {
         (
             429,
             "stub-token sensitive response".to_owned(),
-            3,
+            5,
             false,
             "sensitive",
         ),
@@ -750,6 +751,7 @@ fn jev_payload_and_numeric_score() {
     let server = Server::new(vec![step(200, r#"{"answers":{"owes_step":{"noul":0.5}}}"#)]);
     let fixture = Fixture::new(&server.url);
     let scorer = JevScorer::new(JevConfig {
+        max_workers: None,
         base_url: server.url.clone(),
         key_file: fixture.config.key_file.clone(),
         model: "jev-latest".into(),
@@ -795,6 +797,8 @@ fn retry_budget_is_shared_across_validation_and_format_fallback() {
         limited(),
         step(400, "unsupported response_format"),
         limited(),
+        limited(),
+        limited(),
         completion("invalid"),
         step(429, "exhausted"),
     ]);
@@ -803,7 +807,25 @@ fn retry_budget_is_shared_across_validation_and_format_fallback() {
         f.judge().judge(&mail(), &[]),
         Err(JudgeError::Service(_))
     ));
-    assert_eq!(server.finish().len(), 5);
+    assert_eq!(server.finish().len(), 7);
+}
+#[test]
+fn oversized_retry_after_fails_fast_without_retrying_early() {
+    let mut limited = step(429, "slow down");
+    limited.headers = "Retry-After: 120\r\n".into();
+    let server = Server::new(vec![limited]);
+    let f = Fixture::new(&server.url);
+    let judge = f.judge();
+    assert!(matches!(
+        judge.judge(&mail(), &[]),
+        Err(JudgeError::Service(_))
+    ));
+    // A second call on the same client also respects the active cooldown without hitting the server.
+    assert!(matches!(
+        judge.judge(&mail(), &[]),
+        Err(JudgeError::Service(_))
+    ));
+    assert_eq!(server.finish().len(), 1);
 }
 #[test]
 fn malformed_envelopes_and_unreadable_responses_are_immediate_service_errors() {
@@ -935,6 +957,7 @@ fn decider_reply() -> Value {
 
 fn cascade(f: &Fixture) -> stagecoach_judge::CascadeJudge {
     let config = stagecoach_judge::DeciderConfig {
+        max_workers: None,
         base_url: f.config.base_url.clone(),
         model: "subq-decision/subq-snap-latest".into(),
         key_file: f.config.key_file.clone(),
@@ -1060,6 +1083,7 @@ fn decider_thresholds_folder_class_and_attachment_veto_decide_trash() {
     );
     let d = stagecoach_judge::SystemOneDecider::new(
         stagecoach_judge::DeciderConfig {
+            max_workers: None,
             base_url: f.config.base_url.clone(),
             model: "subq-decision/subq-snap-latest".into(),
             key_file: f.config.key_file.clone(),
@@ -1202,13 +1226,20 @@ fn jev_score_batch_runs_in_parallel_and_preserves_order() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let fixture = Fixture::new(&format!("http://{}/v1", listener.local_addr().unwrap()));
-    let scorer = fixture.scorer();
+    let scorer = JevScorer::new(JevConfig {
+        max_workers: std::num::NonZeroUsize::new(2),
+        base_url: fixture.config.base_url.clone(),
+        key_file: fixture.config.key_file.clone(),
+        model: "test".into(),
+        timeout: Duration::from_secs(5),
+        body_chars: 100,
+    });
     let server = thread::spawn(move || {
-        // 6 messages across 3 bounded workers (chunk size 2): two waves of 3 concurrent requests.
-        for wave in 0..2 {
+        // Six messages across two configured workers.
+        for wave in 0..3 {
             let end = Instant::now() + Duration::from_secs(5);
             let mut pending = Vec::new();
-            while pending.len() < 3 {
+            while pending.len() < 2 {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
                         socket
@@ -1227,9 +1258,9 @@ fn jev_score_batch_runs_in_parallel_and_preserves_order() {
                     {
                         thread::sleep(Duration::from_millis(2))
                     }
-                    Err(e) => panic!(
-                        "wave {wave}: did not receive three simultaneous scorer requests: {e}"
-                    ),
+                    Err(e) => {
+                        panic!("wave {wave}: did not receive two simultaneous scorer requests: {e}")
+                    }
                 }
             }
             for (mut socket, subject) in pending.into_iter().rev() {
@@ -1258,4 +1289,50 @@ fn jev_score_batch_runs_in_parallel_and_preserves_order() {
     server.join().unwrap();
     let expected: Vec<_> = (0..6).map(|i| Score::Ok((i as f32 + 1.0) / 10.0)).collect();
     assert_eq!(batch_results, expected);
+}
+
+#[test]
+fn sender_feedback_overrides_a_low_cascade_score() {
+    let server = Server::new(vec![
+        step(200, decider_reply().to_string()),
+        success(output()),
+    ]);
+    let example = Correction {
+        key: MailKey("past@x".into()),
+        from_addr: "A@EXAMPLE.TEST".into(),
+        subject: "Prior".into(),
+        was: None,
+        now: None,
+        note: "keep".into(),
+        at: 1,
+    };
+    cascade(&Fixture::new(&server.url))
+        .judge(&mail(), &[example])
+        .unwrap();
+    assert!(server.finish()[1]
+        .0
+        .starts_with("POST /v1/chat/completions "));
+}
+
+#[test]
+fn scorer_uses_envelope_evidence_even_without_body_text() {
+    for sender in [true, false] {
+        let server = Server::new(vec![step(
+            200,
+            r#"{"answers":{"owes_step":{"noul":0.05}}}"#,
+        )]);
+        let f = Fixture::new(&server.url);
+        let mut m = mail();
+        m.body_text = "  ".into();
+        if sender {
+            m.envelope.subject.clear()
+        } else {
+            m.envelope.from_addr.clear()
+        }
+        assert_eq!(f.scorer().score(&m), Score::Ok(0.05));
+        m.envelope.subject.clear();
+        m.envelope.from_addr.clear();
+        assert_eq!(f.scorer().score(&m), Score::Failing);
+        assert_eq!(server.finish()[0].1["state"]["email"]["body"], "");
+    }
 }

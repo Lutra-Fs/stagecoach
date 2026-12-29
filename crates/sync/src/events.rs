@@ -117,14 +117,20 @@ impl<'a> EventIntake<'a> {
             if self.already_recorded(guard, &calendar, &uid)? {
                 continue;
             }
-            if self.existing_uids.is_none() {
+            if events.len() > 4 && self.existing_uids.is_none() {
                 let uids = self
                     .backend
                     .event_uids(&calendar)
                     .map_err(|e| e.to_string())?;
                 self.existing_uids = Some(uids);
             }
-            if self.existing_uids.as_ref().unwrap().contains(&uid) {
+            if match &self.existing_uids {
+                Some(uids) => uids.contains(&uid),
+                None => self
+                    .backend
+                    .has_event_uid(&calendar, &uid)
+                    .map_err(|e| e.to_string())?,
+            } {
                 continue;
             }
             let event = Event {

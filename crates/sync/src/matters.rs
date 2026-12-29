@@ -6,7 +6,7 @@ use stagecoach_types::{
 };
 use std::collections::{HashMap, HashSet};
 
-// MailClient scans an entire folder to find a key. Index each needed folder once per pass.
+// Index monitored destinations once per pass for all linked messages.
 struct MailLocations<'a> {
     backend: &'a dyn MailBackend,
     inbox: &'a HashSet<MailKey>,
@@ -39,7 +39,9 @@ impl MailLocations<'_> {
                     .ok_or_else(|| "multiple messages have this MailKey".into());
             }
         }
-        Ok(None)
+        let mut checked = self.folders.clone();
+        checked.push(INBOX);
+        stagecoach_matters::live::other_folder(self.backend, key, &checked)
     }
 }
 // Verify the receipt and check the external object before counting a deferred create.
@@ -162,9 +164,10 @@ pub fn apply(
                     .iter()
                     .map(String::as_str)
                     .filter(|folder| {
-                        ![INBOX, TRASH]
-                            .iter()
-                            .any(|s| folder.eq_ignore_ascii_case(s))
+                        !mail.is_trash(folder)
+                            && ![INBOX, TRASH]
+                                .iter()
+                                .any(|s| folder.eq_ignore_ascii_case(s))
                     }),
             )
             .collect(),
