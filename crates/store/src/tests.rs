@@ -5245,6 +5245,744 @@ fn benchmark_calendar_changes_scaling_2k_10k_50k() {
     }
 }
 
+fn wal_commit_count(db_path: &std::path::Path) -> usize {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let Ok(bytes) = std::fs::read(wal_os) else {
+        return 0;
+    };
+    if bytes.len() < 32 {
+        return 0;
+    }
+    let page_size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if page_size == 0 {
+        return 0;
+    }
+    let header_salt = &bytes[16..24];
+    let frame_size = 24 + page_size;
+    let mut commits = 0;
+    let mut offset = 32;
+    while offset + frame_size <= bytes.len() {
+        if &bytes[offset + 8..offset + 16] != header_salt {
+            break;
+        }
+        let db_size = u32::from_be_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+        if db_size != 0 {
+            commits += 1;
+        }
+        offset += frame_size;
+    }
+    commits
+}
+
+fn judged_verdict(key: &str) -> Verdict {
+    Verdict {
+        score: None,
+        key: MailKey(key.into()),
+        body: VerdictBody::Judged {
+            kind: Kind::Reference,
+            folder: Some("Work".into()),
+            content_class: "general".into(),
+            suggest_delete: false,
+            next_step: "".into(),
+            deadline: None,
+            events: vec![],
+            attachment_unread: false,
+        },
+        model: "model".into(),
+        policy: "policy".into(),
+        at: 123,
+    }
+}
+
+#[test]
+fn batch_move_methods_rollback_atomically_and_commit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch_moves.db");
+    let store = SqliteStore::open(&path).unwrap();
+
+    // Seed verdicts for cli/mcp move_verdicts verification.
+    let keys: Vec<MailKey> = (0..5)
+        .map(|i| MailKey(format!("k{i}@example.test")))
+        .collect();
+    for k in &keys {
+        store.put_verdict(&judged_verdict(&k.0)).unwrap();
+    }
+
+    // 1. begin_moves hitting a closed set mid-batch rolls back atomically.
+    store.close_set("closed-set", "owner", 100).unwrap();
+    let seq_before: i64 = store
+        .db()
+        .unwrap()
+        .query_row("SELECT next FROM change_seq WHERE slot=0", [], |r| r.get(0))
+        .unwrap();
+    let bad_intents = vec![
+        (
+            MoveIntent {
+                key: &keys[0],
+                from: "INBOX",
+                to: "Archive",
+                via: "cli",
+                at: 101,
+                set_id: Some("open-set"),
+                label: None,
+            },
+            None,
+        ),
+        (
+            MoveIntent {
+                key: &keys[1],
+                from: "INBOX",
+                to: "Archive",
+                via: "mcp",
+                at: 101,
+                set_id: Some("closed-set"),
+                label: None,
+            },
+            None,
+        ),
+    ];
+    let err = store.begin_moves(&bad_intents).unwrap_err();
+    assert!(err.to_string().contains("closed for undo"));
+    assert!(store.open_intents().unwrap().is_empty());
+    let seq_after: i64 = store
+        .db()
+        .unwrap()
+        .query_row("SELECT next FROM change_seq WHERE slot=0", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(seq_after, seq_before);
+    let mv_count: i64 = store
+        .db()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM move_verdicts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mv_count, 0);
+
+    // 2. record_rejected_batch hitting a closed set mid-batch rolls back atomically.
+    let bad_rejected = vec![
+        MoveIntent {
+            key: &keys[0],
+            from: "INBOX",
+            to: "Archive",
+            via: "sync",
+            at: 102,
+            set_id: Some("open-set"),
+            label: None,
+        },
+        MoveIntent {
+            key: &keys[1],
+            from: "INBOX",
+            to: "Archive",
+            via: "sync",
+            at: 102,
+            set_id: Some("closed-set"),
+            label: None,
+        },
+    ];
+    assert!(store.record_rejected_batch(&bad_rejected).is_err());
+    assert!(store.recent_moves(10).unwrap().is_empty());
+
+    // 3. Valid begin_moves commits all intents + move_verdicts in 1 WAL commit.
+    let before_commits = wal_commit_count(&path);
+    let good_intents: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            (
+                MoveIntent {
+                    key: k,
+                    from: "INBOX",
+                    to: "Archive",
+                    via: if i % 2 == 0 { "cli" } else { "mcp" },
+                    at: 103,
+                    set_id: Some("open-set"),
+                    label: Some("batch"),
+                },
+                None,
+            )
+        })
+        .collect();
+    let ids = store.begin_moves(&good_intents).unwrap();
+    assert_eq!(ids.len(), 5);
+    assert_eq!(wal_commit_count(&path) - before_commits, 1);
+    let mv_count: i64 = store
+        .db()
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM move_verdicts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mv_count, 5);
+
+    // 4. finish_moves hitting a missing move ID mid-batch rolls back atomically.
+    let err = store
+        .finish_moves(&[
+            (ids[0], MoveState::Executed),
+            (ids[1], MoveState::Executed),
+            (999_999, MoveState::Executed),
+        ])
+        .unwrap_err();
+    assert!(err.to_string().contains("missing or already finished"));
+    assert_eq!(store.open_intents().unwrap().len(), 5);
+
+    // 5. Valid finish_moves commits all 5 in 1 WAL commit.
+    let before_commits = wal_commit_count(&path);
+    let finishes: Vec<_> = ids.iter().map(|&id| (id, MoveState::Executed)).collect();
+    store.finish_moves(&finishes).unwrap();
+    assert_eq!(wal_commit_count(&path) - before_commits, 1);
+    assert!(store.open_intents().unwrap().is_empty());
+
+    // 6. matter_mail_locations matches matter_mail_location across executed, rejected, missing.
+    let rejected_key = MailKey("only-rejected@example.test".into());
+    store
+        .record_rejected_batch(&[MoveIntent {
+            key: &rejected_key,
+            from: "INBOX",
+            to: "Archive",
+            via: "sync",
+            at: 104,
+            set_id: Some("open-set"),
+            label: None,
+        }])
+        .unwrap();
+    let missing_key = MailKey("missing@example.test".into());
+    let mut lookup_keys = keys.clone();
+    lookup_keys.push(rejected_key.clone());
+    lookup_keys.push(missing_key.clone());
+    lookup_keys.push(keys[0].clone()); // duplicate key
+    let locs = store.matter_mail_locations(&lookup_keys).unwrap();
+    assert_eq!(locs.len(), 5);
+    for k in &keys {
+        assert_eq!(locs.get(k), store.matter_mail_location(k).unwrap().as_ref());
+    }
+    assert!(!locs.contains_key(&rejected_key));
+    assert!(!locs.contains_key(&missing_key));
+}
+
+#[test]
+fn publish_judgment_wave_commits_once_and_skips_conflicting_items() {
+    use crate::{event_reviews, save_event_reviews};
+    use stagecoach_types::mail_event::EventReview;
+    use stagecoach_types::WaveConflict;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wave.db");
+    let store = SqliteStore::open(&path).unwrap();
+
+    let make_msg = |k: &str| Message {
+        envelope: Envelope {
+            at: Location {
+                folder: "INBOX".into(),
+                id: k.into(),
+            },
+            key: MailKey(k.into()),
+            from_name: "Alice".into(),
+            from_addr: "a@example.test".into(),
+            subject: format!("Subject {k}"),
+            date: "2026-11-25T10:00:00Z".into(),
+            seen: false,
+            flagged: false,
+            has_attachment: false,
+        },
+        in_reply_to: vec![],
+        references: vec![],
+        list_id: None,
+        body_text: "body".into(),
+        attachments: vec![],
+    };
+    let make_review = |k: &str, title: &str| EventReview {
+        key: MailKey(k.into()),
+        event_index: 1,
+        title: title.into(),
+        reason: "unconfirmed".into(),
+        change_kind: EventChangeKind::Create,
+        start: "2026-12-01".into(),
+        end: None,
+        has_attendees: false,
+        confirmed: false,
+        subject: format!("Subject {k}"),
+        sender: "a@example.test".into(),
+        folder: "INBOX".into(),
+        recorded_at: 100,
+    };
+
+    // Conflict on the 2nd item must skip only that item (returning its winner and preserving
+    // its existing EVENT_REVIEWS), while committing the 1st item atomically in 1 WAL commit.
+    let v0 = judged_verdict("w0@example.test");
+    let v1 = judged_verdict("w1@example.test");
+    let concurrent = Verdict {
+        at: 999,
+        ..judged_verdict("w1@example.test")
+    };
+    store.put_verdict(&concurrent).unwrap();
+    let winner_review = make_review("w1@example.test", "Winner review");
+    save_event_reviews(&store, std::slice::from_ref(&winner_review)).unwrap();
+
+    let m0 = make_msg("w0@example.test");
+    let m1 = make_msg("w1@example.test");
+    let r0 = [make_review("w0@example.test", "Review 0")];
+    let r1 = [make_review("w1@example.test", "Stale review 1")];
+    let before = wal_commit_count(&path);
+    let conflicts = store
+        .publish_judgment_wave(&[
+            JudgmentWaveItem {
+                expected_verdict: None,
+                verdict: &v0,
+                retry: false,
+                input: Some(&m0),
+                reviews: &r0,
+            },
+            JudgmentWaveItem {
+                expected_verdict: None, // stale: concurrent verdict exists
+                verdict: &v1,
+                retry: false,
+                input: Some(&m1),
+                reviews: &r1,
+            },
+        ])
+        .unwrap();
+    assert_eq!(wal_commit_count(&path) - before, 1);
+    assert_eq!(
+        conflicts,
+        vec![WaveConflict {
+            index: 1,
+            winner: Some(concurrent.clone()),
+        }]
+    );
+    assert_eq!(store.verdict(&v0.key).unwrap(), Some(v0.clone()));
+    assert_eq!(store.verdict(&v1.key).unwrap(), Some(concurrent.clone()));
+    assert_eq!(store.matter_inputs().unwrap().len(), 1);
+    assert_eq!(store.matter_inputs().unwrap()[0].1.key, v0.key);
+    let reviews = event_reviews(&store).unwrap();
+    assert_eq!(reviews.len(), 2);
+    assert!(reviews.contains(&winner_review));
+    assert!(reviews.contains(&r0[0]));
+
+    // All-conflicting wave performs 0 WAL commits.
+    let before = wal_commit_count(&path);
+    let all_conflicts = store
+        .publish_judgment_wave(&[JudgmentWaveItem {
+            expected_verdict: None,
+            verdict: &v1,
+            retry: false,
+            input: Some(&m1),
+            reviews: &r1,
+        }])
+        .unwrap();
+    assert_eq!(wal_commit_count(&path) - before, 0);
+    assert_eq!(
+        all_conflicts,
+        vec![WaveConflict {
+            index: 0,
+            winner: Some(concurrent),
+        }]
+    );
+
+    // Valid wave with 10 items + deferred inputs + reviews commits in 1 WAL commit.
+    let msgs: Vec<_> = (0..10)
+        .map(|i| make_msg(&format!("ok{i}@example.test")))
+        .collect();
+    let verdicts_vec: Vec<_> = (0..10)
+        .map(|i| judged_verdict(&format!("ok{i}@example.test")))
+        .collect();
+    let reviews_vec: Vec<_> = (0..10)
+        .map(|i| vec![make_review(&format!("ok{i}@example.test"), "Review")])
+        .collect();
+    let wave: Vec<_> = (0..10)
+        .map(|i| JudgmentWaveItem {
+            expected_verdict: None,
+            verdict: &verdicts_vec[i],
+            retry: false,
+            input: Some(&msgs[i]),
+            reviews: &reviews_vec[i],
+        })
+        .collect();
+    let before_commits = wal_commit_count(&path);
+    assert!(store.publish_judgment_wave(&wave).unwrap().is_empty());
+    assert_eq!(wal_commit_count(&path) - before_commits, 1);
+    assert_eq!(store.matter_inputs().unwrap().len(), 11);
+    assert_eq!(event_reviews(&store).unwrap().len(), 12);
+}
+
+#[test]
+fn publish_judgment_wave_default_and_sqlite_match_on_duplicate_keys() {
+    use crate::event_reviews;
+    use stagecoach_types::anyhow_free::Result;
+    use stagecoach_types::calendar::CalendarChange;
+    use stagecoach_types::mail_event::EventReview;
+    use stagecoach_types::{ChangeRecord, OutboxRecord, OutboxState};
+
+    // Wrapper that delegates single-item methods to SqliteStore so it exercises
+    // the default `Store::publish_judgment_wave` trait implementation.
+    struct DefaultWaveStore<'a>(&'a SqliteStore);
+    macro_rules! unset {
+        ($($signature:tt)*) => { fn $($signature)* { unimplemented!() } };
+    }
+    impl Store for DefaultWaveStore<'_> {
+        fn verdict(&self, key: &MailKey) -> Result<Option<Verdict>> {
+            self.0.verdict(key)
+        }
+        fn put_verdict(&self, v: &Verdict) -> Result<()> {
+            self.0.put_verdict(v)
+        }
+        fn publish_judgment(&self, verdict: &Verdict, input: Option<&Message>) -> Result<()> {
+            self.0.publish_judgment(verdict, input)
+        }
+        fn get_setting(&self, key: &str) -> Result<Option<String>> {
+            self.0.get_setting(key)
+        }
+        fn put_setting(&self, key: &str, value: &str) -> Result<()> {
+            self.0.put_setting(key, value)
+        }
+        unset!(matters(&self) -> Result<Vec<stagecoach_types::matter::Record>>);
+        unset!(matter_census(&self) -> Result<stagecoach_types::matter::MatterCensus>);
+        unset!(calendar_changes(&self) -> Result<Vec<CalendarChange>>);
+        unset!(calendar_change(&self, _: i64) -> Result<Option<CalendarChange>>);
+        unset!(matter_deliveries(&self) -> Result<Vec<stagecoach_types::matter::Delivery>>);
+        unset!(claim_matter_delivery(&self, _: &str, _: &str) -> Result<bool>);
+        unset!(
+            finish_matter_delivery(
+                &self,
+                _: &stagecoach_types::matter::Delivery,
+                _: &str,
+                _: &str,
+            ) -> Result<()>
+        );
+        unset!(matter_mail_location(&self, _: &MailKey) -> Result<Option<MoveRecord>>);
+        unset!(matter_inputs(&self) -> Result<Vec<stagecoach_types::MatterInput>>);
+        unset!(sent_header(&self, _: &MailKey) -> Result<Option<Message>>);
+        unset!(cache_sent_header(&self, _: &Message) -> Result<()>);
+        unset!(has_sent_receipt(&self, _: &str, _: &MailKey) -> Result<bool>);
+        unset!(finish_matter_mail(&self, _: &MailKey) -> Result<()>);
+        unset!(
+            commit_matter_changes(
+                &self,
+                _: &str,
+                _: Option<&stagecoach_types::matter::Record>,
+                _: &CalendarChange,
+                _: &[i64],
+            ) -> Result<CalendarChange>
+        );
+        unset!(
+            publish_matter_census(
+                &self,
+                _: &[stagecoach_types::matter::Record],
+                _: &std::collections::BTreeSet<String>,
+            ) -> Result<()>
+        );
+        unset!(changes(&self, _: Option<&str>, _: &str) -> Result<Vec<ChangeRecord>>);
+        unset!(close_set(&self, _: &str, _: &str, _: i64) -> Result<()>);
+        unset!(set_is_closed(&self, _: &str) -> Result<bool>);
+        unset!(insert_outbox(&self, _: &OutboxRecord) -> Result<()>);
+        unset!(
+            replace_pending_mail(&self, _: &str, _: &[u8], _: i64, _: &OutboxRecord) -> Result<()>
+        );
+        unset!(outbox(&self, _: &str) -> Result<Option<OutboxRecord>>);
+        unset!(list_outbox(&self, _: Option<&str>, _: &str) -> Result<Vec<OutboxRecord>>);
+        unset!(
+            claim_outbox(&self, _: &str, _: &str, _: &[u8], _: i64, _: OutboxState) -> Result<bool>
+        );
+        unset!(
+            finish_outbox(
+                &self,
+                _: &str,
+                _: OutboxState,
+                _: OutboxState,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<()>
+        );
+        unset!(begin_calendar(&self, _: &CalendarChange) -> Result<i64>);
+        unset!(finish_calendar(&self, _: &CalendarChange) -> Result<()>);
+        unset!(confirm_matter_step(&self, _: &CalendarChange) -> Result<()>);
+        unset!(unjudgeable(&self) -> Result<Vec<Verdict>>);
+        unset!(begin_move(&self, _: MoveIntent<'_>, _: Option<i64>) -> Result<i64>);
+        unset!(finish_move(&self, _: i64, _: MoveState) -> Result<()>);
+        unset!(record_rejected(&self, _: MoveIntent<'_>) -> Result<i64>);
+        unset!(open_intents(&self) -> Result<Vec<MoveRecord>>);
+        unset!(get_move(&self, _: i64) -> Result<Option<MoveRecord>>);
+        unset!(last_move(&self, _: &MailKey) -> Result<Option<MoveRecord>>);
+        unset!(recent_moves(&self, _: usize) -> Result<Vec<MoveRecord>>);
+        unset!(set_hands_off(&self, _: &MailKey, _: i64) -> Result<()>);
+        unset!(is_hands_off(&self, _: &MailKey) -> Result<bool>);
+        unset!(recent_corrections(&self, _: usize) -> Result<Vec<Correction>>);
+        unset!(mem_lock(&self) -> Result<Box<dyn Send>>);
+        unset!(lock(&self) -> Result<Box<dyn Send>>);
+    }
+
+    let make_review = |k: &str, title: &str| EventReview {
+        key: MailKey(k.into()),
+        event_index: 1,
+        title: title.into(),
+        reason: "unconfirmed".into(),
+        change_kind: EventChangeKind::Create,
+        start: "2026-12-01".into(),
+        end: None,
+        has_attendees: false,
+        confirmed: false,
+        subject: "Subject".into(),
+        sender: "a@example.test".into(),
+        folder: "INBOX".into(),
+        recorded_at: 100,
+    };
+
+    let v_first = Verdict {
+        at: 10,
+        ..judged_verdict("dup@example.test")
+    };
+    let v_second = Verdict {
+        at: 20,
+        ..judged_verdict("dup@example.test")
+    };
+    let v_stale = Verdict {
+        at: 30,
+        ..judged_verdict("dup@example.test")
+    };
+    let r_first = [make_review("dup@example.test", "First")];
+    let r_second = [make_review("dup@example.test", "Second")];
+    let r_stale = [make_review("dup@example.test", "Stale")];
+
+    let items = [
+        // 0: publishes v_first with r_first
+        JudgmentWaveItem {
+            expected_verdict: None,
+            verdict: &v_first,
+            retry: false,
+            input: None,
+            reviews: &r_first,
+        },
+        // 1: duplicate key expecting v_first -> succeeds and replaces review with r_second
+        JudgmentWaveItem {
+            expected_verdict: Some(&v_first),
+            verdict: &v_second,
+            retry: false,
+            input: None,
+            reviews: &r_second,
+        },
+        // 2: duplicate key with stale expected_verdict None -> conflicts with winner v_second
+        JudgmentWaveItem {
+            expected_verdict: None,
+            verdict: &v_stale,
+            retry: false,
+            input: None,
+            reviews: &r_stale,
+        },
+    ];
+
+    let sqlite_store = SqliteStore::in_memory().unwrap();
+    let default_backing = SqliteStore::in_memory().unwrap();
+    let default_store = DefaultWaveStore(&default_backing);
+
+    let sqlite_conflicts = sqlite_store.publish_judgment_wave(&items).unwrap();
+    let default_conflicts = default_store.publish_judgment_wave(&items).unwrap();
+    assert_eq!(sqlite_conflicts, default_conflicts);
+    assert_eq!(sqlite_conflicts.len(), 1);
+    assert_eq!(sqlite_conflicts[0].index, 2);
+    assert_eq!(sqlite_conflicts[0].winner.as_ref(), Some(&v_second));
+
+    assert_eq!(
+        sqlite_store.verdict(&v_first.key).unwrap(),
+        default_backing.verdict(&v_first.key).unwrap()
+    );
+    assert_eq!(sqlite_store.verdict(&v_first.key).unwrap(), Some(v_second));
+    assert_eq!(
+        event_reviews(&sqlite_store).unwrap(),
+        event_reviews(&default_backing).unwrap()
+    );
+    assert_eq!(event_reviews(&sqlite_store).unwrap(), r_second);
+}
+
+#[test]
+#[ignore = "manual disk-backed batch write benchmark"]
+fn batch_writes_disk_benchmark() {
+    use crate::{event_reviews, save_event_reviews};
+    use stagecoach_types::mail_event::EventReview;
+    use stagecoach_types::matter::*;
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+
+    let n = 100usize;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Moves: 2N commits vs 2 commits
+    let single_moves_path = dir.path().join("moves_single.db");
+    let single_moves = SqliteStore::open(&single_moves_path).unwrap();
+    let keys: Vec<MailKey> = (0..n)
+        .map(|i| MailKey(format!("m{i}@example.test")))
+        .collect();
+    let c0 = wal_commit_count(&single_moves_path);
+    let t0 = Instant::now();
+    for k in &keys {
+        let id = single_moves
+            .begin_move(
+                MoveIntent {
+                    key: k,
+                    from: "INBOX",
+                    to: "Archive",
+                    via: "sync",
+                    at: 100,
+                    set_id: Some("set-s"),
+                    label: None,
+                },
+                None,
+            )
+            .unwrap();
+        single_moves.finish_move(id, MoveState::Executed).unwrap();
+    }
+    let single_moves_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let single_moves_commits = wal_commit_count(&single_moves_path) - c0;
+
+    let batch_moves_path = dir.path().join("moves_batch.db");
+    let batch_moves = SqliteStore::open(&batch_moves_path).unwrap();
+    let c0 = wal_commit_count(&batch_moves_path);
+    let t0 = Instant::now();
+    let intents: Vec<_> = keys
+        .iter()
+        .map(|k| {
+            (
+                MoveIntent {
+                    key: k,
+                    from: "INBOX",
+                    to: "Archive",
+                    via: "sync",
+                    at: 100,
+                    set_id: Some("set-b"),
+                    label: None,
+                },
+                None,
+            )
+        })
+        .collect();
+    let ids = batch_moves.begin_moves(&intents).unwrap();
+    let finishes: Vec<_> = ids
+        .into_iter()
+        .map(|id| (id, MoveState::Executed))
+        .collect();
+    batch_moves.finish_moves(&finishes).unwrap();
+    let batch_moves_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let batch_moves_commits = wal_commit_count(&batch_moves_path) - c0;
+    assert_eq!(single_moves_commits, 2 * n);
+    assert_eq!(batch_moves_commits, 2);
+
+    // 2. Reconciliation: M commits vs 1 commit
+    let calendars: BTreeSet<String> = ["action".into(), "waiting".into()].into_iter().collect();
+    let records: Vec<Record> = (0..n)
+        .map(|i| Record {
+            matter: Matter {
+                uid: format!("matter-{i}"),
+                title: format!("Matter {i}"),
+                kind: MatterKind::UserAction,
+                state: State::Open,
+                keys: vec![MatterKey {
+                    kind: KeyKind::Mid,
+                    value: format!("mid-{i}"),
+                }],
+                mails: vec![LinkedMail {
+                    key: MailKey(format!("mm-{i}@example.test")),
+                    message_id: Some(format!("<mm-{i}@example.test>")),
+                    ask: Some("check".into()),
+                    sent_at: None,
+                    sender_domain: Some("example.test".into()),
+                }],
+            },
+            calendar: "action".into(),
+            question: None,
+            mem_pointer: None,
+            cache: Cache::default(),
+        })
+        .collect();
+
+    let single_rec_path = dir.path().join("rec_single.db");
+    let single_rec = SqliteStore::open(&single_rec_path).unwrap();
+    let c0 = wal_commit_count(&single_rec_path);
+    let t0 = Instant::now();
+    for r in &records {
+        single_rec
+            .publish_matter_census(std::slice::from_ref(r), &calendars)
+            .unwrap();
+    }
+    let single_rec_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let single_rec_commits = wal_commit_count(&single_rec_path) - c0;
+
+    let batch_rec_path = dir.path().join("rec_batch.db");
+    let batch_rec = SqliteStore::open(&batch_rec_path).unwrap();
+    let c0 = wal_commit_count(&batch_rec_path);
+    let t0 = Instant::now();
+    batch_rec
+        .publish_matter_census(&records, &calendars)
+        .unwrap();
+    let batch_rec_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let batch_rec_commits = wal_commit_count(&batch_rec_path) - c0;
+    assert_eq!(single_rec_commits, n);
+    assert_eq!(batch_rec_commits, 1);
+
+    // 3. Sync wave: 2K commits vs 1 commit
+    let verdicts_vec: Vec<Verdict> = (0..n)
+        .map(|i| judged_verdict(&format!("wv-{i}@example.test")))
+        .collect();
+    let reviews_vec: Vec<Vec<EventReview>> = (0..n)
+        .map(|i| {
+            vec![EventReview {
+                key: MailKey(format!("wv-{i}@example.test")),
+                event_index: 1,
+                title: "Event".into(),
+                reason: "unconfirmed".into(),
+                change_kind: EventChangeKind::Create,
+                start: "2026-12-01".into(),
+                end: None,
+                has_attendees: false,
+                confirmed: false,
+                subject: "Subj".into(),
+                sender: "a@example.test".into(),
+                folder: "INBOX".into(),
+                recorded_at: 100,
+            }]
+        })
+        .collect();
+
+    let single_wave_path = dir.path().join("wave_single.db");
+    let single_wave = SqliteStore::open(&single_wave_path).unwrap();
+    let c0 = wal_commit_count(&single_wave_path);
+    let t0 = Instant::now();
+    for i in 0..n {
+        single_wave
+            .publish_judgment(&verdicts_vec[i], None)
+            .unwrap();
+        let mut all = event_reviews(&single_wave).unwrap();
+        all.extend(reviews_vec[i].iter().cloned());
+        save_event_reviews(&single_wave, &all).unwrap();
+    }
+    let single_wave_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let single_wave_commits = wal_commit_count(&single_wave_path) - c0;
+
+    let batch_wave_path = dir.path().join("wave_batch.db");
+    let batch_wave = SqliteStore::open(&batch_wave_path).unwrap();
+    let wave_items: Vec<_> = (0..n)
+        .map(|i| JudgmentWaveItem {
+            expected_verdict: None,
+            verdict: &verdicts_vec[i],
+            retry: false,
+            input: None,
+            reviews: &reviews_vec[i],
+        })
+        .collect();
+    let c0 = wal_commit_count(&batch_wave_path);
+    let t0 = Instant::now();
+    batch_wave.publish_judgment_wave(&wave_items).unwrap();
+    let batch_wave_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let batch_wave_commits = wal_commit_count(&batch_wave_path) - c0;
+    assert_eq!(single_wave_commits, 2 * n);
+    assert_eq!(batch_wave_commits, 1);
+
+    eprintln!(
+        "disk benchmark (N={n}, WAL + synchronous=FULL):\n\
+         - moves: single={single_moves_ms:.2}ms ({single_moves_commits} commits) vs batch={batch_moves_ms:.2}ms ({batch_moves_commits} commits) -> {:.1}x\n\
+         - reconcile: single={single_rec_ms:.2}ms ({single_rec_commits} commits) vs batch={batch_rec_ms:.2}ms ({batch_rec_commits} commits) -> {:.1}x\n\
+         - sync_wave: single={single_wave_ms:.2}ms ({single_wave_commits} commits) vs batch={batch_wave_ms:.2}ms ({batch_wave_commits} commits) -> {:.1}x",
+        single_moves_ms / batch_moves_ms,
+        single_rec_ms / batch_rec_ms,
+        single_wave_ms / batch_wave_ms,
+    );
+}
+
 #[test]
 fn batched_verdicts_and_hands_off_keys_match_single_key_lookups() {
     let store = SqliteStore::in_memory().unwrap();

@@ -540,11 +540,30 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 }
             }
         }
+        struct PreparedWaveItem<'a> {
+            mail: &'a Envelope,
+            envelope: Envelope,
+            unread: bool,
+            expected_verdict: Option<Verdict>,
+            verdict: Verdict,
+            retry: bool,
+            message: Option<Message>,
+            enqueue: bool,
+            fresh: Vec<stagecoach_types::mail_event::EventReview>,
+        }
+        enum WaveStop {
+            ReadServiceFailure(String),
+            IncompleteJudgeBatch,
+            JudgeConfigError(String),
+            JudgeServiceError(String),
+        }
+        let mut prepared = Vec::with_capacity(steps.len());
+        let mut wave_stop = None;
         for step in steps {
             let (mail, message, outcome, step_score) = match step {
                 WaveStep::ReadServiceFailure(e) => {
-                    report.service(e);
-                    return Ok(());
+                    wave_stop = Some(WaveStop::ReadServiceFailure(e));
+                    break;
                 }
                 WaveStep::Unreadable { mail, error } => {
                     report.attempts += 1;
@@ -561,58 +580,18 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                         policy: policy.clone(),
                         at: cfg.now,
                     };
-                    if !dry_run {
-                        let _guard = deps.store.lock().map_err(|e| e.to_string())?;
-                        let current = deps.store.verdict(&mail.key).map_err(|e| e.to_string())?;
-                        if current.as_ref() != verdicts.get(&mail.key) {
-                            report.failures -= 1;
-                            report.unjudgeable -= 1;
-                            // Adopt the winner and its review protection for the final plan.
-                            if let Some(winner) = current {
-                                verdicts.insert(mail.key.clone(), winner);
-                            } else {
-                                verdicts.remove(&mail.key);
-                            }
-                            reviewed =
-                                crate::reviews::pending(deps.store).map_err(|e| e.to_string())?;
-                            continue;
-                        }
-                        deps.store
-                            .publish_judgment(&verdict, None)
-                            .map_err(|e| e.to_string())?;
-                        crate::reviews::replace(deps.store, &mail.key, Vec::new())
-                            .map_err(|e| e.to_string())?;
-                    }
-                    reviewed.remove(&mail.key);
-                    let planning_start = Instant::now();
-                    let hands_off = deps.store.is_hands_off(&mail.key).map_err(|e| {
-                        report.timings.planning.record(planning_start);
-                        e.to_string()
-                    })?;
-                    let score = stored_score(Some(&verdict), cfg.scorer_enabled);
-                    // Attachments were never seen: treat them as unread.
-                    let decision = decide_current(
+                    prepared.push(PreparedWaveItem {
                         mail,
-                        true,
-                        Some(&verdict.body),
-                        hands_off,
-                        score,
-                        false,
-                        &cfg.auto_move,
-                    );
-                    report.timings.planning.record(planning_start);
-                    report.planned_moves += usize::from(matches!(decision, Decision::Move { .. }));
-                    report.plan.push(PlanLine {
-                        key: mail.key.clone(),
-                        from: INBOX.into(),
-                        decision,
-                        sender: mail.from_addr.clone(),
-                        subject: mail.subject.clone(),
-                        verdict: Some(verdict.body.clone()),
-                        score: Some(score),
+                        envelope: mail.clone(),
+                        // Attachments were never seen: treat them as unread.
+                        unread: true,
+                        expected_verdict: verdicts.get(&mail.key).cloned(),
+                        verdict,
+                        retry: false,
+                        message: None,
+                        enqueue: false,
+                        fresh: Vec::new(),
                     });
-                    facts.insert(mail.key.clone(), (mail.clone(), true));
-                    verdicts.insert(mail.key.clone(), verdict);
                     continue;
                 }
                 WaveStep::ReadFailure(e) => {
@@ -621,28 +600,16 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                     continue;
                 }
                 WaveStep::IncompleteJudgeBatch => {
-                    report.attempts += 1;
-                    report.timings.judge.count += 1;
-                    return Err("incomplete judgment batch".into());
+                    wave_stop = Some(WaveStop::IncompleteJudgeBatch);
+                    break;
                 }
                 WaveStep::JudgeConfigError(e) => {
-                    report.attempts += 1;
-                    report.timings.judge.count += 1;
-                    report.classifier = ClassifierObservation::ConfigurationError;
-                    report.service(e);
-                    return Ok(());
+                    wave_stop = Some(WaveStop::JudgeConfigError(e));
+                    break;
                 }
                 WaveStep::JudgeServiceError(e) => {
-                    report.attempts += 1;
-                    report.timings.judge.count += 1;
-                    report.classifier = ClassifierObservation::Outage;
-                    if dry_run {
-                        report.service(e);
-                    } else {
-                        report.service_failure = Some(e);
-                        report.failures += 1;
-                    }
-                    return Ok(());
+                    wave_stop = Some(WaveStop::JudgeServiceError(e));
+                    break;
                 }
                 WaveStep::Persist(persist) => (
                     persist.mail,
@@ -732,40 +699,75 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             } else {
                 crate::reviews::of(&verdict, mail, cfg.events_enabled, cfg.now)
             };
-            if !dry_run {
-                // Publication must not race an authorized move or overwrite a
-                // verdict published while this run was classifying the message.
-                let _guard = deps.store.lock().map_err(|e| e.to_string())?;
-                let current = deps.store.verdict(&mail.key).map_err(|e| e.to_string())?;
-                if current.as_ref() != verdicts.get(&mail.key) {
-                    if matches!(verdict.body, VerdictBody::Unjudgeable { .. }) {
-                        report.failures -= 1;
-                        report.unjudgeable -= 1;
-                    }
-                    // Adopt the winner and its review protection for the final plan.
-                    if let Some(winner) = current {
-                        verdicts.insert(mail.key.clone(), winner);
-                    } else {
-                        verdicts.remove(&mail.key);
-                    }
-                    reviewed = crate::reviews::pending(deps.store).map_err(|e| e.to_string())?;
-                    continue;
-                }
-                if retry {
-                    deps.store.put_verdict(&verdict)
-                } else {
-                    let input = ((report.matter_set.is_some() || report.event_set.is_some())
-                        && enqueue)
-                        .then_some(&message);
-                    deps.store.publish_judgment(&verdict, input)
-                }
+            prepared.push(PreparedWaveItem {
+                mail,
+                envelope,
+                unread,
+                expected_verdict: verdicts.get(&mail.key).cloned(),
+                verdict,
+                retry,
+                message: Some(message),
+                enqueue,
+                fresh,
+            });
+        }
+        if !dry_run && !prepared.is_empty() {
+            // Publication must not race an authorized move or overwrite a
+            // verdict published while this run was classifying the wave.
+            let _guard = deps.store.lock().map_err(|e| e.to_string())?;
+            let queue_inputs = report.matter_set.is_some() || report.event_set.is_some();
+            let wave_items: Vec<_> = prepared
+                .iter()
+                .map(|item| JudgmentWaveItem {
+                    expected_verdict: item.expected_verdict.as_ref(),
+                    verdict: &item.verdict,
+                    retry: item.retry,
+                    input: (!item.retry && queue_inputs && item.enqueue)
+                        .then_some(item.message.as_ref())
+                        .flatten(),
+                    reviews: &item.fresh,
+                })
+                .collect();
+            let conflicts = deps
+                .store
+                .publish_judgment_wave(&wave_items)
                 .map_err(|e| e.to_string())?;
-                if !retry {
-                    // Under the publication's lock: one read-modify-write of the review list.
-                    crate::reviews::replace(deps.store, &mail.key, fresh.clone())
-                        .map_err(|e| e.to_string())?;
+            if !conflicts.is_empty() {
+                let mut conflict_map: HashMap<usize, Option<Verdict>> =
+                    conflicts.into_iter().map(|c| (c.index, c.winner)).collect();
+                let mut retained = Vec::with_capacity(prepared.len() - conflict_map.len());
+                for (idx, item) in prepared.into_iter().enumerate() {
+                    if let Some(winner) = conflict_map.remove(&idx) {
+                        if matches!(item.verdict.body, VerdictBody::Unjudgeable { .. }) {
+                            report.failures -= 1;
+                            report.unjudgeable -= 1;
+                        }
+                        // Adopt the winner and its review protection for the final plan.
+                        if let Some(winner) = winner {
+                            verdicts.insert(item.mail.key.clone(), winner);
+                        } else {
+                            verdicts.remove(&item.mail.key);
+                        }
+                    } else {
+                        retained.push(item);
+                    }
                 }
+                reviewed = crate::reviews::pending(deps.store).map_err(|e| e.to_string())?;
+                prepared = retained;
             }
+        }
+        for item in prepared {
+            let PreparedWaveItem {
+                mail,
+                envelope,
+                unread,
+                verdict,
+                retry,
+                message,
+                enqueue,
+                fresh,
+                ..
+            } = item;
             if !retry {
                 if fresh.is_empty() {
                     reviewed.remove(&mail.key);
@@ -774,17 +776,18 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 }
             }
             if dry_run && enqueue && !retry {
-                let mut preview = message;
-                preview.attachments = Vec::new();
-                if let Some(owners) = &cfg.preview_owner_addresses {
-                    let quoted = cfg.matters_enabled
-                        && stagecoach_matters::quotes_owner(&preview.body_text, owners);
-                    report.preview_quotes_owner.insert(mail.key.clone(), quoted);
-                    preview.body_text = String::new();
-                } else if !cfg.matters_enabled {
-                    preview.body_text = String::new();
+                if let Some(mut preview) = message {
+                    preview.attachments = Vec::new();
+                    if let Some(owners) = &cfg.preview_owner_addresses {
+                        let quoted = cfg.matters_enabled
+                            && stagecoach_matters::quotes_owner(&preview.body_text, owners);
+                        report.preview_quotes_owner.insert(mail.key.clone(), quoted);
+                        preview.body_text = String::new();
+                    } else if !cfg.matters_enabled {
+                        preview.body_text = String::new();
+                    }
+                    report.preview_mails.push((preview, verdict.clone()));
                 }
-                report.preview_mails.push((preview, verdict.clone()));
             }
             // Preserve a truthful review row even if a later read or judge call fails.
             let planning_start = Instant::now();
@@ -816,6 +819,38 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
 
             facts.insert(mail.key.clone(), (envelope, unread));
             verdicts.insert(mail.key.clone(), verdict);
+        }
+        if let Some(stop) = wave_stop {
+            match stop {
+                WaveStop::ReadServiceFailure(e) => {
+                    report.service(e);
+                    return Ok(());
+                }
+                WaveStop::IncompleteJudgeBatch => {
+                    report.attempts += 1;
+                    report.timings.judge.count += 1;
+                    return Err("incomplete judgment batch".into());
+                }
+                WaveStop::JudgeConfigError(e) => {
+                    report.attempts += 1;
+                    report.timings.judge.count += 1;
+                    report.classifier = ClassifierObservation::ConfigurationError;
+                    report.service(e);
+                    return Ok(());
+                }
+                WaveStop::JudgeServiceError(e) => {
+                    report.attempts += 1;
+                    report.timings.judge.count += 1;
+                    report.classifier = ClassifierObservation::Outage;
+                    if dry_run {
+                        report.service(e);
+                    } else {
+                        report.service_failure = Some(e);
+                        report.failures += 1;
+                    }
+                    return Ok(());
+                }
+            }
         }
     }
     if report.attempts >= cfg.failure_min_attempts

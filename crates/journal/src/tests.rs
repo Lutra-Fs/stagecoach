@@ -1576,6 +1576,83 @@ fn undo_batch_clears_reason_on_executed_items_during_partial_batch_failure() {
     );
 }
 
+fn wal_commit_count(db_path: &std::path::Path) -> usize {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let Ok(bytes) = std::fs::read(wal_os) else {
+        return 0;
+    };
+    if bytes.len() < 32 {
+        return 0;
+    }
+    let page_size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if page_size == 0 {
+        return 0;
+    }
+    let header_salt = &bytes[16..24];
+    let frame_size = 24 + page_size;
+    let mut commits = 0;
+    let mut offset = 32;
+    while offset + frame_size <= bytes.len() {
+        if &bytes[offset + 8..offset + 16] != header_salt {
+            break;
+        }
+        let db_size = u32::from_be_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+        if db_size != 0 {
+            commits += 1;
+        }
+        offset += frame_size;
+    }
+    commits
+}
+
+#[test]
+fn move_batch_labeled_and_undo_batch_use_constant_sqlite_commits() {
+    for n in [2usize, 20usize] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("moves_{n}.db"));
+        let store = SqliteStore::open(&path).unwrap();
+        let messages: Vec<_> = (0..n).map(|i| numbered_message(INBOX, i)).collect();
+        let keys: Vec<_> = messages.iter().map(|m| m.envelope.key.clone()).collect();
+        let mail = FakeMail::new(messages);
+        let mover = Mover::new(&mail, &store, ["Work"]).with_set(Some("batch-set"), None);
+
+        // All-ready batch: exactly 2 WAL commits (1 begin_moves + 1 finish_moves).
+        let before = wal_commit_count(&path);
+        let batch = mover
+            .move_batch_labeled(&keys, INBOX, ARCHIVE, "sync", |_| None, |_| Ok(()))
+            .unwrap();
+        let move_commits = wal_commit_count(&path) - before;
+        assert_eq!(batch.outcomes.len(), n);
+        assert!(batch
+            .outcomes
+            .iter()
+            .all(|o| o.state == MoveState::Executed));
+        assert_eq!(move_commits, 2, "expected 2 commits for N={n}");
+
+        // Undo batch: constant 3 WAL commits (1 set_hands_off_batch + 1 begin_moves + 1 finish_moves).
+        let move_ids: Vec<i64> = batch.outcomes.iter().map(|o| o.move_id.unwrap()).collect();
+        let before = wal_commit_count(&path);
+        let undone = mover.undo_batch(&move_ids, "cli").unwrap();
+        let undo_commits = wal_commit_count(&path) - before;
+        assert_eq!(undone.len(), n);
+        assert!(undone.iter().all(|o| o.state == MoveState::Executed));
+        assert_eq!(undo_commits, 3, "expected 3 commits for undo N={n}");
+
+        // Mixed rejected + ready batch: at most 3 WAL commits (1 rejected + 1 begin + 1 finish).
+        let mut mixed_keys = keys.clone();
+        mixed_keys.push(MailKey(format!("missing-1-{n}@example.com")));
+        mixed_keys.push(MailKey(format!("missing-2-{n}@example.com")));
+        let before = wal_commit_count(&path);
+        let mixed = mover
+            .move_batch_labeled(&mixed_keys, INBOX, ARCHIVE, "sync", |_| None, |_| Ok(()))
+            .unwrap();
+        let mixed_commits = wal_commit_count(&path) - before;
+        assert_eq!(mixed.outcomes.len(), n + 2);
+        assert_eq!(mixed_commits, 3, "expected 3 commits for mixed N={n}");
+    }
+}
+
 #[test]
 fn flagged_inbox_mail_moves_only_for_a_mover_an_explicit_request_allowed_it() {
     // Forward moves, one at a time and in a batch: the default refuses and says why;

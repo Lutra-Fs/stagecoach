@@ -1493,6 +1493,198 @@ fn incomplete_score_batch_errors_and_failing_scores_alert_once() {
     );
 }
 
+fn wal_commit_count(db_path: &std::path::Path) -> usize {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let Ok(bytes) = std::fs::read(wal_os) else {
+        return 0;
+    };
+    if bytes.len() < 32 {
+        return 0;
+    }
+    let page_size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if page_size == 0 {
+        return 0;
+    }
+    let header_salt = &bytes[16..24];
+    let frame_size = 24 + page_size;
+    let mut commits = 0;
+    let mut offset = 32;
+    while offset + frame_size <= bytes.len() {
+        if &bytes[offset + 8..offset + 16] != header_salt {
+            break;
+        }
+        let db_size = u32::from_be_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+        if db_size != 0 {
+            commits += 1;
+        }
+        offset += frame_size;
+    }
+    commits
+}
+
+#[test]
+fn sync_wave_persistence_uses_one_sqlite_commit_and_adopts_mid_wave_conflict() {
+    use stagecoach_store::{event_reviews, SqliteStore};
+    use stagecoach_sync::run::{sync, Deps};
+
+    let review_verdict = || VerdictBody::Judged {
+        kind: Kind::UserAction,
+        folder: None,
+        content_class: "meeting".into(),
+        suggest_delete: false,
+        next_step: "Confirm appointment".into(),
+        deadline: None,
+        attachment_unread: false,
+        events: vec![MailEventCandidate {
+            title: "Dentist".into(),
+            start: "2026-12-01".into(),
+            end: None,
+            location: None,
+            confirmed: false,
+            has_attendees: false,
+            change_kind: EventChangeKind::Create,
+        }],
+    };
+
+    struct FixedJudge(VerdictBody);
+    impl Judge for FixedJudge {
+        fn policy_hash(&self) -> String {
+            "p".into()
+        }
+        fn model(&self) -> String {
+            "m".into()
+        }
+        fn judge(&self, _: &Message, _: &[Correction]) -> Result<VerdictBody, JudgeError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    // 1. Constant 1 SQLite commit per wave regardless of wave size K (2 vs 16).
+    for k in [2usize, 16usize] {
+        let dir = std::env::temp_dir().join(format!(
+            "stagecoach-sync-wave-{k}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        let store = SqliteStore::open(&path).unwrap();
+
+        let mut f = Fixture::new(k);
+        f.cfg.batch_cap = k;
+        f.cfg.events_enabled = true;
+        f.cfg.matters_enabled = true;
+        f.cfg.auto_move.classes.clear();
+        let judge = FixedJudge(review_verdict());
+
+        let before = wal_commit_count(&path);
+        let r = sync(
+            Deps {
+                mail: &f.mail,
+                store: &store,
+                judge: &judge,
+                scorer: &f.scorer,
+                notify: &f.notify,
+                mover: stagecoach_journal::Mover::new(&f.mail, &store, ["Work"]),
+            },
+            &f.cfg,
+            false,
+        );
+        let commits = wal_commit_count(&path) - before;
+        assert_eq!(r.exit_code(), 0, "errors: {:?}", r.errors);
+        assert_eq!(r.judged, k);
+        assert_eq!(commits, 1, "expected 1 SQLite commit for K={k}");
+        assert_eq!(store.matter_inputs().unwrap().len(), k);
+        assert_eq!(event_reviews(&store).unwrap().len(), k);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 2. Concurrent verdict change mid-wave adopts the winner without overwriting it,
+    // while publishing the remaining non-conflicting items in one SQLite commit.
+    struct MidWaveConflictJudge<'a> {
+        store: &'a SqliteStore,
+        conflict_key: MailKey,
+        body: VerdictBody,
+    }
+    impl Judge for MidWaveConflictJudge<'_> {
+        fn policy_hash(&self) -> String {
+            "p".into()
+        }
+        fn model(&self) -> String {
+            "m".into()
+        }
+        fn judge(&self, message: &Message, _: &[Correction]) -> Result<VerdictBody, JudgeError> {
+            if message.envelope.key == self.conflict_key {
+                self.store
+                    .put_verdict(&Verdict {
+                        key: self.conflict_key.clone(),
+                        body: good(),
+                        score: None,
+                        model: "other".into(),
+                        policy: "p".into(),
+                        at: 999,
+                    })
+                    .unwrap();
+            }
+            Ok(self.body.clone())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "stagecoach-sync-conflict-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.db");
+    let store = SqliteStore::open(&path).unwrap();
+
+    let mut f = Fixture::new(3);
+    f.cfg.batch_cap = 3;
+    f.cfg.events_enabled = true;
+    f.cfg.matters_enabled = true;
+    f.cfg.auto_move.classes.clear();
+    let conflict_key = envelope(1).key;
+    let judge = MidWaveConflictJudge {
+        store: &store,
+        conflict_key: conflict_key.clone(),
+        body: review_verdict(),
+    };
+    let before = wal_commit_count(&path);
+    let r = sync(
+        Deps {
+            mail: &f.mail,
+            store: &store,
+            judge: &judge,
+            scorer: &f.scorer,
+            notify: &f.notify,
+            mover: stagecoach_journal::Mover::new(&f.mail, &store, ["Work"]),
+        },
+        &f.cfg,
+        false,
+    );
+    let commits = wal_commit_count(&path) - before;
+    assert_eq!(r.exit_code(), 0, "errors: {:?}", r.errors);
+    assert!(r.errors.is_empty());
+    // 1 commit for the competing put_verdict + 1 commit for the wave's remaining items.
+    assert_eq!(commits, 2);
+    // Competing winner is preserved; non-conflicting items (envelopes 0 and 2) are published.
+    assert_eq!(
+        store.verdict(&conflict_key).unwrap().unwrap().model,
+        "other"
+    );
+    assert_eq!(store.verdict(&envelope(0).key).unwrap().unwrap().model, "m");
+    assert_eq!(store.verdict(&envelope(2).key).unwrap().unwrap().model, "m");
+    assert_eq!(store.matter_inputs().unwrap().len(), 2);
+    assert_eq!(event_reviews(&store).unwrap().len(), 2);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn inbox_wide_sync_uses_batched_verdicts_and_hands_off_lookups() {
     let reset_counts = |store: &Mem| {

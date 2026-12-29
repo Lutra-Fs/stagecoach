@@ -562,6 +562,35 @@ pub struct MoveIntent<'a> {
     pub label: Option<&'a str>,
 }
 
+/// One wave item to persist atomically under the operation lock.
+#[derive(Debug, Clone, Copy)]
+pub struct JudgmentWaveItem<'a> {
+    /// Verdict previously observed before reading or classifying this mail.
+    /// If the store's latest verdict differs, this item is skipped and its
+    /// winning verdict is returned to the caller while non-conflicting items
+    /// commit atomically.
+    pub expected_verdict: Option<&'a Verdict>,
+    pub verdict: &'a Verdict,
+    /// Score-only retries update `verdicts` without touching `deferred_matter_mails`
+    /// or `EVENT_REVIEWS`.
+    pub retry: bool,
+    /// Optional message to queue in `deferred_matter_mails` when `!retry` and
+    /// `verdict.body` is `VerdictBody::Judged`.
+    pub input: Option<&'a Message>,
+    /// Fresh event reviews for `verdict.key` when `!retry` (replaces any prior reviews
+    /// for this key; ignored when `retry` is true).
+    pub reviews: &'a [mail_event::EventReview],
+}
+
+/// A conflicting item skipped by [`Store::publish_judgment_wave`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaveConflict {
+    /// Zero-based index into the `items` slice passed to `publish_judgment_wave`.
+    pub index: usize,
+    /// The store's current verdict that won the race (or `None` if absent).
+    pub winner: Option<Verdict>,
+}
+
 pub type MatterInput = (Message, Verdict);
 pub type MatterInputs<'a> = Box<dyn Iterator<Item = anyhow_free::Result<MatterInput>> + 'a>;
 
@@ -583,7 +612,77 @@ pub trait Store {
         verdict: &Verdict,
         input: Option<&Message>,
     ) -> anyhow_free::Result<()>;
+    /// Validate concurrency per item, persist all non-conflicting verdicts and deferred
+    /// matter inputs, and update `EVENT_REVIEWS` for a sync wave. Conflicting items are
+    /// skipped and returned with their winning verdicts. Callers hold the operation lock.
+    fn publish_judgment_wave(
+        &self,
+        items: &[JudgmentWaveItem<'_>],
+    ) -> anyhow_free::Result<Vec<WaveConflict>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conflicts = Vec::new();
+        let mut published_reviews: std::collections::HashMap<&MailKey, &[mail_event::EventReview]> =
+            std::collections::HashMap::new();
+        for (index, item) in items.iter().enumerate() {
+            let current = self.verdict(&item.verdict.key)?;
+            if current.as_ref() != item.expected_verdict {
+                conflicts.push(WaveConflict {
+                    index,
+                    winner: current,
+                });
+                continue;
+            }
+            if item.retry {
+                self.put_verdict(item.verdict)?;
+            } else {
+                self.publish_judgment(item.verdict, item.input)?;
+                published_reviews.insert(&item.verdict.key, item.reviews);
+            }
+        }
+        if !published_reviews.is_empty() {
+            let mut reviews: Vec<mail_event::EventReview> = self
+                .get_setting(mail_event::EVENT_REVIEWS)?
+                .map(|raw| {
+                    serde_json::from_str(&raw).map_err(|e| anyhow_free::StoreError(e.to_string()))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let before = reviews.len();
+            reviews.retain(|r| !published_reviews.contains_key(&r.key));
+            let mut added = false;
+            for item_reviews in published_reviews.values() {
+                if !item_reviews.is_empty() {
+                    added = true;
+                    reviews.extend(item_reviews.iter().cloned());
+                }
+            }
+            if reviews.len() != before || added {
+                reviews.sort_by_key(|r| (r.recorded_at, r.key.clone(), r.event_index));
+                let encoded = serde_json::to_string(&reviews)
+                    .map_err(|e| anyhow_free::StoreError(e.to_string()))?;
+                self.put_setting(mail_event::EVENT_REVIEWS, &encoded)?;
+            }
+        }
+        Ok(conflicts)
+    }
     fn matter_mail_location(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>>;
+    /// Latest non-rejected move for each key in `keys`.
+    fn matter_mail_locations(
+        &self,
+        keys: &[MailKey],
+    ) -> anyhow_free::Result<std::collections::HashMap<MailKey, MoveRecord>> {
+        let mut out = std::collections::HashMap::new();
+        for key in keys {
+            if !out.contains_key(key) {
+                if let Some(record) = self.matter_mail_location(key)? {
+                    out.insert(key.clone(), record);
+                }
+            }
+        }
+        Ok(out)
+    }
     fn matter_inputs(&self) -> anyhow_free::Result<Vec<MatterInput>>;
     /// Iterate in journal order under the caller's operation lock. Release the
     /// database connection between items so intake can commit each outcome.
@@ -1085,13 +1184,39 @@ pub trait Store {
     /// so later verdict publication cannot change the derived correction example.
     fn begin_move(&self, intent: MoveIntent<'_>, reverses: Option<i64>)
         -> anyhow_free::Result<i64>;
+    /// Write a batch of move intents in order, returning their assigned move IDs.
+    fn begin_moves(
+        &self,
+        intents: &[(MoveIntent<'_>, Option<i64>)],
+    ) -> anyhow_free::Result<Vec<i64>> {
+        let mut ids = Vec::with_capacity(intents.len());
+        for &(intent, reverses) in intents {
+            ids.push(self.begin_move(intent, reverses)?);
+        }
+        Ok(ids)
+    }
     /// Close an intent. One transaction: when `state` is `Executed` and the record has `reverses`, the reversed
     /// move's `undone_by` is set in the same write (so an undo can never be recorded half-way, and reconciliation
     /// of a reverse intent completes the link too).
     fn finish_move(&self, id: i64, state: MoveState) -> anyhow_free::Result<()>;
+    /// Close a batch of move intents atomically.
+    fn finish_moves(&self, finishes: &[(i64, MoveState)]) -> anyhow_free::Result<()> {
+        for &(id, state) in finishes {
+            self.finish_move(id, state)?;
+        }
+        Ok(())
+    }
     /// A request refused before anything was attempted: one write of a terminal `Rejected` record, never an intent
     /// (an intent for a move that was not attempted could be reconciled into a fabricated execution).
     fn record_rejected(&self, intent: MoveIntent<'_>) -> anyhow_free::Result<i64>;
+    /// Record a batch of terminal `Rejected` moves in order, returning their assigned move IDs.
+    fn record_rejected_batch(&self, intents: &[MoveIntent<'_>]) -> anyhow_free::Result<Vec<i64>> {
+        let mut ids = Vec::with_capacity(intents.len());
+        for &intent in intents {
+            ids.push(self.record_rejected(intent)?);
+        }
+        Ok(ids)
+    }
     fn open_intents(&self) -> anyhow_free::Result<Vec<MoveRecord>>;
     fn get_move(&self, id: i64) -> anyhow_free::Result<Option<MoveRecord>>;
     fn last_move(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>>;
@@ -1099,6 +1224,13 @@ pub trait Store {
 
     /// "The person put this back": the rules answer `HandsOff` for it from now on.
     fn set_hands_off(&self, key: &MailKey, at: i64) -> anyhow_free::Result<()>;
+    /// Mark a batch of keys hands-off atomically.
+    fn set_hands_off_batch(&self, keys: &[&MailKey], at: i64) -> anyhow_free::Result<()> {
+        for key in keys {
+            self.set_hands_off(key, at)?;
+        }
+        Ok(())
+    }
     fn is_hands_off(&self, key: &MailKey) -> anyhow_free::Result<bool>;
     /// Subset of `keys` currently marked hands-off.
     fn hands_off_keys(
