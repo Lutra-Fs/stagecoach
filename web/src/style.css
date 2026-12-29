@@ -83,6 +83,7 @@ button { min-height: var(--tap); padding: 4px 12px; cursor: pointer; font-weight
 button:disabled, input:disabled, textarea:disabled, [data-stale] button, [data-stale] input, [data-stale] textarea, [aria-busy] button { opacity: 0.5; cursor: default; }
 [data-stale] button, [data-stale] input, [data-stale] textarea { pointer-events: none; }
 .primary { background: var(--strong); color: var(--on-strong); border-color: var(--strong); }
+.chips { display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .chip { border-radius: var(--border-radius-full, 999px); }
 .segmented { gap: 0; }
 .segmented button { border-radius: 0; display: inline-flex; align-items: center; gap: 6px; }
