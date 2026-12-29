@@ -990,6 +990,62 @@ test("row-level Undo reverses one move or calendar change without undoing the wh
   assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
 });
 
+test("renderCard caches assembled fragments across rerenders, evicts failures, and drops stale draws", async () => {
+  const full = JSON.stringify({ view: "changes", set_id: "cal:9", incomplete: false, changes: f.page([]), items: f.page([]),
+    calendar: f.page([{ set_id: "cal:9", operation: "update", subject: "Cached dentist", state: "rejected", calendar: "Personal", undo_available: false, incomplete: false, undo_instructions: "" }]) });
+  const a = Math.floor(full.length / 3), b = Math.floor((2 * full.length) / 3);
+  const fragmented: Data = { view: "fragment", value: full.slice(0, a), shown: a, total: full.length, truncated: true, next: { tool: "changes", args: { _page: "p1" } } };
+  answer = (p) => p.arguments._page === "p1"
+    ? frag(full.slice(a, b), full.length, { tool: "changes", args: { _page: "p2" } })
+    : frag(full.slice(b), full.length);
+
+  // First render fetches the 2 continuation fragments (F - 1 = 2).
+  await renderCard(root, fragmented, bridge);
+  assert.equal(calls.length, 2);
+  assert.match(root.textContent!, /Cached dentist/);
+
+  // Re-rendering the same payload on locale / displayMode changes reuses the cached assembly with 0 RPCs.
+  host.locale = "zh-CN";
+  await renderCard(root, fragmented, bridge);
+  host.displayMode = "inline";
+  await renderCard(root, fragmented, bridge);
+  assert.equal(calls.length, 2);
+  assert.match(root.textContent!, /Cached dentist/);
+
+  // A failed assembly is evicted so a subsequent render retries and succeeds.
+  host.locale = "en";
+  host.displayMode = "fullscreen";
+  const flaky: Data = { view: "fragment", value: full.slice(0, a), shown: a, total: full.length, truncated: true, next: { tool: "changes", args: { _page: "p1" } } };
+  let failOnce = true;
+  answer = (p) => {
+    if (failOnce) { failOnce = false; throw Error("transient"); }
+    return p.arguments._page === "p1"
+      ? frag(full.slice(a, b), full.length, { tool: "changes", args: { _page: "p2" } })
+      : frag(full.slice(b), full.length);
+  };
+  calls = [];
+  await assert.rejects(() => renderCard(root, flaky, bridge));
+  assert.equal(calls.length, 1);
+  await renderCard(root, flaky, bridge);
+  assert.equal(calls.length, 3);
+  assert.match(root.textContent!, /Cached dentist/);
+
+  // A newer render supersedes an in-flight fragmented render so the stale result cannot overwrite the DOM.
+  let release!: (v: Data) => void;
+  const slow: Data = { view: "fragment", value: full.slice(0, 10), shown: 10, total: full.length, truncated: true, next: { tool: "changes", args: { _page: "slow" } } };
+  const slowBridge: Bridge = {
+    ...bridge,
+    callServerTool: () => new Promise((r) => { release = r; }),
+  };
+  const first = renderCard(root, slow, slowBridge);
+  await renderCard(root, structuredClone(f.agendaFixture), slowBridge);
+  assert.match(root.textContent!, /Monday, November 16/);
+  release(frag(full.slice(10), full.length));
+  await first;
+  assert.match(root.textContent!, /Monday, November 16/);
+  assert.doesNotMatch(root.textContent!, /Cached dentist/);
+});
+
 test("every card view exposes exactly one h1 and never skips heading levels", async () => {
   const checkHeadings = (label: string) => {
     const headings = [...root.querySelectorAll("h1, h2, h3, h4, h5, h6")].map((h) => Number(h.tagName[1]));
