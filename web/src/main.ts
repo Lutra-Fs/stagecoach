@@ -1,7 +1,7 @@
 import { App } from "./bridge";
 import { renderCard, cancelRender, kindOf } from "./render";
 import { theme } from "./theme";
-import { announce, el, toolData, disableControl, type Data } from "./ui";
+import { announce, clearHeldFocus, el, holdFocus, toolData, disableControl, type Data } from "./ui";
 import { translator } from "./i18n";
 export function disableStaleControls(root: HTMLElement) {
   if (root.dataset.stale !== "1") return;
@@ -22,12 +22,14 @@ export function mount(
   let current: Data | undefined, renderedKey: string | undefined;
   const t = () => translator(app.getHostContext()?.locale);
   const say = (message: string, warn = true) => {
+    clearHeldFocus(root);
     root.replaceChildren();
     root.removeAttribute("aria-busy");
     if (!announce(message, warn)) root.replaceChildren(el("p", message, warn ? "notice warning" : "notice"));
   };
   const skeleton = () => {
-    announce();
+    holdFocus(root);
+    announce(t()("Loading…"), false);
     root.replaceChildren(...[0, 1, 2].map(() => el("div", "", "skeleton")));
     root.setAttribute("aria-busy", "true");
   };
