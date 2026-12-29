@@ -17,11 +17,15 @@
   --head: var(--font-heading-md-size, 16px);
   --bold: var(--font-weight-semibold, 600);
   --tap: 32px;
+  --sticky-h: 0px;
 }
 @media (pointer: coarse) {
   :root { --tap: 44px; }
 }
 * { box-sizing: border-box; }
+html {
+  scroll-padding-bottom: calc(var(--sticky-h, 0px) + var(--safe-bottom, 0px) + 8px);
+}
 body {
   margin: 0;
   background: transparent;
@@ -67,13 +71,17 @@ h1 .state, h2 .state { margin-left: 8px; vertical-align: middle; }
 .actions:first-child { margin: 0 0 12px; }
 .actions .apart { margin-left: auto; }
 .sticky { position: sticky; bottom: var(--safe-bottom, 0px); background: var(--surface); padding: 8px 0; }
+.row, main button, main input, main textarea, main a, main [tabindex] {
+  scroll-margin-bottom: calc(var(--sticky-h, 0px) + var(--safe-bottom, 0px) + 8px);
+}
+.sticky :is(button, input, textarea, a, [tabindex]) { scroll-margin-bottom: 0; }
 button, textarea {
   font: inherit; color: inherit; background: transparent; max-width: 100%;
   border: var(--border-width-regular, 1px) solid var(--edge); border-radius: var(--radius);
 }
 button { min-height: var(--tap); padding: 4px 12px; cursor: pointer; font-weight: var(--font-weight-medium, 500); }
-button:disabled, [data-stale] button, [aria-busy] button { opacity: 0.5; cursor: default; }
-[data-stale] button, [data-stale] input { pointer-events: none; }
+button:disabled, input:disabled, textarea:disabled, [data-stale] button, [data-stale] input, [data-stale] textarea, [aria-busy] button { opacity: 0.5; cursor: default; }
+[data-stale] button, [data-stale] input, [data-stale] textarea { pointer-events: none; }
 .primary { background: var(--strong); color: var(--on-strong); border-color: var(--strong); }
 .chip { border-radius: var(--border-radius-full, 999px); }
 .segmented { gap: 0; }

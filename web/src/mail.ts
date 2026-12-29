@@ -1,4 +1,4 @@
-import { View, Notice, text, items, more, type Data, type Bridge } from "./ui";
+import { View, Notice, text, items, more, disableControl, type Data, type Bridge } from "./ui";
 import { changes } from "./changes";
 import type { Key, T } from "./i18n";
 
@@ -297,8 +297,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     }
     const s = actionable(item, data);
     const plan = s ? suggested(s, t) : undefined;
-    const actions = v.actions();
-    actions.classList.add("sticky");
+    const actions = v.stickyActions();
     if (plan) v.button(actions, plan.label, () => accept(v, item, plan.args(item)), "primary", "mail:primary");
     else if (review) v.button(actions, t("Review in conversation"), () => converse(v, item, review), "primary", "mail:primary");
     else v.button(actions, t("Show message"), () => show(v, item), "primary", "mail:primary");
@@ -339,6 +338,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
         pick.type = "checkbox";
         pick.checked = selected.has(e.key);
         pick.setAttribute("aria-label", e.subject);
+        if (v.stale) disableControl(pick);
         const main = v.add(row, "div", "", "grow");
         const openKey = `mail:open:${e.key}`;
         v.button(main, e.subject, async () => {
@@ -350,12 +350,13 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
         }, "link subject", openKey);
         v.add(main, "p", [e.from_name || e.from_addr, v.when(e.date), e.reason].filter(Boolean).join(" · "), "meta");
         pick.onchange = () => {
+          if (v.stale || pick.disabled) return;
           pick.checked ? selected.add(e.key) : selected.delete(e.key);
           controls.forEach((f) => f());
           tell(v);
         };
         row.onclick = (event) => {
-          if ((event.target as HTMLElement).closest("button,input,label")) return;
+          if (v.stale || pick.disabled || (event.target as HTMLElement).closest("button,input,label")) return;
           pick.checked = !pick.checked;
           pick.onchange!(event);
         };
@@ -397,8 +398,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
 
   /** Archive, Trash, Move to, Reply and Add to to-dos for whatever is selected or open. A choice that cannot work is disabled and says why. */
   const actions = (v: View, controls: (() => void)[], hint: { node?: HTMLElement }) => {
-    const t = v.t, bar = v.actions();
-    bar.classList.add("sticky");
+    const t = v.t, bar = v.stickyActions();
     const movers = [
       v.button(bar, t("Archive"), () => file(v, targets(), "archive"), "primary"),
       v.button(bar, t("Trash"), () => file(v, targets(), "trash")),
@@ -418,6 +418,11 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     const laterOne = data.todo_available ? v.button(bar, t("Add to to-dos"), async () => later(v, targets()[0]), "apart") : undefined;
     const why = (hint.node = v.add(root, "p", "", "meta hint"));
     const refresh = () => {
+      if (v.stale) {
+        [...movers, replyOne, ...(laterOne ? [laterOne] : [])].forEach(disableControl);
+        why.textContent = "";
+        return;
+      }
       // The opened mail may have just been filed: its row above says so, and nothing more is offered on it.
       const filed = !!reading && !!moved && !moved.back;
       const chosen = targets(), movable = !filed && chosen.length > 0 && new Set(chosen.map((e) => e.folder)).size === 1;
