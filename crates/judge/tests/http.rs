@@ -464,7 +464,7 @@ fn http_errors_are_classified_without_echoing_the_response_or_the_key() {
         (
             429,
             "stub-token sensitive response".to_owned(),
-            3,
+            5,
             false,
             "sensitive",
         ),
@@ -797,6 +797,8 @@ fn retry_budget_is_shared_across_validation_and_format_fallback() {
         limited(),
         step(400, "unsupported response_format"),
         limited(),
+        limited(),
+        limited(),
         completion("invalid"),
         step(429, "exhausted"),
     ]);
@@ -805,7 +807,25 @@ fn retry_budget_is_shared_across_validation_and_format_fallback() {
         f.judge().judge(&mail(), &[]),
         Err(JudgeError::Service(_))
     ));
-    assert_eq!(server.finish().len(), 5);
+    assert_eq!(server.finish().len(), 7);
+}
+#[test]
+fn oversized_retry_after_fails_fast_without_retrying_early() {
+    let mut limited = step(429, "slow down");
+    limited.headers = "Retry-After: 120\r\n".into();
+    let server = Server::new(vec![limited]);
+    let f = Fixture::new(&server.url);
+    let judge = f.judge();
+    assert!(matches!(
+        judge.judge(&mail(), &[]),
+        Err(JudgeError::Service(_))
+    ));
+    // A second call on the same client also respects the active cooldown without hitting the server.
+    assert!(matches!(
+        judge.judge(&mail(), &[]),
+        Err(JudgeError::Service(_))
+    ));
+    assert_eq!(server.finish().len(), 1);
 }
 #[test]
 fn malformed_envelopes_and_unreadable_responses_are_immediate_service_errors() {
