@@ -313,9 +313,40 @@ impl<'a> Mover<'a> {
         guard: &OpLockGuard<'_>,
         persist: bool,
     ) -> Result<Vec<MoveOutcome>, MoveError> {
-        let mut outcomes = Vec::new();
-        for intent in guard.open_intents()? {
+        let intents = guard.open_intents()?;
+        if intents.is_empty() {
+            return Ok(Vec::new());
+        }
+        if intents.len() == 1 {
+            let intent = &intents[0];
             let state = Self::locate(mail, &intent.key, &intent.from, &intent.to)?;
+            if persist {
+                guard.finish_move(intent.id, state)?;
+            }
+            return Ok(vec![MoveOutcome {
+                move_id: Some(intent.id),
+                state,
+                reason: (state == MoveState::Unverified)
+                    .then(|| "mail is in both folders or neither; inspect the mailbox".into()),
+            }]);
+        }
+        let wanted: HashSet<&MailKey> = intents.iter().map(|intent| &intent.key).collect();
+        let mut snapshots = std::collections::HashMap::new();
+        for intent in &intents {
+            for folder in [&intent.from, &intent.to] {
+                if !snapshots.contains_key(folder) {
+                    snapshots.insert(folder.clone(), batch::snapshot(mail, folder, &wanted)?);
+                }
+            }
+        }
+        let mut outcomes = Vec::with_capacity(intents.len());
+        for intent in intents {
+            let source = &snapshots[&intent.from];
+            let destination = &snapshots[&intent.to];
+            let state = batch::classify_state(
+                source.wanted.get(&intent.key),
+                destination.wanted.get(&intent.key),
+            );
             if persist {
                 guard.finish_move(intent.id, state)?;
             }

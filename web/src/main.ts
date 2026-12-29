@@ -1,7 +1,7 @@
 import { App } from "./bridge";
 import { renderCard, kindOf } from "./render";
 import { theme } from "./theme";
-import { el, toolData, disableControl, type Data } from "./ui";
+import { announce, el, toolData, disableControl, type Data } from "./ui";
 import { translator } from "./i18n";
 export function disableStaleControls(root: HTMLElement) {
   if (root.dataset.stale !== "1") return;
@@ -14,8 +14,13 @@ export function mount(
 ) {
   let current: Data | undefined;
   const t = () => translator(app.getHostContext()?.locale);
-  const say = (message: string) => root.replaceChildren(el("p", message, "notice warning"));
+  const say = (message: string, warn = true) => {
+    root.replaceChildren();
+    root.removeAttribute("aria-busy");
+    if (!announce(message, warn)) root.replaceChildren(el("p", message, warn ? "notice warning" : "notice"));
+  };
   const skeleton = () => {
+    announce();
     root.replaceChildren(...[0, 1, 2].map(() => el("div", "", "skeleton")));
     root.setAttribute("aria-busy", "true");
   };
@@ -42,13 +47,21 @@ export function mount(
       if (!peer || peer.id === id || typeof peer.seq !== "number" || seq === undefined) return;
       if (peer.seq > seq && !root.dataset.stale) {
         const active = document.activeElement;
-        const notice = el("p", t()("A newer version of this card is further down. This one is read-only."), "notice");
-        notice.setAttribute("role", "status");
-        notice.tabIndex = -1;
+        const msg = t()("A newer version of this card is further down. This one is read-only.");
+        let notice: HTMLElement | null;
+        if (announce(msg, false)) {
+          notice = document.getElementById("status");
+        } else {
+          notice = el("p", msg, "notice");
+          notice.setAttribute("role", "status");
+          root.before(notice);
+        }
         root.dataset.stale = "1";
-        root.before(notice);
         disableStaleControls(root);
-        if (active && root.contains(active)) notice.focus();
+        if (notice) {
+          notice.tabIndex = -1;
+          if (active && root.contains(active)) notice.focus();
+        }
       } else if (peer.seq < seq && peer.hello) channel!.postMessage({ id, seq });
     };
     channel.postMessage({ id, seq, hello: true });
@@ -67,7 +80,7 @@ export function mount(
     theme(app.getHostContext());
     render(); // display mode, size and language decide the layout
   };
-  app.ontoolcancelled = () => say(t()("Request cancelled."));
+  app.ontoolcancelled = () => say(t()("Request cancelled."), false);
   theme();
   skeleton();
   void app.connect().then(

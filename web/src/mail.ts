@@ -327,7 +327,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     const hint = { node: undefined as HTMLElement | undefined };
     const controls: (() => void)[] = [];
     for (const g of groups) {
-      if (g.label) v.add(root, "h3", t(g.label)).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(g.count ?? g.rows.length) }));
+      if (g.label) v.add(root, "h2", t(g.label)).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(g.count ?? g.rows.length) }));
       for (const r of g.rows) {
         const e = r, row = v.add(root, "article", "", "row");
         const pick = v.add(v.add(row, "label", "", "pick"), "input");
@@ -383,7 +383,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
         draw();
       }, "more");
     if (m.attachment_names?.length) {
-      v.add(root, "h3", t("Attachments"));
+      v.add(root, "h2", t("Attachments"));
       const ul = v.add(root, "ul");
       for (const name of m.attachment_names) v.add(ul, "li", name);
     }

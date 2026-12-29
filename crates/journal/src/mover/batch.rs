@@ -10,13 +10,13 @@ pub struct BatchOutcome {
     pub destination_keys: Option<HashSet<MailKey>>,
 }
 
-struct FolderSnapshot {
+pub(super) struct FolderSnapshot {
     /// Keep only requested keys. None denotes conflicting identities for a key.
-    wanted: HashMap<MailKey, Option<Envelope>>,
-    present: HashSet<MailKey>,
+    pub(super) wanted: HashMap<MailKey, Option<Envelope>>,
+    pub(super) present: HashSet<MailKey>,
 }
 
-fn snapshot(
+pub(super) fn snapshot(
     mail: &dyn MailBackend,
     folder: &str,
     keys: &HashSet<&MailKey>,
@@ -37,6 +37,28 @@ fn snapshot(
         present.insert(e.key);
     }
     Ok(FolderSnapshot { wanted, present })
+}
+
+pub(super) fn classify_state(
+    source: Option<&Option<Envelope>>,
+    destination: Option<&Option<Envelope>>,
+) -> MoveState {
+    match (source, destination) {
+        (None, Some(Some(_))) => MoveState::Executed,
+        (Some(Some(_)), None) => MoveState::Rejected,
+        _ => MoveState::Unverified,
+    }
+}
+
+enum StopRejection {
+    Missing(i64),
+    Record {
+        key: MailKey,
+        from: String,
+        to: String,
+        reason: String,
+        mark_hands_off: bool,
+    },
 }
 
 impl Mover<'_> {
@@ -189,11 +211,7 @@ impl Mover<'_> {
             let post_source = snapshot(self.mail, from, &wanted)?;
             let post_dest = snapshot(self.mail, to, &wanted)?;
             for (key, id) in intents {
-                let state = match (post_source.wanted.get(key), post_dest.wanted.get(key)) {
-                    (None, Some(Some(_))) => MoveState::Executed,
-                    (Some(Some(_)), None) => MoveState::Rejected,
-                    _ => MoveState::Unverified,
-                };
+                let state = classify_state(post_source.wanted.get(key), post_dest.wanted.get(key));
                 guard.finish_move(id, state)?;
                 outcomes.insert(
                     key,
@@ -224,5 +242,215 @@ impl Mover<'_> {
             source_keys,
             destination_keys,
         })
+    }
+
+    /// Reverse an ordered slice of move IDs under one operation lock using shared
+    /// folder-level snapshots and batched `move_mails` calls. Stops collecting at the
+    /// first invalid or preflight-failing move, processes contiguous `(from, to)` runs
+    /// sequentially, and stops before the next run if any item in the current run is
+    /// not `Executed`.
+    pub fn undo_batch(&self, move_ids: &[i64], via: &str) -> Result<Vec<MoveOutcome>, MoveError> {
+        let guard = OpLockGuard::acquire(self.store)?;
+        Self::require_reconciled(&guard)?;
+        if move_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut candidates = Vec::new();
+        let mut seen_keys = HashSet::new();
+        let mut stop_rejection: Option<StopRejection> = None;
+
+        for &move_id in move_ids {
+            let Some(original) = guard.get_move(move_id)? else {
+                stop_rejection = Some(StopRejection::Missing(move_id));
+                break;
+            };
+            if original.state != MoveState::Executed || original.undone_by.is_some() {
+                stop_rejection = Some(StopRejection::Record {
+                    key: original.key,
+                    from: original.to,
+                    to: original.from,
+                    reason: "only an executed move that has not been undone can be undone".into(),
+                    mark_hands_off: false,
+                });
+                break;
+            }
+            if !seen_keys.insert(original.key.clone()) {
+                return Err(BackendError::Other("duplicate move request".into()).into());
+            }
+            if !self.allowed.contains(&original.to) || !self.allowed.contains(&original.from) {
+                let mark_hands_off = original.from.eq_ignore_ascii_case(INBOX);
+                stop_rejection = Some(StopRejection::Record {
+                    key: original.key,
+                    from: original.to,
+                    to: original.from,
+                    reason: "folder is not allowed; configure it before moving mail".into(),
+                    mark_hands_off,
+                });
+                break;
+            }
+            if original.to == original.from {
+                let mark_hands_off = original.from.eq_ignore_ascii_case(INBOX);
+                stop_rejection = Some(StopRejection::Record {
+                    key: original.key,
+                    from: original.to,
+                    to: original.from,
+                    reason: "source and destination are the same".into(),
+                    mark_hands_off,
+                });
+                break;
+            }
+            candidates.push(original);
+        }
+
+        let mut ready = Vec::new();
+        if !candidates.is_empty() {
+            let wanted: HashSet<&MailKey> = candidates.iter().map(|m| &m.key).collect();
+            let mut pre_snapshots: HashMap<String, FolderSnapshot> = HashMap::new();
+            for candidate in &candidates {
+                for folder in [&candidate.to, &candidate.from] {
+                    if !pre_snapshots.contains_key(folder) {
+                        pre_snapshots.insert(folder.clone(), snapshot(self.mail, folder, &wanted)?);
+                    }
+                }
+            }
+            for original in candidates {
+                let rev_from = &original.to;
+                let rev_to = &original.from;
+                let source = &pre_snapshots[rev_from];
+                let destination = &pre_snapshots[rev_to];
+                let reason = match source.wanted.get(&original.key) {
+                    None => "mail is absent from the planned source; refresh the plan",
+                    Some(None) => {
+                        "multiple messages have this MailKey; inspect duplicates before moving"
+                    }
+                    Some(Some(e)) if e.at.folder != *rev_from || e.at.id.is_empty() => {
+                        "mail location changed during authorization; refresh the plan"
+                    }
+                    Some(Some(e)) if rev_from.eq_ignore_ascii_case(INBOX) && e.flagged => {
+                        "flagged mail must stay in Inbox"
+                    }
+                    Some(Some(_)) if destination.wanted.contains_key(&original.key) => {
+                        "mail key already exists in destination; resolve the duplicate first"
+                    }
+                    Some(Some(e)) => {
+                        let backend_id = e.at.id.clone();
+                        ready.push((original, backend_id));
+                        continue;
+                    }
+                };
+                let mark_hands_off = original.from.eq_ignore_ascii_case(INBOX);
+                stop_rejection = Some(StopRejection::Record {
+                    key: original.key,
+                    from: original.to,
+                    to: original.from,
+                    reason: reason.into(),
+                    mark_hands_off,
+                });
+                break;
+            }
+        }
+
+        let mut outcomes = Vec::with_capacity(ready.len() + usize::from(stop_rejection.is_some()));
+        let mut start = 0;
+        while start < ready.len() {
+            let rev_from = ready[start].0.to.as_str();
+            let rev_to = ready[start].0.from.as_str();
+            let mut end = start + 1;
+            while end < ready.len() && ready[end].0.to == rev_from && ready[end].0.from == rev_to {
+                end += 1;
+            }
+            let run = &ready[start..end];
+
+            // Persist the person's request before the reverse move, so a crash or backend
+            // refusal cannot expose returned inbox mail to another automatic tidy-up.
+            let hands_off_at = now();
+            for (original, _) in run {
+                if original.from.eq_ignore_ascii_case(INBOX) {
+                    guard.set_hands_off(&original.key, hands_off_at)?;
+                }
+            }
+
+            let mut intents = Vec::with_capacity(run.len());
+            let mut ids = Vec::with_capacity(run.len());
+            for (original, backend_id) in run {
+                let intent = MoveIntent {
+                    key: &original.key,
+                    from: rev_from,
+                    to: rev_to,
+                    via,
+                    at: now(),
+                    set_id: self.set_id,
+                    label: self.label,
+                };
+                let id = guard.begin_move(intent, Some(original.id))?;
+                ids.push(backend_id.clone());
+                intents.push((&original.key, id));
+            }
+
+            let move_err = match self.mail.move_mails(rev_from, &ids, rev_to) {
+                Err(e @ BackendError::Service(_)) => return Err(e.into()),
+                result => result.err().map(|e| e.to_string()),
+            };
+
+            let run_keys: HashSet<&MailKey> = intents.iter().map(|(key, _)| *key).collect();
+            let post_source = snapshot(self.mail, rev_from, &run_keys)?;
+            let post_dest = snapshot(self.mail, rev_to, &run_keys)?;
+
+            let mut run_all_executed = true;
+            for (key, id) in intents {
+                let state = classify_state(post_source.wanted.get(key), post_dest.wanted.get(key));
+                guard.finish_move(id, state)?;
+                if state != MoveState::Executed {
+                    run_all_executed = false;
+                }
+                let reason = match state {
+                    MoveState::Executed => None,
+                    MoveState::Rejected => move_err.clone().or_else(|| {
+                        Some("mail remains in source; refresh the plan before retrying".into())
+                    }),
+                    MoveState::Unverified => move_err.clone().or_else(|| {
+                        Some("mail is in both folders or neither; inspect the mailbox".into())
+                    }),
+                    MoveState::Intent => None,
+                };
+                outcomes.push(MoveOutcome {
+                    move_id: Some(id),
+                    state,
+                    reason,
+                });
+            }
+
+            if !run_all_executed {
+                break;
+            }
+            start = end;
+        }
+
+        if outcomes.iter().all(|o| o.state == MoveState::Executed) {
+            if let Some(rejection) = stop_rejection {
+                let outcome = match rejection {
+                    StopRejection::Missing(move_id) => MoveOutcome {
+                        move_id: None,
+                        state: MoveState::Rejected,
+                        reason: Some(format!("move {move_id} does not exist")),
+                    },
+                    StopRejection::Record {
+                        key,
+                        from,
+                        to,
+                        reason,
+                        mark_hands_off,
+                    } => {
+                        if mark_hands_off {
+                            guard.set_hands_off(&key, now())?;
+                        }
+                        self.reject(&guard, &key, &from, &to, via, &reason)?
+                    }
+                };
+                outcomes.push(outcome);
+            }
+        }
+
+        Ok(outcomes)
     }
 }

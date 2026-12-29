@@ -12,7 +12,7 @@ import type { Bridge, Data } from "../src/ui";
 
 let root: HTMLElement, calls: Data[], host: Data, answer: (p: Data) => Data, bridge: Bridge;
 beforeEach(() => {
-  const dom = new JSDOM("<!doctype html><html><head></head><body><main></main></body></html>");
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p></div><main id="app"></main></body></html>');
   Object.assign(globalThis, { window: dom.window, document: dom.window.document });
   root = document.querySelector("main")!;
   calls = [];
@@ -28,6 +28,8 @@ beforeEach(() => {
 });
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const show = (data: Data) => renderCard(root, structuredClone(data), bridge);
+const statusEl = () => document.getElementById("status")!;
+const alertEl = () => document.getElementById("alert")!;
 const buttons = () => [...root.querySelectorAll("button")];
 const button = (label: string) => buttons().find((b) => b.textContent === label)!;
 async function click(label: string) {
@@ -107,7 +109,7 @@ test("every string has a Chinese translation and views render in it", () => {
   host.locale = "zh-CN";
   const fixed = /[A-Za-z]{4,}/g; // fixture content is English; chrome must not be
   const allowed = new Set(["Archive", "INBOX", "Stagecoach"]); // host folder names and the product name
-  const chrome = (data: Data) => { show(data); return [...root.querySelectorAll("button:not(.link):not(.chip), h3, .state, .hint, .notice, p.meta")].map((n) => n.textContent!).join(" "); };
+  const chrome = (data: Data) => { show(data); return [...document.querySelectorAll("button:not(.link):not(.chip), h1, h2, .state, .hint, .notice, p.meta")].map((n) => n.textContent!).join(" "); };
   for (const [name, data] of Object.entries({ ...all, read: undefined, moves: f.moveFixture })) {
     if (!data) continue;
     const said = new Set(JSON.stringify(data).match(fixed)); // what the fixture itself says is content, not chrome
@@ -153,15 +155,18 @@ test("a folder is chosen from visible buttons; a skipped or unfinished move is s
   answer = (p) => ({ structuredContent: { set_id: "s", incomplete: false, changes: f.page([{ key: p.arguments.keys[0], state: "rejected", from: "INBOX", to: "Work" }]) } });
   await click("Work");
   assert.equal(calls.find((c) => c.name === "act")!.arguments.to, "Work");
-  assert.match(root.querySelector(".notice")!.textContent!, /1 skipped/);
+  assert.match(alertEl().textContent!, /1 skipped/);
+  assert.equal(statusEl().textContent, "");
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
   answer = () => ({ isError: true, content: [{ type: "text", text: "The folder is read-only." }], structuredContent: {} });
   await click("Work");
-  assert.equal(root.querySelector(".notice")!.textContent, "The folder is read-only.");
+  assert.equal(alertEl().textContent, "The folder is read-only.");
+  assert.equal(statusEl().textContent, "");
   answer = () => { throw Error("network"); };
   await click("Work");
-  assert.match(root.querySelector(".notice")!.textContent!, /did not go through/);
-  assert.equal(root.querySelectorAll(".notice").length, 1, "one message line, replaced each time");
+  assert.match(alertEl().textContent!, /did not go through/);
+  assert.equal(statusEl().textContent, "");
+  assert.equal(root.querySelectorAll(".notice").length, 0, "notices live in sibling regions outside <main>");
 });
 
 test("opening a mail replaces the list; reply is a readable request to the model, not a form", async () => {
@@ -175,7 +180,8 @@ test("opening a mail replaces the list; reply is a readable request to the model
   await click("Reply");
   assert.equal(calls.at(-1)!.message, "Draft a reply to “A quick decision on Friday” from Alex Chen.");
   assert.equal(calls.filter((c) => c.context).at(-1)!.context.selected_mail[0].id, "<msg-1@example.test>");
-  assert.match(root.textContent!, /Asked in the conversation/);
+  assert.match(statusEl().textContent!, /Asked in the conversation/);
+  assert.equal(alertEl().textContent, "");
   await click("Back");
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 8);
 });
@@ -229,14 +235,16 @@ test("a closed set allows only discard with the original token", async () => {
 
 test("an uncertain outcome warns and offers nothing to repeat", () => {
   show(f.uncertainFixture);
-  assert.match(root.querySelector(".notice")!.textContent!, /uncertain/);
+  assert.match(alertEl().textContent!, /uncertain/);
+  assert.equal(statusEl().textContent, "");
   assert.equal(buttons().length, 0);
 });
 
 test("unknown and uncertain receipts warn consistently, and the skipped state has its own label", () => {
   for (const state of ["uncertain", "future_state", "constructor"]) {
     show({ ...f.uncertainFixture, state });
-    assert.match(root.querySelector(".notice")!.textContent!, /do not repeat it/);
+    assert.match(alertEl().textContent!, /do not repeat it/);
+    assert.equal(statusEl().textContent, "");
     assert.equal(buttons().length, 0);
   }
   show({ ...f.uncertainFixture, state: "skipped" });
@@ -265,7 +273,8 @@ test("the week is grouped by day in the calendar's zone, with end times, all-day
   answer = () => ({ structuredContent: f.weekFixture });
   await click("Week");
   assert.deepEqual(calls[0], { name: "agenda", arguments: { date: "2026-11-16", view: "week" } });
-  assert.deepEqual([...root.querySelectorAll("h3")].map((h) => h.textContent), ["Monday, November 16", "Tuesday, November 17", "Thursday, November 19", "Friday, November 20"]);
+  assert.equal(root.querySelector("h1")!.textContent, "Week");
+  assert.deepEqual([...root.querySelectorAll("h2")].map((h) => h.textContent), ["Monday, November 16", "Tuesday, November 17", "Thursday, November 19", "Friday, November 20"]);
   show({ configured: false });
   assert.match(root.textContent!, /Calendar not configured/);
 });
@@ -340,9 +349,9 @@ test("superseded cards disable buttons, checkboxes, and textareas, keep text rea
     const peerMail = new FakeBroadcastChannel("stagecoach-mail");
     peerMail.postMessage({ id: "newer-peer", seq: 2, hello: true });
     assert.equal(root.dataset.stale, "1");
-    const notice = root.previousElementSibling as HTMLElement;
-    assert.ok(notice, "read-only notice should be prepended before root");
+    const notice = statusEl();
     assert.equal(notice.getAttribute("role"), "status");
+    assert.match(notice.textContent!, /read-only/i);
     assert.equal(document.activeElement, notice, "focus should move out of root to the read-only notice");
     assertAllDisabled(root);
     assert.equal(root.getAttribute("aria-hidden"), null, "card text remains exposed to screen readers");
@@ -375,9 +384,9 @@ test("superseded cards disable buttons, checkboxes, and textareas, keep text rea
     const peerChanges = new FakeBroadcastChannel("stagecoach-changes");
     peerChanges.postMessage({ id: "newer-changes", seq: 11, hello: true });
     assert.equal(root2.dataset.stale, "1");
-    const notice2 = root2.previousElementSibling as HTMLElement;
-    assert.equal(notice2.getAttribute("role"), "status");
-    assert.equal(document.activeElement, notice2);
+    assert.equal(statusEl().getAttribute("role"), "status");
+    assert.match(statusEl().textContent!, /read-only/i);
+    assert.equal(document.activeElement, statusEl());
     assertAllDisabled(root2);
     assert.equal(textarea.disabled, true);
     assert.equal(textarea.getAttribute("aria-disabled"), "true");
@@ -390,7 +399,6 @@ test("superseded cards disable buttons, checkboxes, and textareas, keep text rea
     mounted2.close();
     peerChanges.close();
     root2.remove();
-    notice2.remove();
 
     // 3) Staleness must not steal focus when document.activeElement is outside root.
     const root3 = document.createElement("main");
@@ -406,15 +414,14 @@ test("superseded cards disable buttons, checkboxes, and textareas, keep text rea
     const peerOutside = new FakeBroadcastChannel("stagecoach-mail");
     peerOutside.postMessage({ id: "newer-outside", seq: 21, hello: true });
     assert.equal(root3.dataset.stale, "1");
-    const notice3 = root3.previousElementSibling as HTMLElement;
-    assert.equal(notice3.getAttribute("role"), "status");
+    assert.equal(statusEl().getAttribute("role"), "status");
+    assert.match(statusEl().textContent!, /read-only/i);
     assertAllDisabled(root3);
     assert.equal(document.activeElement, outside, "staleness must not steal focus from an element outside root");
     mounted3.close();
     peerOutside.close();
     outside.remove();
     root3.remove();
-    notice3.remove();
 
     // 4) An in-flight view-internal async redraw (More with a selected mail) completing after staleness
     // must still render all buttons, checkboxes, and action-bar buttons disabled and non-tabbable.
@@ -469,11 +476,9 @@ test("superseded cards disable buttons, checkboxes, and textareas, keep text rea
     assert.equal(archiveAfter.disabled, true);
     assert.equal(archiveAfter.getAttribute("aria-disabled"), "true");
     assert.equal(archiveAfter.tabIndex, -1);
-    const notice4 = root4.previousElementSibling as HTMLElement;
     mounted4.close();
     peerInflight.close();
     root4.remove();
-    notice4?.remove();
   } finally {
     (globalThis as Data).BroadcastChannel = prevBC;
   }
@@ -584,7 +589,7 @@ test("an unfinished archive still removes what moved and offers undo for it", as
   assert.ok(!root.textContent!.includes("A quick decision on Friday"), "the executed row left the list");
   assert.ok(root.textContent!.includes("Lease renewal"), "the unverified row stays");
   assert.ok(button("Undo"));
-  assert.match(root.textContent!, /did not finish/);
+  assert.match(alertEl().textContent!, /did not finish/);
 });
 
 test("a result that arrived in parts is shown whole; a rejected calendar change reads as not done", async () => {
@@ -648,7 +653,7 @@ test("after an undo whose re-read fails, the to-do is not offered with its old r
   answer = (p) => (p.name === "agenda" ? { isError: true, content: [{ type: "text", text: "calendar unavailable" }], structuredContent: {} } : { structuredContent: { incomplete: false } });
   await click("Undo");
   await tick();
-  assert.match(root.textContent!, /calendar unavailable/);
+  assert.match(alertEl().textContent!, /calendar unavailable/);
   assert.equal(buttons().filter((b) => b.textContent === "Done").length, 1, "only the other to-do");
 });
 
@@ -704,7 +709,7 @@ test("a mail becomes a to-do only where the server can do it, and the to-do can 
   answer = () => ({ structuredContent: { set_id: "cal-7", incomplete: false } });
   await click("Undo");
   assert.deepEqual(calls.filter((c) => c.name === "act")[1].arguments, { action: "undo", set_id: "cal-7" });
-  assert.match(root.textContent!, /Removed from to-dos/);
+  assert.match(statusEl().textContent!, /Removed from to-dos/);
 });
 
 test("a dated to-do from a later page goes before the undated ones", async () => {
@@ -757,10 +762,12 @@ test("deleted matters have both translated answers without a calendar revision",
 
 test("a saved answer says when its decision will be recorded", () => {
   show({ ...f.moveFixture, memory_pending: true });
-  assert.match(root.textContent!, /The next sync will record your decision/);
+  assert.match(statusEl().textContent!, /The next sync will record your decision/);
+  assert.equal(alertEl().textContent, "");
   host.locale = "zh";
   show({ ...f.moveFixture, memory_pending: true });
-  assert.match(root.textContent!, /下次同步会记录你的决定/);
+  assert.match(statusEl().textContent!, /下次同步会记录你的决定/);
+  assert.equal(alertEl().textContent, "");
 });
 
 test("Undo all shows the corrected matter and the refusal from the same call", async () => {
@@ -773,7 +780,7 @@ test("Undo all shows the corrected matter and the refusal from the same call", a
   await click("Undo all");
   assert.match(root.textContent!, /Invoice/);
   assert.match(root.textContent!, /Matter restored · Waiting/);
-  assert.match(root.textContent!, /Permit: the to-do changed/);
+  assert.match(alertEl().textContent!, /Permit: the to-do changed/);
 });
 
 test("a clipped matter refusal opens the full reason beside its correction", async () => {
@@ -782,7 +789,7 @@ test("a clipped matter refusal opens the full reason beside its correction", asy
   answer = () => ({ structuredContent: { view: "fragment", value: "Permit was edited on the phone.", total: 31 } });
   await click("Show all");
   assert.deepEqual(calls[0], { name: details.tool, arguments: details.args });
-  assert.match(root.textContent!, /Permit was edited on the phone/);
+  assert.match(alertEl().textContent!, /Permit was edited on the phone/);
   assert.match(root.textContent!, /Review with Alex/);
 });
 
@@ -907,7 +914,7 @@ test("the deck takes one mail at a time, acts on it, moves on and offers undo wi
   answer = () => ({ structuredContent: { incomplete: false, changes: f.page([]) } });
   await click("Undo");
   assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "undo", set_id: "moves:deck" } });
-  assert.match(root.textContent!, /Moved back/);
+  assert.match(statusEl().textContent!, /Moved back/);
   assert.ok(root.textContent!.includes("Lease renewal"), "the undone mail is back in focus");
   assert.ok(!calls.some((c) => c.name === "status"));
   // An event candidate says why it waits and is settled in the conversation.
@@ -918,7 +925,7 @@ test("the deck takes one mail at a time, acts on it, moves on and offers undo wi
   assert.ok(!root.textContent!.includes("reschedule") && !root.textContent!.includes("<msg-9"));
   await click("Review in conversation");
   assert.deepEqual(calls.at(-1), { message: "Review the event “Dentist” at 2026-11-18T03:00:00Z from the mail “Your appointment on Thursday” (Clinic): create it, update the calendar, or tell me it is not ready." });
-  assert.match(root.textContent!, /Asked in the conversation: review the event/);
+  assert.match(statusEl().textContent!, /Asked in the conversation: review the event/);
   // Trash is a first-class action here too.
   answer = moved("Trash", "moves:bin");
   await click("Trash");
@@ -976,7 +983,8 @@ test("a mail opened from the agenda returns there with Back, and acting on it ke
   answer = () => ({ structuredContent: { incomplete: false, changes: f.page([]) } });
   await click("Undo");
   assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "undo", set_id: "moves:7" } });
-  assert.match(root.textContent!, /Moved back/);
+  assert.match(statusEl().textContent!, /Moved back/);
+  assert.equal(alertEl().textContent, "");
   assert.ok(button("Back") && !button("Undo"));
   assert.ok(!calls.some((c) => c.name === "status"), "undo kept the context");
   await click("Back");
@@ -996,7 +1004,8 @@ test("an inline confirmation shows the whole item unclamped and takes two taps, 
   assert.equal(calls.length, 0, "the first tap only arms");
   // Armed, the two actions are the second tap and Cancel: still two, never a third.
   assert.deepEqual(buttons().map((b) => b.textContent), ["Tap again to send", "Cancel"]);
-  assert.equal(root.querySelector(".notice")!.textContent, "Tap again to send");
+  assert.equal(statusEl().textContent, "Tap again to send");
+  assert.equal(alertEl().textContent, "");
   await click("Tap again to send");
   assert.deepEqual(calls[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
   assert.equal(button("Send"), undefined, "a sent message is not offered for sending again");
@@ -1034,11 +1043,12 @@ test("an inline confirmation shows the whole item unclamped and takes two taps, 
     t.mock.timers.tick(3000);
     t.mock.timers.tick(60000);
     assert.ok(button("Tap again to send") && !button("Send"), "the arm holds: nothing expires");
-    assert.equal(root.querySelector(".notice")?.textContent, "Tap again to send");
+    assert.equal(statusEl().textContent, "Tap again to send");
     button("Cancel").click();
     await moment();
     assert.deepEqual(buttons().map((b) => b.textContent), ["Send", "Discard"], "Cancel stands down");
-    assert.equal(root.querySelector(".notice")?.textContent ?? "", "", "and the line is clear again");
+    assert.equal(statusEl().textContent, "", "and the status line is clear again");
+    assert.equal(alertEl().textContent, "", "and the alert line is clear");
     assert.equal(calls.length, 0, "Cancel neither sent nor discarded anything");
     button("Send").click();
     await moment();
@@ -1118,7 +1128,8 @@ test("the agenda lists event candidates to review and hands them to the conversa
   assert.ok(!root.textContent!.includes("reschedule") && !root.textContent!.includes("booking@example"));
   await click("Review in conversation");
   assert.deepEqual(calls[0].message, "Review the event “Dentist” at 2026-11-18T03:00:00Z from the mail “Your appointment on Thursday” (clinic@example.test): create it, update the calendar, or tell me it is not ready.");
-  assert.match(root.textContent!, /Asked in the conversation: review the event/);
+  assert.match(statusEl().textContent!, /Asked in the conversation: review the event/);
+  assert.equal(alertEl().textContent, "");
 });
 
 test("the inline agenda answers a question with one or two offered answers, and otherwise just opens", async () => {
@@ -1131,7 +1142,8 @@ test("the inline agenda answers a question with one or two offered answers, and 
   assert.deepEqual(acts().at(-1), { name: "act", arguments: { action: "answer_matter", uid: "matter-1", question_id: "q1", answer: "keep_open" } });
   assert.deepEqual(calls.filter((c) => c.name === "agenda").at(-1), { name: "agenda", arguments: { date: "2026-11-16", view: "day" } });
   // The answer is recorded, the question is gone, and the card is a summary again.
-  assert.equal(root.querySelector(".notice")!.textContent, "Answer recorded.");
+  assert.equal(statusEl().textContent, "Answer recorded.");
+  assert.equal(alertEl().textContent, "");
   assert.deepEqual(buttons().map((b) => b.textContent), ["Open"]);
   // More answers than the card has room for: open.
   const wide = structuredClone(f.matterFixture);
@@ -1171,4 +1183,54 @@ test("row-level Undo reverses one move or calendar change without undoing the wh
   await tick();
   assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", change_id: 21 } });
   assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
+});
+
+test("every card view exposes exactly one h1 and never skips heading levels", async () => {
+  const checkHeadings = (label: string) => {
+    const headings = [...root.querySelectorAll("h1, h2, h3, h4, h5, h6")].map((h) => Number(h.tagName[1]));
+    assert.equal(headings.filter((l) => l === 1).length, 1, `${label}: expected exactly one h1, got ${JSON.stringify(headings)}`);
+    assert.equal(headings[0], 1, `${label}: first heading must be h1, got ${JSON.stringify(headings)}`);
+    for (let i = 1; i < headings.length; i++) {
+      assert.ok(headings[i] <= headings[i - 1] + 1, `${label}: skipped heading level in ${JSON.stringify(headings)}`);
+    }
+  };
+  for (const mode of ["inline", "fullscreen"] as const) {
+    host.displayMode = mode;
+    for (const [name, data] of Object.entries(all)) {
+      await show(data);
+      checkHeadings(`${name}/${mode}`);
+    }
+  }
+  // Fullscreen mail list view (with group h2 headings)
+  host.displayMode = "fullscreen";
+  await show(f.mailFixture);
+  await list();
+  checkHeadings("mail-list/fullscreen");
+  // Multi-item change set (outer h1 + nested section h2 + h3 Before/Proposed)
+  const ev = { id: "e1", uid: "u1", calendar: "Work", title: "Review", start: { kind: "date_time", value: "2026-11-20T00:00:00Z" }, end: { kind: "date_time", value: "2026-11-20T01:00:00Z" }, attendees: [] };
+  await show({
+    view: "changes", set_id: "multi-1", incomplete: false, changes: f.page([]), calendar: f.page([]),
+    items: f.page([
+      { ...f.pendingFixture, pending_id: "p1", kind: "event", operation: "update", before: ev, proposed: ev },
+      { ...f.pendingFixture, pending_id: "p2" },
+    ]),
+  });
+  checkHeadings("changes-multi/fullscreen");
+});
+
+test("preview-card containers scope notices locally without colliding with sibling live regions", async () => {
+  const cardA = document.createElement("div");
+  cardA.className = "preview-card";
+  const cardB = document.createElement("div");
+  cardB.className = "preview-card";
+  root.append(cardA, cardB);
+  await renderCard(cardA, structuredClone(f.uncertainFixture), bridge);
+  await renderCard(cardB, structuredClone(f.mailFixture), bridge);
+  assert.equal(statusEl().textContent, "", "document status region untouched");
+  assert.equal(alertEl().textContent, "", "document alert region untouched");
+  const noticeA = cardA.querySelector(".notice")!;
+  assert.ok(noticeA, "error card renders its own scoped notice");
+  assert.equal(noticeA.getAttribute("role"), "alert");
+  assert.equal(noticeA.getAttribute("aria-live"), "assertive");
+  assert.equal(cardB.querySelector(".notice"), null, "healthy sibling card has no notice");
 });
