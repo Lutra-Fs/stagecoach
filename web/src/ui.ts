@@ -79,6 +79,60 @@ const stateLabel = (state: string): StateLabel =>
   Object.hasOwn(states, state) ? states[state as keyof typeof states] : states.uncertain;
 export const uncertain = (state: string) => stateLabel(state)[1] === "warn";
 
+const stickyObservers = new WeakMap<HTMLElement, ResizeObserver>();
+const stickyBars = new WeakMap<HTMLElement, HTMLElement>();
+const stickyHeights = new WeakMap<HTMLElement, number>();
+const stickyRoots = new Set<HTMLElement>();
+
+function syncStickyHeight(doc: Document, keep?: HTMLElement) {
+  let max = 0;
+  for (const r of stickyRoots) {
+    if (r !== keep && (!r.isConnected || r.ownerDocument !== doc)) {
+      stickyObservers.get(r)?.disconnect();
+      stickyObservers.delete(r);
+      stickyBars.delete(r);
+      stickyHeights.delete(r);
+      stickyRoots.delete(r);
+      continue;
+    }
+    max = Math.max(max, stickyHeights.get(r) ?? 0);
+  }
+  const next = `${Math.ceil(max)}px`;
+  const style = doc.documentElement.style;
+  if (style.getPropertyValue("--sticky-h") !== next) style.setProperty("--sticky-h", next);
+}
+
+function clearSticky(root: HTMLElement) {
+  if (!stickyRoots.has(root)) return;
+  stickyObservers.get(root)?.disconnect();
+  stickyObservers.delete(root);
+  stickyBars.delete(root);
+  stickyHeights.delete(root);
+  stickyRoots.delete(root);
+  syncStickyHeight(root.ownerDocument);
+}
+
+function observeSticky(root: HTMLElement, bar: HTMLElement) {
+  stickyObservers.get(root)?.disconnect();
+  stickyObservers.delete(root);
+  stickyBars.set(root, bar);
+  stickyRoots.add(root);
+  const update = (entry?: ResizeObserverEntry) => {
+    if (stickyBars.get(root) !== bar) return;
+    const box = entry?.borderBoxSize;
+    const size = Array.isArray(box) ? box[0]?.blockSize : (box as ResizeObserverSize | undefined)?.blockSize;
+    stickyHeights.set(root, Math.ceil(size ?? bar.offsetHeight ?? 0));
+    syncStickyHeight(root.ownerDocument, root);
+  };
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver((entries) => update(entries[0]));
+    ro.observe(bar, { box: "border-box" });
+    stickyObservers.set(root, ro);
+  } else {
+    queueMicrotask(() => update());
+  }
+}
+
 /** Write to the document's pre-mounted live regions, clearing the inactive one. */
 export function announce(message = "", warn = false): boolean {
   const status = document.getElementById("status");
@@ -103,6 +157,7 @@ export class View {
     this.locale = host.locale ?? "en";
     this.t = translator(this.locale);
     this.full = host.displayMode === "fullscreen" || root.dataset.open === "1";
+    clearSticky(root);
     root.replaceChildren();
     root.classList.toggle("full", this.full);
     if (root.tagName !== "SECTION" && !this.stale) this.say();
@@ -144,6 +199,12 @@ export class View {
   }
   actions(parent: HTMLElement = this.root) {
     return this.add(parent, "div", "", "actions");
+  }
+  /** An action bar pinned to the viewport bottom whose rendered height is synced to `--sticky-h`. */
+  stickyActions(parent: HTMLElement = this.root) {
+    const bar = this.add(parent, "div", "", "actions sticky");
+    observeSticky(this.root, bar);
+    return bar;
   }
   /** A button that runs one request at a time for the whole card and reports the outcome in the message line. */
   button(parent: HTMLElement, label: string, work: () => Promise<void> | void, cls = "") {

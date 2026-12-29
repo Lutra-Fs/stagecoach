@@ -292,8 +292,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     }
     const s = actionable(item, data);
     const plan = s ? suggested(s, t) : undefined;
-    const actions = v.actions();
-    actions.classList.add("sticky");
+    const actions = v.stickyActions();
     if (plan) v.button(actions, plan.label, () => accept(v, item, plan.args(item)), "primary");
     else if (review) v.button(actions, t("Review in conversation"), () => converse(v, item, review), "primary");
     else v.button(actions, t("Show message"), () => show(v, item), "primary");
@@ -390,8 +389,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
 
   /** Archive, Trash, Move to, Reply and Add to to-dos for whatever is selected or open. A choice that cannot work is disabled and says why. */
   const actions = (v: View, controls: (() => void)[], hint: { node?: HTMLElement }) => {
-    const t = v.t, bar = v.actions();
-    bar.classList.add("sticky");
+    const t = v.t, bar = v.stickyActions();
     const movers = [
       v.button(bar, t("Archive"), () => file(v, targets(), "archive"), "primary"),
       v.button(bar, t("Trash"), () => file(v, targets(), "trash")),
