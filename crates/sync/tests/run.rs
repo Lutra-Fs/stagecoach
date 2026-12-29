@@ -1492,3 +1492,141 @@ fn incomplete_score_batch_errors_and_failing_scores_alert_once() {
         None
     );
 }
+
+#[test]
+fn inbox_wide_sync_uses_batched_verdicts_and_hands_off_lookups() {
+    let reset_counts = |store: &Mem| {
+        store.verdict_calls.set(0);
+        store.verdicts_calls.set(0);
+        store.is_hands_off_calls.set(0);
+        store.hands_off_keys_calls.set(0);
+    };
+
+    // 1. Standard dry-run planning across already-judged inbox: 1 verdicts + 1 hands_off_keys, 0 single-key lookups.
+    {
+        let f = Fixture::new(12);
+        for i in 0..12 {
+            let mut v = stored(i, good());
+            v.score = Some(0.1);
+            f.store.put_verdict(&v).unwrap();
+            if i % 3 == 0 {
+                f.store.set_hands_off(&envelope(i).key, f.cfg.now).unwrap();
+            }
+        }
+        reset_counts(&f.store);
+        let r = f.run(true);
+        assert_eq!(r.exit_code(), 0);
+        assert_eq!(f.store.verdicts_calls.get(), 1);
+        assert_eq!(f.store.hands_off_keys_calls.get(), 1);
+        assert_eq!(f.store.verdict_calls.get(), 0);
+        assert_eq!(f.store.is_hands_off_calls.get(), 0);
+    }
+
+    // 2. Rejudge + score-retry filtering reuse the single batched hands_off_keys lookup through planning.
+    {
+        let mut f = Fixture::new(10);
+        f.cfg.rejudge = true;
+        f.cfg.batch_cap = 0;
+        for i in 0..10 {
+            let mut v = stored(i, good());
+            v.score = if i % 2 == 0 { None } else { Some(0.2) };
+            f.store.put_verdict(&v).unwrap();
+            if i % 4 == 0 {
+                f.store.set_hands_off(&envelope(i).key, f.cfg.now).unwrap();
+            }
+        }
+        reset_counts(&f.store);
+        let r = f.run(true);
+        assert_eq!(r.exit_code(), 0);
+        assert_eq!(f.store.verdicts_calls.get(), 1);
+        assert_eq!(f.store.hands_off_keys_calls.get(), 1);
+        assert_eq!(f.store.verdict_calls.get(), 0);
+        assert_eq!(f.store.is_hands_off_calls.get(), 0);
+    }
+
+    // 3. Score-retry filtering (without rejudge) loads hands_off_keys once and reuses it in planning.
+    {
+        let mut f = Fixture::new(10);
+        f.cfg.scorer_enabled = true;
+        f.cfg.batch_cap = 2;
+        for i in 0..10 {
+            let mut v = stored(i, good());
+            v.score = None;
+            f.store.put_verdict(&v).unwrap();
+            // Mark all hands-off so none are eligible to move or retry-read, keeping picked empty.
+            f.store.set_hands_off(&envelope(i).key, f.cfg.now).unwrap();
+        }
+        reset_counts(&f.store);
+        let r = f.run(true);
+        assert_eq!(r.exit_code(), 0);
+        assert_eq!(f.store.verdicts_calls.get(), 1);
+        assert_eq!(f.store.hands_off_keys_calls.get(), 1);
+        assert_eq!(f.store.verdict_calls.get(), 0);
+        assert_eq!(f.store.is_hands_off_calls.get(), 0);
+    }
+}
+
+#[test]
+#[ignore = "manual 2k-inbox sync planning micro-benchmark"]
+fn benchmark_sync_planning_2k_inbox() {
+    use std::time::Instant;
+
+    let n = 2_000usize;
+    let f = Fixture::new(n);
+    for i in 0..n {
+        let mut v = stored(i, good());
+        v.score = Some(0.1);
+        f.store.put_verdict(&v).unwrap();
+        if i % 4 == 0 {
+            f.store.set_hands_off(&envelope(i).key, f.cfg.now).unwrap();
+        }
+    }
+
+    let iters = 5usize;
+    let mut baseline_us = Vec::with_capacity(iters);
+    let mut baseline_plan = None;
+    let mut baseline_single_queries = 0usize;
+    f.store.force_single_key_batch_fallback.set(true);
+    for _ in 0..iters {
+        f.store.verdict_calls.set(0);
+        f.store.is_hands_off_calls.set(0);
+        let t = Instant::now();
+        let report = f.run(true);
+        baseline_us.push(t.elapsed().as_micros());
+        baseline_single_queries = f.store.verdict_calls.get() + f.store.is_hands_off_calls.get();
+        baseline_plan = Some(report.plan);
+    }
+    baseline_us.sort_unstable();
+
+    let mut batched_us = Vec::with_capacity(iters);
+    let mut batched_plan = None;
+    let mut batched_calls = (0usize, 0usize, 0usize, 0usize);
+    f.store.force_single_key_batch_fallback.set(false);
+    for _ in 0..iters {
+        f.store.verdict_calls.set(0);
+        f.store.verdicts_calls.set(0);
+        f.store.is_hands_off_calls.set(0);
+        f.store.hands_off_keys_calls.set(0);
+        let t = Instant::now();
+        let report = f.run(true);
+        batched_us.push(t.elapsed().as_micros());
+        batched_calls = (
+            f.store.verdicts_calls.get(),
+            f.store.hands_off_keys_calls.get(),
+            f.store.verdict_calls.get(),
+            f.store.is_hands_off_calls.get(),
+        );
+        batched_plan = Some(report.plan);
+    }
+    batched_us.sort_unstable();
+
+    assert_eq!(baseline_plan, batched_plan);
+    assert_eq!(batched_calls, (1, 1, 0, 0));
+    let expected_sqlite_chunks = 2 * n.div_ceil(500);
+    eprintln!(
+        "sync planning 2k inbox: baseline_queries={baseline_single_queries} median={}us | \
+         batched_sqlite_queries={expected_sqlite_chunks} median={}us",
+        baseline_us[iters / 2],
+        batched_us[iters / 2],
+    );
+}

@@ -158,6 +158,23 @@ export function announce(message = "", warn = false, inline = false): boolean {
   return true;
 }
 
+const heldFocus = new WeakMap<HTMLElement, string | undefined>();
+
+/** Keep keyboard focus anchored on `root` and remember the focused control's key across a skeleton redraw. */
+export function holdFocus(root: HTMLElement) {
+  const active = document.activeElement as HTMLElement | null;
+  // Focus left #app: there is no control to return to, so forget the key held before this redraw.
+  if (!active || !root.contains(active)) return clearHeldFocus(root);
+  if (active !== root) heldFocus.set(root, active.dataset.focusKey);
+  root.tabIndex = -1;
+  root.focus({ preventScroll: true });
+}
+
+/** Forget any held focus key when loading ends without rendering a View. */
+export function clearHeldFocus(root: HTMLElement) {
+  heldFocus.delete(root);
+}
+
 /** One view of one tool result: where it renders, how it talks to the host, and the only way it shows messages. */
 export class View {
   t: T;
@@ -173,9 +190,11 @@ export class View {
   private restored = false;
   constructor(public root: HTMLElement, public bridge: Bridge, public data: Data, focusTarget?: string, status?: string) {
     const active = document.activeElement as HTMLElement | null;
+    const held = heldFocus.get(root);
+    heldFocus.delete(root);
     this.hadFocus = !!active && root.contains(active);
     this.explicitFocus = focusTarget !== undefined;
-    this.focusTarget = focusTarget ?? (this.hadFocus ? active?.dataset.focusKey : undefined);
+    this.focusTarget = focusTarget ?? (this.hadFocus ? active?.dataset.focusKey ?? held : undefined);
     const host = bridge.getHostContext() ?? {};
     this.locale = host.locale ?? "en";
     this.t = translator(this.locale);
