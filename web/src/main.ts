@@ -1,14 +1,19 @@
 import { App } from "./bridge";
 import { renderCard, kindOf } from "./render";
 import { theme } from "./theme";
-import { el, toolData, type Data } from "./ui";
+import { announce, el, toolData, type Data } from "./ui";
 import { translator } from "./i18n";
 const app = new App({ name: "Stagecoach", version: "2.0.0" }, { availableDisplayModes: ["inline", "fullscreen"] }),
   root = document.getElementById("app")!;
 let current: Data | undefined;
 const t = () => translator(app.getHostContext()?.locale);
-const say = (message: string) => root.replaceChildren(el("p", message, "notice warning"));
+const say = (message: string, warn = true) => {
+  root.replaceChildren();
+  root.removeAttribute("aria-busy");
+  announce(message, warn);
+};
 const skeleton = () => {
+  announce();
   root.replaceChildren(...[0, 1, 2].map(() => el("div", "", "skeleton")));
   root.setAttribute("aria-busy", "true");
 };
@@ -32,7 +37,7 @@ function compete(data: Data) {
     if (!peer || peer.id === id || typeof peer.seq !== "number" || seq === undefined) return;
     if (peer.seq > seq && !root.dataset.stale) {
       root.dataset.stale = "1";
-      root.before(el("p", t()("A newer version of this card is further down. This one is read-only."), "notice"));
+      announce(t()("A newer version of this card is further down. This one is read-only."), false);
     } else if (peer.seq < seq && peer.hello) channel!.postMessage({ id, seq });
   };
   channel.postMessage({ id, seq, hello: true });
@@ -51,7 +56,7 @@ app.onhostcontextchanged = () => {
   theme(app.getHostContext());
   render(); // display mode, size and language decide the layout
 };
-app.ontoolcancelled = () => say(t()("Request cancelled."));
+app.ontoolcancelled = () => say(t()("Request cancelled."), false);
 theme();
 skeleton();
 void app.connect().then(

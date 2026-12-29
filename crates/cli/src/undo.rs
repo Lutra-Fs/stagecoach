@@ -341,4 +341,150 @@ mod tests {
         assert_eq!(execute_set(&core, "missing").unwrap().1, 0);
         assert_eq!(store.recent_moves(10).unwrap().len(), 1);
     }
+
+    #[test]
+    fn large_mixed_set_undo_stops_at_first_missing_move_and_preserves_interleaved_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let mail = FakeMail::new((0..25).map(message));
+        let store = SqliteStore::open(&path).unwrap();
+
+        let cal_backend = stagecoach_caldav::testing::FakeCalendar::new(
+            vec![stagecoach_types::calendar::Calendar {
+                id: "personal".into(),
+                name: "Personal".into(),
+                components: None,
+                timezone: Some("UTC".into()),
+            }],
+            vec![],
+        );
+        let core = stagecoach_mcp::core::Core::new(
+            mail.clone(),
+            SqliteStore::open(&path).unwrap(),
+            vec!["Work".into()],
+        )
+        .with_calendar(Box::new(cal_backend), "UTC".into());
+
+        // 1. Oldest record: pending outbox item.
+        store
+            .insert_outbox(&OutboxRecord {
+                id: "outbox-old".into(),
+                set_id: "mixed-large".into(),
+                subject: "cli".into(),
+                kind: stagecoach_types::OutboxKind::Send,
+                state: stagecoach_types::OutboxState::Pending,
+                payload: "{}".into(),
+                backend_id: None,
+                token_hash: None,
+                expires: 0,
+                result: None,
+                at: 1,
+            })
+            .unwrap();
+
+        // 2. Older move batch: 10 moves (0..10) Inbox -> Archive.
+        let mover = Mover::new(&mail, &store, ["Work"]).with_set(Some("mixed-large"), None);
+        let keys: Vec<_> = (0..25).map(|i| message(i).envelope.key).collect();
+        let older_moved = mover
+            .move_batch(&keys[..10], INBOX, ARCHIVE, "sync", |_| Ok(()))
+            .unwrap();
+        assert_eq!(older_moved.len(), 10);
+
+        // 3. Middle calendar create (reversible via Delete).
+        let mut cal_ctx = stagecoach_mcp::core::Ctx::for_cli();
+        cal_ctx.set_id = "mixed-large".into();
+        let cal_event: stagecoach_types::calendar::Event = serde_json::from_value(json!({
+            "id": "",
+            "uid": "ev-mid",
+            "recurring": false,
+            "sequence": 0,
+            "calendar": "personal",
+            "title": "Midpoint meeting",
+            "start": {"kind": "date_time", "value": "2026-11-20T10:00:00Z"},
+            "end": {"kind": "date_time", "value": "2026-11-20T11:00:00Z"},
+            "attendees": [],
+            "busy": true
+        }))
+        .unwrap();
+        core.calendar_write(
+            serde_json::from_value::<stagecoach_mcp::calendar::EventInput>(
+                json!({"event": cal_event}),
+            )
+            .unwrap()
+            .into(),
+            &cal_ctx,
+        )
+        .unwrap();
+        let cal_change_id = store.calendar_changes().unwrap()[0].id;
+
+        // 4. Newer move batch: 15 moves (10..25) Inbox -> Archive.
+        let newer_moved = mover
+            .move_batch(&keys[10..25], INBOX, ARCHIVE, "sync", |_| Ok(()))
+            .unwrap();
+        assert_eq!(newer_moved.len(), 15);
+
+        // 5. Newest record: pending outbox item.
+        store
+            .insert_outbox(&OutboxRecord {
+                id: "outbox-new".into(),
+                set_id: "mixed-large".into(),
+                subject: "cli".into(),
+                kind: stagecoach_types::OutboxKind::Send,
+                state: stagecoach_types::OutboxState::Pending,
+                payload: "{}".into(),
+                backend_id: None,
+                token_hash: None,
+                expires: 0,
+                result: None,
+                at: 5,
+            })
+            .unwrap();
+
+        // Remove message #5 from Archive so the older batch stops mid-run.
+        let missing = mail.find(ARCHIVE, &keys[5]).unwrap().unwrap();
+        mail.remove(&missing);
+
+        let (report, code) = execute_set(&core, "mixed-large").unwrap();
+        assert_eq!(code, 1, "{report}");
+        assert!(
+            report["undo_note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("mail 5@fixture.test could not be moved back"),
+            "{report}"
+        );
+
+        // Newest outbox item was discarded.
+        assert_eq!(
+            store.outbox("outbox-new").unwrap().unwrap().state,
+            stagecoach_types::OutboxState::Discarded
+        );
+        // Newer 15 moves (10..25) were all undone.
+        for key in &keys[10..25] {
+            assert!(mail.find(INBOX, key).unwrap().is_some(), "{}", key.0);
+            assert!(store.is_hands_off(key).unwrap(), "{}", key.0);
+        }
+        // Middle calendar change was undone.
+        assert!(store
+            .calendar_change(cal_change_id)
+            .unwrap()
+            .unwrap()
+            .undone_by
+            .is_some());
+        // Older batch's valid newest-first prefix (9, 8, 7, 6) was undone.
+        for key in &keys[6..10] {
+            assert!(mail.find(INBOX, key).unwrap().is_some(), "{}", key.0);
+            assert!(store.is_hands_off(key).unwrap(), "{}", key.0);
+        }
+        // Moves older than the missing message #5 (0..5) remained untouched.
+        for key in &keys[0..5] {
+            assert!(mail.find(ARCHIVE, key).unwrap().is_some(), "{}", key.0);
+            assert!(!store.is_hands_off(key).unwrap(), "{}", key.0);
+        }
+        // Oldest outbox item remained untouched.
+        assert_eq!(
+            store.outbox("outbox-old").unwrap().unwrap().state,
+            stagecoach_types::OutboxState::Pending
+        );
+    }
 }

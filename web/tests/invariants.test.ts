@@ -253,4 +253,17 @@ test("built card.html enforces strict CSP and < 128 KiB size budget", () => {
   assert.match(html, /default-src 'none'/);
   assert.match(html, /connect-src 'none'/);
   assert.match(html, /font-src 'none'/);
+  const dom = new JSDOM(html);
+  const main = dom.window.document.getElementById("app")!;
+  assert.equal(main.getAttribute("aria-live"), null, "<main id='app'> must not carry aria-live");
+  const status = dom.window.document.getElementById("status")!;
+  const alert = dom.window.document.getElementById("alert")!;
+  assert.equal(main.contains(status), false, "status live region must be outside <main>");
+  assert.equal(main.contains(alert), false, "alert live region must be outside <main>");
+  assert.equal(status.getAttribute("role"), "status");
+  assert.equal(status.getAttribute("aria-live"), "polite");
+  assert.equal(status.getAttribute("aria-atomic"), "true");
+  assert.equal(alert.getAttribute("role"), "alert");
+  assert.equal(alert.getAttribute("aria-live"), "assertive");
+  assert.equal(alert.getAttribute("aria-atomic"), "true");
 });

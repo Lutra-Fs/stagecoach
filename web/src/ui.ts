@@ -133,6 +133,16 @@ function observeSticky(root: HTMLElement, bar: HTMLElement) {
   }
 }
 
+/** Write to the document's pre-mounted live regions, clearing the inactive one. */
+export function announce(message = "", warn = false): boolean {
+  const status = document.getElementById("status");
+  const alert = document.getElementById("alert");
+  if (!status || !alert) return false;
+  status.textContent = warn ? "" : message;
+  alert.textContent = warn ? message : "";
+  return true;
+}
+
 /** One view of one tool result: where it renders, how it talks to the host, and the only way it shows messages. */
 export class View {
   t: T;
@@ -150,6 +160,7 @@ export class View {
     clearSticky(root);
     root.replaceChildren();
     root.classList.toggle("full", this.full);
+    if (root.tagName !== "SECTION" && !this.stale) this.say();
     if (data.tool_error) this.say(typeof data.tool_error === "string" ? data.tool_error : this.failed(), true);
   }
   failed() {
@@ -157,13 +168,18 @@ export class View {
   }
   /** The card's single message line; each call replaces the last, whichever redraw of the view makes it. */
   say(message = "", warn = false) {
-    let line = this.root.querySelector<HTMLElement>(":scope > .notice");
+    const scope = this.root.closest<HTMLElement>(".preview-card");
+    if (!scope && announce(message, warn)) return;
+    const host = scope ?? this.root;
+    let line = host.querySelector<HTMLElement>(":scope > .notice");
     if (!line) {
       if (!message) return;
       line = el("p", "", "notice");
-      line.setAttribute("role", "status");
-      this.root.prepend(line);
+      host.prepend(line);
     }
+    line.setAttribute("role", warn ? "alert" : "status");
+    line.setAttribute("aria-live", warn ? "assertive" : "polite");
+    line.setAttribute("aria-atomic", "true");
     line.textContent = message;
     line.className = warn ? "notice warning" : "notice";
   }
@@ -173,7 +189,7 @@ export class View {
     return node;
   }
   heading(textContent: string, detail = "") {
-    const h = this.add(this.root, "h2", textContent);
+    const h = this.add(this.root, this.root.tagName === "SECTION" ? "h2" : "h1", textContent);
     if (detail) h.append(el("span", detail, "count"));
     return h;
   }

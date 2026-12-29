@@ -37,13 +37,21 @@ main {
   max-width: 760px;
   margin: 0 auto;
 }
-h2, h3 { margin: 0; font-size: var(--head); font-weight: var(--bold); line-height: 1.25; overflow-wrap: anywhere; }
-h3 { font-size: var(--body); margin-top: 16px; color: var(--muted); }
+.notices {
+  padding: 0 calc(16px + var(--safe-right, 0px)) 0 calc(16px + var(--safe-left, 0px));
+  max-width: 760px;
+  margin: 0 auto;
+}
+.notices:has(.notice:not(:empty)) + main { padding-top: 8px; }
+h1, h2, h3 { margin: 0; font-size: var(--head); font-weight: var(--bold); line-height: 1.25; overflow-wrap: anywhere; }
+h2, h3 { font-size: var(--body); margin-top: 16px; color: var(--muted); }
+section > h2 { margin-top: 0; font-size: var(--head); color: var(--ink); }
 p { margin: 4px 0; overflow-wrap: anywhere; }
 .count { margin-left: 8px; font-weight: var(--font-weight-normal, 400); color: var(--muted); font-size: var(--body); }
 .meta { color: var(--muted); font-size: var(--small); }
 .notice { margin: 0 0 8px; padding: 8px 10px; border-radius: var(--radius); background: var(--tint); }
-.notice:empty { display: none; }
+.notices .notice { margin: calc(12px + var(--safe-top, 0px)) 0 0; }
+.notice:empty { margin: 0; padding: 0; }
 .warning { color: var(--warning); background: var(--color-background-warning, var(--tint)); }
 .row { display: flex; gap: 10px; align-items: center; padding: 10px 0; border-bottom: var(--border-width-regular, 1px) solid var(--line); }
 .full .row { cursor: default; }
@@ -55,7 +63,7 @@ input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent);
 time { flex-shrink: 0; width: 92px; font-size: var(--small); color: var(--muted); font-variant-numeric: tabular-nums; }
 .free { padding: 8px 0 8px 102px; border-bottom: var(--border-width-regular, 1px) solid var(--line); }
 .state { flex-shrink: 0; font-size: var(--small); padding: 2px 8px; border-radius: var(--border-radius-full, 999px); border: var(--border-width-regular, 1px) solid var(--edge); color: var(--muted); font-weight: var(--font-weight-normal, 400); }
-h2 .state { margin-left: 8px; vertical-align: middle; }
+h1 .state, h2 .state { margin-left: 8px; vertical-align: middle; }
 .state.ok { color: var(--ok); }
 .state.wait { color: var(--accent); }
 .state.warn { color: var(--warning); }

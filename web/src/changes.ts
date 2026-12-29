@@ -142,7 +142,7 @@ function item(v: View, data: Data, refresh: () => Promise<void>): void {
   if (data.kind === "event") {
     for (const [label, e] of [[t("Before"), data.before], [t("Proposed"), data.proposed]] as const) {
       if (!e) continue;
-      v.add(root, "h3", label);
+      v.add(root, root.tagName === "SECTION" ? "h3" : "h2", label);
       const dl = v.add(root, "dl");
       const pair = (k: string, val?: string) => { if (val) { v.add(dl, "dt", k); v.add(dl, "dd", val); } };
       pair(e.title, todo
