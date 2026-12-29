@@ -29,7 +29,8 @@ export function mount(
   };
   const skeleton = () => {
     holdFocus(root);
-    announce(t()("Loading…"), false);
+    // The skeleton is the visible cue; "Loading…" only needs to reach screen readers, without a visible notice above it.
+    if (!announce(t()("Loading…"), false, true)) announce(t()("Loading…"), false);
     root.replaceChildren(...[0, 1, 2].map(() => el("div", "", "skeleton")));
     root.setAttribute("aria-busy", "true");
   };

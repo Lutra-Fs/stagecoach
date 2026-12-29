@@ -363,12 +363,13 @@ test("connect() rejection clears current and cancels any in-flight render", asyn
   }
 });
 
-test("tool-input anchors focus on #app, announces localized Loading…, and restores focus on tool-result", async () => {
-  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p></div><main id="app"></main></body></html>');
+test("tool-input anchors focus on #app, announces localized Loading… in the SR-only #live region, and restores focus on tool-result", async () => {
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p><p id="live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p></div><main id="app"></main></body></html>');
   Object.assign(globalThis, { window: dom.window, document: dom.window.document });
   const root = document.getElementById("app")!;
   const statusEl = document.getElementById("status")!;
   const alertEl = document.getElementById("alert")!;
+  const liveEl = document.getElementById("live")!;
   const sent: any[] = [];
   dom.window.postMessage = (message: any) => { sent.push(message); };
   const receive = (data: any) => dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data, source: dom.window }));
@@ -376,8 +377,10 @@ test("tool-input anchors focus on #app, announces localized Loading…, and rest
 
   const app = mount(root);
   try {
-    // Initial mount announces English loading status without stealing focus from body.
-    assert.equal(statusEl.textContent, "Loading…");
+    // Initial mount announces English loading status to screen readers only (no visible notice above the skeleton)
+    // without stealing focus from body.
+    assert.equal(liveEl.textContent, "Loading…");
+    assert.equal(statusEl.textContent, "");
     assert.equal(alertEl.textContent, "");
     assert.equal(document.activeElement, document.body);
 
@@ -396,28 +399,31 @@ test("tool-input anchors focus on #app, announces localized Loading…, and rest
     receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: structuredClone(f.agendaFixture) } });
     await tick();
     assert.equal(statusEl.textContent, "");
+    assert.equal(liveEl.textContent, "");
 
     const weekBtn = root.querySelector<HTMLButtonElement>('[data-focus-key="agenda:view:week"]')!;
     assert.ok(weekBtn);
     weekBtn.focus();
     assert.equal(document.activeElement, weekBtn);
 
-    // Consecutive tool-input events keep focus on #app, announce Loading…, and preserve the original focus key.
+    // Consecutive tool-input events keep focus on #app, announce Loading… in #live, and preserve the original focus key.
     receive({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: {} } });
     assert.equal(document.activeElement, root);
     assert.equal(root.tabIndex, -1);
     assert.equal(root.getAttribute("aria-busy"), "true");
-    assert.equal(statusEl.textContent, "Loading…");
+    assert.equal(liveEl.textContent, "Loading…");
+    assert.equal(statusEl.textContent, "");
     assert.equal(alertEl.textContent, "");
 
     receive({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: {} } });
     assert.equal(document.activeElement, root);
-    assert.equal(statusEl.textContent, "Loading…");
+    assert.equal(liveEl.textContent, "Loading…");
 
-    // Follow-up tool-result restores focus to the matching [data-focus-key] control and clears #status.
+    // Follow-up tool-result restores focus to the matching [data-focus-key] control and clears every live region.
     receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: structuredClone(f.agendaFixture) } });
     await tick();
     assert.equal(statusEl.textContent, "");
+    assert.equal(liveEl.textContent, "");
     assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "agenda:view:week");
     assert.notEqual(document.activeElement, weekBtn, "focus moved to the newly rendered control");
 
@@ -428,11 +434,13 @@ test("tool-input anchors focus on #app, announces localized Loading…, and rest
 
     receive({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: {} } });
     assert.equal(document.activeElement, root);
-    assert.equal(statusEl.textContent, "加载中…");
+    assert.equal(liveEl.textContent, "加载中…");
+    assert.equal(statusEl.textContent, "");
 
     receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: structuredClone(f.agendaFixture) } });
     await tick();
     assert.equal(statusEl.textContent, "");
+    assert.equal(liveEl.textContent, "");
     assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "agenda:view:week");
   } finally {
     app.close();
@@ -549,6 +557,19 @@ test("skeleton does not steal external focus and View skips restore when focus l
     await tick();
     const heading = root.querySelector<HTMLElement>('h1[tabindex="-1"]')!;
     assert.equal(document.activeElement, heading, "cleared held focus falls back to heading instead of stale key");
+
+    // A later skeleton drawn while focus is outside #app also forgets the key held by the earlier one.
+    const weekAgain = root.querySelector<HTMLButtonElement>('[data-focus-key="agenda:view:week"]')!;
+    weekAgain.focus();
+    receive({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: {} } });
+    assert.equal(document.activeElement, root);
+    hostBtn.focus();
+    receive({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: {} } });
+    assert.equal(document.activeElement, hostBtn);
+    root.focus();
+    receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: structuredClone(f.agendaFixture) } });
+    await tick();
+    assert.equal(document.activeElement, root.querySelector<HTMLElement>('h1[tabindex="-1"]'), "held key forgotten once a skeleton found focus outside #app");
   } finally {
     app.close();
   }

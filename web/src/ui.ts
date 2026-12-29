@@ -138,13 +138,23 @@ function observeSticky(root: HTMLElement, bar: HTMLElement) {
   }
 }
 
-/** Write to the document's pre-mounted live regions, clearing the inactive one. */
-export function announce(message = "", warn = false): boolean {
+/** Write to the document's pre-mounted live regions, clearing the inactive ones. */
+export function announce(message = "", warn = false, inline = false): boolean {
   const status = document.getElementById("status");
   const alert = document.getElementById("alert");
+  const live = document.getElementById("live");
+  if (inline && !warn) {
+    if (!live) return false;
+    if (status) status.textContent = "";
+    if (alert) alert.textContent = "";
+    if (message && live.textContent === message) live.textContent = "";
+    live.textContent = message;
+    return true;
+  }
   if (!status || !alert) return false;
   status.textContent = warn ? "" : message;
   alert.textContent = warn ? message : "";
+  if (live) live.textContent = "";
   return true;
 }
 
@@ -153,7 +163,8 @@ const heldFocus = new WeakMap<HTMLElement, string | undefined>();
 /** Keep keyboard focus anchored on `root` and remember the focused control's key across a skeleton redraw. */
 export function holdFocus(root: HTMLElement) {
   const active = document.activeElement as HTMLElement | null;
-  if (!active || !root.contains(active)) return;
+  // Focus left #app: there is no control to return to, so forget the key held before this redraw.
+  if (!active || !root.contains(active)) return clearHeldFocus(root);
   if (active !== root) heldFocus.set(root, active.dataset.focusKey);
   root.tabIndex = -1;
   root.focus({ preventScroll: true });
@@ -177,7 +188,7 @@ export class View {
   private readonly focusTarget?: string;
   private readonly explicitFocus: boolean;
   private restored = false;
-  constructor(public root: HTMLElement, public bridge: Bridge, public data: Data, focusTarget?: string) {
+  constructor(public root: HTMLElement, public bridge: Bridge, public data: Data, focusTarget?: string, status?: string) {
     const active = document.activeElement as HTMLElement | null;
     const held = heldFocus.get(root);
     heldFocus.delete(root);
@@ -191,8 +202,8 @@ export class View {
     clearSticky(root);
     root.replaceChildren();
     root.classList.toggle("full", this.full);
-    if (root.tagName !== "SECTION" && !this.stale) this.say();
     if (data.tool_error) this.say(typeof data.tool_error === "string" ? data.tool_error : this.failed(), true);
+    else if (!this.stale && (root.tagName !== "SECTION" || status)) this.say(status ?? "");
   }
   /** Tag an interactive control or fallback heading with a stable focus key across redraws. */
   focusKey<E extends HTMLElement>(node: E, key: string): E {
@@ -228,6 +239,8 @@ export class View {
     const scope = this.root.closest<HTMLElement>(".preview-card");
     if (!scope && announce(message, warn)) return;
     const host = scope ?? this.root;
+    const live = host.querySelector<HTMLElement>(":scope > .sr-only[role='status']");
+    if (live) live.textContent = "";
     let line = host.querySelector<HTMLElement>(":scope > .notice");
     if (!line) {
       if (!message) return;
@@ -239,6 +252,26 @@ export class View {
     line.setAttribute("aria-atomic", "true");
     line.textContent = message;
     line.className = warn ? "notice warning" : "notice";
+  }
+  /** Announce an outcome already visible inside `<main>` through the SR-only polite live region. */
+  sayInline(message = "") {
+    if (this.stale) return;
+    const scope = this.root.closest<HTMLElement>(".preview-card");
+    if (!scope && announce(message, false, true)) return;
+    const host = scope ?? this.root;
+    const notice = host.querySelector<HTMLElement>(":scope > .notice");
+    if (notice) notice.textContent = "";
+    let line = host.querySelector<HTMLElement>(":scope > .sr-only[role='status']");
+    if (!line) {
+      if (!message) return;
+      line = el("p", "", "sr-only");
+      line.setAttribute("role", "status");
+      line.setAttribute("aria-live", "polite");
+      line.setAttribute("aria-atomic", "true");
+      host.prepend(line);
+    }
+    if (message && line.textContent === message) line.textContent = "";
+    line.textContent = message;
   }
   add<K extends keyof HTMLElementTagNameMap>(parent: HTMLElement, tag: K, textContent = "", cls = "") {
     const node = el(tag, textContent, cls);
