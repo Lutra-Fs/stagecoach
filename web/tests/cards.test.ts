@@ -2190,6 +2190,24 @@ test("partial failure and server errors populate #alert and clear both #status a
   assert.equal(alertEl().textContent, "Mailbox offline.");
   assert.equal(statusEl().textContent, "");
   assert.equal(liveEl().textContent, "");
+
+  // Saved-item Undo with incomplete: true refreshes the card first, then announces the error in #alert
+  const savedItem = { ...f.pendingFixture, state: "saved" };
+  show(savedItem);
+  let refreshed = false;
+  answer = (p) => {
+    if (p.name === "changes") {
+      refreshed = true;
+      return { structuredContent: { ...savedItem, state: "uncertain" } };
+    }
+    return { structuredContent: { set_id: savedItem.set_id, incomplete: true, changes: f.page([]) } };
+  };
+  await click("Undo");
+  assert.equal(refreshed, true, "saved-item partial undo must refresh before throwing Notice");
+  assert.match(root.textContent!, /uncertain/);
+  assert.match(alertEl().textContent!, /Some of this did not finish/);
+  assert.equal(statusEl().textContent, "");
+  assert.equal(liveEl().textContent, "");
 });
 
 test("preview-card containers isolate sayInline() announcements without touching document #live", async () => {

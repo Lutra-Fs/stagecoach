@@ -190,8 +190,8 @@ function item(v: View, data: Data, refresh: (focusKey?: string, statusMsg?: stri
           ? { action: "undo_item", pending_id: data.pending_id }
           : { action: "undo", set_id: data.set_id },
       );
+      await refresh(undefined, r.incomplete || r.tool_error ? undefined : t("Undone."));
       if (r.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
-      await refresh(undefined, r.tool_error ? undefined : t("Undone."));
       v.failure(r);
     }, "", undefined, t("{0}: {1}", t("Undo"), data.subject || t(data.kind === "event" ? "Calendar change" : "Draft")));
   if (data.state !== "pending") return;
