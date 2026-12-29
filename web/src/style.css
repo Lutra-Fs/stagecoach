@@ -4,7 +4,7 @@
   --ink: var(--color-text-primary, var(--fallback-text, #202124));
   --muted: var(--color-text-secondary, var(--fallback-muted, #60656c));
   --line: var(--color-border-tertiary, var(--fallback-border, #dadddf));
-  --edge: var(--color-border-secondary, var(--fallback-border, #dadddf));
+  --edge: var(--color-border-secondary, var(--fallback-edge, #858a91));
   --accent: var(--color-text-info, var(--fallback-accent, #2257b5));
   --tint: var(--color-background-info, var(--fallback-tint, #edf3ff));
   --warning: var(--color-text-warning, var(--fallback-warning, #805700));

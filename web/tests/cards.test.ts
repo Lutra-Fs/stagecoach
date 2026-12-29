@@ -501,7 +501,9 @@ test("host styling: variables, fallbacks and safe-area insets are applied", () =
   const s = document.documentElement.style;
   assert.equal(s.getPropertyValue("--safe-bottom"), "34px");
   assert.equal(s.getPropertyValue("--color-text-primary"), "#fafafa");
-  assert.equal(s.getPropertyValue("--fallback-surface"), JSON.parse(readFileSync(new URL("./dark.json", import.meta.url), "utf8")).surface);
+  const dark = JSON.parse(readFileSync(new URL("./dark.json", import.meta.url), "utf8"));
+  assert.equal(s.getPropertyValue("--fallback-surface"), dark.surface);
+  assert.equal(s.getPropertyValue("--fallback-edge"), dark.edge);
   assert.equal(document.documentElement.lang, "zh-CN");
   const css = readFileSync(new URL("../src/style.css", import.meta.url), "utf8");
   assert.equal(css.replace(/var\(--fallback-[a-z]+, #[0-9a-f]+\)/g, "").match(/#[0-9a-f]{3,8}\b/gi), null, "colours only as fallbacks");
@@ -1688,17 +1690,40 @@ test("repeated row buttons carry distinct aria-label values starting with their 
     return names;
   };
 
-  // Recent changes: pending + set rows, including duplicate pending rows without subjects.
+  // Recent changes: pending + set rows, including duplicate pending rows without subjects
+  // and unlabeled sets sharing the same kind at different times.
   const recentMulti = structuredClone(f.recentFixture);
   recentMulti.pending = f.page([
     { pending_id: "pending-1", set_id: "draft-1", expires_at: Math.floor(Date.now() / 1000) + 600 },
     { pending_id: "pending-2", set_id: "draft-2", expires_at: Math.floor(Date.now() / 1000) + 600 },
+  ]);
+  recentMulti.sets = f.page([
+    ...recentMulti.sets.items,
+    { set_id: "local-01jd2a", label: null, at: 1794800000 },
+    { set_id: "local-01jd1b", label: null, at: 1794700000 },
   ]);
   show(recentMulti);
   const reviewNames = assertDistinct(buttons().filter((b) => b.textContent === "Review"), "Review", "recentFixture");
   assert.ok(reviewNames.includes("Review: 3 mails archived"));
   assert.ok(reviewNames.includes("Review: Review with Alex added"));
   assert.ok(reviewNames.includes("Review: Matter updated"));
+  assert.equal(reviewNames.filter((n) => n.startsWith("Review: Mail moves · ")).length, 2);
+
+  // Mail deck and list views: multiple pending confirmations carry distinct contextual Review labels.
+  const mailMultiPending = {
+    ...structuredClone(f.mailFixture),
+    pending: [
+      { pending_id: "pending-1", set_id: "draft-1", expires_at: Math.floor(Date.now() / 1000) + 600 },
+      { pending_id: "pending-2", set_id: "draft-2", expires_at: Math.floor(Date.now() / 1000) + 600 },
+    ],
+  };
+  show(mailMultiPending);
+  const deckReviewNames = assertDistinct(buttons().filter((b) => b.textContent === "Review"), "Review", "mail deck pending");
+  assert.ok(deckReviewNames[0].includes("1 of 2"));
+  assert.ok(deckReviewNames[1].includes("2 of 2"));
+  await list();
+  const listReviewNames = assertDistinct(buttons().filter((b) => b.textContent === "Review"), "Review", "mail list pending");
+  assert.deepEqual(listReviewNames, deckReviewNames);
 
   // Change set: executed mail moves + undoable calendar change + multiple pending rows.
   const setWithPending = {

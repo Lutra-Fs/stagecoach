@@ -1,6 +1,6 @@
 import { items, View, Notice, uncertain, type Data, type Bridge } from "./ui";
 import type { ChangeSetRef } from "./wire";
-import type { Key } from "./i18n";
+import type { Key, T } from "./i18n";
 /** Each confirmation names the action and requires the snapshots the action changes. */
 const PROPOSALS: Record<string, { label: Key; needs: ("before" | "proposed")[] }> = {
   create: { label: "Add this event", needs: ["proposed"] },
@@ -20,17 +20,17 @@ const kind = (id: string): Key =>
   id.startsWith("matters-") ? "Matter updated" : id.startsWith("events-") ? "Calendar change"
   : id.startsWith("local-") || id.startsWith("move-") ? "Mail moves" : "Change";
 let editIds = 0;
+export const pendingContext = (t: T, p: Data, index: number, total: number, expiry = "") => {
+  if (p.subject) return p.subject;
+  const base = t("Waiting for your confirmation");
+  const extra = [total > 1 ? t("{0} of {1}", index + 1, total) : "", expiry].filter(Boolean).join(" · ");
+  return extra ? `${base} · ${extra}` : base;
+};
 /** Recent change sets, one change set, or one item waiting for confirmation. */
 export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?: string): void {
   const show = async (v: View, args: Data, nextFocus?: string): Promise<void> => changes(root, await v.call("changes", args), bridge, nextFocus);
   const v = new View(root, bridge, data, focusKey), t = v.t;
   const minutes = (epoch: number) => Math.max(0, Math.ceil((epoch * 1000 - Date.now()) / 60000));
-  const pendingContext = (p: Data, index: number, total: number, expiry = "") => {
-    if (p.subject) return p.subject;
-    const base = t("Waiting for your confirmation");
-    const extra = [total > 1 ? t("{0} of {1}", index + 1, total) : "", expiry].filter(Boolean).join(" · ");
-    return extra ? `${base} · ${extra}` : base;
-  };
   try {
   if (data.sets) {
     const waiting = items(data.pending), sets = items<ChangeSetRef>(data.sets);
@@ -41,15 +41,17 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
       v.add(main, "span", t("Waiting for your confirmation"), "subject");
       const expiry = p.expires_at ? t("Expires in {0} min", minutes(p.expires_at)) : "";
       if (expiry) v.add(main, "p", expiry, "meta");
-      v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(p, i, waiting.length, expiry)));
+      v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
     }
     for (const set of v.full ? sets : sets.slice(0, 4)) {
       const id = set.set_id, row = v.add(root, "article", "", "row");
       const main = v.add(row, "div", "", "grow");
       const subject = set.label || t(kind(id));
       v.add(main, "span", subject, "subject");
-      if (set.at) v.add(main, "p", v.when(set.at), "meta");
-      if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }), "", undefined, t("{0}: {1}", t("Review"), subject));
+      const when = set.at ? v.when(set.at) : "";
+      if (when) v.add(main, "p", when, "meta");
+      const reviewContext = !set.label && when ? `${subject} · ${when}` : subject;
+      if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }), "", undefined, t("{0}: {1}", t("Review"), reviewContext));
     }
     if (v.full) {
       v.more(root, data.pending, t("More"), "pending", () => changes(root, data, bridge), "changes:more:pending");
@@ -89,7 +91,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
     const row = v.add(root, "article", "", "row");
     v.add(v.add(row, "div", "", "grow"), "span", t("Waiting for your confirmation"), "subject");
     const expiry = p.expires_at ? t("Expires in {0} min", minutes(p.expires_at)) : "";
-    v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(p, i, pending.length, expiry)));
+    v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, pending.length, expiry)));
   }
   const runUndo = async (args: Data) => {
     const r = await v.call("act", args);

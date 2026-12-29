@@ -1,5 +1,5 @@
 import { View, Notice, text, items, more, disableControl, type Data, type Bridge } from "./ui";
-import { changes } from "./changes";
+import { changes, pendingContext } from "./changes";
 import type { Key, T } from "./i18n";
 
 interface Group {
@@ -251,6 +251,17 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     v.expand(v.actions(), draw);
   };
 
+  const renderPending = (v: View) => {
+    const t = v.t, waiting = items(data.pending);
+    for (const [i, p] of waiting.entries()) {
+      const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
+      v.add(main, "span", t("Waiting for your confirmation"), "subject");
+      const expiry = p.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((p.expires_at * 1000 - Date.now()) / 60000))) : "";
+      if (expiry) v.add(main, "p", expiry, "meta");
+      v.button(row, t("Review"), async () => changes(root, await v.call("changes", { set_id: p.set_id, pending_id: p.pending_id }), bridge), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
+    }
+  };
+
   /** The triage deck: one mail at a time. No running total: the summary says what waits, the rest is this mail. */
   const deck = (v: View) => {
     const t = v.t, all = queue(), item = all[at];
@@ -262,12 +273,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     for (const [label, value, on] of [[t("One at a time"), "deck", mode === "deck"], [t("List"), "list", mode === "list"]] as const)
       v.button(bar, label, () => { mode = value; draw(); }, on ? "on" : "", `mail:mode:${value}`).setAttribute("aria-pressed", String(on));
     // A prepared send or event change is brief: its way in stays in sight.
-    for (const p of items(data.pending)) {
-      const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
-      v.add(main, "span", t("Waiting for your confirmation"), "subject");
-      if (p.expires_at) v.add(main, "p", t("Expires in {0} min", Math.max(0, Math.ceil((p.expires_at * 1000 - Date.now()) / 60000))), "meta");
-      v.button(row, t("Review"), async () => changes(root, await v.call("changes", { set_id: p.set_id, pending_id: p.pending_id }), bridge), "primary");
-    }
+    renderPending(v);
     if (!item) {
       v.add(root, "p", t(at ? "Nothing left to review" : "Nothing needs you"), "meta");
       if (at) v.button(v.actions(), t("Start over"), () => { at = 0; draw("mail:primary"); }, "", "mail:start-over");
@@ -318,12 +324,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     v.heading(all.length ? t("Needs you") : t("Nothing needs you"));
     const line = summary(v);
     if (line) v.add(root, "p", line, "meta");
-    for (const p of items(data.pending)) {
-      const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
-      v.add(main, "span", t("Waiting for your confirmation"), "subject");
-      if (p.expires_at) v.add(main, "p", t("Expires in {0} min", Math.max(0, Math.ceil((p.expires_at * 1000 - Date.now()) / 60000))), "meta");
-      v.button(row, t("Review"), async () => changes(root, await v.call("changes", { set_id: p.set_id, pending_id: p.pending_id }), bridge), "primary");
-    }
+    renderPending(v);
     const bar = v.actions();
     bar.classList.add("segmented");
     for (const [label, value, on] of [[t("One at a time"), "deck", false], [t("List"), "list", true]] as const)
