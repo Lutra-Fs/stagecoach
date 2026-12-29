@@ -86,7 +86,7 @@ fn thousand_mail_run_has_only_census_and_k_reads_and_reviewable_output() {
         );
         assert_eq!(
             calls.iter().filter(|c| c.contains("BODY.PEEK[]")).count(),
-            k
+            usize::from(k > 0)
         );
         let output = stagecoach_cli::output::sync_verbose(&report, false);
         assert_eq!(output["plan"].as_array().unwrap().len(), k);

@@ -79,8 +79,10 @@ fn core(b: FakeCalendar, s: SqliteStore) -> Core {
         .with_calendar(Box::new(b), "UTC".into())
         .with_todo_lists(Some("action".into()), Some("waiting".into()), None)
 }
+/// A move whose outcome is unknown is reported and left; the matter changes of other
+/// mail in the set are independent of it and are still corrected.
 #[test]
-fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
+fn mixed_set_reports_the_uncertain_move_and_still_corrects_an_earlier_matter() {
     for parent in [None, Some(1)] {
         let b = calendar();
         let s = SqliteStore::in_memory().unwrap();
@@ -110,10 +112,19 @@ fn mixed_set_stops_at_uncertain_move_before_changing_an_earlier_matter() {
         let core = core(b, s);
         let result = undo(&core, set);
         assert_eq!(result["incomplete"], true);
-        let matters = core.store.matters().unwrap();
-        assert_eq!(matters.len(), 1);
-        assert_eq!(matters[0].matter.mails.len(), 1);
-        assert_eq!(matters[0].matter.mails[0].key, first.envelope.key);
+        let note = result["undo_note"].as_str().unwrap();
+        assert!(note.contains("unsettled"), "{note}");
+        assert!(note.contains("unverified"), "{note}");
+        assert_eq!(note.matches("unsettled").count(), 1, "{note}");
+        assert!(core.store.matters().unwrap().is_empty());
+        let unverified = core
+            .store()
+            .recent_moves(10)
+            .unwrap()
+            .into_iter()
+            .find(|m| m.key.0 == "unsettled")
+            .unwrap();
+        assert_eq!(unverified.state, stagecoach_types::MoveState::Unverified);
     }
 }
 
@@ -202,18 +213,24 @@ fn an_interrupted_older_receipt_preserves_the_reversal_of_a_complete_later_edit(
     .unwrap();
     let result = undo(&core, set);
     assert_eq!(result["incomplete"], true);
-    assert!(result["undo_note"].as_str().unwrap().contains("intervened"));
+    let note = result["undo_note"].as_str().unwrap();
+    assert!(note.contains("intervened"), "{note}");
+    // The interrupted matter's rows wait for review, each said once as skipped.
+    assert!(note.contains("skipped to-do"), "{note}");
+    assert!(note.matches("intervened").count() == 1, "{note}");
     let remaining = core.store.matters().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].matter.mails.len(), 1);
     assert_eq!(remaining[0].matter.mails[0].key.0, "1");
+    // The prepared send inside that history is independent of it: the undo discards it,
+    // so nothing in the reviewed set can still be confirmed.
     assert_eq!(
         core.store
             .outbox(pending["pending_id"].as_str().unwrap())
             .unwrap()
             .unwrap()
             .state,
-        stagecoach_types::OutboxState::Pending
+        stagecoach_types::OutboxState::Discarded
     );
 }
 

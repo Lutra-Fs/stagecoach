@@ -266,7 +266,7 @@ pub fn response_status<'a>(row: Node<'a, 'a>) -> Option<&'a str> {
         .and_then(|s| s.split_whitespace().nth(1))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionState {
     pub ctag: Option<String>,
     pub sync_token: Option<String>,

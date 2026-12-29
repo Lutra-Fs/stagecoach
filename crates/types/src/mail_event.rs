@@ -62,11 +62,12 @@ pub fn event_times(start: &str, end: Option<&str>) -> Option<(EventTime, EventTi
             .filter(|c| c.eq_ignore_ascii_case(&b'T'))?;
         DateTime::parse_from_rfc3339(s).ok()
     };
-    let end = end?;
-    (timestamp(end)? > timestamp(start)?).then(|| {
+    let (start, end) = (timestamp(start)?, timestamp(end?)?);
+    // The written iCalendar range must remain positive after truncation.
+    (end.timestamp() > start.timestamp()).then(|| {
         (
-            EventTime::DateTime(start.to_ascii_uppercase()),
-            EventTime::DateTime(end.to_ascii_uppercase()),
+            EventTime::DateTime(start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            EventTime::DateTime(end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
         )
     })
 }
@@ -127,5 +128,21 @@ impl EventReview {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn event_ranges_are_checked_at_whole_second_precision() {
+        let start = "2026-11-15T09:00:00.123Z";
+        assert!(event_times(start, Some("2026-11-15T09:00:00.999Z")).is_none());
+        assert_eq!(
+            event_times(start, Some("2026-11-15T09:00:01.100Z"))
+                .unwrap()
+                .0,
+            EventTime::DateTime("2026-11-15T09:00:00Z".into())
+        );
     }
 }

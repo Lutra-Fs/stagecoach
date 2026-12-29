@@ -73,8 +73,11 @@ impl Message {
 
 // ------------------------------------------------------------------ backends
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum BackendError {
+    /// Preserve successful rows and their order when only part of a header batch failed.
+    #[error("partial header batch")]
+    PartialHeaders(HeaderResults),
     /// The service is unreachable or refuses us (network, auth, rate limit). Stop the run; blame no mail.
     #[error("mail service failure: {0}")]
     Service(String),
@@ -87,6 +90,30 @@ pub enum BackendError {
     Unreadable(String),
     #[error("{0}")]
     Other(String),
+}
+
+#[derive(Clone)]
+pub struct HeaderResults(pub Vec<Result<Message, BackendError>>);
+impl std::fmt::Debug for HeaderResults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderResults")
+            .field("count", &self.0.len())
+            .finish()
+    }
+}
+impl HeaderResults {
+    pub fn collect(
+        mut rows: Vec<Result<Message, BackendError>>,
+    ) -> Result<Vec<Message>, BackendError> {
+        for m in rows.iter_mut().flatten() {
+            m.body_text.clear();
+            m.attachments.clear();
+        }
+        if rows.len() > 1 && rows.iter().any(Result::is_err) {
+            return Err(BackendError::PartialHeaders(Self(rows)));
+        }
+        rows.into_iter().collect()
+    }
 }
 
 /// Exact user-visible mail content. Reply identity is resolved afresh in reply_folder;
@@ -130,6 +157,16 @@ pub trait MailBackend {
     fn read_batch(&self, locations: &[Location]) -> Vec<Result<Message, BackendError>> {
         locations.iter().map(|at| self.read(at)).collect()
     }
+    fn read_headers_batch(
+        &self,
+        folder: &str,
+        locs: &[Location],
+    ) -> Result<Vec<Message>, BackendError> {
+        if locs.iter().any(|at| at.folder != folder) {
+            return Err(BackendError::Other("mixed header batch".into()));
+        }
+        HeaderResults::collect(self.read_batch(locs))
+    }
     fn find_envelope(&self, folder: &str, key: &MailKey) -> Result<Option<Envelope>, BackendError> {
         let mut rows = self
             .list(folder, usize::MAX)?
@@ -160,6 +197,9 @@ pub trait MailBackend {
     /// Move one mail. Success means the backend accepted it; callers verify with `find`.
     fn move_mail(&self, at: &Location, to_folder: &str) -> Result<(), BackendError>;
     fn folders(&self) -> Result<Vec<String>, BackendError>;
+    fn is_trash(&self, folder: &str) -> bool {
+        folder.eq_ignore_ascii_case(TRASH)
+    }
     /// Search one folder with structured terms such as `from alice and subject report`.
     /// Newest first.
     fn search(
@@ -1111,6 +1151,7 @@ pub trait Notify {
 pub struct AutoMove {
     #[serde(default)]
     pub allow_trash: bool,
+    pub allow_unread_attachments_for_folders: Vec<String>,
     /// Business folders mail may be filed into.
     pub folders: Vec<String>,
     /// `content_class` values whose mail may be archived or filed. This scope always applies, also when the scorer
@@ -1130,6 +1171,7 @@ impl Default for AutoMove {
             folders: vec![],
             classes: vec!["merchant_promotion".into()],
             allow_trash: false,
+            allow_unread_attachments_for_folders: vec![],
             require_seen: true,
             score_low: 0.3,
             score_high: 0.7,

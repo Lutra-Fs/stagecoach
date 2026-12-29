@@ -167,12 +167,16 @@ async fn an_outstanding_form_can_decline_a_pending_item_after_set_closure() {
         &owner,
     )
     .unwrap();
+    // A CLI undo stops at the uncertain later send while closing the set, leaving the
+    // earlier pending item un-discarded so the outstanding form decline path is exercised.
+    let mut cli_undo = stagecoach_mcp::core::Ctx::for_cli();
+    cli_undo.subject = owner.subject.clone();
     let undo = core
         .act(
             stagecoach_mcp::registry::ActInput::Undo {
                 set_id: owner.set_id.clone(),
             },
-            &ctx(),
+            &cli_undo,
         )
         .unwrap();
     assert_eq!(undo["incomplete"], true);

@@ -63,6 +63,7 @@ pub fn config(jwks_url: String) -> Config {
         resource: "https://mail.example/mcp".into(),
         allowed_hosts: vec!["mail.example".into()],
         allowed_subjects: vec!["owner".into()],
+        confirmation_ttl_seconds: stagecoach_mcp::config::DEFAULT_CONFIRMATION_TTL,
     }
 }
 pub async fn jwks_server() -> (String, Arc<Mutex<Value>>, Arc<AtomicUsize>) {

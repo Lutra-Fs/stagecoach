@@ -25,6 +25,14 @@ pub struct Mover<'a> {
     pub mail: &'a dyn MailBackend,
     pub store: &'a dyn Store,
     allowed: HashSet<String>,
+    /// Whether flagged mail may leave Inbox. Off for every automated caller: a flagged
+    /// mail is the person's, and sync and watch never touch it. An explicit human request
+    /// (the MCP `act` moves and their undo) turns it on for one mover.
+    flagged: bool,
+    /// Whether `undo_batch` stops at the first move it cannot reverse. The default keeps
+    /// the rest untouched; a resilient undo reverses every independent move and journals
+    /// each refusal instead.
+    resilient_undo: bool,
     set_id: Option<&'a str>,
     label: Option<&'a str>,
 }
@@ -57,9 +65,33 @@ impl<'a> Mover<'a> {
             mail,
             store,
             allowed,
+            flagged: false,
+            resilient_undo: false,
             set_id: None,
             label: None,
         }
+    }
+
+    /// Let this mover take flagged mail out of Inbox. Only for a move a person asked for
+    /// by key; never for sync, watch or any rule-driven caller.
+    pub fn allow_flagged(mut self, yes: bool) -> Self {
+        self.flagged = yes;
+        self
+    }
+
+    /// Let this mover undo every independent move even after one is refused, instead of
+    /// stopping at the first failure and leaving the rest untouched.
+    pub fn resilient_undo(mut self, yes: bool) -> Self {
+        self.resilient_undo = yes;
+        self
+    }
+
+    /// Allow further destination and source folders on top of the standard and configured
+    /// ones. The caller has checked they exist on the server (the MCP `act` moves accept any
+    /// real folder a person names); the allowlist itself stays strict for automation.
+    pub fn also_allow(mut self, folders: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.allowed.extend(folders.into_iter().map(Into::into));
+        self
     }
 
     pub fn with_set(mut self, set_id: Option<&'a str>, label: Option<&'a str>) -> Self {
@@ -76,7 +108,7 @@ impl<'a> Mover<'a> {
         via: &str,
     ) -> Result<MoveOutcome, MoveError> {
         let guard = OpLockGuard::acquire(self.store)?;
-        self.move_locked(&guard, key, from, to, via, None)
+        self.move_locked(&guard, key, from, to, via, None, true)
     }
 
     /// Authorize under the same lock as the intent, mutation and verification.
@@ -92,15 +124,8 @@ impl<'a> Mover<'a> {
     ) -> Result<MoveOutcome, E> {
         let guard = OpLockGuard::acquire(self.store).map_err(MoveError::from)?;
         Self::require_reconciled(&guard)?;
-        if !self.allowed.contains(from) || !self.allowed.contains(to) {
-            return Ok(self.reject(
-                &guard,
-                key,
-                from,
-                to,
-                via,
-                "folder is not allowed; configure it before moving mail",
-            )?);
+        if !self.folder_allowed(from) || !self.folder_allowed(to) {
+            return Ok(self.reject(&guard, key, from, to, via, NOT_ALLOWED)?);
         }
         if from == to {
             return Ok(self.reject(
@@ -183,6 +208,7 @@ impl<'a> Mover<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn move_locked(
         &self,
         store: &OpLockGuard<'_>,
@@ -191,13 +217,23 @@ impl<'a> Mover<'a> {
         to: &str,
         via: &str,
         reverses: Option<i64>,
+        check_allowlist: bool,
     ) -> Result<MoveOutcome, MoveError> {
-        match self.prepare(store, key, from, to, via)? {
+        match self.prepare(store, key, from, to, via, check_allowlist)? {
             Prepared::Ready(at) => self.execute(store, key, &at, to, via, reverses),
             Prepared::Rejected(outcome) => Ok(outcome),
         }
     }
 
+    /// Whether a forward move may use this folder: standard, configured, or explicitly
+    /// allowed for this mover. An undo does not consult this: see `prepare`.
+    pub(super) fn folder_allowed(&self, folder: &str) -> bool {
+        self.allowed.contains(folder)
+    }
+
+    /// `check_allowlist` is false only for the reversal of an executed move: its folders
+    /// were real when it ran, and the mail goes back where it came from. A folder that has
+    /// since vanished fails at the backend and is journaled like any refusal.
     fn prepare(
         &self,
         store: &OpLockGuard<'_>,
@@ -205,14 +241,15 @@ impl<'a> Mover<'a> {
         from: &str,
         to: &str,
         via: &str,
+        check_allowlist: bool,
     ) -> Result<Prepared, MoveError> {
         Self::require_reconciled(store)?;
         let reject = |reason| {
             self.reject(store, key, from, to, via, reason)
                 .map(Prepared::Rejected)
         };
-        if !self.allowed.contains(from) || !self.allowed.contains(to) {
-            return reject("folder is not allowed; configure it before moving mail");
+        if check_allowlist && (!self.folder_allowed(from) || !self.folder_allowed(to)) {
+            return reject(NOT_ALLOWED);
         }
         if from == to {
             return reject("source and destination are the same");
@@ -220,8 +257,8 @@ impl<'a> Mover<'a> {
         let Some(envelope) = self.mail.find_envelope(from, key)? else {
             return reject("mail is absent from the planned source; refresh the plan");
         };
-        if from == INBOX && envelope.flagged {
-            return reject("flagged mail must stay in Inbox");
+        if from == INBOX && envelope.flagged && !self.flagged {
+            return reject(FLAGGED);
         }
         // A duplicate durable key in the destination cannot prove that this copy moved.
         if self.mail.find(to, key)?.is_some() {
@@ -397,6 +434,10 @@ impl<'a> Mover<'a> {
             &original.from,
             via,
             Some(move_id),
+            false,
         )
     }
 }
+
+pub(super) const NOT_ALLOWED: &str = "folder is not allowed; configure it before moving mail";
+pub(super) const FLAGGED: &str = "flagged mail must stay in Inbox";

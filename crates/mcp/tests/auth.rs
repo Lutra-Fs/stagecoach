@@ -167,6 +167,110 @@ async fn es256_is_supported_and_scalar_audience_is_valid() {
         .unwrap();
 }
 
+/// Every asymmetric algorithm an authorization server signs with is accepted, each with
+/// the key checks kept: the JWK must match the token's algorithm, family and curve, and the
+/// claims must still name this issuer, audience and an allowed subject.
+#[tokio::test]
+async fn every_asymmetric_algorithm_verifies_with_matching_keys_only() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+    use p384::{
+        elliptic_curve::{sec1::ToSec1Point, Generate},
+        pkcs8::{EncodePrivateKey, LineEnding},
+        SecretKey,
+    };
+    use rsa::traits::PublicKeyParts;
+    use serde_json::Value;
+    let (url, keys, _) = jwks_server().await;
+    let verifier = JwtVerifier::new(&config(url)).unwrap();
+    let pem = common::key().to_pkcs8_pem(LineEnding::LF).unwrap();
+    let rsa = EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+    let p384 = SecretKey::generate();
+    let point = p384.public_key().to_sec1_point(false);
+    let ec =
+        EncodingKey::from_ec_pem(p384.to_pkcs8_pem(LineEnding::LF).unwrap().as_bytes()).unwrap();
+    let mut seed = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
+    let ed = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let okp = EncodingKey::from_ed_der(ed.to_pkcs8_der().unwrap().as_bytes());
+    let n = URL_SAFE_NO_PAD.encode(common::key().n().to_be_bytes_trimmed_vartime());
+    let e = URL_SAFE_NO_PAD.encode(common::key().e().to_be_bytes_trimmed_vartime());
+    let families: [(Algorithm, &str, Value, &EncodingKey); 3] = [
+        (
+            Algorithm::RS512,
+            "rsa",
+            json!({"kty":"RSA", "kid":"rsa", "use":"sig", "n":n, "e":e}),
+            &rsa,
+        ),
+        (
+            Algorithm::ES384,
+            "p384",
+            json!({"kty":"EC", "crv":"P-384", "kid":"p384", "use":"sig",
+                   "x":URL_SAFE_NO_PAD.encode(point.x().unwrap()),
+                   "y":URL_SAFE_NO_PAD.encode(point.y().unwrap())}),
+            &ec,
+        ),
+        (
+            Algorithm::EdDSA,
+            "ed",
+            json!({"kty":"OKP", "crv":"Ed25519", "kid":"ed", "use":"sig",
+                   "x":URL_SAFE_NO_PAD.encode(ed.verifying_key().to_bytes())}),
+            &okp,
+        ),
+    ];
+    for (family, kid, jwk, key) in &families {
+        *keys.lock().unwrap() = json!({"keys":[jwk.clone()]});
+        for algorithm in [
+            Algorithm::RS256,
+            Algorithm::RS384,
+            Algorithm::RS512,
+            Algorithm::PS256,
+            Algorithm::PS384,
+            Algorithm::PS512,
+        ] {
+            if algorithm.family() != family.family() {
+                continue;
+            }
+            let mut header = Header::new(algorithm);
+            header.kid = Some(kid.to_string());
+            let token = jsonwebtoken::encode(&header, &claims(), key).unwrap();
+            assert_eq!(
+                verifier.subject(&token).await.unwrap(),
+                "owner",
+                "{algorithm:?}"
+            );
+            // The claim checks are unchanged: a wrong audience is still refused.
+            let mut wrong = claims();
+            wrong["aud"] = json!("https://other.example/mcp");
+            let token = jsonwebtoken::encode(&header, &wrong, key).unwrap();
+            assert!(verifier.subject(&token).await.is_err(), "{algorithm:?}");
+        }
+    }
+    // A JWK restricted to one algorithm refuses a token signed with another of the same
+    // family, and a curve key refuses the algorithm of another curve.
+    // (Fresh kids: the verifier caches the keys it fetched for the ones above.)
+    *keys.lock().unwrap() = json!({"keys":[{
+        "kty":"RSA", "kid":"rsa-restricted", "alg":"RS256", "use":"sig", "n":n, "e":e}]});
+    let mut header = Header::new(Algorithm::RS512);
+    header.kid = Some("rsa-restricted".into());
+    let token = jsonwebtoken::encode(&header, &claims(), &rsa).unwrap();
+    assert!(verifier.subject(&token).await.is_err());
+    *keys.lock().unwrap() = json!({"keys":[{
+        "kty":"EC", "crv":"P-384", "kid":"p384-restricted", "alg":"ES256", "use":"sig",
+        "x":URL_SAFE_NO_PAD.encode(point.x().unwrap()),
+        "y":URL_SAFE_NO_PAD.encode(point.y().unwrap())}]});
+    let mut header = Header::new(Algorithm::ES384);
+    header.kid = Some("p384-restricted".into());
+    let token = jsonwebtoken::encode(&header, &claims(), &ec).unwrap();
+    assert!(verifier.subject(&token).await.is_err());
+    // A key of another family entirely cannot verify a token, whatever its JWK says.
+    *keys.lock().unwrap() = json!({"keys":[{
+        "kty":"OKP", "crv":"Ed25519", "kid":"ed-rsa-token", "use":"sig",
+        "x":URL_SAFE_NO_PAD.encode(ed.verifying_key().to_bytes())}]});
+    let token = common::token("ed-rsa-token", &claims());
+    assert!(verifier.subject(&token).await.is_err());
+}
+
 #[tokio::test]
 async fn absent_keys_are_coalesced_without_blocking_cached_tokens() {
     use std::sync::{atomic::AtomicUsize, Arc};

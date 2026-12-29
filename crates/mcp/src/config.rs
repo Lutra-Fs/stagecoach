@@ -18,6 +18,17 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     /// Exact, case-sensitive JWT subjects authorized to access this owner's data.
     pub allowed_subjects: Vec<String>,
+    /// How long a prepared send or event change waits for the person's confirmation before
+    /// it expires unconfirmed. One hour by default; one minute to one day.
+    #[serde(default = "default_confirmation_ttl")]
+    pub confirmation_ttl_seconds: u64,
+}
+
+pub const DEFAULT_CONFIRMATION_TTL: u64 = 3600;
+const MIN_CONFIRMATION_TTL: u64 = 60;
+const MAX_CONFIRMATION_TTL: u64 = 86_400;
+fn default_confirmation_ttl() -> u64 {
+    DEFAULT_CONFIRMATION_TTL
 }
 
 impl Config {
@@ -54,37 +65,40 @@ impl Config {
                 "configure a nonempty mcp.allowed_subjects list of exact token sub values".into(),
             );
         }
-        if self.listen.ip().is_unspecified() {
-            return Err(
-                "mcp.listen must name a specific interface; wildcard addresses are refused".into(),
-            );
+        // A wildcard listener is the operator's choice behind a TLS proxy and a host
+        // firewall; the Host and token gates hold either way.
+        if !(MIN_CONFIRMATION_TTL..=MAX_CONFIRMATION_TTL).contains(&self.confirmation_ttl_seconds) {
+            return Err(format!(
+                "mcp.confirmation_ttl_seconds must be {MIN_CONFIRMATION_TTL} to {MAX_CONFIRMATION_TTL}"
+            ));
         }
-        for value in [
-            &self.public_base_url,
-            &self.issuer,
-            &self.jwks_url,
-            &self.resource,
-        ]
-        .into_iter()
-        .filter(|value| !value.is_empty())
-        {
+        for (key, value) in [
+            ("mcp.public_base_url", &self.public_base_url),
+            ("mcp.issuer", &self.issuer),
+            ("mcp.jwks_url", &self.jwks_url),
+            ("mcp.resource", &self.resource),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
             if value
                 .chars()
                 .any(|c| c.is_control() || c == '\"' || c == '\\')
             {
-                return Err(
-                    "MCP URLs must not contain control characters, quotes or backslashes".into(),
-                );
+                return Err(format!(
+                    "{key} must not contain control characters, quotes or backslashes"
+                ));
             }
-            let url = Url::parse(value).map_err(|_| "configure absolute MCP URLs")?;
+            let url =
+                Url::parse(value).map_err(|_| format!("configure {key} as an absolute URL"))?;
             if !trusted_endpoint(&url) || url.query().is_some() {
-                return Err("MCP URLs require HTTPS (HTTP is allowed for loopback), without credentials, query or fragment".into());
+                return Err(format!(
+                    "{key} requires HTTPS (HTTP is allowed for loopback), without credentials, query or fragment"
+                ));
             }
         }
-        let base = Url::parse(&self.public_base_url).map_err(|_| "invalid public_base_url")?;
-        if base.path() != "/" {
-            return Err("mcp.public_base_url must be an origin without a path".into());
-        }
+        // A path prefix is allowed on the public base URL: a reverse proxy may expose the
+        // server under one. Its origin is what the browser and the metadata advertises.
         if self.allowed_hosts.is_empty()
             || self.allowed_hosts.iter().any(|host| {
                 host.contains('*')

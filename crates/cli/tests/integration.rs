@@ -745,7 +745,7 @@ impl MailBackend for CountedMail {
         self.record(format!("move:{}", at.id), || self.inner.move_mail(at, to))
     }
     fn folders(&self) -> Result<Vec<String>, BackendError> {
-        panic!("unexpected folder query")
+        self.inner.folders()
     }
 }
 struct LowScorer;
@@ -1531,6 +1531,8 @@ fn repaired_imap_read_retries_the_same_sent_page() {
     let r = store.matters().unwrap().pop().unwrap();
     assert!(r.question.is_some());
     assert_eq!(r.matter.mails[1].key.0, "garden-1@example.test");
+    let calls = server.state().calls.join("\n");
+    assert!(calls.contains("BODY.PEEK[HEADER]") && !calls.contains("BODY.PEEK[]"));
 }
 
 fn matter_calendar() -> stagecoach_caldav::testing::FakeCalendar {
@@ -2273,7 +2275,7 @@ fn event_only_sync_creates_all_events_in_one_dedicated_event_set() {
 }
 
 #[test]
-fn event_intake_caches_calendar_and_uids_across_pending_mails() {
+fn event_intake_caches_calendar_and_targets_small_uid_queries() {
     let mails: Vec<_> = (1..=3).map(message).collect();
     let mail = FakeMail::new(mails.clone());
     let store = SqliteStore::in_memory().unwrap();
@@ -2352,7 +2354,7 @@ fn event_intake_caches_calendar_and_uids_across_pending_mails() {
     .unwrap();
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(cal.calendar_reads.get(), 1);
-    assert_eq!(cal.event_uid_reads.borrow().as_slice(), ["Tasks"]);
+    assert!(cal.event_uid_reads.borrow().is_empty());
     // 1 pre-existing remote event + 5 newly created (1 duplicate remote UID skipped).
     assert_eq!(cal.events.borrow().len(), 6);
     assert_eq!(report.matter_plan.len(), 5);
@@ -2489,6 +2491,9 @@ fn event_intake_skips_backend_without_valid_candidates_and_retries_transient_err
             calendar: &str,
             uid: &str,
         ) -> Result<bool, calendar::CalendarError> {
+            if self.fail_first_uids.replace(false) {
+                return Err(calendar::CalendarError::Service("transient uids".into()));
+            }
             self.inner.has_event_uid(calendar, uid)
         }
         fn event_uids(
@@ -2610,12 +2615,12 @@ fn event_intake_skips_backend_without_valid_candidates_and_retries_transient_err
         &mut flaky_report,
     )
     .unwrap();
-    // Mail 1 deferred on transient calendars(), mail 2 deferred on transient event_uids(),
+    // Mail 1 deferred on transient calendars(), mail 2 deferred on transient has_event_uid(),
     // mail 3 succeeded after retrying and caching both.
     assert_eq!(flaky_report.errors.len(), 2);
     assert_eq!(flaky.inner.events.borrow().len(), 1);
     assert_eq!(flaky.inner.calendar_reads.get(), 1);
-    assert_eq!(flaky.inner.event_uid_reads.borrow().as_slice(), ["Tasks"]);
+    assert!(flaky.inner.event_uid_reads.borrow().is_empty());
     assert_eq!(store.matter_inputs().unwrap().len(), 2);
 }
 

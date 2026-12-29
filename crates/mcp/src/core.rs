@@ -41,6 +41,13 @@ impl Ctx {
             Origin::Mcp => "mcp",
         }
     }
+    /// Whether the call comes through the MCP surface. Its moves are a person's explicit
+    /// requests by key: they may take flagged mail, reach any real folder, and their undo
+    /// walk reverses every independent item. The terminal `undo` keeps the stricter rules
+    /// automation lives by, and its walk stops at the first item it cannot settle.
+    pub(crate) fn is_mcp(&self) -> bool {
+        matches!(self.origin, Origin::Mcp)
+    }
 }
 pub struct Core {
     output_scope: String,
@@ -105,14 +112,42 @@ impl Core {
             &dyn stagecoach_types::calendar::CalendarBackend,
         ) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.with_mail(|mail| {
+            let calendar = self
+                .calendar
+                .as_ref()
+                .ok_or("missing calendar")?
+                .lock()
+                .map_err(|_| "calendar lock poisoned")?;
+            f(mail, calendar.as_ref())
+        })
+    }
+
+    /// Hold only the mail backend, for a step that reads or moves mail and needs no
+    /// calendar. Same lock as `with_backends`, so it never contends with it out of order.
+    pub fn with_mail<T>(
+        &self,
+        f: impl FnOnce(&dyn MailBackend) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mail = self.mail.lock().map_err(|_| "mail lock poisoned")?;
+        f(mail.as_ref())
+    }
+
+    /// Hold only the calendar backend, for a step that needs no mail. It sits after mail
+    /// in the global lock order (`Core::mail`, then `Core::calendar`, then the operation
+    /// lock), so holding it alone is always safe. (The builder that installs the backend
+    /// keeps the shorter name `with_calendar`.)
+    pub fn with_calendar_backend<T>(
+        &self,
+        f: impl FnOnce(&dyn stagecoach_types::calendar::CalendarBackend) -> Result<T, String>,
+    ) -> Result<T, String> {
         let calendar = self
             .calendar
             .as_ref()
             .ok_or("missing calendar")?
             .lock()
             .map_err(|_| "calendar lock poisoned")?;
-        f(mail.as_ref(), calendar.as_ref())
+        f(calendar.as_ref())
     }
 
     pub fn output_scope(&self, subject: &str) -> String {
@@ -208,8 +243,12 @@ impl Core {
             &input,
         )
     }
+    /// Search one folder, or without `folder` the folders a person files mail across:
+    /// Inbox, Archive, Sent and the configured ones, deduplicated. Every folder is searched,
+    /// each capped at the page and its lookahead (never more than a page needs), and the
+    /// rows are merged newest first, so a later cursor sees the same order as the first.
     pub fn search(&self, input: SearchInput) -> Result<SearchOutput, FunctionError> {
-        if !(1..=100).contains(&input.limit) || input.folder.trim().is_empty() {
+        if !(1..=500).contains(&input.limit) {
             return Err(FunctionError::InvalidArguments);
         }
         let offset = offset(input.cursor.as_deref())?;
@@ -217,9 +256,37 @@ impl Core {
             .checked_add(input.limit + 1)
             .filter(|n| *n <= 10000)
             .ok_or(FunctionError::InvalidArguments)?;
+        let mut folders: Vec<String> = Vec::new();
+        for folder in input
+            .folder
+            .iter()
+            .map(String::as_str)
+            .chain(SEARCH_FOLDERS.iter().copied())
+            .chain(self.folders.iter().map(String::as_str))
+            .map(str::trim)
+            .filter(|folder| !folder.is_empty())
+        {
+            if !folders.iter().any(|known| known == folder) {
+                folders.push(folder.to_owned());
+            }
+            if input.folder.is_some() {
+                break;
+            }
+        }
+        if folders.is_empty() {
+            return Err(FunctionError::InvalidArguments);
+        }
         let rows = {
             let mail = failed(self.mail.lock())?;
-            failed(mail.search(&input.folder, &input.query, count))?
+            let mut rows = Vec::new();
+            for folder in &folders {
+                rows.extend(failed(mail.search(folder, &input.query, count))?);
+            }
+            // Stable: rows of one folder keep the backend's order, unknown dates go last.
+            rows.sort_by(|a, b| {
+                stagecoach_sync::time::epoch(&b.date).cmp(&stagecoach_sync::time::epoch(&a.date))
+            });
+            rows
         };
         let more = rows.len() > offset + input.limit;
         let output = SearchOutput {
@@ -438,18 +505,37 @@ impl Core {
     /// Complete the unique open copy of a matter. The write runs under the locks in their
     /// global order (`Core::mail`, `Core::calendar`, then the store's operation lock); all
     /// three are released before the receipt is read, which takes only what it needs.
+    /// `Core::mail` is held only when SQLite holds open move intents to reconcile: a
+    /// watcher finishing a to-do does not wait for an unrelated mail read.
     pub fn complete_matter_uid(&self, uid: &str, ctx: &Ctx) -> Result<ChangeSet, String> {
         let backend = self
             .calendar
             .as_ref()
             .ok_or(FunctionError::CalendarUnavailable.to_string())?;
-        // Follow the global lock order: Core::mail -> Core::calendar -> OpLockGuard -> SqliteStore::db.
-        let mail = failed(self.mail.lock()).map_err(|e| e.to_string())?;
+        // SQLite first: the mail backend is needed only to reconcile open move intents.
+        let open = failed(self.store.open_intents()).map_err(|e| e.to_string())?;
+        let mail = if open.is_empty() {
+            None
+        } else {
+            Some(failed(self.mail.lock()).map_err(|e| e.to_string())?)
+        };
         let store = &*self.store;
         let backend = backend
             .lock()
             .map_err(|_| FunctionError::CalendarFailed.to_string())?;
         let guard = core::OpLockGuard::acquire(store).map_err(|e| e.to_string())?;
+        // An intent can only be open while its mover holds this lock or after a crash, so
+        // the truth is read again under it: an intent that appeared since the first read
+        // needs the mail backend, and the next call will take it.
+        let open = guard.open_intents().map_err(|e| e.to_string())?;
+        if !open.is_empty() {
+            let mail = mail
+                .as_deref()
+                .ok_or("pending moves need reconciliation; retry the completion")?;
+            check_reconciliation(Mover::reconcile_locked(&**mail, &guard))
+                .map_err(|e| e.to_string())?;
+        }
+        drop(mail);
         let target = stagecoach_matters::live::completion_target(
             uid,
             &**backend,
@@ -465,9 +551,6 @@ impl Core {
                 .revision
                 .ok_or("missing revision; refresh the to-do")?,
         };
-        check_reconciliation(Mover::reconcile_locked(&**mail, &guard))
-            .map_err(|e| e.to_string())?;
-        drop(mail);
         let output = crate::calendar::complete_locked(&**backend, &guard, input, ctx)
             .map_err(|e| e.to_string())?;
         drop(guard);
@@ -482,12 +565,13 @@ impl Core {
         let mut incomplete = false;
         let mut memory_pending = false;
         let mut reasons = std::collections::BTreeMap::new();
-        // An undo walk's own words: where it stopped (naming the set that holds the
-        // blocking item) and what could not be taken back. This call only; never stored.
-        let mut stops: Vec<(String, String)> = Vec::new();
+        // The sets an undo walk left items in (it names the set that holds them) and what
+        // could not be taken back. This call only; never stored.
+        let mut stops: Vec<String> = Vec::new();
         let mut irreversible: Vec<String> = Vec::new();
         let mut undo_note = String::new();
         let mut undo_stop: Option<String> = None;
+        let mut walked_blocks: Vec<String> = Vec::new();
         // A pending event review is resolved by this call: its event exists, or its mail was filed.
         let mut event_created: Option<core::MailKey> = None;
         let mut snapshots = FolderSnapshots::default();
@@ -698,11 +782,12 @@ impl Core {
                     &set_id,
                     ctx,
                 )?;
-                // An irreversible item does not stop the walk, but the call is still
-                // incomplete: something in this set could not be taken back.
-                incomplete |= walked.stop.is_some() || !walked.irreversible.is_empty();
-                if let Some(stop) = walked.stop {
-                    stops.push((stop, set_id));
+                // An item the walk could not settle, or an irreversible one, leaves the
+                // call incomplete: something in this set was not taken back.
+                incomplete |= !walked.blocked.is_empty() || !walked.irreversible.is_empty();
+                if !walked.blocked.is_empty() {
+                    walked_blocks = walked.blocked;
+                    stops.push(set_id);
                 }
                 irreversible.extend(walked.irreversible);
             }
@@ -727,24 +812,31 @@ impl Core {
                     target,
                     ctx,
                 )?;
-                incomplete |= outcome.walk.stop.is_some() || !outcome.walk.irreversible.is_empty();
-                if let Some(stop) = outcome.walk.stop {
-                    stops.push((stop, outcome.set_id.unwrap_or_else(|| ctx.set_id.clone())));
+                incomplete |=
+                    !outcome.walk.blocked.is_empty() || !outcome.walk.irreversible.is_empty();
+                if !outcome.walk.blocked.is_empty() {
+                    walked_blocks = outcome.walk.blocked;
+                    stops.push(outcome.set_id.unwrap_or_else(|| ctx.set_id.clone()));
                 }
                 irreversible.extend(outcome.walk.irreversible);
             }
         }
-        // The walk's stop names the set that holds the blocking item, because this call's
-        // own set may hold no rows at all: an unverified item stops the walk before any
-        // reversal is written. The set id is also carried as an identity (`undo_stop`), so
-        // it survives even when the prose around it is clipped.
+        // The walk's words name the set that holds the unsettled items, because this call's
+        // own set may hold no rows at all: an item that cannot be settled gets no reversal.
+        // The set id is also carried as an identity (`undo_stop`), so it survives even when
+        // the prose around it is clipped.
         if !stops.is_empty() || !irreversible.is_empty() {
             let mut parts = irreversible;
-            parts.extend(stops.iter().map(|(stop, set)| {
-                format!("{stop} in change set {set}; inspect changes({{set_id:{set:?}}})")
-            }));
+            // Everything the walk left in that set is said in one sentence: the set is
+            // named once, and its id travels separately as `undo_stop`.
+            if let Some(set) = stops.first() {
+                parts.push(format!(
+                    "{} in change set {set}; inspect changes({{set_id:{set:?}}})",
+                    walked_blocks.join("; ")
+                ));
+            }
             undo_note = parts.join("; ");
-            undo_stop = stops.first().map(|(_, set)| set.clone());
+            undo_stop = stops.first().cloned();
         }
         let mut result =
             change_set_with_snapshots(&self.mail, store, &ctx.set_id, &ctx.subject, snapshots)?;
@@ -780,6 +872,9 @@ impl Core {
         Ok(result)
     }
 }
+/// The folders searched when `search` names none, before the configured ones.
+const SEARCH_FOLDERS: [&str; 3] = [core::INBOX, core::ARCHIVE, "Sent"];
+
 fn offset(cursor: Option<&str>) -> Result<usize, FunctionError> {
     cursor
         .map(str::parse)
@@ -814,6 +909,36 @@ impl FolderSnapshots {
             .is_some_and(|keys| keys.contains(key)))
     }
 }
+/// The folders among `named` that are neither standard nor configured but exist on the
+/// server, so an explicit move may use them. A folder the server does not list stays
+/// unallowed and the mover refuses it; a folder listing that fails allows nothing extra.
+fn real_folders(
+    mail: &dyn MailBackend,
+    configured: &[String],
+    named: [Option<&str>; 2],
+) -> Vec<String> {
+    let unknown: Vec<&str> = named
+        .into_iter()
+        .flatten()
+        .filter(|folder| {
+            ![core::INBOX, core::ARCHIVE, core::TRASH].contains(folder)
+                && !configured.iter().any(|known| known == folder)
+        })
+        .collect();
+    if unknown.is_empty() {
+        return Vec::new();
+    }
+    mail.folders()
+        .map(|live| {
+            unknown
+                .into_iter()
+                .filter(|folder| live.iter().any(|name| name == folder))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// What a batch move runs with: the mail backend, already borrowed under `Core::mail` for the
 /// whole batch by the caller, and the store, which is thread-safe and needs no guard here
 /// (`OpLockGuard` is for the writes that must hold the operation lock end to end).
@@ -844,7 +969,12 @@ fn move_batch(
         return Err(FunctionError::InvalidArguments);
     }
     let mail_keys: Vec<_> = keys.into_iter().map(core::MailKey).collect();
-    let mover = Mover::new(mail, store, folders.iter().cloned()).with_set(Some(&ctx.set_id), None);
+    let mover = Mover::new(mail, store, folders.iter().cloned())
+        // A person's explicit move by key: flagged mail may leave Inbox, and a folder that
+        // is real on the server may be used without being configured first.
+        .allow_flagged(true)
+        .also_allow(real_folders(mail, folders, [Some(from), Some(to)]))
+        .with_set(Some(&ctx.set_id), None);
     let batch_outcome = match mover.move_batch_labeled(
         &mail_keys,
         from,

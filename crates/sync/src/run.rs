@@ -556,7 +556,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                     let verdict = Verdict {
                         score: None,
                         key: mail.key.clone(),
-                        body: unjudgeable(error, previous.map(|v| &v.body), cfg.now),
+                        body: unjudgeable(error, previous.map(|v| &v.body), cfg.now, true),
                         model: model.clone(),
                         policy: policy.clone(),
                         at: cfg.now,
@@ -565,10 +565,17 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                         let _guard = deps.store.lock().map_err(|e| e.to_string())?;
                         let current = deps.store.verdict(&mail.key).map_err(|e| e.to_string())?;
                         if current.as_ref() != verdicts.get(&mail.key) {
-                            return Err(format!(
-                                "verdict changed while reading {}; result discarded; rerun sync",
-                                mail.key.0
-                            ));
+                            report.failures -= 1;
+                            report.unjudgeable -= 1;
+                            // Adopt the winner and its review protection for the final plan.
+                            if let Some(winner) = current {
+                                verdicts.insert(mail.key.clone(), winner);
+                            } else {
+                                verdicts.remove(&mail.key);
+                            }
+                            reviewed =
+                                crate::reviews::pending(deps.store).map_err(|e| e.to_string())?;
+                            continue;
                         }
                         deps.store
                             .publish_judgment(&verdict, None)
@@ -657,7 +664,7 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                         .filter(|v| v.policy == policy && v.model == model);
                     (
                         false,
-                        unjudgeable(error, previous.map(|v| &v.body), cfg.now),
+                        unjudgeable(error, previous.map(|v| &v.body), cfg.now, false),
                     )
                 }
                 PersistOutcome::Judged(body) => {
@@ -731,10 +738,18 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 let _guard = deps.store.lock().map_err(|e| e.to_string())?;
                 let current = deps.store.verdict(&mail.key).map_err(|e| e.to_string())?;
                 if current.as_ref() != verdicts.get(&mail.key) {
-                    return Err(format!(
-                        "verdict changed while classifying {}; result discarded; rerun sync",
-                        mail.key.0
-                    ));
+                    if matches!(verdict.body, VerdictBody::Unjudgeable { .. }) {
+                        report.failures -= 1;
+                        report.unjudgeable -= 1;
+                    }
+                    // Adopt the winner and its review protection for the final plan.
+                    if let Some(winner) = current {
+                        verdicts.insert(mail.key.clone(), winner);
+                    } else {
+                        verdicts.remove(&mail.key);
+                    }
+                    reviewed = crate::reviews::pending(deps.store).map_err(|e| e.to_string())?;
+                    continue;
                 }
                 if retry {
                     deps.store.put_verdict(&verdict)
@@ -941,7 +956,21 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                     }
                     *unread
                 } else {
-                    read_at(deps.mail, envelope, &mut report.timings.read)?.has_unread_attachments()
+                    match verdicts.get(key) {
+                        Some(Verdict {
+                            key: stored,
+                            body:
+                                VerdictBody::Judged {
+                                    attachment_unread, ..
+                                },
+                            ..
+                        }) if stored == key => *attachment_unread,
+                        _ => {
+                            return Err(
+                                BackendError::Other("missing matching judgment".into()).into()
+                            )
+                        }
+                    }
                 };
                 let current = deps.store.verdict(key)?;
                 if current.as_ref() != verdicts.get(key) {
@@ -1007,17 +1036,6 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
     Ok(())
 }
 
-fn read_at(
-    mail: &dyn MailBackend,
-    envelope: &Envelope,
-    timing: &mut Timing,
-) -> Result<Message, BackendError> {
-    let start = Instant::now();
-    let result = mail.read(&envelope.at);
-    timing.record(start);
-    verify_identity(envelope, result?)
-}
-
 fn verify_identity(envelope: &Envelope, message: Message) -> Result<Message, BackendError> {
     if message.envelope.key != envelope.key || message.envelope.at != envelope.at {
         return Err(BackendError::Other(format!(
@@ -1028,9 +1046,13 @@ fn verify_identity(envelope: &Envelope, message: Message) -> Result<Message, Bac
     Ok(message)
 }
 
-/// An unjudgeable verdict whose retry waits one day, doubling per consecutive
-/// failure under the same policy and model, capped at sixteen days.
-fn unjudgeable(error: String, previous: Option<&VerdictBody>, now: i64) -> VerdictBody {
+fn unjudgeable(
+    error: String,
+    previous: Option<&VerdictBody>,
+    now: i64,
+    unreadable: bool,
+) -> VerdictBody {
+    let deterministic = unreadable || error.contains("model context limit");
     let count = match previous {
         Some(VerdictBody::Unjudgeable { fail_count, .. }) => fail_count.saturating_add(1),
         _ => 1,
@@ -1038,7 +1060,11 @@ fn unjudgeable(error: String, previous: Option<&VerdictBody>, now: i64) -> Verdi
     VerdictBody::Unjudgeable {
         error,
         fail_count: count,
-        retry_after: now.saturating_add(86400 * (1_i64 << count.saturating_sub(1).min(4))),
+        retry_after: now.saturating_add(if deterministic {
+            86400 * (1_i64 << count.saturating_sub(1).min(4))
+        } else {
+            (1800 * (1_i64 << count.saturating_sub(1).min(6))).min(86400)
+        }),
     }
 }
 

@@ -1,4 +1,34 @@
-use jsonwebtoken::{decode, decode_header, jwk::JwkSet, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{
+    decode, decode_header, jwk::JwkSet, Algorithm, AlgorithmFamily, DecodingKey, Validation,
+};
+
+/// The JOSE name of an algorithm, as a JWK's `alg` restriction spells it.
+fn algorithm_name(algorithm: Algorithm) -> &'static str {
+    match algorithm {
+        Algorithm::HS256 => "HS256",
+        Algorithm::HS384 => "HS384",
+        Algorithm::HS512 => "HS512",
+        Algorithm::ES256 => "ES256",
+        Algorithm::ES384 => "ES384",
+        Algorithm::RS256 => "RS256",
+        Algorithm::RS384 => "RS384",
+        Algorithm::RS512 => "RS512",
+        Algorithm::PS256 => "PS256",
+        Algorithm::PS384 => "PS384",
+        Algorithm::PS512 => "PS512",
+        Algorithm::EdDSA => "EdDSA",
+        _ => "",
+    }
+}
+/// The curve an algorithm verifies with, for the key types that have one.
+fn curve(algorithm: Algorithm) -> Option<&'static str> {
+    match algorithm {
+        Algorithm::ES256 => Some("P-256"),
+        Algorithm::ES384 => Some("P-384"),
+        Algorithm::EdDSA => Some("Ed25519"),
+        _ => None,
+    }
+}
 use std::{future::Future, pin::Pin, time::Duration};
 use tokio::{sync::Mutex, time::Instant};
 
@@ -140,7 +170,12 @@ impl JwtVerifier {
             return Err(AuthError);
         }
         let header = decode_header(token).map_err(|_| AuthError)?;
-        if !matches!(header.alg, Algorithm::RS256 | Algorithm::ES256) {
+        // Every asymmetric algorithm an authorization server commonly signs with. Never a
+        // shared-secret one: the keys come from the server's JWKS, not from configuration.
+        if !matches!(
+            header.alg.family(),
+            AlgorithmFamily::Rsa | AlgorithmFamily::Ec | AlgorithmFamily::Ed
+        ) {
             return Err(AuthError);
         }
         let kid = header
@@ -161,10 +196,7 @@ impl JwtVerifier {
         let jwk = keys.find(kid).ok_or(AuthError)?;
         // Reject a JWK restricted to a different algorithm or purpose.
         let raw = serde_json::to_value(jwk).map_err(|_| AuthError)?;
-        let algorithm = match header.alg {
-            Algorithm::RS256 => "RS256",
-            _ => "ES256",
-        };
+        let algorithm = algorithm_name(header.alg);
         if raw.get("alg").is_some_and(|v| v != algorithm)
             || raw.get("use").is_some_and(|v| v != "sig")
             || raw.get("key_ops").is_some_and(|v| {
@@ -175,6 +207,14 @@ impl JwtVerifier {
             return Err(AuthError);
         }
         let key = DecodingKey::from_jwk(jwk).map_err(|_| AuthError)?;
+        // The key must be of the family the token's algorithm verifies with, and a curve
+        // key must name the curve that algorithm uses.
+        if key.family() != header.alg.family()
+            || curve(header.alg)
+                .is_some_and(|curve| raw.get("crv").and_then(|v| v.as_str()) != Some(curve))
+        {
+            return Err(AuthError);
+        }
         let mut validation = Validation::new(header.alg);
         validation.set_issuer(&[&self.issuer]);
         validation.set_audience(&[&self.audience]);
