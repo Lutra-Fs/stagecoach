@@ -1598,25 +1598,27 @@ fn status(
             open_questions += 1;
         }
     }
+    let inbox_keys: Vec<core::MailKey> = inbox.iter().map(|e| e.key.clone()).collect();
+    let verdicts = failed(store.verdicts(&inbox_keys))?;
+    let hands_off = failed(store.hands_off_keys(&inbox_keys))?;
     for envelope in inbox {
-        let verdict = failed(store.verdict(&envelope.key))?;
+        let verdict = verdicts.get(&envelope.key);
         let decision = stagecoach_sync::rules::decide(stagecoach_sync::rules::Input {
             flagged: envelope.flagged,
             seen: envelope.seen,
-            hands_off: failed(store.is_hands_off(&envelope.key))?,
+            hands_off: hands_off.contains(&envelope.key),
             event_review: reviews.contains_key(&envelope.key),
-            verdict: verdict.as_ref().map(|v| &v.body),
+            verdict: verdict.map(|v| &v.body),
             auto_move,
             score: if scorer_enabled {
                 verdict
-                    .as_ref()
                     .and_then(|v| v.score)
                     .map_or(core::Score::Failing, core::Score::Ok)
             } else {
                 core::Score::Disabled
             },
         });
-        let body = verdict.as_ref().map(|v| &v.body);
+        let body = verdict.map(|v| &v.body);
         let review = reviews.get(&envelope.key);
         let (items, reason): (&mut Vec<StatusItem>, String) = if let Some(waiting) = review {
             (
