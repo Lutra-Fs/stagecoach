@@ -88,7 +88,13 @@ export class View {
   /** An older card than another one of the same kind: a record, not a control. */
   get stale() { return this.root.closest("[data-stale]") !== null; }
   private busy = false;
-  constructor(public root: HTMLElement, public bridge: Bridge, public data: Data) {
+  private readonly hadFocus: boolean;
+  private readonly focusTarget?: string;
+  private restored = false;
+  constructor(public root: HTMLElement, public bridge: Bridge, public data: Data, focusTarget?: string) {
+    const active = document.activeElement as HTMLElement | null;
+    this.hadFocus = !!active && root.contains(active);
+    this.focusTarget = focusTarget ?? (this.hadFocus ? active?.dataset.focusKey : undefined);
     const host = bridge.getHostContext() ?? {};
     this.locale = host.locale ?? "en";
     this.t = translator(this.locale);
@@ -96,6 +102,29 @@ export class View {
     root.replaceChildren();
     root.classList.toggle("full", this.full);
     if (data.tool_error) this.say(typeof data.tool_error === "string" ? data.tool_error : this.failed(), true);
+  }
+  /** Tag an interactive control or fallback heading with a stable focus key across redraws. */
+  focusKey<E extends HTMLElement>(node: E, key: string): E {
+    node.dataset.focusKey = key;
+    return node;
+  }
+  /** Restore keyboard focus inside this view's root if focus was owned before the redraw. */
+  restoreFocus(fallbackTarget?: string) {
+    if (this.restored || !this.hadFocus) return;
+    this.restored = true;
+    const wanted = this.focusTarget ?? fallbackTarget;
+    const target =
+      (wanted && this.findFocus(wanted)) ||
+      (fallbackTarget && fallbackTarget !== wanted ? this.findFocus(fallbackTarget) : undefined) ||
+      this.root.querySelector<HTMLElement>('h2[tabindex="-1"]') ||
+      this.root.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled), textarea:not(:disabled)");
+    target?.focus({ preventScroll: true });
+  }
+  private findFocus(key: string): HTMLElement | undefined {
+    for (const node of this.root.querySelectorAll<HTMLElement>("[data-focus-key]")) {
+      if (node.dataset.focusKey === key && !(node as HTMLButtonElement).disabled) return node;
+    }
+    return undefined;
   }
   failed() {
     return this.t("The request did not go through. Try again; if it keeps failing, ask in the conversation.");
@@ -117,8 +146,10 @@ export class View {
     parent.append(node);
     return node;
   }
-  heading(textContent: string, detail = "") {
+  heading(textContent: string, detail = "", focusKey?: string) {
     const h = this.add(this.root, "h2", textContent);
+    h.tabIndex = -1;
+    if (focusKey) this.focusKey(h, focusKey);
     if (detail) h.append(el("span", detail, "count"));
     return h;
   }
@@ -130,9 +161,10 @@ export class View {
     return this.add(parent, "div", "", "actions");
   }
   /** A button that runs one request at a time for the whole card and reports the outcome in the message line. */
-  button(parent: HTMLElement, label: string, work: () => Promise<void> | void, cls = "") {
+  button(parent: HTMLElement, label: string, work: () => Promise<void> | void, cls = "", focusKey?: string) {
     const button = this.add(parent, "button", label, cls);
     button.type = "button";
+    if (focusKey) this.focusKey(button, focusKey);
     button.onclick = async () => {
       if (this.busy || this.stale || button.disabled) return;
       this.busy = true;
@@ -164,14 +196,14 @@ export class View {
     if (data.tool_error && !data.incomplete) throw new Notice(typeof data.tool_error === "string" ? data.tool_error : this.failed());
   }
   /** A "More" button under a paged list: appends what the list's `next` call returns, then redraws. */
-  more(parent: HTMLElement, page: Data | undefined, label: string, field: string | undefined, redraw: () => void) {
+  more(parent: HTMLElement, page: Data | undefined, label: string, field: string | undefined, redraw: () => void, focusKey?: string) {
     if (!page?.next) return;
     this.button(parent, label, async () => {
       const r = await more(this.bridge, page.next, field);
       page.items = [...(page.items ?? []), ...r.rows];
       page.next = r.next;
       redraw();
-    }, "more");
+    }, "more", focusKey);
   }
   /** The inline card's way into the working view. */
   expand(parent: HTMLElement, render: () => void) {

@@ -942,3 +942,189 @@ test("row-level Undo reverses one move or calendar change without undoing the wh
   assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", change_id: 21 } });
   assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
 });
+
+async function activate(label: string) {
+  const target = button(label);
+  assert.ok(target, `no button "${label}" in: ${buttons().map((b) => b.textContent).join(" | ")}`);
+  target.focus();
+  target.click();
+  await tick();
+}
+
+test("initial render and background redraws never steal focus from outside root, and no positive tabindex exists", async () => {
+  const outside = document.createElement("button");
+  outside.textContent = "Host composer";
+  document.body.append(outside);
+  outside.focus();
+  assert.equal(document.activeElement, outside);
+
+  for (const data of [f.deckFixture, f.mailFixture, f.agendaFixture, f.pendingFixture]) {
+    await show(data);
+    assert.equal(document.activeElement, outside, "render must not steal focus from outside root");
+    for (const node of root.querySelectorAll<HTMLElement>("[tabindex]")) {
+      assert.ok(node.tabIndex <= 0, `positive tabindex=${node.tabIndex} on ${node.tagName}`);
+    }
+  }
+});
+
+test("mail deck and list transitions preserve focus without dropping to BODY", async () => {
+  await show(f.deckFixture);
+
+  // Skip advances to the next mail and focuses its primary action.
+  await activate("Skip");
+  assert.ok(root.contains(document.activeElement), "focus stays inside root after Skip");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "mail:primary");
+
+  // Switching to List and back to One at a time keeps focus on the activated toggle.
+  await activate("List");
+  assert.equal(document.activeElement?.textContent, "List");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "mail:mode:list");
+
+  await activate("One at a time");
+  assert.equal(document.activeElement?.textContent, "One at a time");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "mail:mode:deck");
+
+  // Skipping past the last mail focuses Start over; activating Start over focuses the first item's primary control.
+  await show(f.mailFixture);
+  for (let i = 0; i < 6; i++) await activate("Skip");
+  assert.equal(document.activeElement?.textContent, "Start over");
+  await activate("Start over");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "mail:primary");
+
+  // Opening a mail from the list and pressing Back returns focus to the originating subject button.
+  await activate("List");
+  answer = () => ({ structuredContent: f.readFixture });
+  await activate("A quick decision on Friday");
+  assert.ok(root.contains(document.activeElement), "focus stays inside root when reading a mail");
+  assert.notEqual(document.activeElement, document.body);
+  await activate("Back");
+  assert.equal(document.activeElement?.textContent, "A quick decision on Friday");
+
+  // More keeps focus on More while more pages exist, then moves to the first newly appended row.
+  answer = (p) => ({
+    structuredContent: {
+      view: "row",
+      value: { ...f.envelope, key: p.arguments._page, subject: `Row ${p.arguments._page}`, reason: "" },
+      shown: 1,
+      ...(p.arguments._page === "fixture-unsure"
+        ? { next: { tool: "status", args: { _page: "fixture-last" } }, truncated: true }
+        : { truncated: false }),
+    },
+  });
+  await activate("More · unsure");
+  assert.equal(document.activeElement?.textContent, "More · unsure");
+  await activate("More · unsure");
+  assert.equal(document.activeElement?.textContent, "Row fixture-last");
+});
+
+test("agenda toggles, to-do Done/Undo, More, and linked mail Back restore focus cleanly", async () => {
+  await show(f.agendaFixture);
+
+  // Day <-> Week keeps focus on the activated toggle.
+  answer = (p) => ({ structuredContent: p.arguments.view === "week" ? f.weekFixture : f.agendaFixture });
+  await activate("Week");
+  assert.equal(document.activeElement?.textContent, "Week");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "agenda:view:week");
+  await activate("Day");
+  assert.equal(document.activeElement?.textContent, "Day");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "agenda:view:day");
+
+  // Done moves focus to Undo in the same row; Undo restores focus to Done after refresh.
+  await show(f.todoFixture);
+  answer = () => ({ structuredContent: { set_id: "cal-9", incomplete: false, calendar: f.page([{ set_id: "cal-9", state: "executed", operation: "update" }]) } });
+  await activate("Done");
+  assert.equal(document.activeElement?.textContent, "Undo");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "agenda:todo:todo-1.ics");
+
+  const fresh = structuredClone(f.todoFixture);
+  fresh.todos.items[0].revision = '"r9"';
+  answer = (p) => ({ structuredContent: p.name === "agenda" ? fresh : { set_id: "cal-9", incomplete: false } });
+  await activate("Undo");
+  await tick();
+  assert.equal(document.activeElement?.textContent, "Done");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "agenda:todo:todo-1.ics");
+
+  // More keeps focus inside root even when the last page removes the More button.
+  const paged = structuredClone(f.agendaFixture);
+  paged.events.next = { tool: "agenda", args: { _page: "r:3" } };
+  await show(paged);
+  answer = () => ({
+    structuredContent: {
+      view: "row",
+      value: { id: "event-9", calendar: "Personal", title: "Late swim", start: "2026-11-16T08:00:00Z", end: "2026-11-16T09:00:00Z", attendees: [], busy: true },
+      shown: 1,
+      total: 4,
+      truncated: false,
+    },
+  });
+  await activate("More");
+  assert.ok(root.contains(document.activeElement), "focus stays inside root after More disappears");
+  assert.notEqual(document.activeElement, document.body);
+
+  // Linked mail Back returns focus to the originating event-review link.
+  await show(f.reviewFixture);
+  const label = "Your appointment on Thursday · clinic@example.test";
+  answer = () => ({ structuredContent: f.readFixture });
+  await activate(label);
+  await activate("Back");
+  assert.equal(document.activeElement?.textContent, label);
+});
+
+test("confirmation card Edit focuses textarea, Cancel/Save restore focus, and nested sections scope focus", async () => {
+  await show(f.pendingFixture);
+  await activate("Edit");
+  assert.equal(document.activeElement?.tagName, "TEXTAREA");
+
+  // Cancel restores focus to Edit.
+  answer = () => ({ structuredContent: f.pendingFixture });
+  await activate("Cancel");
+  assert.equal(document.activeElement?.textContent, "Edit");
+
+  // Save restores focus to Edit when still pending.
+  await activate("Edit");
+  const box = root.querySelector("textarea")!;
+  box.value = "Updated body.";
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, body: "Updated body." } });
+  await activate("Save");
+  assert.equal(document.activeElement?.textContent, "Edit");
+
+  // Async action does not steal focus if user moved focus outside root before resolution.
+  const outside = document.createElement("button");
+  outside.textContent = "External";
+  document.body.append(outside);
+  let resolveCall!: (v: Data) => void;
+  bridge.callServerTool = () => new Promise((r) => { resolveCall = r; });
+  await show(f.agendaFixture);
+  const weekBtn = button("Week");
+  weekBtn.focus();
+  weekBtn.click();
+  outside.focus();
+  resolveCall({ structuredContent: f.weekFixture });
+  await tick();
+  assert.equal(document.activeElement, outside, "async redraw must not steal focus moved outside root");
+
+  // Nested changes(section, ...) does not steal focus from outside its section.
+  const multi = {
+    view: "changes",
+    set_id: "set-multi",
+    incomplete: false,
+    changes: f.page([]),
+    calendar: f.page([]),
+    items: f.page([
+      { ...f.pendingFixture, pending_id: "p-1", subject: "First pending" },
+      { ...f.pendingFixture, pending_id: "p-2", subject: "Second pending" },
+    ]),
+  };
+  outside.focus();
+  await show(multi);
+  assert.equal(document.activeElement, outside);
+  const sections = [...root.querySelectorAll("section")];
+  assert.equal(sections.length, 2);
+  const firstEdit = [...sections[0].querySelectorAll("button")].find((b) => b.textContent === "Edit")!;
+  firstEdit.focus();
+  firstEdit.click();
+  await tick();
+  assert.equal(document.activeElement?.tagName, "TEXTAREA");
+  assert.ok(sections[0].contains(document.activeElement), "textarea focus is scoped to first section");
+});
+
