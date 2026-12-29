@@ -782,9 +782,12 @@ impl Store for SqliteStore {
         }
         tx.commit().map_err(err)
     }
-    fn publish_judgment_wave(&self, items: &[JudgmentWaveItem<'_>]) -> Result<()> {
+    fn publish_judgment_wave(
+        &self,
+        items: &[JudgmentWaveItem<'_>],
+    ) -> Result<Vec<stagecoach_types::WaveConflict>> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut encoded = Vec::with_capacity(items.len());
         for item in items {
@@ -799,6 +802,9 @@ impl Store for SqliteStore {
         }
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
+        let mut conflicts = Vec::new();
+        let mut published_reviews: std::collections::HashMap<&MailKey, &[EventReview]> =
+            std::collections::HashMap::new();
         {
             let mut select_verdict = tx
                 .prepare("SELECT body FROM verdicts WHERE key=? ORDER BY id DESC LIMIT 1")
@@ -815,7 +821,7 @@ impl Store for SqliteStore {
                 )
                 .map_err(err)?;
 
-            for (item, (key, body, message)) in items.iter().zip(&encoded) {
+            for (index, (item, (key, body, message))) in items.iter().zip(&encoded).enumerate() {
                 let current: Option<Verdict> = select_verdict
                     .query_row([key.as_str()], |r| r.get::<_, String>(0))
                     .optional()
@@ -823,10 +829,11 @@ impl Store for SqliteStore {
                     .map(decode)
                     .transpose()?;
                 if current.as_ref() != item.expected_verdict {
-                    return Err(err(format!(
-                        "verdict changed while {} {}; result discarded; rerun sync",
-                        item.phase, key
-                    )));
+                    conflicts.push(stagecoach_types::WaveConflict {
+                        index,
+                        winner: current,
+                    });
+                    continue;
                 }
                 if item.retry {
                     insert_verdict
@@ -842,15 +849,11 @@ impl Store for SqliteStore {
                             .execute(params![key.as_str(), message.as_str(), body.as_str()])
                             .map_err(err)?;
                     }
+                    published_reviews.insert(&item.verdict.key, item.reviews);
                 }
             }
         }
-        let non_retry_keys: std::collections::HashSet<&MailKey> = items
-            .iter()
-            .filter(|item| !item.retry)
-            .map(|item| &item.verdict.key)
-            .collect();
-        if !non_retry_keys.is_empty() {
+        if !published_reviews.is_empty() {
             let mut reviews: Vec<EventReview> = tx
                 .query_row(
                     "SELECT value FROM settings WHERE key=?",
@@ -863,12 +866,12 @@ impl Store for SqliteStore {
                 .transpose()?
                 .unwrap_or_default();
             let before = reviews.len();
-            reviews.retain(|r| !non_retry_keys.contains(&r.key));
+            reviews.retain(|r| !published_reviews.contains_key(&r.key));
             let mut added = false;
-            for item in items.iter().filter(|item| !item.retry) {
-                if !item.reviews.is_empty() {
+            for item_reviews in published_reviews.values() {
+                if !item_reviews.is_empty() {
                     added = true;
-                    reviews.extend(item.reviews.iter().cloned());
+                    reviews.extend(item_reviews.iter().cloned());
                 }
             }
             if reviews.len() != before || added {
@@ -880,7 +883,10 @@ impl Store for SqliteStore {
                 .map_err(err)?;
             }
         }
-        tx.commit().map_err(err)
+        if conflicts.len() < items.len() {
+            tx.commit().map_err(err)?;
+        }
+        Ok(conflicts)
     }
     fn sent_header(&self, key: &MailKey) -> Result<Option<Message>> {
         sent_headers::get(self, key)
@@ -2039,7 +2045,7 @@ impl Store for SqliteStore {
         unique.dedup();
         let mut out = std::collections::HashMap::with_capacity(unique.len());
         for chunk in unique.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
+            let placeholders = placeholders(chunk.len());
             let sql = format!(
                 "SELECT * FROM moves WHERE id IN (SELECT MAX(id) FROM moves WHERE key IN ({placeholders}) AND json_extract(state,'$') != 'rejected' GROUP BY key)"
             );

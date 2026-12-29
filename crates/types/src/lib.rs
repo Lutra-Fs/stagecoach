@@ -566,10 +566,10 @@ pub struct MoveIntent<'a> {
 #[derive(Debug, Clone, Copy)]
 pub struct JudgmentWaveItem<'a> {
     /// Verdict previously observed before reading or classifying this mail.
-    /// If the store's latest verdict differs, the entire wave is rejected.
+    /// If the store's latest verdict differs, this item is skipped and its
+    /// winning verdict is returned to the caller while non-conflicting items
+    /// commit atomically.
     pub expected_verdict: Option<&'a Verdict>,
-    /// Concurrency error phase label (for example `"reading"` or `"classifying"`).
-    pub phase: &'a str,
     pub verdict: &'a Verdict,
     /// Score-only retries update `verdicts` without touching `deferred_matter_mails`
     /// or `EVENT_REVIEWS`.
@@ -580,6 +580,15 @@ pub struct JudgmentWaveItem<'a> {
     /// Fresh event reviews for `verdict.key` when `!retry` (replaces any prior reviews
     /// for this key; ignored when `retry` is true).
     pub reviews: &'a [mail_event::EventReview],
+}
+
+/// A conflicting item skipped by [`Store::publish_judgment_wave`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaveConflict {
+    /// Zero-based index into the `items` slice passed to `publish_judgment_wave`.
+    pub index: usize,
+    /// The store's current verdict that won the race (or `None` if absent).
+    pub winner: Option<Verdict>,
 }
 
 pub type MatterInput = (Message, Verdict);
@@ -603,34 +612,36 @@ pub trait Store {
         verdict: &Verdict,
         input: Option<&Message>,
     ) -> anyhow_free::Result<()>;
-    /// Validate concurrency, persist all verdicts and deferred matter inputs, and update
-    /// `EVENT_REVIEWS` for a sync wave. Callers hold the operation lock.
-    fn publish_judgment_wave(&self, items: &[JudgmentWaveItem<'_>]) -> anyhow_free::Result<()> {
+    /// Validate concurrency per item, persist all non-conflicting verdicts and deferred
+    /// matter inputs, and update `EVENT_REVIEWS` for a sync wave. Conflicting items are
+    /// skipped and returned with their winning verdicts. Callers hold the operation lock.
+    fn publish_judgment_wave(
+        &self,
+        items: &[JudgmentWaveItem<'_>],
+    ) -> anyhow_free::Result<Vec<WaveConflict>> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        for item in items {
+        let mut conflicts = Vec::new();
+        let mut published_reviews: std::collections::HashMap<&MailKey, &[mail_event::EventReview]> =
+            std::collections::HashMap::new();
+        for (index, item) in items.iter().enumerate() {
             let current = self.verdict(&item.verdict.key)?;
             if current.as_ref() != item.expected_verdict {
-                return Err(anyhow_free::StoreError(format!(
-                    "verdict changed while {} {}; result discarded; rerun sync",
-                    item.phase, item.verdict.key.0
-                )));
+                conflicts.push(WaveConflict {
+                    index,
+                    winner: current,
+                });
+                continue;
             }
-        }
-        for item in items {
             if item.retry {
                 self.put_verdict(item.verdict)?;
             } else {
                 self.publish_judgment(item.verdict, item.input)?;
+                published_reviews.insert(&item.verdict.key, item.reviews);
             }
         }
-        let non_retry_keys: std::collections::HashSet<&MailKey> = items
-            .iter()
-            .filter(|item| !item.retry)
-            .map(|item| &item.verdict.key)
-            .collect();
-        if !non_retry_keys.is_empty() {
+        if !published_reviews.is_empty() {
             let mut reviews: Vec<mail_event::EventReview> = self
                 .get_setting(mail_event::EVENT_REVIEWS)?
                 .map(|raw| {
@@ -639,12 +650,12 @@ pub trait Store {
                 .transpose()?
                 .unwrap_or_default();
             let before = reviews.len();
-            reviews.retain(|r| !non_retry_keys.contains(&r.key));
+            reviews.retain(|r| !published_reviews.contains_key(&r.key));
             let mut added = false;
-            for item in items.iter().filter(|item| !item.retry) {
-                if !item.reviews.is_empty() {
+            for item_reviews in published_reviews.values() {
+                if !item_reviews.is_empty() {
                     added = true;
-                    reviews.extend(item.reviews.iter().cloned());
+                    reviews.extend(item_reviews.iter().cloned());
                 }
             }
             if reviews.len() != before || added {
@@ -654,7 +665,7 @@ pub trait Store {
                 self.put_setting(mail_event::EVENT_REVIEWS, &encoded)?;
             }
         }
-        Ok(())
+        Ok(conflicts)
     }
     fn matter_mail_location(&self, key: &MailKey) -> anyhow_free::Result<Option<MoveRecord>>;
     /// Latest non-rejected move for each key in `keys`.

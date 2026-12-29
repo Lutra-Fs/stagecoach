@@ -99,12 +99,7 @@ impl Session<'_> {
                 changed |= record.cache.mail_absent;
                 record.cache.mail_absent = false;
                 if changed {
-                    if !self.dry {
-                        changed_present.push(record.clone());
-                    }
-                    self.store_record(record);
-                    self.plan
-                        .push(format!("Refresh linked mail folders for {uid}"));
+                    changed_present.push((uid, record));
                 }
                 continue;
             }
@@ -126,10 +121,18 @@ impl Session<'_> {
             ));
         }
         if !changed_present.is_empty() {
-            let calendars: BTreeSet<String> = self.roles.keys().cloned().collect();
-            self.store
-                .publish_matter_census(&changed_present, &calendars)
-                .map_err(fail)?;
+            if !self.dry {
+                let records: Vec<Record> = changed_present.iter().map(|(_, r)| r.clone()).collect();
+                let calendars: BTreeSet<String> = self.roles.keys().cloned().collect();
+                self.store
+                    .publish_matter_census(&records, &calendars)
+                    .map_err(fail)?;
+            }
+            for (uid, record) in changed_present {
+                self.store_record(record);
+                self.plan
+                    .push(format!("Refresh linked mail folders for {uid}"));
+            }
         }
         Ok(())
     }

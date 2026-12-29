@@ -309,6 +309,7 @@ impl Mover<'_> {
         let mut candidates = Vec::new();
         let mut seen_keys = HashSet::new();
         let mut stop_rejection: Option<StopRejection> = None;
+        let mut resilient_rejections: Vec<(usize, MoveRecord, &'static str, bool)> = Vec::new();
 
         for (at, &move_id) in move_ids.iter().enumerate() {
             let Some(original) = guard.get_move(move_id)? else {
@@ -347,17 +348,7 @@ impl Mover<'_> {
                     });
                     break;
                 }
-                if mark_hands_off {
-                    guard.set_hands_off(&original.key, now())?;
-                }
-                settled[at] = Some(self.reject(
-                    &guard,
-                    &original.key,
-                    &original.to,
-                    &original.from,
-                    via,
-                    reason,
-                )?);
+                resilient_rejections.push((at, original, reason, mark_hands_off));
                 continue;
             }
             if !seen_keys.insert(original.key.clone()) {
@@ -416,17 +407,38 @@ impl Mover<'_> {
                     });
                     break;
                 }
-                if mark_hands_off {
-                    guard.set_hands_off(&original.key, now())?;
-                }
-                settled[at] = Some(self.reject(
-                    &guard,
-                    &original.key,
-                    &original.to,
-                    &original.from,
+                resilient_rejections.push((at, original, reason, mark_hands_off));
+            }
+        }
+
+        if !resilient_rejections.is_empty() {
+            let hands_off_at = now();
+            let hands_off_keys: Vec<&MailKey> = resilient_rejections
+                .iter()
+                .filter(|(_, _, _, mark)| *mark)
+                .map(|(_, original, _, _)| &original.key)
+                .collect();
+            guard.set_hands_off_batch(&hands_off_keys, hands_off_at)?;
+            let reject_at = now();
+            let intents: Vec<_> = resilient_rejections
+                .iter()
+                .map(|(_, original, _, _)| MoveIntent {
+                    key: &original.key,
+                    from: &original.to,
+                    to: &original.from,
                     via,
-                    reason,
-                )?);
+                    at: reject_at,
+                    set_id: self.set_id,
+                    label: self.label,
+                })
+                .collect();
+            let ids = guard.record_rejected_batch(&intents)?;
+            for ((at, _, reason, _), id) in resilient_rejections.into_iter().zip(ids) {
+                settled[at] = Some(MoveOutcome {
+                    move_id: Some(id),
+                    state: MoveState::Rejected,
+                    reason: Some(reason.into()),
+                });
             }
         }
 

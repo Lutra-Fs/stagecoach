@@ -1524,7 +1524,7 @@ fn wal_commit_count(db_path: &std::path::Path) -> usize {
 }
 
 #[test]
-fn sync_wave_persistence_uses_one_sqlite_commit_and_rolls_back_on_mid_wave_conflict() {
+fn sync_wave_persistence_uses_one_sqlite_commit_and_adopts_mid_wave_conflict() {
     use stagecoach_store::{event_reviews, SqliteStore};
     use stagecoach_sync::run::{sync, Deps};
 

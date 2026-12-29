@@ -540,7 +540,6 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             envelope: Envelope,
             unread: bool,
             expected_verdict: Option<Verdict>,
-            phase: &'static str,
             verdict: Verdict,
             retry: bool,
             message: Option<Message>,
@@ -582,7 +581,6 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                         // Attachments were never seen: treat them as unread.
                         unread: true,
                         expected_verdict: verdicts.get(&mail.key).cloned(),
-                        phase: "reading",
                         verdict,
                         retry: false,
                         message: None,
@@ -701,7 +699,6 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 envelope,
                 unread,
                 expected_verdict: verdicts.get(&mail.key).cloned(),
-                phase: "classifying",
                 verdict,
                 retry,
                 message: Some(message),
@@ -713,51 +710,45 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
             // Publication must not race an authorized move or overwrite a
             // verdict published while this run was classifying the wave.
             let _guard = deps.store.lock().map_err(|e| e.to_string())?;
-            let mut adopted_conflict = false;
-            let mut retained = Vec::with_capacity(prepared.len());
-            for item in prepared {
-                let current = deps
-                    .store
-                    .verdict(&item.mail.key)
-                    .map_err(|e| e.to_string())?;
-                if current.as_ref() != item.expected_verdict.as_ref() {
-                    if matches!(item.verdict.body, VerdictBody::Unjudgeable { .. }) {
-                        report.failures -= 1;
-                        report.unjudgeable -= 1;
-                    }
-                    // Adopt the winner and its review protection for the final plan.
-                    if let Some(winner) = current {
-                        verdicts.insert(item.mail.key.clone(), winner);
+            let queue_inputs = report.matter_set.is_some() || report.event_set.is_some();
+            let wave_items: Vec<_> = prepared
+                .iter()
+                .map(|item| JudgmentWaveItem {
+                    expected_verdict: item.expected_verdict.as_ref(),
+                    verdict: &item.verdict,
+                    retry: item.retry,
+                    input: (!item.retry && queue_inputs && item.enqueue)
+                        .then_some(item.message.as_ref())
+                        .flatten(),
+                    reviews: &item.fresh,
+                })
+                .collect();
+            let conflicts = deps
+                .store
+                .publish_judgment_wave(&wave_items)
+                .map_err(|e| e.to_string())?;
+            if !conflicts.is_empty() {
+                let mut conflict_map: HashMap<usize, Option<Verdict>> =
+                    conflicts.into_iter().map(|c| (c.index, c.winner)).collect();
+                let mut retained = Vec::with_capacity(prepared.len() - conflict_map.len());
+                for (idx, item) in prepared.into_iter().enumerate() {
+                    if let Some(winner) = conflict_map.remove(&idx) {
+                        if matches!(item.verdict.body, VerdictBody::Unjudgeable { .. }) {
+                            report.failures -= 1;
+                            report.unjudgeable -= 1;
+                        }
+                        // Adopt the winner and its review protection for the final plan.
+                        if let Some(winner) = winner {
+                            verdicts.insert(item.mail.key.clone(), winner);
+                        } else {
+                            verdicts.remove(&item.mail.key);
+                        }
                     } else {
-                        verdicts.remove(&item.mail.key);
+                        retained.push(item);
                     }
-                    adopted_conflict = true;
-                    continue;
                 }
-                retained.push(item);
-            }
-            if adopted_conflict {
                 reviewed = crate::reviews::pending(deps.store).map_err(|e| e.to_string())?;
-            }
-            prepared = retained;
-            if !prepared.is_empty() {
-                let queue_inputs = report.matter_set.is_some() || report.event_set.is_some();
-                let wave_items: Vec<_> = prepared
-                    .iter()
-                    .map(|item| JudgmentWaveItem {
-                        expected_verdict: item.expected_verdict.as_ref(),
-                        phase: item.phase,
-                        verdict: &item.verdict,
-                        retry: item.retry,
-                        input: (!item.retry && queue_inputs && item.enqueue)
-                            .then_some(item.message.as_ref())
-                            .flatten(),
-                        reviews: &item.fresh,
-                    })
-                    .collect();
-                deps.store
-                    .publish_judgment_wave(&wave_items)
-                    .map_err(|e| e.to_string())?;
+                prepared = retained;
             }
         }
         for item in prepared {

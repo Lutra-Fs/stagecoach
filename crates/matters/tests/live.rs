@@ -3340,3 +3340,54 @@ fn reconcile_locations_commits_once_for_all_changed_present_matters() {
         }
     }
 }
+
+#[test]
+fn reconcile_locations_keeps_memory_and_store_consistent_on_mid_loop_error() {
+    let b = calendar();
+    let s = SqliteStore::in_memory().unwrap();
+    let mut run = session(&b, &s, "seed", false);
+    let m1 = fixture("err-m1", None);
+    let m2 = fixture("err-m2", None);
+    assert!(intake(&mut run, &m1, Kind::UserAction));
+    assert!(intake(&mut run, &m2, Kind::UserAction));
+    drop(run);
+
+    // Order the two matters by UID (matching Session::records BTreeMap order):
+    // matter 0 is present & changed (staged in changed_present), while matter 1 is
+    // absent and triggers a calendar service error in self.journal(...).
+    let mut matters = s.matters().unwrap();
+    matters.sort_by(|a, b| a.matter.uid.cmp(&b.matter.uid));
+    assert_eq!(matters.len(), 2);
+    let first_key = matters[0].matter.mails[0].key.clone();
+
+    let mut run = session(&b, &s, "reconcile-err", false);
+    let before_plan_len = run.plan.len();
+    *b.next_mutation.borrow_mut() =
+        Some(Err(CalendarError::Service("calendar unavailable".into())));
+    let err = run
+        .reconcile_mail_locations(|k| {
+            if *k == first_key {
+                Ok(Some("Archive".into()))
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap_err();
+    assert!(
+        err.contains("calendar unavailable"),
+        "unexpected err: {err}"
+    );
+    // Neither in-memory plan nor records nor store should reflect the uncommitted first matter.
+    assert_eq!(run.plan.len(), before_plan_len);
+    // Re-running with the original folder ("Inbox") produces no refresh plan entry, proving
+    // in-memory `self.records` was not mutated to "Archive" during the failed pass.
+    run.reconcile_mail_locations(|_| Ok(Some("Inbox".into())))
+        .unwrap();
+    assert_eq!(run.plan.len(), before_plan_len);
+    drop(run);
+    for record in s.matters().unwrap() {
+        for cached in &record.cache.mails {
+            assert_ne!(cached.folder.as_deref(), Some("Archive"));
+        }
+    }
+}

@@ -5458,9 +5458,10 @@ fn batch_move_methods_rollback_atomically_and_commit_once() {
 }
 
 #[test]
-fn publish_judgment_wave_commits_once_and_rolls_back_on_verdict_conflict() {
-    use crate::event_reviews;
+fn publish_judgment_wave_commits_once_and_skips_conflicting_items() {
+    use crate::{event_reviews, save_event_reviews};
     use stagecoach_types::mail_event::EventReview;
+    use stagecoach_types::WaveConflict;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("wave.db");
@@ -5487,10 +5488,10 @@ fn publish_judgment_wave_commits_once_and_rolls_back_on_verdict_conflict() {
         body_text: "body".into(),
         attachments: vec![],
     };
-    let make_review = |k: &str| EventReview {
+    let make_review = |k: &str, title: &str| EventReview {
         key: MailKey(k.into()),
         event_index: 1,
-        title: "Review".into(),
+        title: title.into(),
         reason: "unconfirmed".into(),
         change_kind: EventChangeKind::Create,
         start: "2026-12-01".into(),
@@ -5503,7 +5504,8 @@ fn publish_judgment_wave_commits_once_and_rolls_back_on_verdict_conflict() {
         recorded_at: 100,
     };
 
-    // Conflict on the 2nd item must roll back the 1st item's verdict, deferred input, and review.
+    // Conflict on the 2nd item must skip only that item (returning its winner and preserving
+    // its existing EVENT_REVIEWS), while committing the 1st item atomically in 1 WAL commit.
     let v0 = judged_verdict("w0@example.test");
     let v1 = judged_verdict("w1@example.test");
     let concurrent = Verdict {
@@ -5511,15 +5513,18 @@ fn publish_judgment_wave_commits_once_and_rolls_back_on_verdict_conflict() {
         ..judged_verdict("w1@example.test")
     };
     store.put_verdict(&concurrent).unwrap();
+    let winner_review = make_review("w1@example.test", "Winner review");
+    save_event_reviews(&store, std::slice::from_ref(&winner_review)).unwrap();
+
     let m0 = make_msg("w0@example.test");
     let m1 = make_msg("w1@example.test");
-    let r0 = [make_review("w0@example.test")];
-    let r1 = [make_review("w1@example.test")];
-    let err = store
+    let r0 = [make_review("w0@example.test", "Review 0")];
+    let r1 = [make_review("w1@example.test", "Stale review 1")];
+    let before = wal_commit_count(&path);
+    let conflicts = store
         .publish_judgment_wave(&[
             JudgmentWaveItem {
                 expected_verdict: None,
-                phase: "classifying",
                 verdict: &v0,
                 retry: false,
                 input: Some(&m0),
@@ -5527,20 +5532,49 @@ fn publish_judgment_wave_commits_once_and_rolls_back_on_verdict_conflict() {
             },
             JudgmentWaveItem {
                 expected_verdict: None, // stale: concurrent verdict exists
-                phase: "classifying",
                 verdict: &v1,
                 retry: false,
                 input: Some(&m1),
                 reviews: &r1,
             },
         ])
-        .unwrap_err();
-    assert!(err
-        .to_string()
-        .contains("verdict changed while classifying"));
-    assert!(store.verdict(&v0.key).unwrap().is_none());
-    assert!(store.matter_inputs().unwrap().is_empty());
-    assert!(event_reviews(&store).unwrap().is_empty());
+        .unwrap();
+    assert_eq!(wal_commit_count(&path) - before, 1);
+    assert_eq!(
+        conflicts,
+        vec![WaveConflict {
+            index: 1,
+            winner: Some(concurrent.clone()),
+        }]
+    );
+    assert_eq!(store.verdict(&v0.key).unwrap(), Some(v0.clone()));
+    assert_eq!(store.verdict(&v1.key).unwrap(), Some(concurrent.clone()));
+    assert_eq!(store.matter_inputs().unwrap().len(), 1);
+    assert_eq!(store.matter_inputs().unwrap()[0].1.key, v0.key);
+    let reviews = event_reviews(&store).unwrap();
+    assert_eq!(reviews.len(), 2);
+    assert!(reviews.contains(&winner_review));
+    assert!(reviews.contains(&r0[0]));
+
+    // All-conflicting wave performs 0 WAL commits.
+    let before = wal_commit_count(&path);
+    let all_conflicts = store
+        .publish_judgment_wave(&[JudgmentWaveItem {
+            expected_verdict: None,
+            verdict: &v1,
+            retry: false,
+            input: Some(&m1),
+            reviews: &r1,
+        }])
+        .unwrap();
+    assert_eq!(wal_commit_count(&path) - before, 0);
+    assert_eq!(
+        all_conflicts,
+        vec![WaveConflict {
+            index: 0,
+            winner: Some(concurrent),
+        }]
+    );
 
     // Valid wave with 10 items + deferred inputs + reviews commits in 1 WAL commit.
     let msgs: Vec<_> = (0..10)
@@ -5550,12 +5584,11 @@ fn publish_judgment_wave_commits_once_and_rolls_back_on_verdict_conflict() {
         .map(|i| judged_verdict(&format!("ok{i}@example.test")))
         .collect();
     let reviews_vec: Vec<_> = (0..10)
-        .map(|i| vec![make_review(&format!("ok{i}@example.test"))])
+        .map(|i| vec![make_review(&format!("ok{i}@example.test"), "Review")])
         .collect();
     let wave: Vec<_> = (0..10)
         .map(|i| JudgmentWaveItem {
             expected_verdict: None,
-            phase: "classifying",
             verdict: &verdicts_vec[i],
             retry: false,
             input: Some(&msgs[i]),
@@ -5563,10 +5596,198 @@ fn publish_judgment_wave_commits_once_and_rolls_back_on_verdict_conflict() {
         })
         .collect();
     let before_commits = wal_commit_count(&path);
-    store.publish_judgment_wave(&wave).unwrap();
+    assert!(store.publish_judgment_wave(&wave).unwrap().is_empty());
     assert_eq!(wal_commit_count(&path) - before_commits, 1);
-    assert_eq!(store.matter_inputs().unwrap().len(), 10);
-    assert_eq!(event_reviews(&store).unwrap().len(), 10);
+    assert_eq!(store.matter_inputs().unwrap().len(), 11);
+    assert_eq!(event_reviews(&store).unwrap().len(), 12);
+}
+
+#[test]
+fn publish_judgment_wave_default_and_sqlite_match_on_duplicate_keys() {
+    use crate::event_reviews;
+    use stagecoach_types::anyhow_free::Result;
+    use stagecoach_types::calendar::CalendarChange;
+    use stagecoach_types::mail_event::EventReview;
+    use stagecoach_types::{ChangeRecord, OutboxRecord, OutboxState};
+
+    // Wrapper that delegates single-item methods to SqliteStore so it exercises
+    // the default `Store::publish_judgment_wave` trait implementation.
+    struct DefaultWaveStore<'a>(&'a SqliteStore);
+    macro_rules! unset {
+        ($($signature:tt)*) => { fn $($signature)* { unimplemented!() } };
+    }
+    impl Store for DefaultWaveStore<'_> {
+        fn verdict(&self, key: &MailKey) -> Result<Option<Verdict>> {
+            self.0.verdict(key)
+        }
+        fn put_verdict(&self, v: &Verdict) -> Result<()> {
+            self.0.put_verdict(v)
+        }
+        fn publish_judgment(&self, verdict: &Verdict, input: Option<&Message>) -> Result<()> {
+            self.0.publish_judgment(verdict, input)
+        }
+        fn get_setting(&self, key: &str) -> Result<Option<String>> {
+            self.0.get_setting(key)
+        }
+        fn put_setting(&self, key: &str, value: &str) -> Result<()> {
+            self.0.put_setting(key, value)
+        }
+        unset!(matters(&self) -> Result<Vec<stagecoach_types::matter::Record>>);
+        unset!(matter_census(&self) -> Result<stagecoach_types::matter::MatterCensus>);
+        unset!(calendar_changes(&self) -> Result<Vec<CalendarChange>>);
+        unset!(calendar_change(&self, _: i64) -> Result<Option<CalendarChange>>);
+        unset!(matter_deliveries(&self) -> Result<Vec<stagecoach_types::matter::Delivery>>);
+        unset!(claim_matter_delivery(&self, _: &str, _: &str) -> Result<bool>);
+        unset!(
+            finish_matter_delivery(
+                &self,
+                _: &stagecoach_types::matter::Delivery,
+                _: &str,
+                _: &str,
+            ) -> Result<()>
+        );
+        unset!(matter_mail_location(&self, _: &MailKey) -> Result<Option<MoveRecord>>);
+        unset!(matter_inputs(&self) -> Result<Vec<stagecoach_types::MatterInput>>);
+        unset!(sent_header(&self, _: &MailKey) -> Result<Option<Message>>);
+        unset!(cache_sent_header(&self, _: &Message) -> Result<()>);
+        unset!(has_sent_receipt(&self, _: &str, _: &MailKey) -> Result<bool>);
+        unset!(finish_matter_mail(&self, _: &MailKey) -> Result<()>);
+        unset!(
+            commit_matter_changes(
+                &self,
+                _: &str,
+                _: Option<&stagecoach_types::matter::Record>,
+                _: &CalendarChange,
+                _: &[i64],
+            ) -> Result<CalendarChange>
+        );
+        unset!(
+            publish_matter_census(
+                &self,
+                _: &[stagecoach_types::matter::Record],
+                _: &std::collections::BTreeSet<String>,
+            ) -> Result<()>
+        );
+        unset!(changes(&self, _: Option<&str>, _: &str) -> Result<Vec<ChangeRecord>>);
+        unset!(close_set(&self, _: &str, _: &str, _: i64) -> Result<()>);
+        unset!(set_is_closed(&self, _: &str) -> Result<bool>);
+        unset!(insert_outbox(&self, _: &OutboxRecord) -> Result<()>);
+        unset!(
+            replace_pending_mail(&self, _: &str, _: &[u8], _: i64, _: &OutboxRecord) -> Result<()>
+        );
+        unset!(outbox(&self, _: &str) -> Result<Option<OutboxRecord>>);
+        unset!(list_outbox(&self, _: Option<&str>, _: &str) -> Result<Vec<OutboxRecord>>);
+        unset!(
+            claim_outbox(&self, _: &str, _: &str, _: &[u8], _: i64, _: OutboxState) -> Result<bool>
+        );
+        unset!(
+            finish_outbox(
+                &self,
+                _: &str,
+                _: OutboxState,
+                _: OutboxState,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> Result<()>
+        );
+        unset!(begin_calendar(&self, _: &CalendarChange) -> Result<i64>);
+        unset!(finish_calendar(&self, _: &CalendarChange) -> Result<()>);
+        unset!(confirm_matter_step(&self, _: &CalendarChange) -> Result<()>);
+        unset!(unjudgeable(&self) -> Result<Vec<Verdict>>);
+        unset!(begin_move(&self, _: MoveIntent<'_>, _: Option<i64>) -> Result<i64>);
+        unset!(finish_move(&self, _: i64, _: MoveState) -> Result<()>);
+        unset!(record_rejected(&self, _: MoveIntent<'_>) -> Result<i64>);
+        unset!(open_intents(&self) -> Result<Vec<MoveRecord>>);
+        unset!(get_move(&self, _: i64) -> Result<Option<MoveRecord>>);
+        unset!(last_move(&self, _: &MailKey) -> Result<Option<MoveRecord>>);
+        unset!(recent_moves(&self, _: usize) -> Result<Vec<MoveRecord>>);
+        unset!(set_hands_off(&self, _: &MailKey, _: i64) -> Result<()>);
+        unset!(is_hands_off(&self, _: &MailKey) -> Result<bool>);
+        unset!(recent_corrections(&self, _: usize) -> Result<Vec<Correction>>);
+        unset!(mem_lock(&self) -> Result<Box<dyn Send>>);
+        unset!(lock(&self) -> Result<Box<dyn Send>>);
+    }
+
+    let make_review = |k: &str, title: &str| EventReview {
+        key: MailKey(k.into()),
+        event_index: 1,
+        title: title.into(),
+        reason: "unconfirmed".into(),
+        change_kind: EventChangeKind::Create,
+        start: "2026-12-01".into(),
+        end: None,
+        has_attendees: false,
+        confirmed: false,
+        subject: "Subject".into(),
+        sender: "a@example.test".into(),
+        folder: "INBOX".into(),
+        recorded_at: 100,
+    };
+
+    let v_first = Verdict {
+        at: 10,
+        ..judged_verdict("dup@example.test")
+    };
+    let v_second = Verdict {
+        at: 20,
+        ..judged_verdict("dup@example.test")
+    };
+    let v_stale = Verdict {
+        at: 30,
+        ..judged_verdict("dup@example.test")
+    };
+    let r_first = [make_review("dup@example.test", "First")];
+    let r_second = [make_review("dup@example.test", "Second")];
+    let r_stale = [make_review("dup@example.test", "Stale")];
+
+    let items = [
+        // 0: publishes v_first with r_first
+        JudgmentWaveItem {
+            expected_verdict: None,
+            verdict: &v_first,
+            retry: false,
+            input: None,
+            reviews: &r_first,
+        },
+        // 1: duplicate key expecting v_first -> succeeds and replaces review with r_second
+        JudgmentWaveItem {
+            expected_verdict: Some(&v_first),
+            verdict: &v_second,
+            retry: false,
+            input: None,
+            reviews: &r_second,
+        },
+        // 2: duplicate key with stale expected_verdict None -> conflicts with winner v_second
+        JudgmentWaveItem {
+            expected_verdict: None,
+            verdict: &v_stale,
+            retry: false,
+            input: None,
+            reviews: &r_stale,
+        },
+    ];
+
+    let sqlite_store = SqliteStore::in_memory().unwrap();
+    let default_backing = SqliteStore::in_memory().unwrap();
+    let default_store = DefaultWaveStore(&default_backing);
+
+    let sqlite_conflicts = sqlite_store.publish_judgment_wave(&items).unwrap();
+    let default_conflicts = default_store.publish_judgment_wave(&items).unwrap();
+    assert_eq!(sqlite_conflicts, default_conflicts);
+    assert_eq!(sqlite_conflicts.len(), 1);
+    assert_eq!(sqlite_conflicts[0].index, 2);
+    assert_eq!(sqlite_conflicts[0].winner.as_ref(), Some(&v_second));
+
+    assert_eq!(
+        sqlite_store.verdict(&v_first.key).unwrap(),
+        default_backing.verdict(&v_first.key).unwrap()
+    );
+    assert_eq!(sqlite_store.verdict(&v_first.key).unwrap(), Some(v_second));
+    assert_eq!(
+        event_reviews(&sqlite_store).unwrap(),
+        event_reviews(&default_backing).unwrap()
+    );
+    assert_eq!(event_reviews(&sqlite_store).unwrap(), r_second);
 }
 
 #[test]
@@ -5737,7 +5958,6 @@ fn batch_writes_disk_benchmark() {
     let wave_items: Vec<_> = (0..n)
         .map(|i| JudgmentWaveItem {
             expected_verdict: None,
-            phase: "classifying",
             verdict: &verdicts_vec[i],
             retry: false,
             input: None,
