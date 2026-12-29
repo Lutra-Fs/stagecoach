@@ -246,9 +246,10 @@ export class View {
     return bar;
   }
   /** A button that runs one request at a time for the whole card and reports the outcome in the message line. */
-  button(parent: HTMLElement, label: string, work: () => Promise<void> | void, cls = "", focusKey?: string) {
+  button(parent: HTMLElement, label: string, work: () => Promise<void> | void, cls = "", focusKey?: string, ariaLabel?: string) {
     const button = this.add(parent, "button", label, cls);
     button.type = "button";
+    if (ariaLabel) button.setAttribute("aria-label", ariaLabel);
     if (focusKey) this.focusKey(button, focusKey);
     if (this.stale) disableControl(button);
     button.onclick = async () => {
