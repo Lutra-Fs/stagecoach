@@ -652,6 +652,21 @@ fn placeholders(count: usize) -> String {
     s
 }
 
+fn verdicts_sql(count: usize) -> String {
+    format!(
+        "SELECT key, body FROM verdicts \
+         WHERE id IN (SELECT MAX(id) FROM verdicts WHERE key IN ({}) GROUP BY key)",
+        placeholders(count)
+    )
+}
+
+fn hands_off_keys_sql(count: usize) -> String {
+    format!(
+        "SELECT key FROM hands_off WHERE key IN ({})",
+        placeholders(count)
+    )
+}
+
 struct SeqCursor<'stmt> {
     rows: rusqlite::Rows<'stmt>,
     head: Option<(i64, String)>,
@@ -1789,6 +1804,30 @@ impl Store for SqliteStore {
             .map_err(err)?;
         raw.map(decode).transpose()
     }
+    fn verdicts(&self, keys: &[MailKey]) -> Result<std::collections::HashMap<MailKey, Verdict>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut unique: Vec<&str> = keys.iter().map(|k| k.0.as_str()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let db = self.db()?;
+        let mut out = std::collections::HashMap::new();
+        for chunk in unique.chunks(500) {
+            let sql = verdicts_sql(chunk.len());
+            let mut stmt = db.prepare(&sql).map_err(err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(err)?;
+            for row in rows {
+                let (key, raw) = row.map_err(err)?;
+                out.insert(MailKey(key), decode(raw)?);
+            }
+        }
+        Ok(out)
+    }
     fn put_verdict(&self, v: &Verdict) -> Result<()> {
         self.db()?
             .execute(
@@ -2103,6 +2142,29 @@ impl Store for SqliteStore {
                 |r| r.get(0),
             )
             .map_err(err)
+    }
+    fn hands_off_keys(&self, keys: &[MailKey]) -> Result<std::collections::HashSet<MailKey>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut unique: Vec<&str> = keys.iter().map(|k| k.0.as_str()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let db = self.db()?;
+        let mut out = std::collections::HashSet::new();
+        for chunk in unique.chunks(500) {
+            let sql = hands_off_keys_sql(chunk.len());
+            let mut stmt = db.prepare(&sql).map_err(err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |r| {
+                    r.get::<_, String>(0)
+                })
+                .map_err(err)?;
+            for row in rows {
+                out.insert(MailKey(row.map_err(err)?));
+            }
+        }
+        Ok(out)
     }
     fn recent_corrections(&self, k: usize) -> Result<Vec<Correction>> {
         let db = self.db()?;

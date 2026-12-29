@@ -55,6 +55,11 @@ pub struct Mem {
     pub write_lock: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub require_write_lock: Cell<bool>,
     pub correction_calls: RefCell<Vec<usize>>,
+    pub verdict_calls: Cell<usize>,
+    pub verdicts_calls: Cell<usize>,
+    pub is_hands_off_calls: Cell<usize>,
+    pub hands_off_keys_calls: Cell<usize>,
+    pub force_single_key_batch_fallback: Cell<bool>,
 }
 impl Default for Mem {
     fn default() -> Self {
@@ -68,6 +73,11 @@ impl Default for Mem {
             write_lock: Default::default(),
             require_write_lock: Default::default(),
             correction_calls: Default::default(),
+            verdict_calls: Default::default(),
+            verdicts_calls: Default::default(),
+            is_hands_off_calls: Default::default(),
+            hands_off_keys_calls: Default::default(),
+            force_single_key_batch_fallback: Default::default(),
         }
     }
 }
@@ -369,10 +379,27 @@ impl Store for Mem {
     }
 
     fn verdict(&self, key: &MailKey) -> Result<Option<Verdict>> {
+        self.verdict_calls.set(self.verdict_calls.get() + 1);
         if self.fail.get() {
             return Err(StoreError("fake read failure".into()));
         }
         self.inner.verdict(key)
+    }
+    fn verdicts(&self, keys: &[MailKey]) -> Result<std::collections::HashMap<MailKey, Verdict>> {
+        self.verdicts_calls.set(self.verdicts_calls.get() + 1);
+        if self.fail.get() {
+            return Err(StoreError("fake read failure".into()));
+        }
+        if self.force_single_key_batch_fallback.get() {
+            let mut out = std::collections::HashMap::new();
+            for key in keys {
+                if let Some(v) = self.verdict(key)? {
+                    out.insert(key.clone(), v);
+                }
+            }
+            return Ok(out);
+        }
+        self.inner.verdicts(keys)
     }
     fn put_verdict(&self, v: &Verdict) -> Result<()> {
         self.publish_judgment(v, None)
@@ -381,10 +408,29 @@ impl Store for Mem {
         self.inner.unjudgeable()
     }
     fn is_hands_off(&self, key: &MailKey) -> Result<bool> {
+        self.is_hands_off_calls
+            .set(self.is_hands_off_calls.get() + 1);
         if self.fail_hands.get() {
             return Err(StoreError("hands-off lookup failed".into()));
         }
         self.inner.is_hands_off(key)
+    }
+    fn hands_off_keys(&self, keys: &[MailKey]) -> Result<std::collections::HashSet<MailKey>> {
+        self.hands_off_keys_calls
+            .set(self.hands_off_keys_calls.get() + 1);
+        if self.fail_hands.get() {
+            return Err(StoreError("hands-off lookup failed".into()));
+        }
+        if self.force_single_key_batch_fallback.get() {
+            let mut out = std::collections::HashSet::new();
+            for key in keys {
+                if self.is_hands_off(key)? {
+                    out.insert(key.clone());
+                }
+            }
+            return Ok(out);
+        }
+        self.inner.hands_off_keys(keys)
     }
     fn set_hands_off(&self, key: &MailKey, at: i64) -> Result<()> {
         self.inner.set_hands_off(key, at)

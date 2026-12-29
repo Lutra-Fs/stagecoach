@@ -1156,6 +1156,25 @@ pub trait Store {
     fn put_setting(&self, key: &str, value: &str) -> anyhow_free::Result<()>;
 
     fn verdict(&self, key: &MailKey) -> anyhow_free::Result<Option<Verdict>>;
+    /// Latest verdict per key for `keys`; absent keys are omitted.
+    fn verdicts(
+        &self,
+        keys: &[MailKey],
+    ) -> anyhow_free::Result<std::collections::HashMap<MailKey, Verdict>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut out = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        for key in keys {
+            if seen.insert(key) {
+                if let Some(v) = self.verdict(key)? {
+                    out.insert(key.clone(), v);
+                }
+            }
+        }
+        Ok(out)
+    }
     fn put_verdict(&self, v: &Verdict) -> anyhow_free::Result<()>;
     /// Unjudgeable verdicts, for `status`.
     fn unjudgeable(&self) -> anyhow_free::Result<Vec<Verdict>>;
@@ -1213,6 +1232,23 @@ pub trait Store {
         Ok(())
     }
     fn is_hands_off(&self, key: &MailKey) -> anyhow_free::Result<bool>;
+    /// Subset of `keys` currently marked hands-off.
+    fn hands_off_keys(
+        &self,
+        keys: &[MailKey],
+    ) -> anyhow_free::Result<std::collections::HashSet<MailKey>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut out = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
+        for key in keys {
+            if seen.insert(key) && self.is_hands_off(key)? {
+                out.insert(key.clone());
+            }
+        }
+        Ok(out)
+    }
 
     /// Up to `k` completed owner overrides, newest first: manual cli/mcp moves or their
     /// reversals of sync moves, joined to the verdict captured at intent creation.

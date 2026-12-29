@@ -1872,6 +1872,12 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         fn verdict(&self, key: &MailKey) -> Result<Option<Verdict>> {
             self.inner.verdict(key)
         }
+        fn verdicts(
+            &self,
+            keys: &[MailKey],
+        ) -> Result<std::collections::HashMap<MailKey, Verdict>> {
+            self.inner.verdicts(keys)
+        }
         fn put_verdict(&self, v: &Verdict) -> Result<()> {
             self.inner.put_verdict(v)
         }
@@ -1908,6 +1914,9 @@ fn an_in_flight_edit_cannot_recreate_a_confirmable_send_after_set_undo() {
         }
         fn is_hands_off(&self, key: &MailKey) -> Result<bool> {
             self.inner.is_hands_off(key)
+        }
+        fn hands_off_keys(&self, keys: &[MailKey]) -> Result<std::collections::HashSet<MailKey>> {
+            self.inner.hands_off_keys(keys)
         }
         fn recent_corrections(&self, k: usize) -> Result<Vec<Correction>> {
             self.inner.recent_corrections(k)
@@ -3588,4 +3597,512 @@ fn code_mode_exposes_agenda_returns_console_output_on_failure_and_allows_long_ru
         .unwrap()
         .contains("omit to search Inbox, Archive, Sent"));
     assert!(help["input"]["properties"]["limit"]["maximum"] == 500);
+}
+
+mod lookup_counting {
+    use super::*;
+    use stagecoach_types::anyhow_free::Result;
+
+    #[derive(Default)]
+    pub struct LookupCounts {
+        pub verdict: std::sync::atomic::AtomicUsize,
+        pub verdicts: std::sync::atomic::AtomicUsize,
+        pub is_hands_off: std::sync::atomic::AtomicUsize,
+        pub hands_off_keys: std::sync::atomic::AtomicUsize,
+    }
+
+    pub struct CountingLookupStore {
+        pub inner: SqliteStore,
+        pub counts: Arc<LookupCounts>,
+        pub fallback_single_key: bool,
+    }
+
+    impl Store for CountingLookupStore {
+        fn matter_deliveries(&self) -> Result<Vec<matter::Delivery>> {
+            self.inner.matter_deliveries()
+        }
+        fn claim_matter_delivery(&self, id: &str, space: &str) -> Result<bool> {
+            self.inner.claim_matter_delivery(id, space)
+        }
+        fn finish_matter_delivery(
+            &self,
+            delivery: &matter::Delivery,
+            space: &str,
+            pointer: &str,
+        ) -> Result<()> {
+            self.inner.finish_matter_delivery(delivery, space, pointer)
+        }
+        fn publish_judgment(&self, verdict: &Verdict, input: Option<&Message>) -> Result<()> {
+            self.inner.publish_judgment(verdict, input)
+        }
+        fn matter_mail_location(&self, key: &MailKey) -> Result<Option<MoveRecord>> {
+            self.inner.matter_mail_location(key)
+        }
+        fn matter_inputs(&self) -> Result<Vec<MatterInput>> {
+            self.inner.matter_inputs()
+        }
+        fn finish_matter_mail(&self, key: &MailKey) -> Result<()> {
+            self.inner.finish_matter_mail(key)
+        }
+        fn commit_matter_changes(
+            &self,
+            uid: &str,
+            record: Option<&matter::Record>,
+            change: &calendar::CalendarChange,
+            settled: &[i64],
+        ) -> Result<calendar::CalendarChange> {
+            self.inner
+                .commit_matter_changes(uid, record, change, settled)
+        }
+        fn matters(&self) -> Result<Vec<matter::Record>> {
+            self.inner.matters()
+        }
+        fn matter(&self, uid: &str) -> Result<Option<matter::Record>> {
+            self.inner.matter(uid)
+        }
+        fn matter_census(&self) -> Result<matter::MatterCensus> {
+            self.inner.matter_census()
+        }
+        fn publish_matter_census(
+            &self,
+            records: &[matter::Record],
+            calendars: &std::collections::BTreeSet<String>,
+        ) -> Result<()> {
+            self.inner.publish_matter_census(records, calendars)
+        }
+        fn confirm_matter_step(&self, change: &calendar::CalendarChange) -> Result<()> {
+            self.inner.confirm_matter_step(change)
+        }
+        fn mem_lock(&self) -> Result<Box<dyn Send>> {
+            self.inner.mem_lock()
+        }
+        fn changes(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<ChangeRecord>> {
+            self.inner.changes(set_id, subject)
+        }
+        fn pending_outbox(
+            &self,
+            set_id: Option<&str>,
+            subject: &str,
+            now: i64,
+        ) -> Result<Vec<PendingOutbox>> {
+            self.inner.pending_outbox(set_id, subject, now)
+        }
+        fn recent_set_summaries(&self, subject: &str) -> Result<Vec<RecentSetSummary>> {
+            self.inner.recent_set_summaries(subject)
+        }
+        fn set_move_status(&self, set_id: &str) -> Result<SetMoveStatus> {
+            self.inner.set_move_status(set_id)
+        }
+        fn sent_header(&self, key: &MailKey) -> Result<Option<Message>> {
+            self.inner.sent_header(key)
+        }
+        fn cache_sent_header(&self, header: &Message) -> Result<()> {
+            self.inner.cache_sent_header(header)
+        }
+        fn cache_sent_headers(&self, headers: &[Message]) -> Result<()> {
+            self.inner.cache_sent_headers(headers)
+        }
+        fn has_sent_receipt(&self, uid: &str, key: &MailKey) -> Result<bool> {
+            self.inner.has_sent_receipt(uid, key)
+        }
+        fn close_set(&self, set: &str, subject: &str, at: i64) -> Result<()> {
+            self.inner.close_set(set, subject, at)
+        }
+        fn set_is_closed(&self, set: &str) -> Result<bool> {
+            self.inner.set_is_closed(set)
+        }
+        fn insert_outbox(&self, record: &OutboxRecord) -> Result<()> {
+            self.inner.insert_outbox(record)
+        }
+        fn replace_pending_mail(
+            &self,
+            original: &str,
+            token_hash: &[u8],
+            now: i64,
+            record: &OutboxRecord,
+        ) -> Result<()> {
+            self.inner
+                .replace_pending_mail(original, token_hash, now, record)
+        }
+        fn outbox(&self, id: &str) -> Result<Option<OutboxRecord>> {
+            self.inner.outbox(id)
+        }
+        fn list_outbox(&self, set_id: Option<&str>, subject: &str) -> Result<Vec<OutboxRecord>> {
+            self.inner.list_outbox(set_id, subject)
+        }
+        fn claim_outbox(
+            &self,
+            id: &str,
+            subject: &str,
+            token_hash: &[u8],
+            now: i64,
+            state: OutboxState,
+        ) -> Result<bool> {
+            self.inner.claim_outbox(id, subject, token_hash, now, state)
+        }
+        fn finish_outbox(
+            &self,
+            id: &str,
+            expected: OutboxState,
+            state: OutboxState,
+            backend_id: Option<&str>,
+            result: Option<&str>,
+        ) -> Result<()> {
+            self.inner
+                .finish_outbox(id, expected, state, backend_id, result)
+        }
+        fn begin_calendar(&self, change: &calendar::CalendarChange) -> Result<i64> {
+            self.inner.begin_calendar(change)
+        }
+        fn finish_calendar(&self, change: &calendar::CalendarChange) -> Result<()> {
+            self.inner.finish_calendar(change)
+        }
+        fn calendar_change(&self, id: i64) -> Result<Option<calendar::CalendarChange>> {
+            self.inner.calendar_change(id)
+        }
+        fn calendar_changes(&self) -> Result<Vec<calendar::CalendarChange>> {
+            self.inner.calendar_changes()
+        }
+        fn get_setting(&self, key: &str) -> Result<Option<String>> {
+            self.inner.get_setting(key)
+        }
+        fn put_setting(&self, key: &str, value: &str) -> Result<()> {
+            self.inner.put_setting(key, value)
+        }
+        fn verdict(&self, key: &MailKey) -> Result<Option<Verdict>> {
+            self.counts
+                .verdict
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.verdict(key)
+        }
+        fn verdicts(
+            &self,
+            keys: &[MailKey],
+        ) -> Result<std::collections::HashMap<MailKey, Verdict>> {
+            self.counts
+                .verdicts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fallback_single_key {
+                let mut out = std::collections::HashMap::new();
+                for key in keys {
+                    if let Some(v) = self.verdict(key)? {
+                        out.insert(key.clone(), v);
+                    }
+                }
+                return Ok(out);
+            }
+            self.inner.verdicts(keys)
+        }
+        fn put_verdict(&self, v: &Verdict) -> Result<()> {
+            self.inner.put_verdict(v)
+        }
+        fn unjudgeable(&self) -> Result<Vec<Verdict>> {
+            self.inner.unjudgeable()
+        }
+        fn begin_move(&self, intent: MoveIntent<'_>, reverses: Option<i64>) -> Result<i64> {
+            self.inner.begin_move(intent, reverses)
+        }
+        fn finish_move(&self, id: i64, state: MoveState) -> Result<()> {
+            self.inner.finish_move(id, state)
+        }
+        fn record_rejected(&self, intent: MoveIntent<'_>) -> Result<i64> {
+            self.inner.record_rejected(intent)
+        }
+        fn open_intents(&self) -> Result<Vec<MoveRecord>> {
+            self.inner.open_intents()
+        }
+        fn get_move(&self, id: i64) -> Result<Option<MoveRecord>> {
+            self.inner.get_move(id)
+        }
+        fn last_move(&self, key: &MailKey) -> Result<Option<MoveRecord>> {
+            self.inner.last_move(key)
+        }
+        fn recent_moves(&self, limit: usize) -> Result<Vec<MoveRecord>> {
+            self.inner.recent_moves(limit)
+        }
+        fn set_hands_off(&self, key: &MailKey, at: i64) -> Result<()> {
+            self.inner.set_hands_off(key, at)
+        }
+        fn is_hands_off(&self, key: &MailKey) -> Result<bool> {
+            self.counts
+                .is_hands_off
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.is_hands_off(key)
+        }
+        fn hands_off_keys(&self, keys: &[MailKey]) -> Result<std::collections::HashSet<MailKey>> {
+            self.counts
+                .hands_off_keys
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fallback_single_key {
+                let mut out = std::collections::HashSet::new();
+                for key in keys {
+                    if self.is_hands_off(key)? {
+                        out.insert(key.clone());
+                    }
+                }
+                return Ok(out);
+            }
+            self.inner.hands_off_keys(keys)
+        }
+        fn recent_corrections(&self, k: usize) -> Result<Vec<Correction>> {
+            self.inner.recent_corrections(k)
+        }
+        fn lock(&self) -> Result<Box<dyn Send>> {
+            self.inner.lock()
+        }
+    }
+}
+use lookup_counting::{CountingLookupStore, LookupCounts};
+
+#[test]
+fn status_uses_batched_verdicts_and_hands_off_lookups() {
+    let n = 12usize;
+    let msgs: Vec<Message> = (0..n).map(message).collect();
+    let mail = Arc::new(FakeMail::new(msgs));
+    let store = SqliteStore::in_memory().unwrap();
+    for i in 0..n {
+        let key = MailKey(format!("{i}@fixture"));
+        match i % 4 {
+            0 => store
+                .put_verdict(&Verdict {
+                    score: Some(0.1),
+                    key: key.clone(),
+                    body: VerdictBody::Judged {
+                        kind: Kind::UserAction,
+                        folder: None,
+                        content_class: "general".into(),
+                        suggest_delete: false,
+                        next_step: format!("Act on {i}"),
+                        deadline: None,
+                        events: vec![],
+                        attachment_unread: false,
+                    },
+                    model: "m".into(),
+                    policy: "p".into(),
+                    at: i as i64,
+                })
+                .unwrap(),
+            1 => store
+                .put_verdict(&Verdict {
+                    score: Some(0.1),
+                    key: key.clone(),
+                    body: VerdictBody::Judged {
+                        kind: Kind::Reference,
+                        folder: Some("Work".into()),
+                        content_class: "general".into(),
+                        suggest_delete: false,
+                        next_step: String::new(),
+                        deadline: None,
+                        events: vec![],
+                        attachment_unread: false,
+                    },
+                    model: "m".into(),
+                    policy: "p".into(),
+                    at: i as i64,
+                })
+                .unwrap(),
+            2 => store
+                .put_verdict(&Verdict {
+                    score: None,
+                    key: key.clone(),
+                    body: VerdictBody::Unjudgeable {
+                        error: "parse error".into(),
+                        fail_count: 1,
+                        retry_after: 100,
+                    },
+                    model: "m".into(),
+                    policy: "p".into(),
+                    at: i as i64,
+                })
+                .unwrap(),
+            _ => {}
+        }
+        if i % 3 == 0 {
+            store.set_hands_off(&key, 50 + i as i64).unwrap();
+        }
+    }
+
+    let counts = Arc::new(LookupCounts::default());
+    let core = Core::new(
+        Mail(mail),
+        CountingLookupStore {
+            inner: store,
+            counts: counts.clone(),
+            fallback_single_key: false,
+        },
+        vec!["Work".into()],
+    );
+    let out = core
+        .status(
+            StatusInput {
+                group: None,
+                limit: None,
+            },
+            &ctx(),
+        )
+        .unwrap();
+    assert_eq!(out.inbox_total, n);
+    assert_eq!(counts.verdicts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        counts
+            .hands_off_keys
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(counts.verdict.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        counts
+            .is_hands_off
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+}
+
+#[test]
+#[ignore = "manual 2k-inbox status micro-benchmark"]
+fn benchmark_status_2k_inbox() {
+    use std::time::Instant;
+
+    let n = 2_000usize;
+    let msgs: Vec<Message> = (0..n).map(message).collect();
+    let mail = Arc::new(FakeMail::new(msgs));
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("status_2k.db");
+    {
+        let store = SqliteStore::open(&db_path).unwrap();
+        for i in 0..n {
+            let key = MailKey(format!("{i}@fixture"));
+            store
+                .put_verdict(&Verdict {
+                    score: Some(0.1),
+                    key: key.clone(),
+                    body: VerdictBody::Judged {
+                        kind: if i % 5 == 0 {
+                            Kind::UserAction
+                        } else {
+                            Kind::Reference
+                        },
+                        folder: Some("Work".into()),
+                        content_class: "general".into(),
+                        suggest_delete: false,
+                        next_step: if i % 5 == 0 {
+                            format!("Follow up {i}")
+                        } else {
+                            String::new()
+                        },
+                        deadline: None,
+                        events: vec![],
+                        attachment_unread: false,
+                    },
+                    model: "m".into(),
+                    policy: "p".into(),
+                    at: i as i64,
+                })
+                .unwrap();
+            if i % 4 == 0 {
+                store.set_hands_off(&key, 50 + i as i64).unwrap();
+            }
+        }
+    }
+
+    let iters = 5usize;
+    let mut baseline_us = Vec::with_capacity(iters);
+    let mut baseline_json = String::new();
+    let mut baseline_queries = 0usize;
+    {
+        let counts = Arc::new(LookupCounts::default());
+        let core = Core::new(
+            Mail(mail.clone()),
+            CountingLookupStore {
+                inner: SqliteStore::open(&db_path).unwrap(),
+                counts: counts.clone(),
+                fallback_single_key: true,
+            },
+            vec!["Work".into()],
+        );
+        for _ in 0..iters {
+            counts.verdict.store(0, std::sync::atomic::Ordering::SeqCst);
+            counts
+                .is_hands_off
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let t = Instant::now();
+            let out = core
+                .status(
+                    StatusInput {
+                        group: None,
+                        limit: None,
+                    },
+                    &ctx(),
+                )
+                .unwrap();
+            baseline_us.push(t.elapsed().as_micros());
+            baseline_queries = counts.verdict.load(std::sync::atomic::Ordering::SeqCst)
+                + counts
+                    .is_hands_off
+                    .load(std::sync::atomic::Ordering::SeqCst);
+            baseline_json = serde_json::to_string(&out).unwrap();
+        }
+    }
+    baseline_us.sort_unstable();
+
+    let mut batched_us = Vec::with_capacity(iters);
+    let mut batched_json = String::new();
+    let mut batched_counts = (0usize, 0usize, 0usize, 0usize);
+    {
+        let counts = Arc::new(LookupCounts::default());
+        let core = Core::new(
+            Mail(mail),
+            CountingLookupStore {
+                inner: SqliteStore::open(&db_path).unwrap(),
+                counts: counts.clone(),
+                fallback_single_key: false,
+            },
+            vec!["Work".into()],
+        );
+        for _ in 0..iters {
+            counts.verdict.store(0, std::sync::atomic::Ordering::SeqCst);
+            counts
+                .verdicts
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            counts
+                .is_hands_off
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            counts
+                .hands_off_keys
+                .store(0, std::sync::atomic::Ordering::SeqCst);
+            let t = Instant::now();
+            let out = core
+                .status(
+                    StatusInput {
+                        group: None,
+                        limit: None,
+                    },
+                    &ctx(),
+                )
+                .unwrap();
+            batched_us.push(t.elapsed().as_micros());
+            batched_counts = (
+                counts.verdicts.load(std::sync::atomic::Ordering::SeqCst),
+                counts
+                    .hands_off_keys
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                counts.verdict.load(std::sync::atomic::Ordering::SeqCst),
+                counts
+                    .is_hands_off
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            );
+            batched_json = serde_json::to_string(&out).unwrap();
+        }
+    }
+    batched_us.sort_unstable();
+
+    assert_eq!(baseline_json, batched_json);
+    assert_eq!(batched_counts, (1, 1, 0, 0));
+    let expected_sqlite_chunks = 2 * n.div_ceil(500);
+    eprintln!(
+        "mcp status 2k inbox: baseline_queries={baseline_queries} median={}us | \
+         batched_sqlite_queries={expected_sqlite_chunks} median={}us",
+        baseline_us[iters / 2],
+        batched_us[iters / 2],
+    );
 }

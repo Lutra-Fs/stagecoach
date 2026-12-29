@@ -330,12 +330,12 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
     report.seen = inbox.len();
     let policy = deps.judge.policy_hash();
     let model = deps.judge.model();
-    let mut verdicts = HashMap::new();
-    for mail in &inbox {
-        if let Some(v) = deps.store.verdict(&mail.key).map_err(|e| e.to_string())? {
-            verdicts.insert(mail.key.clone(), v);
-        }
-    }
+    let inbox_keys: Vec<MailKey> = inbox.iter().map(|m| m.key.clone()).collect();
+    let mut verdicts = deps
+        .store
+        .verdicts(&inbox_keys)
+        .map_err(|e| e.to_string())?;
+    let mut hands_off_set: Option<std::collections::HashSet<MailKey>> = None;
     let mut settled_keys = std::collections::HashSet::new();
     if cfg.rejudge {
         for record in deps.store.matters().map_err(|e| e.to_string())? {
@@ -345,15 +345,12 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
                 }
             }
         }
-        for mail in &inbox {
-            if deps
-                .store
-                .is_hands_off(&mail.key)
-                .map_err(|e| e.to_string())?
-            {
-                settled_keys.insert(mail.key.clone());
-            }
-        }
+        let loaded = deps
+            .store
+            .hands_off_keys(&inbox_keys)
+            .map_err(|e| e.to_string())?;
+        settled_keys.extend(loaded.iter().cloned());
+        hands_off_set = Some(loaded);
     }
     let candidates: Vec<_> = inbox
         .iter()
@@ -385,10 +382,18 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
         if score_retries.len() == cfg.batch_cap.saturating_sub(picked.len()) {
             break;
         }
-        let hands_off = deps
-            .store
-            .is_hands_off(&candidate.mail.key)
-            .map_err(|e| e.to_string())?;
+        let hands_off = match hands_off_set.as_ref() {
+            Some(set) => set.contains(&candidate.mail.key),
+            None => {
+                let loaded = deps
+                    .store
+                    .hands_off_keys(&inbox_keys)
+                    .map_err(|e| e.to_string())?;
+                let is_set = loaded.contains(&candidate.mail.key);
+                hands_off_set = Some(loaded);
+                is_set
+            }
+        };
         if matches!(
             rules::decide(rules::Input {
                 flagged: candidate.mail.flagged,
@@ -895,14 +900,18 @@ fn pass(deps: &Deps<'_>, cfg: &Config, dry_run: bool, report: &mut Report) -> Re
     }
     // Finish planning from envelopes and cached verdicts before mailbox mutations.
     let planning_start = Instant::now();
+    let hands_off_set = match hands_off_set {
+        Some(set) => set,
+        None => deps.store.hands_off_keys(&inbox_keys).map_err(|e| {
+            report.timings.planning.record(planning_start);
+            e.to_string()
+        })?,
+    };
     let mut plan = Vec::with_capacity(inbox.len());
     let mut planned_moves = 0;
     let mut scores = HashMap::new();
     for mail in &inbox {
-        let hands_off = deps.store.is_hands_off(&mail.key).map_err(|e| {
-            report.timings.planning.record(planning_start);
-            e.to_string()
-        })?;
+        let hands_off = hands_off_set.contains(&mail.key);
         let verdict = verdicts
             .get(&mail.key)
             .filter(|v| {
