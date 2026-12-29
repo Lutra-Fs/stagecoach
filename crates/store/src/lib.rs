@@ -541,6 +541,8 @@ WHERE o.subject=?1 AND o.state='pending' AND o.expires>?2
   AND NOT EXISTS (SELECT 1 FROM closed_sets c WHERE c.set_id=o.set_id)
 ORDER BY o.seq ASC";
 
+const OPEN_INTENTS_SQL: &str = r#"SELECT * FROM moves WHERE state = '"intent"' ORDER BY id"#;
+
 const SET_MOVE_STATUS_SQL: &str = "SELECT
   EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?2),
   EXISTS(SELECT 1 FROM moves WHERE set_id=?1 AND state=?3)";
@@ -1787,10 +1789,7 @@ impl Store for SqliteStore {
         Ok(())
     }
     fn open_intents(&self) -> Result<Vec<MoveRecord>> {
-        self.moves(
-            "SELECT * FROM moves WHERE state=? ORDER BY id",
-            [encode(&MoveState::Intent)?],
-        )
+        self.moves(OPEN_INTENTS_SQL, [])
     }
     fn get_move(&self, id: i64) -> Result<Option<MoveRecord>> {
         Ok(self.moves("SELECT * FROM moves WHERE id=?", [id])?.pop())
