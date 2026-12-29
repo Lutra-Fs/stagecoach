@@ -1,8 +1,13 @@
 import { App } from "./bridge";
 import { renderCard, cancelRender, kindOf } from "./render";
 import { theme } from "./theme";
-import { announce, el, toolData, type Data } from "./ui";
+import { announce, el, toolData, disableControl, type Data } from "./ui";
 import { translator } from "./i18n";
+export function disableStaleControls(root: HTMLElement) {
+  if (root.dataset.stale !== "1") return;
+  for (const control of root.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>("button, input, textarea"))
+    disableControl(control);
+}
 /** Only these host context fields affect the DOM; theme, variables, insets and dimensions apply in place. */
 export const hostKey = (context?: Data): string =>
   JSON.stringify([
@@ -12,14 +17,14 @@ export const hostKey = (context?: Data): string =>
   ]);
 export function mount(
   root: HTMLElement,
-  app = new App({ name: "Stagecoach", version: "2.0.0" }, { availableDisplayModes: ["inline", "fullscreen"] }),
+  app: App = new App({ name: "Stagecoach", version: "2.0.0" }, { availableDisplayModes: ["inline", "fullscreen"] }),
 ) {
   let current: Data | undefined, renderedKey: string | undefined;
   const t = () => translator(app.getHostContext()?.locale);
   const say = (message: string, warn = true) => {
     root.replaceChildren();
     root.removeAttribute("aria-busy");
-    announce(message, warn);
+    if (!announce(message, warn)) root.replaceChildren(el("p", message, warn ? "notice warning" : "notice"));
   };
   const skeleton = () => {
     announce();
@@ -31,7 +36,12 @@ export function mount(
     const data = current;
     renderedKey = hostKey(app.getHostContext());
     renderCard(root, data, app).then(
-      () => { if (current === data) root.removeAttribute("aria-busy"); },
+      () => {
+        if (current === data) {
+          root.removeAttribute("aria-busy");
+          disableStaleControls(root);
+        }
+      },
       () => { if (current === data) say(t()("The request did not go through. Try again; if it keeps failing, ask in the conversation.")); },
     );
   };
@@ -50,8 +60,22 @@ export function mount(
     channel.onmessage = ({ data: peer }) => {
       if (!peer || peer.id === id || typeof peer.seq !== "number" || seq === undefined) return;
       if (peer.seq > seq && !root.dataset.stale) {
+        const active = document.activeElement;
+        const msg = t()("A newer version of this card is further down. This one is read-only.");
+        let notice: HTMLElement | null;
+        if (announce(msg, false)) {
+          notice = document.getElementById("status");
+        } else {
+          notice = el("p", msg, "notice");
+          notice.setAttribute("role", "status");
+          root.before(notice);
+        }
         root.dataset.stale = "1";
-        announce(t()("A newer version of this card is further down. This one is read-only."), false);
+        disableStaleControls(root);
+        if (notice) {
+          notice.tabIndex = -1;
+          if (active && root.contains(active)) notice.focus();
+        }
       } else if (peer.seq < seq && peer.hello) channel!.postMessage({ id, seq });
     };
     channel.postMessage({ id, seq, hello: true });

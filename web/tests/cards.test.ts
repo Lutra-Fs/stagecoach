@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { readFileSync } from "node:fs";
 import { renderCard } from "../src/render";
+import { disableStaleControls, mount } from "../src/main";
+import type { App } from "../src/bridge";
 import { theme } from "../src/theme";
 import { translator, resolvedLocale, keys } from "../src/i18n";
 import * as f from "../src/fixtures";
@@ -282,11 +284,208 @@ test("an older card is a record: it stops acting and stops telling the model", a
   await list();
   calls = [];
   root.dataset.stale = "1";
+  disableStaleControls(root);
+  const checkbox = root.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+  assert.equal(checkbox.disabled, true);
+  assert.equal(checkbox.getAttribute("aria-disabled"), "true");
+  assert.equal(checkbox.tabIndex, -1);
+  // Clicking the row background on a stale card must not toggle the checkbox or update model context.
+  root.querySelector<HTMLElement>(".row")!.click();
+  await tick();
+  assert.equal(checkbox.checked, false);
+  assert.equal(calls.length, 0);
   await pick(0);
   assert.equal(calls.length, 0);
   button("Archive").disabled = false;
   await click("Archive");
   assert.equal(calls.length, 0);
+});
+
+test("superseded cards disable buttons, checkboxes, and textareas, keep text readable, and stay disabled after redraw", async () => {
+  const channels = new Map<string, Set<FakeBroadcastChannel>>();
+  class FakeBroadcastChannel {
+    onmessage: ((event: { data: Data }) => void) | null = null;
+    constructor(public name: string) {
+      if (!channels.has(name)) channels.set(name, new Set());
+      channels.get(name)!.add(this);
+    }
+    postMessage(data: Data) {
+      for (const peer of channels.get(this.name) ?? []) {
+        if (peer !== this) peer.onmessage?.({ data });
+      }
+    }
+    close() {
+      channels.get(this.name)?.delete(this);
+    }
+  }
+  const prevBC = (globalThis as Data).BroadcastChannel;
+  (globalThis as Data).BroadcastChannel = FakeBroadcastChannel;
+  try {
+    const assertAllDisabled = (container: HTMLElement) => {
+      const controls = [...container.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>("button, input, textarea")];
+      assert.ok(controls.length > 0, "expected interactive controls");
+      for (const control of controls) {
+        assert.equal(control.disabled, true, `${control.tagName} should be disabled`);
+        assert.equal(control.getAttribute("aria-disabled"), "true", `${control.tagName} should have aria-disabled="true"`);
+        assert.equal(control.tabIndex, -1, `${control.tagName} should have tabIndex -1`);
+      }
+    };
+    const fakeApp = (): App => ({
+      ...bridge,
+      connect: async () => {},
+      close: () => {},
+    } as unknown as App);
+
+    // 1) Mail list card: superseded by peer seq > seq while focus is on a checkbox, then redrawn on host context change.
+    const app1 = fakeApp();
+    const mounted1 = mount(root, app1);
+    app1.ontoolresult!({ structuredContent: { ...structuredClone(f.mailFixture), seq: 1 } });
+    await tick();
+    await list();
+    const firstBox = root.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    firstBox.focus();
+    assert.equal(document.activeElement, firstBox);
+
+    const peerMail = new FakeBroadcastChannel("stagecoach-mail");
+    peerMail.postMessage({ id: "newer-peer", seq: 2, hello: true });
+    assert.equal(root.dataset.stale, "1");
+    const notice = statusEl();
+    assert.equal(notice.getAttribute("role"), "status");
+    assert.match(notice.textContent!, /read-only/i);
+    assert.equal(document.activeElement, notice, "focus should move out of root to the read-only notice");
+    assertAllDisabled(root);
+    assert.equal(root.getAttribute("aria-hidden"), null, "card text remains exposed to screen readers");
+    assert.match(root.textContent!, /A quick decision on Friday/);
+
+    // Trigger host context change redraw: newly rendered controls must stay disabled.
+    calls = [];
+    host.locale = "zh-CN";
+    app1.onhostcontextchanged!(host);
+    await tick();
+    assertAllDisabled(root);
+    assert.equal(calls.length, 0);
+    host.locale = "en";
+    mounted1.close();
+    peerMail.close();
+
+    // 2) Changes card in Edit mode (textarea + Save/Cancel buttons): superseded while focus is inside the textarea.
+    const root2 = document.createElement("main");
+    document.body.append(root2);
+    const app2 = fakeApp();
+    const mounted2 = mount(root2, app2);
+    app2.ontoolresult!({ structuredContent: { ...structuredClone(f.pendingFixture), seq: 10 }, _meta: { card_tokens: { "pending-1": "test-card-token" } } });
+    await tick();
+    const editBtn = [...root2.querySelectorAll("button")].find((b) => b.textContent === "Edit")!;
+    editBtn.click();
+    await tick();
+    const textarea = root2.querySelector("textarea")!;
+    assert.ok(textarea, "expected edit textarea");
+    textarea.focus();
+    assert.equal(document.activeElement, textarea);
+
+    const peerChanges = new FakeBroadcastChannel("stagecoach-changes");
+    peerChanges.postMessage({ id: "newer-changes", seq: 11, hello: true });
+    assert.equal(root2.dataset.stale, "1");
+    assert.equal(statusEl().getAttribute("role"), "status");
+    assert.match(statusEl().textContent!, /read-only/i);
+    assert.equal(document.activeElement, statusEl());
+    assertAllDisabled(root2);
+    assert.equal(textarea.disabled, true);
+    assert.equal(textarea.getAttribute("aria-disabled"), "true");
+    assert.equal(textarea.tabIndex, -1);
+
+    // Host context redraw on stale changes card keeps all controls disabled.
+    host.locale = "zh-CN";
+    app2.onhostcontextchanged!(host);
+    await tick();
+    assertAllDisabled(root2);
+    host.locale = "en";
+    mounted2.close();
+    peerChanges.close();
+    root2.remove();
+
+    // 3) Staleness must not steal focus when document.activeElement is outside root.
+    const root3 = document.createElement("main");
+    const outside = document.createElement("button");
+    outside.textContent = "Outside control";
+    document.body.append(outside, root3);
+    const app3 = fakeApp();
+    const mounted3 = mount(root3, app3);
+    app3.ontoolresult!({ structuredContent: { ...structuredClone(f.mailFixture), seq: 20 } });
+    await tick();
+    outside.focus();
+    assert.equal(document.activeElement, outside);
+    const peerOutside = new FakeBroadcastChannel("stagecoach-mail");
+    peerOutside.postMessage({ id: "newer-outside", seq: 21, hello: true });
+    assert.equal(root3.dataset.stale, "1");
+    assert.equal(statusEl().getAttribute("role"), "status");
+    assert.match(statusEl().textContent!, /read-only/i);
+    assertAllDisabled(root3);
+    assert.equal(document.activeElement, outside, "staleness must not steal focus from an element outside root");
+    mounted3.close();
+    peerOutside.close();
+    outside.remove();
+    root3.remove();
+
+    // 4) An in-flight view-internal async redraw (More with a selected mail) completing after staleness
+    // must still render all buttons, checkboxes, and action-bar buttons disabled and non-tabbable.
+    const root4 = document.createElement("main");
+    document.body.append(root4);
+    let resolveMore!: (value: Data) => void;
+    const morePending = new Promise<Data>((resolve) => { resolveMore = resolve; });
+    const app4 = {
+      ...fakeApp(),
+      callServerTool: async (p: { name: string; arguments: Data }) => {
+        if (p.name === "status" && p.arguments._page === "fixture-unsure") return morePending;
+        return bridge.callServerTool(p);
+      },
+    } as unknown as App;
+    const mounted4 = mount(root4, app4);
+    app4.ontoolresult!({ structuredContent: { ...structuredClone(f.deckFixture), seq: 30 } });
+    await tick();
+    [...root4.querySelectorAll("button")].find((b) => b.textContent === "List")!.click();
+    await tick();
+    // Select one mail so actions() refresh() would enable Archive/Trash/Move/Reply/Add to to-dos if live.
+    const box4 = root4.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    box4.checked = true;
+    box4.dispatchEvent(new window.Event("change"));
+    await tick();
+    assert.equal([...root4.querySelectorAll("button")].find((b) => b.textContent === "Archive")!.disabled, false);
+    // Start in-flight More request, then mark card stale before it resolves.
+    const moreBtn = [...root4.querySelectorAll("button")].find((b) => b.textContent?.startsWith("More"))!;
+    moreBtn.click();
+    const peerInflight = new FakeBroadcastChannel("stagecoach-mail");
+    peerInflight.postMessage({ id: "newer-inflight", seq: 31, hello: true });
+    assert.equal(root4.dataset.stale, "1");
+    assertAllDisabled(root4);
+    // Resolve the in-flight request so mail.ts redraws via new View(...) directly.
+    resolveMore({
+      structuredContent: {
+        view: "rows",
+        values: [{
+          key: "<msg-99@example.test>", folder: "INBOX", subject: "Late arrival",
+          from_name: "Late Sender", from_addr: "late@example.test", date: "2026-11-15T10:00:00Z",
+        }],
+      },
+    });
+    await tick();
+    assert.match(root4.textContent!, /Late arrival/, "in-flight redraw completed");
+    assertAllDisabled(root4);
+    const lateBox = [...root4.querySelectorAll<HTMLInputElement>("input[type=checkbox]")].find((c) => c.getAttribute("aria-label") === "Late arrival")!;
+    assert.ok(lateBox, "expected newly rendered checkbox");
+    assert.equal(lateBox.disabled, true);
+    assert.equal(lateBox.getAttribute("aria-disabled"), "true");
+    assert.equal(lateBox.tabIndex, -1);
+    const archiveAfter = [...root4.querySelectorAll("button")].find((b) => b.textContent === "Archive")!;
+    assert.equal(archiveAfter.disabled, true);
+    assert.equal(archiveAfter.getAttribute("aria-disabled"), "true");
+    assert.equal(archiveAfter.tabIndex, -1);
+    mounted4.close();
+    peerInflight.close();
+    root4.remove();
+  } finally {
+    (globalThis as Data).BroadcastChannel = prevBC;
+  }
 });
 
 test("remote text is never parsed as markup", () => {
