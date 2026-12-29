@@ -1317,32 +1317,109 @@ fn targeted_queries_use_indexes_without_table_scans_and_keep_read_only_clean() {
         );
     }
 
-    // Existing v2 database lacking outbox_subject_pending: open_read_only must not write DDL,
-    // and open() must add the index while keeping user_version == 2.
-    store
-        .db()
-        .unwrap()
-        .execute("DROP INDEX outbox_subject_pending", [])
+    assert_eq!(
+        super::encode(&MoveState::Intent).unwrap(),
+        "\"intent\"",
+        "OPEN_INTENTS_SQL and move_open_intents partial index predicate assume MoveState::Intent encodes as JSON \"intent\""
+    );
+    let open_intents_plan = query_plan(&store, super::OPEN_INTENTS_SQL, []);
+    let open_intents_text = open_intents_plan.join("\n");
+    assert!(
+        open_intents_text.contains("USING INDEX move_open_intents"),
+        "expected move_open_intents in plan:\n{open_intents_text}"
+    );
+    assert!(
+        !open_intents_text.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort:\n{open_intents_text}"
+    );
+
+    let settled_id = store
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &MailKey("m-settled".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 10,
+                set_id: Some("s1"),
+                label: None,
+            },
+            None,
+        )
         .unwrap();
+    store.finish_move(settled_id, MoveState::Executed).unwrap();
+    let open_first = store
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &MailKey("m-open-1".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 11,
+                set_id: Some("s1"),
+                label: None,
+            },
+            None,
+        )
+        .unwrap();
+    let open_second = store
+        .begin_move(
+            stagecoach_types::MoveIntent {
+                key: &MailKey("m-open-2".into()),
+                from: INBOX,
+                to: ARCHIVE,
+                via: "sync",
+                at: 12,
+                set_id: Some("s1"),
+                label: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    // Existing v2 database lacking outbox_subject_pending and move_open_intents:
+    // open_read_only must not write DDL, and open() must recreate both indexes
+    // while keeping user_version == 2.
+    {
+        let db = store.db().unwrap();
+        db.execute("DROP INDEX outbox_subject_pending", []).unwrap();
+        db.execute("DROP INDEX move_open_intents", []).unwrap();
+    }
     drop(store);
 
     let ro = SqliteStore::open_read_only(&path).unwrap();
-    let has_index = |s: &SqliteStore| -> bool {
+    let has_index = |s: &SqliteStore, name: &str| -> bool {
         s.db()
             .unwrap()
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='outbox_subject_pending')",
-                [],
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [name],
                 |r| r.get(0),
             )
             .unwrap()
     };
-    assert!(!has_index(&ro));
+    assert!(!has_index(&ro, "outbox_subject_pending"));
+    assert!(!has_index(&ro, "move_open_intents"));
     assert!(ro.pending_outbox(None, "owner", 0).unwrap().is_empty());
+    let ro_open_ids: Vec<i64> = ro
+        .open_intents()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(ro_open_ids, vec![open_first, open_second]);
     drop(ro);
 
     let rw = SqliteStore::open(&path).unwrap();
-    assert!(has_index(&rw));
+    assert!(has_index(&rw, "outbox_subject_pending"));
+    assert!(has_index(&rw, "move_open_intents"));
+    let rw_open_ids: Vec<i64> = rw
+        .open_intents()
+        .unwrap()
+        .into_iter()
+        .map(|m| m.id)
+        .collect();
+    assert_eq!(rw_open_ids, vec![open_first, open_second]);
     let version: i64 = rw
         .db()
         .unwrap()
@@ -3913,7 +3990,14 @@ fn targeted_matter_lookups_agree_with_the_census() {
         unset!(calendar_change(&self, _: i64) -> StoreResult<Option<CalendarChange>>);
         unset!(matter_deliveries(&self) -> StoreResult<Vec<matter::Delivery>>);
         unset!(claim_matter_delivery(&self, _: &str, _: &str) -> StoreResult<bool>);
-        unset!(finish_matter_delivery(&self, _: &matter::Delivery, _: &str, _: &str) -> StoreResult<()>);
+        unset!(
+            finish_matter_delivery(
+                &self,
+                _: &matter::Delivery,
+                _: &str,
+                _: &str,
+            ) -> StoreResult<()>
+        );
         unset!(publish_judgment(&self, _: &Verdict, _: Option<&Message>) -> StoreResult<()>);
         unset!(matter_mail_location(&self, _: &MailKey) -> StoreResult<Option<MoveRecord>>);
         unset!(matter_inputs(&self) -> StoreResult<Vec<MatterInput>>);
@@ -3921,17 +4005,57 @@ fn targeted_matter_lookups_agree_with_the_census() {
         unset!(cache_sent_header(&self, _: &Message) -> StoreResult<()>);
         unset!(has_sent_receipt(&self, _: &str, _: &MailKey) -> StoreResult<bool>);
         unset!(finish_matter_mail(&self, _: &MailKey) -> StoreResult<()>);
-        unset!(commit_matter_changes(&self, _: &str, _: Option<&matter::Record>, _: &CalendarChange, _: &[i64]) -> StoreResult<CalendarChange>);
-        unset!(publish_matter_census(&self, _: &[matter::Record], _: &BTreeSet<String>) -> StoreResult<()>);
+        unset!(
+            commit_matter_changes(
+                &self,
+                _: &str,
+                _: Option<&matter::Record>,
+                _: &CalendarChange,
+                _: &[i64],
+            ) -> StoreResult<CalendarChange>
+        );
+        unset!(
+            publish_matter_census(
+                &self,
+                _: &[matter::Record],
+                _: &BTreeSet<String>,
+            ) -> StoreResult<()>
+        );
         unset!(changes(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<ChangeRecord>>);
         unset!(close_set(&self, _: &str, _: &str, _: i64) -> StoreResult<()>);
         unset!(set_is_closed(&self, _: &str) -> StoreResult<bool>);
         unset!(insert_outbox(&self, _: &OutboxRecord) -> StoreResult<()>);
-        unset!(replace_pending_mail(&self, _: &str, _: &[u8], _: i64, _: &OutboxRecord) -> StoreResult<()>);
+        unset!(
+            replace_pending_mail(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: i64,
+                _: &OutboxRecord,
+            ) -> StoreResult<()>
+        );
         unset!(outbox(&self, _: &str) -> StoreResult<Option<OutboxRecord>>);
         unset!(list_outbox(&self, _: Option<&str>, _: &str) -> StoreResult<Vec<OutboxRecord>>);
-        unset!(claim_outbox(&self, _: &str, _: &str, _: &[u8], _: i64, _: OutboxState) -> StoreResult<bool>);
-        unset!(finish_outbox(&self, _: &str, _: OutboxState, _: OutboxState, _: Option<&str>, _: Option<&str>) -> StoreResult<()>);
+        unset!(
+            claim_outbox(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[u8],
+                _: i64,
+                _: OutboxState,
+            ) -> StoreResult<bool>
+        );
+        unset!(
+            finish_outbox(
+                &self,
+                _: &str,
+                _: OutboxState,
+                _: OutboxState,
+                _: Option<&str>,
+                _: Option<&str>,
+            ) -> StoreResult<()>
+        );
         unset!(begin_calendar(&self, _: &CalendarChange) -> StoreResult<i64>);
         unset!(finish_calendar(&self, _: &CalendarChange) -> StoreResult<()>);
         unset!(confirm_matter_step(&self, _: &CalendarChange) -> StoreResult<()>);

@@ -12,6 +12,7 @@ CREATE TABLE moves (
 CREATE INDEX move_set ON moves(set_id, id);
 CREATE INDEX move_key ON moves(key, id);
 CREATE INDEX IF NOT EXISTS move_seq ON moves(seq DESC, set_id);
+CREATE INDEX IF NOT EXISTS move_open_intents ON moves(id) WHERE state = '\"intent\"';
 CREATE TABLE hands_off (key TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 CREATE TABLE calendar_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0, reverses INTEGER, set_id TEXT, at INTEGER NOT NULL DEFAULT (unixepoch()), seq INTEGER NOT NULL);
@@ -117,6 +118,7 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS outbox_subject_pending ON outbox(subject, seq, expires) WHERE state = 'pending';
          CREATE INDEX IF NOT EXISTS matter_key_uid ON matter_keys(uid);
          CREATE INDEX IF NOT EXISTS move_seq ON moves(seq DESC, set_id);
+         CREATE INDEX IF NOT EXISTS move_open_intents ON moves(id) WHERE state = '\"intent\"';
          CREATE INDEX IF NOT EXISTS calendar_seq ON calendar_changes(seq DESC, set_id) WHERE set_id IS NOT NULL;
          CREATE INDEX IF NOT EXISTS outbox_subject_seq ON outbox(subject, seq DESC, set_id);",
     )
