@@ -451,7 +451,7 @@ pub(super) fn withdraw(tx: &rusqlite::Transaction, original: i64) -> Result<()> 
 
 fn insert_change(tx: &rusqlite::Transaction, change: &CalendarChange) -> Result<CalendarChange> {
     tx.execute(
-        "INSERT INTO calendar_changes(body,reverses,set_id,seq,finished) VALUES('',?,?,?,1)",
+        "INSERT INTO calendar_changes(body,reverses,set_id,seq,finished) VALUES('{}',?,?,?,1)",
         params![change.reverses, change.set_id, super::next_seq(tx)?],
     )
     .map_err(err)?;

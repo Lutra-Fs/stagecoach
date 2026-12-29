@@ -79,6 +79,16 @@ const stateLabel = (state: string): StateLabel =>
   Object.hasOwn(states, state) ? states[state as keyof typeof states] : states.uncertain;
 export const uncertain = (state: string) => stateLabel(state)[1] === "warn";
 
+/** Write to the document's pre-mounted live regions, clearing the inactive one. */
+export function announce(message = "", warn = false): boolean {
+  const status = document.getElementById("status");
+  const alert = document.getElementById("alert");
+  if (!status || !alert) return false;
+  status.textContent = warn ? "" : message;
+  alert.textContent = warn ? message : "";
+  return true;
+}
+
 /** One view of one tool result: where it renders, how it talks to the host, and the only way it shows messages. */
 export class View {
   t: T;
@@ -103,6 +113,7 @@ export class View {
     this.full = host.displayMode === "fullscreen" || root.dataset.open === "1";
     root.replaceChildren();
     root.classList.toggle("full", this.full);
+    if (root.tagName !== "SECTION" && !this.stale) this.say();
     if (data.tool_error) this.say(typeof data.tool_error === "string" ? data.tool_error : this.failed(), true);
   }
   /** Tag an interactive control or fallback heading with a stable focus key across redraws. */
@@ -118,7 +129,7 @@ export class View {
     const target =
       (wanted && this.findFocus(wanted)) ||
       (fallbackTarget && fallbackTarget !== wanted ? this.findFocus(fallbackTarget) : undefined) ||
-      this.root.querySelector<HTMLElement>('h2[tabindex="-1"]') ||
+      this.root.querySelector<HTMLElement>('h1[tabindex="-1"], h2[tabindex="-1"]') ||
       this.root.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled), textarea:not(:disabled)");
     if (this.explicitFocus) target?.focus();
     else target?.focus({ preventScroll: true });
@@ -134,13 +145,18 @@ export class View {
   }
   /** The card's single message line; each call replaces the last, whichever redraw of the view makes it. */
   say(message = "", warn = false) {
-    let line = this.root.querySelector<HTMLElement>(":scope > .notice");
+    const scope = this.root.closest<HTMLElement>(".preview-card");
+    if (!scope && announce(message, warn)) return;
+    const host = scope ?? this.root;
+    let line = host.querySelector<HTMLElement>(":scope > .notice");
     if (!line) {
       if (!message) return;
       line = el("p", "", "notice");
-      line.setAttribute("role", "status");
-      this.root.prepend(line);
+      host.prepend(line);
     }
+    line.setAttribute("role", warn ? "alert" : "status");
+    line.setAttribute("aria-live", warn ? "assertive" : "polite");
+    line.setAttribute("aria-atomic", "true");
     line.textContent = message;
     line.className = warn ? "notice warning" : "notice";
   }
@@ -150,7 +166,7 @@ export class View {
     return node;
   }
   heading(textContent: string, detail = "", focusKey?: string) {
-    const h = this.add(this.root, "h2", textContent);
+    const h = this.add(this.root, this.root.tagName === "SECTION" ? "h2" : "h1", textContent);
     h.tabIndex = -1;
     if (focusKey) this.focusKey(h, focusKey);
     if (detail) h.append(el("span", detail, "count"));

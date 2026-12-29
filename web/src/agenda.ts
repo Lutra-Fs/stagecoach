@@ -67,7 +67,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
     const reviews = () => {
       const waiting = items<EventReview>(data.event_reviews);
       if (!waiting.length) return;
-      v.add(root, "h3", t("Events to review")).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(data.event_reviews?.total ?? waiting.length) }));
+      v.add(root, "h2", t("Events to review")).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(data.event_reviews?.total ?? waiting.length) }));
       for (const r of waiting) {
         const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
         v.add(main, "span", r.title, "subject");
@@ -147,7 +147,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
     };
     const todoList = () => {
       if (!todos.length) return unreadable();
-      v.add(root, "h3", t("To-do list")).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(data.todos?.total ?? todos.length) }));
+      v.add(root, "h2", t("To-do list")).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(data.todos?.total ?? todos.length) }));
       todos.forEach(todo);
       unreadable();
       v.more(root, data.todos, t("More"), "todos", draw, "agenda:more:todos");
@@ -191,8 +191,9 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
       reviews();
       return;
     }
+    v.heading(t("Week"));
     for (const [d, list] of days) {
-      v.add(root, "h3", title(d));
+      v.add(root, "h2", title(d));
       list.forEach(row);
     }
     v.more(root, data.events, t("More"), "events", draw, "agenda:more:events");
