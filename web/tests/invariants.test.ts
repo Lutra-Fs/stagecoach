@@ -61,6 +61,10 @@ test("style.css enforces host styling, touch targets, focus visibility, and no f
     assert.equal(pattern.test(css), false, `style.css must not contain ${label}`);
   }
   assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*--tap:\s*44px/, "44px touch targets on coarse pointers");
+  const linkRule = css.match(/\.link\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(linkRule, /min-height:\s*max\(24px,\s*var\(--tap\)\)/, ".link enforces >= 24px and --tap minimum height");
+  assert.match(linkRule, /min-width:\s*24px/, ".link enforces >= 24px minimum width");
+  assert.equal(/min-height:\s*0\b/.test(linkRule), false, ".link must not reset min-height to 0");
   assert.match(css, /:focus-visible\s*\{/, "visible keyboard focus style");
   assert.match(css, /--safe-top[\s\S]*--safe-right[\s\S]*--safe-bottom[\s\S]*--safe-left/, "root honors safeAreaInsets");
   assert.match(css, /--sticky-h:\s*0px/, "root defines --sticky-h default");
