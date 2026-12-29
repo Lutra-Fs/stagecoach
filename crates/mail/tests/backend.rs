@@ -290,8 +290,14 @@ fn rejects_unsafe_credentials() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let mut s = Imap::new();
     let file = s.config.secret_file.clone();
+    let shared = s.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o775)).unwrap();
+    let shared_secret = shared.join("mail.secret");
+    std::fs::copy(&file, &shared_secret).unwrap();
+    std::fs::set_permissions(&shared_secret, std::fs::Permissions::from_mode(0o600)).unwrap();
     let link = s.path().join("link");
-    symlink(&file, &link).unwrap();
+    symlink(&shared_secret, &link).unwrap();
     s.config.secret_file = link;
     assert!(s.backend().folders().is_err());
     s.config.secret_file = file.clone();
