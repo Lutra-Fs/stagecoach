@@ -80,6 +80,7 @@ const stateLabel = (state: string): StateLabel =>
 export const uncertain = (state: string) => stateLabel(state)[1] === "warn";
 
 const stickyObservers = new WeakMap<HTMLElement, ResizeObserver>();
+const stickyBars = new WeakMap<HTMLElement, HTMLElement>();
 const stickyHeights = new WeakMap<HTMLElement, number>();
 const stickyRoots = new Set<HTMLElement>();
 
@@ -89,18 +90,23 @@ function syncStickyHeight(doc: Document, keep?: HTMLElement) {
     if (r !== keep && (!r.isConnected || r.ownerDocument !== doc)) {
       stickyObservers.get(r)?.disconnect();
       stickyObservers.delete(r);
+      stickyBars.delete(r);
       stickyHeights.delete(r);
       stickyRoots.delete(r);
       continue;
     }
     max = Math.max(max, stickyHeights.get(r) ?? 0);
   }
-  doc.documentElement.style.setProperty("--sticky-h", `${Math.ceil(max)}px`);
+  const next = `${Math.ceil(max)}px`;
+  const style = doc.documentElement.style;
+  if (style.getPropertyValue("--sticky-h") !== next) style.setProperty("--sticky-h", next);
 }
 
 function clearSticky(root: HTMLElement) {
+  if (!stickyRoots.has(root)) return;
   stickyObservers.get(root)?.disconnect();
   stickyObservers.delete(root);
+  stickyBars.delete(root);
   stickyHeights.delete(root);
   stickyRoots.delete(root);
   syncStickyHeight(root.ownerDocument);
@@ -109,18 +115,21 @@ function clearSticky(root: HTMLElement) {
 function observeSticky(root: HTMLElement, bar: HTMLElement) {
   stickyObservers.get(root)?.disconnect();
   stickyObservers.delete(root);
+  stickyBars.set(root, bar);
+  stickyRoots.add(root);
   const update = (entry?: ResizeObserverEntry) => {
+    if (stickyBars.get(root) !== bar) return;
     const box = entry?.borderBoxSize;
     const size = Array.isArray(box) ? box[0]?.blockSize : (box as ResizeObserverSize | undefined)?.blockSize;
     stickyHeights.set(root, Math.ceil(size ?? bar.offsetHeight ?? 0));
-    stickyRoots.add(root);
     syncStickyHeight(root.ownerDocument, root);
   };
-  update();
   if (typeof ResizeObserver !== "undefined") {
     const ro = new ResizeObserver((entries) => update(entries[0]));
-    ro.observe(bar);
+    ro.observe(bar, { box: "border-box" });
     stickyObservers.set(root, ro);
+  } else {
+    queueMicrotask(() => update());
   }
 }
 
