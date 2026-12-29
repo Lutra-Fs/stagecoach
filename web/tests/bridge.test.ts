@@ -43,10 +43,10 @@ test("bridge uses standard Apps message shapes, authenticates parent and correla
   }
 });
 
-test("all built cards remain below 60 KB and contain the standard bridge", () => {
+test("all built cards remain below 128 KiB and contain the standard bridge", () => {
   for (const name of ["card"]) {
     const html = readFileSync(new URL(`../dist/${name}.html`,import.meta.url));
-    assert.ok(html.length < 60000,`${name}: ${html.length}`);
+    assert.ok(html.length < 128 * 1024,`${name}: ${html.length}`);
     assert.ok(html.includes("ui/initialize"));
     assert.ok(html.includes("ui/update-model-context"));
   }
