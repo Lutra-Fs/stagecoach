@@ -501,7 +501,9 @@ test("host styling: variables, fallbacks and safe-area insets are applied", () =
   const s = document.documentElement.style;
   assert.equal(s.getPropertyValue("--safe-bottom"), "34px");
   assert.equal(s.getPropertyValue("--color-text-primary"), "#fafafa");
-  assert.equal(s.getPropertyValue("--fallback-surface"), JSON.parse(readFileSync(new URL("./dark.json", import.meta.url), "utf8")).surface);
+  const dark = JSON.parse(readFileSync(new URL("./dark.json", import.meta.url), "utf8"));
+  assert.equal(s.getPropertyValue("--fallback-surface"), dark.surface);
+  assert.equal(s.getPropertyValue("--fallback-edge"), dark.edge);
   assert.equal(document.documentElement.lang, "zh-CN");
   const css = readFileSync(new URL("../src/style.css", import.meta.url), "utf8");
   assert.equal(css.replace(/var\(--fallback-[a-z]+, #[0-9a-f]+\)/g, "").match(/#[0-9a-f]{3,8}\b/gi), null, "colours only as fallbacks");
