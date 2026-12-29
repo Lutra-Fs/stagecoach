@@ -1575,3 +1575,250 @@ fn undo_batch_clears_reason_on_executed_items_during_partial_batch_failure() {
         Some("injected partial batch refusal")
     );
 }
+
+#[test]
+fn flagged_inbox_mail_moves_only_for_a_mover_an_explicit_request_allowed_it() {
+    // Forward moves, one at a time and in a batch: the default refuses and says why;
+    // a mover a person's request turned on takes the mail.
+    for batch in [false, true] {
+        let store = SqliteStore::in_memory().unwrap();
+        let mail = FakeMail::new([message(INBOX, true)]);
+        let strict = mover(&mail, &store);
+        let explicit = mover(&mail, &store).allow_flagged(true);
+        let (refused, moved) = if batch {
+            (
+                strict
+                    .move_batch(&[key()], INBOX, ARCHIVE, "sync", |_| Ok(()))
+                    .unwrap()
+                    .remove(0),
+                explicit
+                    .move_batch(&[key()], INBOX, ARCHIVE, "mcp", |_| Ok(()))
+                    .unwrap()
+                    .remove(0),
+            )
+        } else {
+            (
+                strict.move_mail(&key(), INBOX, ARCHIVE, "sync").unwrap(),
+                explicit.move_mail(&key(), INBOX, ARCHIVE, "mcp").unwrap(),
+            )
+        };
+        assert_eq!(refused.state, MoveState::Rejected, "batch={batch}");
+        assert_eq!(refused.reason.as_deref(), Some(crate::mover::FLAGGED));
+        assert_eq!(moved.state, MoveState::Executed, "batch={batch}");
+        assert!(mail.find(ARCHIVE, &key()).unwrap().is_some());
+    }
+    // Undo: the person moved unflagged mail from Archive to Inbox and flagged it there.
+    // Returning it is a human move too: only an explicit mover makes it.
+    for batch in [false, true] {
+        let store = SqliteStore::in_memory().unwrap();
+        let mail = FakeMail::new([message(ARCHIVE, false)]);
+        let id = mover(&mail, &store)
+            .move_mail(&key(), ARCHIVE, INBOX, "mcp")
+            .unwrap()
+            .move_id
+            .unwrap();
+        let mut flagged = message(INBOX, true);
+        flagged.envelope.at = mail.find(INBOX, &key()).unwrap().unwrap();
+        mail.remove(&flagged.envelope.at);
+        mail.insert(flagged.clone());
+        let strict = mover(&mail, &store);
+        let explicit = mover(&mail, &store).allow_flagged(true);
+        let refused = if batch {
+            strict.undo_batch(&[id], "mcp").unwrap().remove(0)
+        } else {
+            strict.undo(id, "mcp").unwrap()
+        };
+        assert_eq!(refused.state, MoveState::Rejected, "batch={batch}");
+        assert_eq!(refused.reason.as_deref(), Some(crate::mover::FLAGGED));
+        assert!(mail.find(INBOX, &key()).unwrap().is_some());
+        let done = if batch {
+            explicit.undo_batch(&[id], "mcp").unwrap().remove(0)
+        } else {
+            explicit.undo(id, "mcp").unwrap()
+        };
+        assert_eq!(done.state, MoveState::Executed, "batch={batch}");
+        assert!(mail.find(ARCHIVE, &key()).unwrap().is_some());
+        assert!(!store.is_hands_off(&key()).unwrap());
+    }
+}
+
+#[test]
+fn explicit_moves_reach_real_folders_and_undo_never_needs_the_allowlist() {
+    let store = SqliteStore::in_memory().unwrap();
+    let mail = FakeMail::new([message(INBOX, false)]);
+    // Automation's allowlist stays strict: Projects is not configured.
+    let refused = mover(&mail, &store)
+        .move_mail(&key(), INBOX, "Projects", "sync")
+        .unwrap();
+    assert_eq!(refused.state, MoveState::Rejected);
+    assert_eq!(refused.reason.as_deref(), Some(crate::mover::NOT_ALLOWED));
+    let refused = mover(&mail, &store)
+        .move_batch(&[key()], INBOX, "Projects", "sync", |_| Ok(()))
+        .unwrap();
+    assert_eq!(
+        refused[0].reason.as_deref(),
+        Some(crate::mover::NOT_ALLOWED)
+    );
+    assert!(mail.find(INBOX, &key()).unwrap().is_some());
+    // A mover told the folder is real moves there, from Inbox and on later.
+    let moved = mover(&mail, &store)
+        .also_allow(["Projects"])
+        .move_mail(&key(), INBOX, "Projects", "mcp")
+        .unwrap();
+    assert_eq!(moved.state, MoveState::Executed);
+    let on = mover(&mail, &store)
+        .also_allow(["Projects", "Clients"])
+        .move_batch(&[key()], "Projects", "Clients", "mcp", |_| Ok(()))
+        .unwrap();
+    assert_eq!(on[0].state, MoveState::Executed);
+    // The default mover reverses both: an executed move's folders were real when it ran,
+    // and the mail goes back where it came from.
+    let undone = mover(&mail, &store)
+        .undo(on[0].move_id.unwrap(), "mcp")
+        .unwrap();
+    assert_eq!(undone.state, MoveState::Executed);
+    let undone = mover(&mail, &store)
+        .undo_batch(&[moved.move_id.unwrap()], "mcp")
+        .unwrap()
+        .remove(0);
+    assert_eq!(undone.state, MoveState::Executed);
+    assert!(mail.find(INBOX, &key()).unwrap().is_some());
+    assert!(store.is_hands_off(&key()).unwrap());
+}
+
+#[test]
+fn resilient_undo_batch_reverses_every_independent_move_and_journals_each_refusal() {
+    // Part A: six moves, one drifted out of Archive and a backend refusal after the first
+    // move of the single run. Every move gets its own outcome, in request order.
+    let store = SqliteStore::in_memory().unwrap();
+    let messages: Vec<_> = (0..6).map(|i| numbered_message(INBOX, i)).collect();
+    let keys: Vec<_> = messages.iter().map(|m| m.envelope.key.clone()).collect();
+    let mail = CountingMail::new(FakeMail::new(messages));
+    let mover = Mover::new(&mail, &store, ["Work"]).with_set(Some("drift"), None);
+    let ids: Vec<i64> = mover
+        .move_batch(&keys, INBOX, ARCHIVE, "sync", |_| Ok(()))
+        .unwrap()
+        .into_iter()
+        .map(|o| o.move_id.unwrap())
+        .collect();
+    let drifted = mail.inner.find(ARCHIVE, &keys[2]).unwrap().unwrap();
+    mail.inner.remove(&drifted);
+    mail.set_fail_other_after_first_in_batch(true);
+    let outcomes = Mover::new(&mail, &store, ["Work"])
+        .resilient_undo(true)
+        .with_set(Some("undo"), None)
+        .undo_batch(&ids, "mcp")
+        .unwrap();
+    assert_eq!(
+        outcomes.iter().map(|o| o.state).collect::<Vec<_>>(),
+        [
+            MoveState::Executed,
+            MoveState::Rejected,
+            MoveState::Rejected,
+            MoveState::Rejected,
+            MoveState::Rejected,
+            MoveState::Rejected
+        ]
+    );
+    assert_eq!(
+        outcomes[2].reason.as_deref(),
+        Some("mail is absent from the planned source; refresh the plan")
+    );
+    assert_eq!(
+        outcomes[3].reason.as_deref(),
+        Some("injected partial batch refusal")
+    );
+    assert!(outcomes.iter().all(|o| o.move_id.is_some()));
+    // Every mail that was to return to Inbox is protected, refused or not.
+    for key in &keys {
+        assert!(store.is_hands_off(key).unwrap(), "{}", key.0);
+    }
+    assert!(mail.inner.find(INBOX, &keys[0]).unwrap().is_some());
+    for key in keys[1..5].iter().filter(|key| **key != keys[2]) {
+        assert!(
+            mail.inner.find(ARCHIVE, key).unwrap().is_some(),
+            "{}",
+            key.0
+        );
+    }
+    assert!(store.open_intents().unwrap().is_empty());
+    // Six originals, one executed reversal and five refused reversal rows.
+    assert_eq!(store.recent_moves(20).unwrap().len(), 12);
+    assert_eq!(
+        store.get_move(ids[0]).unwrap().unwrap().undone_by,
+        outcomes[0].move_id
+    );
+    assert_eq!(store.get_move(ids[1]).unwrap().unwrap().undone_by, None);
+
+    // Part B: a refused run no longer stops the runs after it.
+    let store = SqliteStore::in_memory().unwrap();
+    let messages: Vec<_> = (0..3).map(|i| numbered_message(INBOX, i)).collect();
+    let keys: Vec<_> = messages.iter().map(|m| m.envelope.key.clone()).collect();
+    let mail = CountingMail::new(FakeMail::new(messages));
+    let mover = Mover::new(&mail, &store, ["Work"]);
+    let ids = [
+        mover
+            .move_mail(&keys[0], INBOX, ARCHIVE, "sync")
+            .unwrap()
+            .move_id
+            .unwrap(),
+        mover
+            .move_mail(&keys[1], INBOX, "Work", "sync")
+            .unwrap()
+            .move_id
+            .unwrap(),
+        mover
+            .move_mail(&keys[2], INBOX, ARCHIVE, "sync")
+            .unwrap()
+            .move_id
+            .unwrap(),
+    ];
+    mail.inner.script(MoveFault::Refuse);
+    mail.reset_counts();
+    let resilient = Mover::new(&mail, &store, ["Work"]).resilient_undo(true);
+    let outcomes = resilient.undo_batch(&ids, "mcp").unwrap();
+    assert_eq!(
+        outcomes.iter().map(|o| o.state).collect::<Vec<_>>(),
+        [
+            MoveState::Rejected,
+            MoveState::Executed,
+            MoveState::Executed
+        ]
+    );
+    assert_eq!(mail.move_mails_calls(), 3);
+    assert!(store.is_hands_off(&keys[0]).unwrap());
+    assert!(mail.inner.find(ARCHIVE, &keys[0]).unwrap().is_some());
+    assert!(mail.inner.find(INBOX, &keys[1]).unwrap().is_some());
+    assert!(mail.inner.find(INBOX, &keys[2]).unwrap().is_some());
+    assert!(store.open_intents().unwrap().is_empty());
+
+    // Part C: a missing or already reversed move is reported in its place; the rest go on.
+    // The refused first move now succeeds on retry, exactly as a person retrying would expect.
+    let outcomes = resilient.undo_batch(&[ids[0], 999, ids[1]], "mcp").unwrap();
+    assert_eq!(
+        outcomes.iter().map(|o| o.state).collect::<Vec<_>>(),
+        [
+            MoveState::Executed,
+            MoveState::Rejected,
+            MoveState::Rejected
+        ]
+    );
+    assert_eq!(outcomes[1].move_id, None);
+    assert_eq!(
+        outcomes[1].reason.as_deref(),
+        Some("move 999 does not exist")
+    );
+    assert_eq!(
+        outcomes[2].reason.as_deref(),
+        Some("only an executed move that has not been undone can be undone")
+    );
+    assert!(mail.inner.find(INBOX, &keys[0]).unwrap().is_some());
+    // Three originals, one refused and one executed reversal for the first mail, two
+    // executed reversals, and one refused row for the already reversed second mail.
+    assert_eq!(store.recent_moves(20).unwrap().len(), 8);
+    // The stopping default keeps its contract on the same input: it stops at the first
+    // move it cannot reverse and touches nothing after it.
+    let outcomes = mover.undo_batch(&[ids[1], 999], "cli").unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].state, MoveState::Rejected);
+}

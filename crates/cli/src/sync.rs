@@ -20,13 +20,28 @@ pub fn sync_matters(
         .as_ref()
         .ok_or("configure the matter calendars")?;
     let calendar = stagecoach_caldav::CalDavClient::new(c.backend()).map_err(|e| e.to_string())?;
+    sync_calendar(cfg, store, mail, dry, report, &calendar)
+}
+
+fn sync_calendar(
+    cfg: &crate::config::Config,
+    store: &dyn Store,
+    mail: &dyn MailBackend,
+    dry: bool,
+    report: &mut Report,
+    calendar: &dyn calendar::CalendarBackend,
+) -> Result<(), String> {
+    let c = cfg
+        .calendar
+        .as_ref()
+        .ok_or("configure the matter calendars")?;
     let owners = cfg
         .classifier
         .as_ref()
         .map(|c| c.owner_addresses.as_slice())
         .unwrap_or_default();
     stagecoach_sync::matters::apply(
-        &calendar,
+        calendar,
         store,
         mail,
         stagecoach_sync::matters::Config {
@@ -66,6 +81,16 @@ pub fn configured_sync_with_rejudge(
     dry: bool,
     rejudge: bool,
 ) -> Report {
+    reconcile(cfg, store, dry, rejudge, None)
+}
+
+pub(crate) fn reconcile(
+    cfg: &crate::config::Config,
+    store: &dyn Store,
+    dry: bool,
+    rejudge: bool,
+    shared: Option<&stagecoach_caldav::CalDavClient>,
+) -> Report {
     let mail = stagecoach_mail::MailClient::new(cfg.backend());
     let mut cadence = cfg.notify.clone();
     cadence.window_seconds = 0;
@@ -81,7 +106,8 @@ pub fn configured_sync_with_rejudge(
     };
     let mut sync_cfg = cfg.sync();
     sync_cfg.rejudge = rejudge;
-    pass.execute(&sync_cfg, cfg.judge(), dry, |report| {
-        sync_matters(cfg, store, &mail, dry, report)
+    pass.execute(&sync_cfg, cfg.judge(), dry, |report| match shared {
+        Some(cal) => sync_calendar(cfg, store, &mail, dry, report, cal),
+        None => sync_matters(cfg, store, &mail, dry, report),
     })
 }

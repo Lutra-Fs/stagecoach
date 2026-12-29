@@ -205,6 +205,7 @@ fn events_expand_and_free_busy_handle_all_day_transparent_cancelled_and_expanded
 #[test]
 fn todos_census_isolates_unreadable_items_and_skips_non_todos() {
     let (cal, stub) = adapter();
+    stub.push(405, None, "");
     stub.push(
         207,
         None,
@@ -423,4 +424,102 @@ fn lossless_source_patch_preserves_unknown_properties_and_free_gaps_starts_at_th
     assert_eq!(gaps.len(), 1);
     assert_eq!(gaps[0].start, "2026-11-15T00:30:00+00:00");
     assert_eq!(gaps[0].end, "2026-11-15T01:00:00+00:00");
+}
+
+#[test]
+fn unchanged_todo_token_reuses_census_across_clones_and_expiry_refetches() {
+    let (cal, stub) = adapter();
+    let token = r#"<d:multistatus xmlns:d="DAV:"><d:sync-token>v1</d:sync-token></d:multistatus>"#;
+    stub.push(207, None, token);
+    stub.push(
+        207,
+        None,
+        xml_items("tasks", &[("one.ics", "v1", TODO_ICS)]),
+    );
+    stub.push(207, None, token);
+    let first = cal.todos("tasks").unwrap();
+    assert_eq!(first.todos.len(), 1);
+    assert_eq!(cal.clone().todos("tasks").unwrap(), first);
+    stub.push(403, None, "");
+    stub.push(207, None, xml_items("tasks", &[]));
+    assert!(cal.todos("tasks").unwrap().todos.is_empty());
+    assert_eq!(
+        stub.calls().iter().filter(|r| r.method == "REPORT").count(),
+        2
+    );
+}
+#[test]
+fn floating_events_use_calendar_zone_and_fractional_times_truncate() {
+    let (cal, stub) = adapter();
+    let raw = EVENT_ICS
+        .replace("010000Z", "120000")
+        .replace("020000Z", "130000");
+    stub.push(207, None, xml_items("work", &[("one.ics", "v1", &raw)]));
+    let mut event = cal.events("work", FROM, TO).unwrap().remove(0);
+    assert_eq!(event.timezone.as_deref(), Some("Australia/Sydney"));
+    event.start = Some(EventTime::DateTime("2026-11-15T12:00:00.123+11:00".into()));
+    source::precision(&event).unwrap();
+    source::normalize(&mut event);
+    assert_eq!(
+        event.start,
+        Some(EventTime::DateTime("2026-11-15T01:00:00Z".into()))
+    );
+}
+#[test]
+fn semantic_verification_preserves_unknown_fields_and_component_boundaries() {
+    let edited=TODO_ICS.replace("UID:todo-1\r\nSUMMARY:Pay invoice","SUMMARY:Pay invoice\r\nDTSTAMP:20261101T000000Z\r\nCREATED:20261101T000000Z\r\nLAST-MODIFIED:20261101T000000Z\r\nUID:todo-1");
+    assert!(source::equivalent(TODO_ICS, &edited));
+    assert!(!source::equivalent(
+        TODO_ICS,
+        &edited.replace("keep", "changed")
+    ));
+    assert!(!source::equivalent(
+        TODO_ICS,
+        &edited.replace("UID:todo-1", "UID:todo-1\r\nUID:todo-1")
+    ));
+}
+
+#[test]
+fn changed_todo_token_merges_changed_and_deleted_resources_then_recovers_from_expiry() {
+    let (cal, stub) = adapter();
+    let token = |v: &str| {
+        format!(r#"<d:multistatus xmlns:d="DAV:"><d:sync-token>{v}</d:sync-token></d:multistatus>"#)
+    };
+    stub.push(207, None, token("v1"));
+    stub.push(
+        207,
+        None,
+        xml_items(
+            "tasks",
+            &[("one.ics", "a", TODO_ICS), ("bad.ics", "b", "broken")],
+        ),
+    );
+    assert_eq!(cal.todos("tasks").unwrap().unreadable, ["bad.ics"]);
+    stub.push(207, None, token("v2"));
+    stub.push(207,None,r#"<d:multistatus xmlns:d="DAV:"><d:sync-token>v2</d:sync-token><d:response><d:href>/dav/user/tasks/bad.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response><d:response><d:href>/dav/user/tasks/one.ics</d:href><d:getetag>c</d:getetag></d:response></d:multistatus>"#);
+    stub.push(
+        207,
+        None,
+        xml_items(
+            "tasks",
+            &[("one.ics", "c", &TODO_ICS.replace("Pay invoice", "Paid"))],
+        ),
+    );
+    let updated = cal.todos("tasks").unwrap();
+    assert!(updated.unreadable.is_empty());
+    assert_eq!(updated.todos[0].title, "Paid");
+    assert!(stub.calls()[4]
+        .body
+        .as_ref()
+        .unwrap()
+        .contains("calendar-multiget"));
+    stub.push(207, None, token("v3"));
+    stub.push(403, None, "<valid-sync-token/>");
+    stub.push(207, None, xml_items("tasks", &[]));
+    assert!(cal.todos("tasks").unwrap().todos.is_empty());
+    assert!(stub.calls()[7]
+        .body
+        .as_ref()
+        .unwrap()
+        .contains("calendar-query"));
 }

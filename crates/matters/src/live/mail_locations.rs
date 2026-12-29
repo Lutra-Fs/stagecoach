@@ -1,5 +1,22 @@
 use super::*;
 
+/// A filing outside the configured destinations is still a live link. Failure
+/// to enumerate or search any folder defers cancellation.
+pub fn other_folder(
+    mail: &dyn MailBackend,
+    key: &MailKey,
+    checked: &[&str],
+) -> Result<Option<stagecoach_types::Location>> {
+    for folder in mail.folders().map_err(fail)? {
+        if !mail.is_trash(&folder) && !checked.contains(&folder.as_str()) {
+            if let Some(at) = mail.find(&folder, key).map_err(fail)? {
+                return Ok(Some(at));
+            }
+        }
+    }
+    Ok(None)
+}
+
 impl Session<'_> {
     pub fn reconcile_mail_locations(
         &mut self,
@@ -100,7 +117,7 @@ impl Session<'_> {
             record.question = None;
             self.journal(record, edit).map_err(fail)?;
             self.plan.push(format!(
-                "Cancel matter {uid}: all linked mail is absent from monitored folders"
+                "Cancel matter {uid}: all linked mail is absent outside Trash"
             ));
         }
         Ok(())

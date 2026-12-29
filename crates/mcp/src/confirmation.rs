@@ -53,6 +53,37 @@ pub fn new_id() -> String {
     OsRng.fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// How long a prepared send or event change waits for the person, in seconds. One process
+/// serves one `[mcp]` section: the server sets this once from its validated configuration
+/// (`confirmation_ttl_seconds`, one hour by default), and every surface that prepares or
+/// shows an item reads the same value.
+static CONFIRMATION_TTL: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(crate::config::DEFAULT_CONFIRMATION_TTL as i64);
+
+pub fn confirmation_ttl() -> i64 {
+    CONFIRMATION_TTL.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub(crate) fn set_confirmation_ttl(seconds: i64) {
+    CONFIRMATION_TTL.store(seconds, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The confirmation window in the words a person reads: whole hours, else whole minutes.
+pub fn confirmation_window() -> String {
+    ttl_words()
+}
+fn ttl_words() -> String {
+    let seconds = confirmation_ttl();
+    if seconds >= 3600 && seconds % 3600 == 0 {
+        let hours = seconds / 3600;
+        format!("{hours} {}", if hours == 1 { "hour" } else { "hours" })
+    } else if seconds >= 60 && seconds % 60 == 0 {
+        let minutes = seconds / 60;
+        format!("{minutes} minutes")
+    } else {
+        format!("{seconds} seconds")
+    }
+}
 fn db<T, E>(r: Result<T, E>) -> Result<T, FunctionError> {
     r.map_err(|_| FunctionError::OperationFailed)
 }
@@ -107,7 +138,14 @@ pub struct ApplyInput {
     pub pending_id: String,
     pub action: ApplyAction,
     pub card_token: String,
+    /// For `edit`: the new body, recipient and subject, each only when it changes. The
+    /// edited item replaces the pending one with a fresh confirmation token.
+    #[serde(default)]
     pub body: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -247,7 +285,7 @@ fn pending_row(
         }))?,
     );
     record.token_hash = Some(hash(&token));
-    record.expires = now + 900;
+    record.expires = now + confirmation_ttl();
     record.at = now;
     Ok(record)
 }
@@ -321,6 +359,9 @@ pub(crate) fn discard_pending(
     Ok(())
 }
 
+/// Complete a reply from the mail it answers: the sender becomes `to` and the subject
+/// becomes `Re: <subject>` — but only where the caller left them empty. A recipient or
+/// subject the caller named is kept: replying to all, or renaming the thread, is their call.
 pub(crate) fn authoritative_draft(
     writer: &dyn MailBackend,
     mut draft: MailDraft,
@@ -332,16 +373,20 @@ pub(crate) fn authoritative_draft(
         if message.envelope.key != key || message.envelope.at != at {
             return Err(FunctionError::OperationFailed);
         }
-        draft.to = message.envelope.from_addr;
-        let subject = message.envelope.subject;
-        draft.subject = if subject
-            .get(..3)
-            .is_some_and(|s| s.eq_ignore_ascii_case("re:"))
-        {
-            subject
-        } else {
-            format!("Re: {subject}")
-        };
+        if draft.to.trim().is_empty() {
+            draft.to = message.envelope.from_addr;
+        }
+        if draft.subject.trim().is_empty() {
+            let subject = message.envelope.subject;
+            draft.subject = if subject
+                .get(..3)
+                .is_some_and(|s| s.eq_ignore_ascii_case("re:"))
+            {
+                subject
+            } else {
+                format!("Re: {subject}")
+            };
+        }
     }
     draft.validate()?;
     Ok(draft)
@@ -355,8 +400,11 @@ pub(crate) fn apply_with(
     calendar: Option<&crate::calendar::Backend>,
     mail: MailAccess<'_>,
 ) -> Result<PendingOutput, FunctionError> {
+    let edited = input.body.is_some() || input.to.is_some() || input.subject.is_some();
     if input.body.as_ref().is_some_and(|b| b.len() > 65536)
-        || (!matches!(input.action, ApplyAction::Edit) && input.body.is_some())
+        || input.to.as_ref().is_some_and(|t| t.len() > 998)
+        || input.subject.as_ref().is_some_and(|s| s.len() > 998)
+        || (!matches!(input.action, ApplyAction::Edit) && edited)
     {
         return Err(FunctionError::InvalidArguments);
     }
@@ -365,7 +413,20 @@ pub(crate) fn apply_with(
     if matches!(input.action, ApplyAction::Edit) {
         match &mut sealed.action {
             PendingAction::Mail(d) => {
-                d.body = input.body.ok_or(FunctionError::InvalidArguments)?;
+                // An edit changes only the fields it names; the rest of the prepared item
+                // stays as the person (or the reply) set them.
+                if !edited {
+                    return Err(FunctionError::InvalidArguments);
+                }
+                if let Some(body) = input.body {
+                    d.body = body;
+                }
+                if let Some(to) = input.to {
+                    d.to = to;
+                }
+                if let Some(subject) = input.subject {
+                    d.subject = subject;
+                }
                 d.validate()?;
             }
             _ => {
@@ -622,7 +683,10 @@ impl MailWorkflow<'_> {
             kind: OutboxKind::Draft, state, expires_at: row.expires,
             confirmation_available: state == ItemState::Pending && !closed,
             incomplete: stored.is_uncertain(),
-            instructions: "Use changes({set_id}) to review. Confirmations expire in 15 minutes and cannot be replayed.".into(),
+            instructions: format!(
+                "Use changes({{set_id}}) to review. Confirmations expire in {} and cannot be replayed.",
+                ttl_words()
+            ),
             subject: String::new(), to: String::new(), body: String::new(),
             editable: None, operation: None, before: None, proposed: None, result,
         };

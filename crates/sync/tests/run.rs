@@ -30,7 +30,7 @@ fn service_outage_marks_nothing_and_only_the_service_variant_counts_as_an_outage
 }
 
 #[test]
-fn poison_mail_waits_for_retry_with_a_backoff_that_doubles_and_caps_at_sixteen_days() {
+fn poison_mail_waits_for_retry_with_a_backoff_that_doubles_and_caps_at_one_day() {
     let mut f = Fixture::new(4);
     f.judge.poison.borrow_mut().insert(envelope(1).key);
     let r = f.run(false);
@@ -43,11 +43,11 @@ fn poison_mail_waits_for_retry_with_a_backoff_that_doubles_and_caps_at_sixteen_d
         VerdictBody::Unjudgeable {
             error: "invalid twice".into(),
             fail_count: 1,
-            retry_after: f.cfg.now + 86400
+            retry_after: f.cfg.now + 1800
         }
     );
     f.judge.calls.borrow_mut().clear();
-    f.cfg.now += 86399;
+    f.cfg.now += 1799;
     assert_eq!(f.run(false).attempts, 0);
     assert!(f.judge.calls.borrow().is_empty());
     f.cfg.now += 1;
@@ -67,7 +67,7 @@ fn poison_mail_waits_for_retry_with_a_backoff_that_doubles_and_caps_at_sixteen_d
             assert_eq!(fail_count, count);
             assert_eq!(
                 retry_after - f.cfg.now,
-                86400 * (1_i64 << (count - 1).min(4))
+                (1800 * (1_i64 << (count - 1))).min(86400)
             );
             f.cfg.now = retry_after;
         } else {
@@ -103,7 +103,7 @@ fn changed_policy_or_model_retries_failures_but_keeps_judged_mail_until_rejudge(
         assert_eq!(r.attempts, 1, "{field}");
         assert_eq!(r.judged, 0, "{field}");
         assert!(
-            matches!(v.body, VerdictBody::Unjudgeable { fail_count: 1, retry_after, .. } if retry_after == f.cfg.now + 86400),
+            matches!(v.body, VerdictBody::Unjudgeable { fail_count: 1, retry_after, .. } if retry_after == f.cfg.now + 1800),
             "{field}"
         );
     }
@@ -347,8 +347,7 @@ fn disabled_scorer_keeps_the_class_scope_and_ignores_stored_scores() {
 }
 
 #[test]
-fn cached_mail_without_a_usable_score_is_rescored_within_the_batch_and_attachments_are_checked_at_execution(
-) {
+fn cached_mail_without_a_usable_score_is_rescored_within_the_batch_and_cached_evidence_is_reused() {
     for score in [
         Score::Disabled,
         Score::Failing,
@@ -364,7 +363,9 @@ fn cached_mail_without_a_usable_score_is_rescored_within_the_batch_and_attachmen
             let r = f.run(false);
             assert_eq!(
                 r.executed,
-                usize::from(!unread && matches!(score, Score::Disabled | Score::Ok(0.1)))
+                usize::from(
+                    score == Score::Disabled || (!unread && matches!(score, Score::Ok(0.1)))
+                )
             );
             if unread && score != Score::Disabled {
                 assert_eq!(
@@ -376,8 +377,7 @@ fn cached_mail_without_a_usable_score_is_rescored_within_the_batch_and_attachmen
             }
         }
     }
-    // A cached low score plans a move without reading or scoring; only the execution
-    // reads the mail, to check attachments.
+    // Cached evidence authorizes the move without fetching the body under lock.
     for unread in [false, true] {
         let mut f = Fixture::new(1);
         f.cfg.batch_cap = 0;
@@ -402,7 +402,7 @@ fn cached_mail_without_a_usable_score_is_rescored_within_the_batch_and_attachmen
                 actual.timings.read.count,
                 actual.timings.score.count
             ),
-            (usize::from(!unread), 1, 0)
+            (1, 0, 0)
         );
     }
 }
@@ -670,14 +670,19 @@ fn delayed_classification_cannot_overwrite_a_newer_verdict() {
                 &f.cfg,
                 false,
             );
-            assert_eq!(r.exit_code(), 1);
-            assert!(r.errors[0].contains("verdict changed while classifying"));
+            assert_eq!(r.exit_code(), 0);
+            assert!(r.errors.is_empty());
             assert_eq!(
                 f.store.verdict(&envelope(0).key).unwrap(),
                 Some(replacement)
             );
             assert_eq!(f.store.writes.get(), writes + 1);
-            assert!(r.plan.is_empty());
+            assert!(matches!(
+                r.plan[0].decision,
+                Decision::Stay {
+                    reason: StayReason::Todo
+                }
+            ));
             assert!(f.mail.moves.calls.borrow().is_empty());
             assert!(f.store.lock().is_ok(), "publication guard must be released");
         }

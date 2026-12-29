@@ -81,7 +81,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
           const x = await bridge.sendMessage({ role: "user", content: text(said) });
           if (x?.isError) throw new Notice(t("The request was not accepted. Ask in the conversation instead."));
           v.say(t("Asked in the conversation: review the event."));
-        }, "apart");
+        }, "apart", undefined, t("{0}: {1}", t("Review in conversation"), r.title || t("Event to review")));
       }
       v.more(root, data.event_reviews, t("More"), "event_reviews", draw, "agenda:more:event_reviews");
     };
@@ -114,6 +114,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
         if (q) ask(v, main, d, q);
       }
       const todoKey = `agenda:todo:${d.id}`;
+      const todoLabel = d.title || t("to-do");
       if (d.done) {
         v.state(r, "executed");
         return void v.button(r, t("Undo"), async () => {
@@ -124,7 +125,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
           draw();
           v.failure(x);
           agenda(root, await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), bridge, todoKey);
-        }, "", todoKey);
+        }, "", todoKey, t("{0}: {1}", t("Undo"), todoLabel));
       }
       if (!v.full || d.completable === false || !d.revision) return;
       v.button(r, t("Done"), async () => {
@@ -139,7 +140,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
         d.done = c.set_id ?? x.set_id;
         draw();
         v.failure(x);
-      }, "", todoKey);
+      }, "", todoKey, t("{0}: {1}", t("Done"), todoLabel));
     };
     // To-dos the server could not read are counted, never hidden.
     const unreadable = () => {

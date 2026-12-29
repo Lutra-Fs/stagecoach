@@ -1,4 +1,4 @@
-//! Feeders checkpoint only after the serial consumer acknowledges each observation.
+//! A bounded classifier pool accepts arrivals. The serial reducer acknowledges durable events.
 mod dav;
 mod imap;
 use crate::config::Config;
@@ -27,7 +27,7 @@ fn save<T: Serialize>(store: &dyn Store, key: &str, data: &T) -> Result<()> {
     Ok(store.put_setting(key, &serde_json::to_string(data)?)?)
 }
 enum DomainEvent {
-    MailArrived(Box<Message>),
+    MailFlagsChanged(MailKey),
     MailMovedOrDeleted(MailKey),
     SentMailObserved(Box<Message>),
     TodoCompletedOnPhone(Box<Event>, Option<String>),
@@ -51,9 +51,9 @@ pub fn prepare(cfg: Arc<Config>) -> Result<Option<CalDavClient>> {
     }
     cfg.authorize_sync(false).map_err(anyhow::Error::msg)?;
     ensure!(
-        cfg.matters.enabled
-            && cfg.watch.reconcile_seconds > 0
-            && (cfg.mail.is_some() || cfg.calendar.is_some()),
+        cfg.watch.reconcile_seconds > 0
+            && (1..=256).contains(&cfg.watch.classify_concurrency)
+            && (cfg.mail.is_some() || (cfg.matters.enabled && cfg.calendar.is_some())),
         "invalid watch configuration"
     );
     if let Some(i) = &cfg.mail {
@@ -70,7 +70,7 @@ pub fn prepare(cfg: Arc<Config>) -> Result<Option<CalDavClient>> {
 struct Reducer {
     core: Arc<Core>,
     cfg: Arc<Config>,
-    judge: mpsc::Sender<Box<Message>>,
+    mail_only: Option<stagecoach_mail::MailClient>,
     flush: mpsc::Sender<()>,
     reconcile: mpsc::Sender<()>,
 }
@@ -113,14 +113,14 @@ fn auto_move(
     cfg: &Config,
     store: &dyn Store,
     mail: &dyn MailBackend,
-    m: &Message,
+    envelope: &Envelope,
     v: &Verdict,
     event_review: bool,
 ) -> Result<()> {
     let decision = rules::decide(rules::Input {
-        flagged: m.envelope.flagged,
+        flagged: envelope.flagged,
         hands_off: store.is_hands_off(&v.key)?,
-        seen: m.envelope.seen,
+        seen: envelope.seen,
         event_review,
         verdict: Some(&v.body),
         score: stagecoach_sync::run::stored_score(
@@ -133,6 +133,9 @@ fn auto_move(
         let (id, label) = stagecoach_sync::change_set::new("Watch auto-move", now());
         let mover = Mover::new(mail, store, cfg.folders.clone()).with_set(Some(&id), Some(&label));
         let result = mover.move_authorized(&v.key, INBOX, &to, "watch", &mut || {
+            if store.verdict(&v.key)?.as_ref() != Some(v) {
+                return Err(BackendError::Other("judgment changed".into()).into());
+            }
             authorize_filing(store, mail, &v.key, cfg.auto_move.require_seen)
         });
         match result {
@@ -249,13 +252,14 @@ impl Reducer {
             DomainEvent::ReconcileRequested => {
                 let _ = self.reconcile.try_send(());
             }
-            DomainEvent::MailArrived(m) => {
-                ensure!(self.judge.try_send(m).is_ok(), "queue full");
+            event if self.mail_only.is_some() => {
+                self.apply(event, self.mail_only.as_ref().unwrap(), None)?
             }
             event => {
                 self.core
                     .with_backends(|mail, cal| {
-                        self.apply(event, mail, cal).map_err(|e| e.to_string())
+                        self.apply(event, mail, Some(cal))
+                            .map_err(|e| e.to_string())
                     })
                     .map_err(anyhow::Error::msg)?;
                 if self.cfg.mem.nmem.is_some() {
@@ -269,19 +273,24 @@ impl Reducer {
         &self,
         event: DomainEvent,
         mail: &dyn MailBackend,
-        cal: &dyn calendar::CalendarBackend,
+        cal: Option<&dyn calendar::CalendarBackend>,
     ) -> Result<()> {
         use stagecoach_matters::live::*;
         let store = self.core.store();
         let cfg = &self.cfg;
-        let c = cfg.calendar.as_ref().unwrap();
-        let scope = ListScope {
-            action: c.todo_list.as_deref().unwrap(),
-            waiting: c.waiting_list.as_deref().unwrap(),
-            groups: &cfg.matters.groups,
-        };
+        let c = cfg.calendar.as_ref();
+        let destination = c.and_then(|c| c.event_calendar.as_deref());
         let (set, _) = stagecoach_sync::change_set::new("Watch", now());
-        let open = || Session::open(cal, store, scope, &set, false).map_err(anyhow::Error::msg);
+        let open = || {
+            let c = c.context("missing matter calendar")?;
+            let scope = ListScope {
+                action: c.todo_list.as_deref().context("missing action list")?,
+                waiting: c.waiting_list.as_deref().context("missing waiting list")?,
+                groups: &cfg.matters.groups,
+            };
+            Session::open(cal.context("missing calendar")?, store, scope, &set, false)
+                .map_err(anyhow::Error::msg)
+        };
         match event {
             DomainEvent::TodoCompletedOnPhone(todo, prior)
             | DomainEvent::TodoEditedOnPhone(todo, prior) => {
@@ -300,16 +309,40 @@ impl Reducer {
                     open()?;
                 }
             }
+            DomainEvent::MailFlagsChanged(key) => {
+                if let Some(v) = store
+                    .verdict(&key)?
+                    .filter(|v| matches!(v.body, VerdictBody::Judged { .. }))
+                {
+                    if let Some(env) = mail.find_envelope(INBOX, &key)? {
+                        auto_move(
+                            cfg,
+                            store,
+                            mail,
+                            &env,
+                            &v,
+                            reviews::pending(store)?.contains(&key),
+                        )?;
+                    }
+                }
+            }
             DomainEvent::MailMovedOrDeleted(key) => {
+                if !cfg.matters.enabled {
+                    return Ok(());
+                }
                 if store.matter_for_mail(&key)?.is_some() {
                     open()?
                         .reconcile_mail_locations_for(&key, |k| {
-                            for folder in [INBOX, ARCHIVE].into_iter().chain(
-                                cfg.folders
-                                    .iter()
-                                    .map(String::as_str)
-                                    .filter(|s| !s.eq_ignore_ascii_case(TRASH)),
-                            ) {
+                            let checked: Vec<_> = [INBOX, ARCHIVE]
+                                .into_iter()
+                                .chain(
+                                    cfg.folders
+                                        .iter()
+                                        .map(String::as_str)
+                                        .filter(|s| !mail.is_trash(s)),
+                                )
+                                .collect();
+                            for &folder in &checked {
                                 if mail
                                     .find_envelope(folder, k)
                                     .map_err(|e| e.to_string())?
@@ -318,7 +351,7 @@ impl Reducer {
                                     return Ok(Some(folder.into()));
                                 }
                             }
-                            Ok(None)
+                            other_folder(mail, k, &checked).map(|at| at.map(|l| l.folder))
                         })
                         .map_err(anyhow::Error::msg)?;
                 }
@@ -360,14 +393,37 @@ impl Reducer {
                 if !current(&*lock)? {
                     return Ok(());
                 }
-                if !needs_calendar(&*lock, &m, &v, c.event_calendar.is_some())? {
+                if !cfg.matters.enabled || !needs_calendar(&*lock, &m, &v, destination.is_some())? {
                     // No pending matter input: nothing will read it. No calendar: no census.
-                    store.publish_judgment(&v, None)?;
-                    reviews::replace(store, &v.key, Vec::new())?;
+                    let events = destination.filter(
+                        |_| matches!(&v.body,VerdictBody::Judged{events,..} if !events.is_empty()),
+                    );
+                    store.publish_judgment(&v, events.map(|_| &m))?;
+                    let fresh = reviews::of(&v, &m.envelope, events.is_some(), v.at);
+                    let review = !fresh.is_empty();
+                    reviews::replace(store, &v.key, fresh)?;
+                    if let Some(destination) = events {
+                        let mut intake = stagecoach_sync::events::EventIntake::new(
+                            cal.context("missing calendar")?,
+                            destination,
+                            &c.context("missing event calendar")?.timezone,
+                            false,
+                        );
+                        if intake
+                            .apply(&lock, &set, &v, &mut vec![])
+                            .map_err(anyhow::Error::msg)?
+                            != IntakeOutcome::Applied
+                        {
+                            return Ok(());
+                        }
+                        store.finish_matter_mail(&v.key)?;
+                    }
                     drop(lock);
-                    return auto_move(cfg, store, mail, &m, &v, false);
+                    return auto_move(cfg, store, mail, &m.envelope, &v, review);
                 }
                 drop(lock);
+                let c = c.context("missing matter calendar")?;
+                let cal = cal.context("missing calendar")?;
                 let mut session = open()?;
                 if !current(&**session.guard())? {
                     return Ok(());
@@ -391,7 +447,7 @@ impl Reducer {
                     store.finish_matter_mail(&v.key)?;
                     // Mover acquires the same non-reentrant operation lock.
                     drop(session);
-                    auto_move(cfg, store, mail, &m, &v, event_review)?;
+                    auto_move(cfg, store, mail, &m.envelope, &v, event_review)?;
                 }
             }
             _ => unreachable!(),
@@ -400,19 +456,71 @@ impl Reducer {
     }
 }
 
+async fn classifier_pool(
+    config: Arc<Config>,
+    core: Arc<Core>,
+    events: Sender,
+    mut jobs: mpsc::Receiver<Box<Message>>,
+    mut classifier: Option<Arc<Classifier>>,
+) {
+    let mut workers = JoinSet::new();
+
+    while let Some(m) = jobs.recv().await {
+        while workers.len() >= config.watch.classify_concurrency {
+            workers.join_next().await;
+        }
+        if classifier.is_none() {
+            let cfg = config.clone();
+            match spawn_blocking(move || Classifier::new(&cfg)).await {
+                Ok(Ok(ready)) => classifier = Some(Arc::new(ready)),
+                _ => {
+                    eprintln!("watch: judgment deferred to reconciliation (configuration)");
+                    continue;
+                }
+            }
+        }
+        let (ready, core, tx) = (
+            classifier.as_ref().unwrap().clone(),
+            core.clone(),
+            events.clone(),
+        );
+        workers.spawn(async move {
+            let category = match spawn_blocking(move || classify(&ready, core.store(), *m)).await {
+                Ok(Ok(Some(event))) => {
+                    let _ = emit(&tx, event).await;
+                    return;
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => match error.downcast_ref::<JudgeError>() {
+                    Some(JudgeError::Configuration(_)) => "configuration",
+                    Some(JudgeError::Service(_)) => "classifier service",
+                    Some(JudgeError::Mail(_)) => "model response or context limit",
+                    None => "storage",
+                },
+                Err(_) => "worker stopped",
+            };
+            eprintln!("watch: judgment deferred to reconciliation ({category})");
+        });
+    }
+    while workers.join_next().await.is_some() {}
+}
+
 pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<CalDavClient>) -> JoinSet<()> {
     let mut tasks = JoinSet::new();
     if !cfg.watch.enabled {
         return tasks;
     }
     let (tx, mut rx): (Sender, _) = mpsc::channel(32);
-    let (judge, mut jobs) = mpsc::channel(32);
+    let (judge, jobs) = mpsc::channel::<Box<Message>>(32);
     let (flush, memories) = mpsc::channel(1);
     let (reconcile, passes) = mpsc::channel(1);
     let reducer = Arc::new(Reducer {
         core: core.clone(),
         cfg: cfg.clone(),
-        judge,
+        mail_only: cfg
+            .calendar
+            .is_none()
+            .then(|| stagecoach_mail::MailClient::new(cfg.backend())),
         flush,
         reconcile,
     });
@@ -428,53 +536,23 @@ pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<CalDavClient>) -> Jo
             let _ = ack.send(matches!(result, Ok(Ok(()))));
         }
     });
-    let (c, s, t) = (cfg.clone(), core.clone(), tx.clone());
-    tasks.spawn(async move {
-        // Built on the first mail and reused for every later one, so the policy and the key
-        // file are read once and the HTTP pools stay warm. A failed construction leaves it
-        // unset: the mail waits for reconciliation and the next one tries again.
-        let mut classifier: Option<Arc<Classifier>> = None;
-        while let Some(m) = jobs.recv().await {
-            let (c, s, ready) = (c.clone(), s.clone(), classifier.take());
-            let (ready, judged) = match spawn_blocking(
-                move || -> (Option<Arc<Classifier>>, Result<Option<DomainEvent>>) {
-                    let classifier = match ready {
-                        Some(ready) => ready,
-                        None => match Classifier::new(&c) {
-                            Ok(classifier) => Arc::new(classifier),
-                            Err(error) => return (None, Err(error)),
-                        },
-                    };
-                    let event = classify(&classifier, s.store(), *m);
-                    (Some(classifier), event)
-                },
-            )
-            .await
-            {
-                Ok(judged) => judged,
-                Err(_) => (
-                    None,
-                    Err(anyhow::anyhow!("watch worker stopped before the judgment")),
-                ),
-            };
-            classifier = ready;
-            match judged {
-                Ok(Some(event)) => {
-                    let _ = emit(&t, event).await;
-                }
-                Ok(None) => {}
-                Err(_) => eprintln!("watch: judgment deferred to reconciliation"),
-            }
-        }
-    });
+    tasks.spawn(classifier_pool(
+        cfg.clone(),
+        core.clone(),
+        tx.clone(),
+        jobs,
+        None,
+    ));
     for (mut queue, full) in [(memories, false), (passes, true)] {
-        let (c, s) = (cfg.clone(), core.clone());
+        let (c, s, shared) = (cfg.clone(), core.clone(), dav.clone());
         tasks.spawn(async move {
             while queue.recv().await.is_some() {
-                let (c, s) = (c.clone(), s.clone());
+                let (c, s, shared) = (c.clone(), s.clone(), shared.clone());
                 if !matches!(
                     spawn_blocking(move || if full {
-                        crate::configured_sync(&c, s.store(), false).exit_code() == 0
+                        crate::sync::reconcile(&c, s.store(), false, false, shared.as_ref())
+                            .exit_code()
+                            == 0
                     } else {
                         stagecoach_matters::live::flush_memories(s.store(), &c.mem).is_ok()
                     })
@@ -487,19 +565,23 @@ pub fn start(cfg: Arc<Config>, core: Arc<Core>, dav: Option<CalDavClient>) -> Jo
         });
     }
     if cfg.mail.is_some() {
-        for sent in [false, true] {
+        for sent in [false, true]
+            .into_iter()
+            .filter(|sent| !*sent || cfg.matters.enabled)
+        {
             tasks.spawn(
                 imap::MailFeeder {
                     cfg: cfg.clone(),
                     core: core.clone(),
                     tx: tx.clone(),
+                    judge: judge.clone(),
                     sent,
                 }
                 .run(),
             );
         }
     }
-    if let Some(dav) = dav {
+    if let Some(dav) = dav.filter(|_| cfg.matters.enabled) {
         for list in dav::watched_lists(&cfg) {
             tasks.spawn(dav::run(dav.clone(), list, core.clone(), tx.clone()));
         }

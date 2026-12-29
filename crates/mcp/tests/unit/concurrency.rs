@@ -256,7 +256,7 @@ fn sqlite_and_calendar_calls_complete_while_mail_backend_is_blocked() {
     let search_thread = std::thread::spawn(move || {
         core_search
             .search(SearchInput {
-                folder: "Inbox".into(),
+                folder: Some("Inbox".into()),
                 query: "Slow".into(),
                 limit: 10,
                 cursor: None,
@@ -332,14 +332,38 @@ fn sqlite_and_calendar_calls_complete_while_mail_backend_is_blocked() {
             .unwrap();
         assert_eq!(confirmed.state, ItemState::Confirmed);
 
+        // Completing a matter holds the calendar and the store, and takes Core::mail only
+        // when SQLite holds open move intents: with none, it returns while mail is blocked.
+        assert!(core_worker
+            .complete_matter_uid("uid-nobody", &ctx_worker)
+            .is_err());
+        assert_eq!(core_worker.with_calendar_backend(|_| Ok(7)).unwrap(), 7);
+
         tx.send(()).unwrap();
     });
 
     let finished = rx.recv_timeout(Duration::from_secs(5));
+    // `with_mail` takes the same lock as the blocked search: a watcher step that needs
+    // mail waits, and goes through once the search returns.
+    let (tx_mail, rx_mail) = mpsc::channel();
+    let core_mail = core.clone();
+    let mail_thread = std::thread::spawn(move || {
+        let held = core_mail.with_mail(|_| Ok(()));
+        tx_mail.send(held).unwrap();
+    });
+    assert!(
+        rx_mail.recv_timeout(Duration::from_millis(300)).is_err(),
+        "with_mail must wait for the backend the search holds"
+    );
     gate.release();
+    assert_eq!(
+        rx_mail.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(())
+    );
     let search_out = search_thread.join().unwrap();
     assert_eq!(search_out.envelopes.len(), 1);
     worker.join().unwrap();
+    mail_thread.join().unwrap();
     assert!(
         finished.is_ok(),
         "SQLite and calendar calls stalled while Core::mail was blocked"
@@ -389,7 +413,7 @@ fn mail_and_sqlite_calls_complete_while_calendar_write_is_blocked() {
     let worker = std::thread::spawn(move || {
         let found = core_worker
             .search(SearchInput {
-                folder: "Inbox".into(),
+                folder: Some("Inbox".into()),
                 query: "Inbox".into(),
                 limit: 10,
                 cursor: None,

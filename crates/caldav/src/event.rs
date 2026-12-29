@@ -48,12 +48,8 @@ fn parse_event_time(
     let bytes = raw.as_bytes();
     let has_explicit_offset = bytes.len() == 16 && bytes[15] == b'Z'
         || (bytes.len() == 20 && (bytes[15] == b'+' || bytes[15] == b'-'));
-    if !has_explicit_offset && tzid.is_none() {
-        return Err(time::invalid(
-            "event timezone is unresolved; set an explicit timezone before using availability",
-        ));
-    }
-    let stamp = todo::stamp_text(raw, tzid.as_deref(), None)?;
+    let tzid = tzid.or_else(|| (!has_explicit_offset).then(|| calendar_zone.to_owned()));
+    let stamp = todo::stamp_text(raw, tzid.as_deref(), Some(calendar_zone))?;
     let zone = if let Some(tz) = tzid {
         // Validate explicit TZID even when the value had a Z/offset marker.
         time::timezone(&tz)?;
