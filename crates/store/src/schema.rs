@@ -18,6 +18,12 @@ CREATE TABLE settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 CREATE TABLE calendar_changes (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0, reverses INTEGER, set_id TEXT, at INTEGER NOT NULL DEFAULT (unixepoch()), seq INTEGER NOT NULL);
 CREATE INDEX calendar_set ON calendar_changes(set_id, id);
 CREATE INDEX IF NOT EXISTS calendar_seq ON calendar_changes(seq DESC, set_id) WHERE set_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS calendar_pending ON calendar_changes(id) WHERE (finished = 0 OR json_extract(body, '$.mutation.state') IS NOT 'applied') AND COALESCE(json_extract(body, '$.rejected'), 0) = 0;
+CREATE INDEX IF NOT EXISTS calendar_create_uid ON calendar_changes(json_extract(body, '$.calendar'), json_extract(body, '$.proposed.event.uid'), id DESC) WHERE json_extract(body, '$.operation') = 'create' AND COALESCE(json_extract(body, '$.rejected'), 0) = 0;
+CREATE INDEX IF NOT EXISTS calendar_transfer ON calendar_changes(id) WHERE json_extract(body, '$.transfer_matter') IS NOT NULL AND COALESCE(json_extract(body, '$.rejected'), 0) = 0;
+CREATE INDEX IF NOT EXISTS calendar_todo_create ON calendar_changes(id) WHERE json_extract(body, '$.operation') = 'create' AND json_extract(body, '$.proposed.event.component') = 'todo' AND COALESCE(json_extract(body, '$.rejected'), 0) = 0;
+CREATE INDEX IF NOT EXISTS calendar_applied_todo_update ON calendar_changes(json_extract(body, '$.mutation.event.uid'), json_extract(body, '$.mutation.event.revision'), id) WHERE json_extract(body, '$.operation') = 'update' AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 AND json_extract(body, '$.undone_by') IS NULL AND json_extract(body, '$.mutation.state') = 'applied' AND json_extract(body, '$.mutation.event.component') = 'todo';
+CREATE INDEX IF NOT EXISTS calendar_reverses ON calendar_changes(reverses) WHERE reverses IS NOT NULL;
 -- The stored outbox states are exactly the typed enum's storable members;
 -- `expired` is never stored (a lapsed pending row is expired on read).
 CREATE TABLE outbox (id TEXT PRIMARY KEY, set_id TEXT NOT NULL, subject TEXT NOT NULL,
@@ -120,6 +126,12 @@ pub(super) fn initialize(tx: &Transaction<'_>) -> Result<()> {
          CREATE INDEX IF NOT EXISTS move_seq ON moves(seq DESC, set_id);
          CREATE INDEX IF NOT EXISTS move_open_intents ON moves(id) WHERE state = '\"intent\"';
          CREATE INDEX IF NOT EXISTS calendar_seq ON calendar_changes(seq DESC, set_id) WHERE set_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS calendar_pending ON calendar_changes(id) WHERE (finished = 0 OR json_extract(body, '$.mutation.state') IS NOT 'applied') AND COALESCE(json_extract(body, '$.rejected'), 0) = 0;
+         CREATE INDEX IF NOT EXISTS calendar_create_uid ON calendar_changes(json_extract(body, '$.calendar'), json_extract(body, '$.proposed.event.uid'), id DESC) WHERE json_extract(body, '$.operation') = 'create' AND COALESCE(json_extract(body, '$.rejected'), 0) = 0;
+         CREATE INDEX IF NOT EXISTS calendar_transfer ON calendar_changes(id) WHERE json_extract(body, '$.transfer_matter') IS NOT NULL AND COALESCE(json_extract(body, '$.rejected'), 0) = 0;
+         CREATE INDEX IF NOT EXISTS calendar_todo_create ON calendar_changes(id) WHERE json_extract(body, '$.operation') = 'create' AND json_extract(body, '$.proposed.event.component') = 'todo' AND COALESCE(json_extract(body, '$.rejected'), 0) = 0;
+         CREATE INDEX IF NOT EXISTS calendar_applied_todo_update ON calendar_changes(json_extract(body, '$.mutation.event.uid'), json_extract(body, '$.mutation.event.revision'), id) WHERE json_extract(body, '$.operation') = 'update' AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 AND json_extract(body, '$.undone_by') IS NULL AND json_extract(body, '$.mutation.state') = 'applied' AND json_extract(body, '$.mutation.event.component') = 'todo';
+         CREATE INDEX IF NOT EXISTS calendar_reverses ON calendar_changes(reverses) WHERE reverses IS NOT NULL;
          CREATE INDEX IF NOT EXISTS outbox_subject_seq ON outbox(subject, seq DESC, set_id);",
     )
     .map_err(err)?;

@@ -1,7 +1,7 @@
 import { App } from "./bridge";
 import { renderCard, cancelRender, kindOf } from "./render";
 import { theme } from "./theme";
-import { el, toolData, type Data } from "./ui";
+import { announce, el, toolData, type Data } from "./ui";
 import { translator } from "./i18n";
 /** Only these host context fields affect the DOM; theme, variables, insets and dimensions apply in place. */
 export const hostKey = (context?: Data): string =>
@@ -16,8 +16,13 @@ export function mount(
 ) {
   let current: Data | undefined, renderedKey: string | undefined;
   const t = () => translator(app.getHostContext()?.locale);
-  const say = (message: string) => root.replaceChildren(el("p", message, "notice warning"));
+  const say = (message: string, warn = true) => {
+    root.replaceChildren();
+    root.removeAttribute("aria-busy");
+    announce(message, warn);
+  };
   const skeleton = () => {
+    announce();
     root.replaceChildren(...[0, 1, 2].map(() => el("div", "", "skeleton")));
     root.setAttribute("aria-busy", "true");
   };
@@ -46,7 +51,7 @@ export function mount(
       if (!peer || peer.id === id || typeof peer.seq !== "number" || seq === undefined) return;
       if (peer.seq > seq && !root.dataset.stale) {
         root.dataset.stale = "1";
-        root.before(el("p", t()("A newer version of this card is further down. This one is read-only."), "notice"));
+        announce(t()("A newer version of this card is further down. This one is read-only."), false);
       } else if (peer.seq < seq && peer.hello) channel!.postMessage({ id, seq });
     };
     channel.postMessage({ id, seq, hello: true });
@@ -82,7 +87,7 @@ export function mount(
   };
   app.ontoolcancelled = () => {
     reset();
-    say(t()("Request cancelled."));
+    say(t()("Request cancelled."), false);
   };
   theme();
   skeleton();

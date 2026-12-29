@@ -254,9 +254,10 @@ test("app.close() closes any BroadcastChannel opened by mount()", async () => {
 });
 
 test("late rejection of a superseded fragment does not overwrite a newer card", async () => {
-  const dom = new JSDOM("<!doctype html><html><head></head><body><main id=\"app\"></main></body></html>");
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p></div><main id="app"></main></body></html>');
   Object.assign(globalThis, { window: dom.window, document: dom.window.document });
   const root = document.getElementById("app")!;
+  const alertEl = document.getElementById("alert")!;
   const sent: any[] = [];
   dom.window.postMessage = (message: any) => { sent.push(message); };
   const receive = (data: any) => dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data, source: dom.window }));
@@ -303,15 +304,17 @@ test("late rejection of a superseded fragment does not overwrite a newer card", 
     await tick();
     assert.match(root.textContent!, /Re: A quick decision on Friday/);
     assert.doesNotMatch(root.textContent!, /The request did not go through/);
+    assert.doesNotMatch(alertEl.textContent!, /The request did not go through/);
   } finally {
     app.close();
   }
 });
 
 test("connect() rejection clears current and cancels any in-flight render", async () => {
-  const dom = new JSDOM("<!doctype html><html><head></head><body><main id=\"app\"></main></body></html>");
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p></div><main id="app"></main></body></html>');
   Object.assign(globalThis, { window: dom.window, document: dom.window.document });
   const root = document.getElementById("app")!;
+  const alertEl = document.getElementById("alert")!;
   const sent: any[] = [];
   dom.window.postMessage = (message: any) => { sent.push(message); };
   const receive = (data: any) => dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data, source: dom.window }));
@@ -340,20 +343,21 @@ test("connect() rejection clears current and cancels any in-flight render", asyn
     // connect() rejects -> must clear current, cancel the in-flight render, and show the connection error.
     receive({ jsonrpc: "2.0", id: initId, error: { code: -32000, message: "init failed" } });
     await tick();
-    assert.match(root.textContent!, /Could not connect to the host/);
+    assert.match(alertEl.textContent!, /Could not connect to the host/);
 
     // Late resolution of the cancelled fragment must not overwrite the connection error.
     resolveFragment({
       structuredContent: { view: "fragment", value: full.slice(cut), shown: full.length - cut, total: full.length, truncated: false },
     });
     await tick();
-    assert.match(root.textContent!, /Could not connect to the host/);
+    assert.match(alertEl.textContent!, /Could not connect to the host/);
     assert.doesNotMatch(root.textContent!, /Monday, November 16/);
 
     // Subsequent host context updates must not re-render a stale `current` payload.
     app.onhostcontextchanged?.({ displayMode: "fullscreen" });
     await tick();
-    assert.match(root.textContent!, /Could not connect to the host/);
+    assert.match(alertEl.textContent!, /Could not connect to the host/);
+    assert.doesNotMatch(root.textContent!, /Monday, November 16/);
   } finally {
     app.close();
   }
