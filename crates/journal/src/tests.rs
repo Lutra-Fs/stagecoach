@@ -1029,7 +1029,9 @@ struct CountingMail {
     find_calls: std::sync::atomic::AtomicUsize,
     move_mail_calls: std::sync::atomic::AtomicUsize,
     move_mails_calls: std::sync::atomic::AtomicUsize,
+    move_mails_log: std::sync::Mutex<Vec<(String, Vec<String>, String)>>,
     fail_service_after_batch_move: std::sync::atomic::AtomicBool,
+    fail_other_after_first_in_batch: std::sync::atomic::AtomicBool,
 }
 
 impl CountingMail {
@@ -1040,7 +1042,9 @@ impl CountingMail {
             find_calls: std::sync::atomic::AtomicUsize::new(0),
             move_mail_calls: std::sync::atomic::AtomicUsize::new(0),
             move_mails_calls: std::sync::atomic::AtomicUsize::new(0),
+            move_mails_log: std::sync::Mutex::new(Vec::new()),
             fail_service_after_batch_move: std::sync::atomic::AtomicBool::new(false),
+            fail_other_after_first_in_batch: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1050,6 +1054,7 @@ impl CountingMail {
         self.find_calls.store(0, Relaxed);
         self.move_mail_calls.store(0, Relaxed);
         self.move_mails_calls.store(0, Relaxed);
+        self.move_mails_log.lock().unwrap().clear();
     }
 
     fn list_calls(&self) -> usize {
@@ -1065,8 +1070,17 @@ impl CountingMail {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn move_mails_log(&self) -> Vec<(String, Vec<String>, String)> {
+        self.move_mails_log.lock().unwrap().clone()
+    }
+
     fn set_fail_service_after_batch_move(&self, fail: bool) {
         self.fail_service_after_batch_move
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn set_fail_other_after_first_in_batch(&self, fail: bool) {
+        self.fail_other_after_first_in_batch
             .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -1107,6 +1121,20 @@ impl MailBackend for CountingMail {
     fn move_mails(&self, from: &str, ids: &[String], to: &str) -> Result<(), BackendError> {
         self.move_mails_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.move_mails_log
+            .lock()
+            .unwrap()
+            .push((from.to_string(), ids.to_vec(), to.to_string()));
+        if self
+            .fail_other_after_first_in_batch
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(first) = ids.first() {
+                self.inner
+                    .move_mails(from, std::slice::from_ref(first), to)?;
+            }
+            return Err(BackendError::Other("injected partial batch refusal".into()));
+        }
         self.inner.move_mails(from, ids, to)?;
         if self
             .fail_service_after_batch_move
@@ -1288,6 +1316,8 @@ fn undo_batch_stops_at_first_preflight_failure_and_persists_hands_off_before_sub
             .undone_by
             .is_some());
     }
+    // Move #2 hit a mail preflight rejection while returning to Inbox: still marked hands_off.
+    assert!(store.is_hands_off(&keys[2]).unwrap());
     assert_eq!(
         store.get_move(move_ids[2]).unwrap().unwrap().undone_by,
         None
@@ -1402,4 +1432,146 @@ fn undo_batch_service_error_leaves_intents_open_and_reconcile_settles_in_one_sca
     for &orig_id in &move_ids[1..] {
         assert_eq!(store.get_move(orig_id).unwrap().unwrap().undone_by, None);
     }
+}
+
+#[test]
+fn undo_batch_preserves_contiguous_pair_order_and_stops_before_next_run_on_failure() {
+    // Part A: non-contiguous (from, to) pairs [Archive->Inbox, Work->Inbox, Archive->Inbox]
+    // are executed in exact contiguous-run order rather than coalesced across runs.
+    let store = SqliteStore::in_memory().unwrap();
+    let messages: Vec<_> = (0..3).map(|i| numbered_message(INBOX, i)).collect();
+    let keys: Vec<_> = messages.iter().map(|m| m.envelope.key.clone()).collect();
+    let mail = CountingMail::new(FakeMail::new(messages));
+    let mover = Mover::new(&mail, &store, ["Work"]);
+    let m0 = mover
+        .move_mail(&keys[0], INBOX, ARCHIVE, "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+    let m1 = mover
+        .move_mail(&keys[1], INBOX, "Work", "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+    let m2 = mover
+        .move_mail(&keys[2], INBOX, ARCHIVE, "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+
+    mail.reset_counts();
+    let outcomes = mover.undo_batch(&[m0, m1, m2], "cli").unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.iter().all(|o| o.state == MoveState::Executed));
+    let log = mail.move_mails_log();
+    assert_eq!(log.len(), 3);
+    assert_eq!((log[0].0.as_str(), log[0].2.as_str()), (ARCHIVE, INBOX));
+    assert_eq!((log[1].0.as_str(), log[1].2.as_str()), ("Work", INBOX));
+    assert_eq!((log[2].0.as_str(), log[2].2.as_str()), (ARCHIVE, INBOX));
+
+    // Part B: when an earlier run fails (non-Service refusal), stop before starting the next run.
+    let store = SqliteStore::in_memory().unwrap();
+    let messages: Vec<_> = (0..2).map(|i| numbered_message(INBOX, i)).collect();
+    let keys: Vec<_> = messages.iter().map(|m| m.envelope.key.clone()).collect();
+    let mail = CountingMail::new(FakeMail::new(messages));
+    let mover = Mover::new(&mail, &store, ["Work"]);
+    let m0 = mover
+        .move_mail(&keys[0], INBOX, ARCHIVE, "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+    let m1 = mover
+        .move_mail(&keys[1], INBOX, "Work", "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+
+    mail.reset_counts();
+    mail.inner.script(MoveFault::Refuse);
+    let outcomes = mover.undo_batch(&[m0, m1], "cli").unwrap();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].state, MoveState::Rejected);
+    assert_eq!(mail.move_mails_calls(), 1);
+    assert!(store.is_hands_off(&keys[0]).unwrap());
+    // Second run was never started: still in Work, not hands_off, no reverse row recorded.
+    assert!(mail.inner.find("Work", &keys[1]).unwrap().is_some());
+    assert!(!store.is_hands_off(&keys[1]).unwrap());
+    assert_eq!(store.get_move(m1).unwrap().unwrap().undone_by, None);
+    // 2 original moves + 1 failed reversal for m0 = 3 total rows.
+    assert_eq!(store.recent_moves(10).unwrap().len(), 3);
+}
+
+#[test]
+fn undo_batch_marks_hands_off_on_preflight_rejection_and_case_insensitive_inbox() {
+    let store = SqliteStore::in_memory().unwrap();
+    let mut m0 = numbered_message("INBOX", 0);
+    m0.envelope.key = MailKey("already-back@example.com".into());
+    let mut m1 = numbered_message("INBOX", 1);
+    m1.envelope.key = MailKey("upper-inbox@example.com".into());
+    let mail = CountingMail::new(FakeMail::new([m0.clone(), m1.clone()]));
+    let mover = Mover::new(&mail, &store, ["INBOX"]);
+
+    let move0 = mover
+        .move_mail(&m0.envelope.key, "INBOX", ARCHIVE, "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+    let move1 = mover
+        .move_mail(&m1.envelope.key, "INBOX", ARCHIVE, "sync")
+        .unwrap()
+        .move_id
+        .unwrap();
+
+    // User already moved m0 back to INBOX manually, so undo preflight rejects it.
+    let loc0 = mail.inner.find(ARCHIVE, &m0.envelope.key).unwrap().unwrap();
+    mail.inner.move_mail(&loc0, "INBOX").unwrap();
+
+    let res0 = mover.undo_batch(&[move0], "cli").unwrap();
+    assert_eq!(res0.len(), 1);
+    assert_eq!(res0[0].state, MoveState::Rejected);
+    assert!(store.is_hands_off(&m0.envelope.key).unwrap());
+
+    // Valid undo returning to uppercase "INBOX" also marks hands_off.
+    let res1 = mover.undo_batch(&[move1], "cli").unwrap();
+    assert_eq!(res1.len(), 1);
+    assert_eq!(res1[0].state, MoveState::Executed);
+    assert_eq!(res1[0].reason, None);
+    assert!(store.is_hands_off(&m1.envelope.key).unwrap());
+
+    // Store-invalid undo (already undone) does not mark a rejected original hands_off.
+    let rejected_key = MailKey("never-moved@example.com".into());
+    let rejected_orig = mover
+        .move_mail(&rejected_key, "INBOX", ARCHIVE, "sync")
+        .unwrap();
+    assert_eq!(rejected_orig.state, MoveState::Rejected);
+    let invalid = mover
+        .undo_batch(&[rejected_orig.move_id.unwrap()], "cli")
+        .unwrap();
+    assert_eq!(invalid.len(), 1);
+    assert_eq!(invalid[0].state, MoveState::Rejected);
+    assert!(!store.is_hands_off(&rejected_key).unwrap());
+}
+
+#[test]
+fn undo_batch_clears_reason_on_executed_items_during_partial_batch_failure() {
+    let store = SqliteStore::in_memory().unwrap();
+    let messages: Vec<_> = (0..2).map(|i| numbered_message(INBOX, i)).collect();
+    let keys: Vec<_> = messages.iter().map(|m| m.envelope.key.clone()).collect();
+    let mail = CountingMail::new(FakeMail::new(messages));
+    let mover = Mover::new(&mail, &store, ["Work"]);
+    let moved = mover
+        .move_batch(&keys, INBOX, ARCHIVE, "sync", |_| Ok(()))
+        .unwrap();
+    let move_ids: Vec<i64> = moved.iter().map(|o| o.move_id.unwrap()).collect();
+
+    mail.set_fail_other_after_first_in_batch(true);
+    let outcomes = mover.undo_batch(&move_ids, "cli").unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].state, MoveState::Executed);
+    assert_eq!(outcomes[0].reason, None);
+    assert_eq!(outcomes[1].state, MoveState::Rejected);
+    assert_eq!(
+        outcomes[1].reason.as_deref(),
+        Some("injected partial batch refusal")
+    );
 }
