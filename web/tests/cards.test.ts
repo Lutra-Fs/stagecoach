@@ -4,7 +4,7 @@ import { JSDOM } from "jsdom";
 import { readFileSync } from "node:fs";
 import { renderCard } from "../src/render";
 import { theme } from "../src/theme";
-import { translator, keys } from "../src/i18n";
+import { translator, resolvedLocale, keys } from "../src/i18n";
 import * as f from "../src/fixtures";
 import type { Bridge, Data } from "../src/ui";
 
@@ -307,6 +307,37 @@ test("host styling: variables, fallbacks and safe-area insets are applied", () =
   const css = readFileSync(new URL("../src/style.css", import.meta.url), "utf8");
   assert.equal(css.replace(/var\(--fallback-[a-z]+, #[0-9a-f]+\)/g, "").match(/#[0-9a-f]{3,8}\b/gi), null, "colours only as fallbacks");
   assert.ok(!/<select|overflow:\s*(auto|scroll)/.test(css));
+});
+
+test("html lang derives from supported i18n locales and resets when switching back to unsupported or missing locales", () => {
+  for (const [input, expected] of [
+    ["zh-CN", "zh-CN"],
+    ["zh", "zh"],
+    ["zh_CN", "zh-CN"],
+    ["zh-hans-cn", "zh-Hans-CN"],
+    ["en-US", "en-US"],
+    ["en_gb", "en-GB"],
+    ["en", "en"],
+    ["fr-FR", "en"],
+    ["de", "en"],
+    ["", "en"],
+    ["   ", "en"],
+    ["zh--CN", "en"],
+    [undefined, "en"],
+  ] as const) {
+    assert.equal(resolvedLocale(input), expected, `resolvedLocale(${String(input)})`);
+    theme(input === undefined ? {} : { locale: input });
+    assert.equal(document.documentElement.lang, expected, `theme({ locale: ${String(input)} })`);
+    assert.equal(translator(input)("Archive"), expected.startsWith("zh") ? "归档" : "Archive");
+  }
+  theme({ locale: "zh-CN" });
+  assert.equal(document.documentElement.lang, "zh-CN");
+  theme({ locale: "fr-FR" });
+  assert.equal(document.documentElement.lang, "en");
+  theme({ locale: "zh-CN" });
+  assert.equal(document.documentElement.lang, "zh-CN");
+  theme({});
+  assert.equal(document.documentElement.lang, "en");
 });
 
 // ---- integration review (2026-11-17): the card against the shapes the server really sends
