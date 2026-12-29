@@ -147,7 +147,7 @@ impl SqliteStore {
         }
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(err)?;
-        db.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0;")
+        db.execute_batch("PRAGMA cache_size=-8192; PRAGMA mmap_size=0;")
             .map_err(err)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
         schema::check_version(&db)?;
@@ -194,7 +194,7 @@ impl SqliteStore {
         if populated {
             schema::check_version(&db)?;
         }
-        db.execute_batch("PRAGMA cache_size=-1024; PRAGMA mmap_size=0;")
+        db.execute_batch("PRAGMA cache_size=-8192; PRAGMA mmap_size=0;")
             .map_err(err)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(err)?;
         db.pragma_update(None, "journal_mode", "WAL").map_err(err)?;

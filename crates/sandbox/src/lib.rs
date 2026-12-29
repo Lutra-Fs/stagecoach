@@ -54,16 +54,18 @@ pub struct Limits {
 }
 
 impl Default for Limits {
+    /// The code-mode budget: generous enough to aggregate a whole mailbox in one run
+    /// (hundreds of folder reads, 16 MiB host results) while every axis stays bounded.
     fn default() -> Self {
         Self {
-            js_time: Duration::from_secs(1),
+            js_time: Duration::from_secs(5),
             wall_time: Duration::from_secs(120),
             memory_bytes: 16 * 1024 * 1024,
             stack_bytes: 256 * 1024,
-            host_calls: 100,
+            host_calls: 300,
             argument_bytes: 64 * 1024,
-            host_result_bytes: 1024 * 1024,
-            final_result_bytes: 1024 * 1024,
+            host_result_bytes: 16 * 1024 * 1024,
+            final_result_bytes: 16 * 1024 * 1024,
             output_bytes: 64 * 1024,
         }
     }

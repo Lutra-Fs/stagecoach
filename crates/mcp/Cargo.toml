@@ -39,6 +39,8 @@ stagecoach-journal = { path = "../journal", features = ["testing"] }
 rsa = "0.10"
 rand = "0.8"
 base64 = "0.22"
+p384 = { version = "0.14", features = ["pem", "pkcs8"] }
+ed25519-dalek = { version = "3", features = ["pem", "pkcs8"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 p256 = { version = "0.13", features = ["pem", "pkcs8"] }
