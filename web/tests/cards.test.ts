@@ -1157,5 +1157,74 @@ test("confirmation card Edit focuses textarea, Cancel/Save restore focus, and ne
   await tick();
   assert.equal(document.activeElement?.tagName, "TEXTAREA");
   assert.ok(sections[0].contains(document.activeElement), "textarea focus is scoped to first section");
+
+  // Refresh button preserves focus via changes:refresh.
+  const setWithRefresh = {
+    view: "changes",
+    set_id: "moves:refresh-1",
+    incomplete: false,
+    changes: f.page([{ id: 1, key: "<r@x>", from: "Inbox", to: "Archive", state: "executed", label: "Moved mail" }]),
+    calendar: f.page([]),
+    items: f.page([]),
+  };
+  await show(setWithRefresh);
+  answer = () => ({ structuredContent: setWithRefresh });
+  await activate("Refresh");
+  assert.equal(document.activeElement?.textContent, "Refresh");
+  assert.equal((document.activeElement as HTMLElement).dataset.focusKey, "changes:refresh");
+});
+
+test("stale card redraws never restore focus onto stale controls", async () => {
+  await show(f.deckFixture);
+  button("List").focus();
+  assert.ok(root.contains(document.activeElement));
+
+  root.dataset.stale = "1";
+  try {
+    await show(f.deckFixture);
+    assert.ok(!root.contains(document.activeElement), "stale card redraw must not restore focus inside root");
+  } finally {
+    delete root.dataset.stale;
+  }
+});
+
+test("in-place redraws keep preventScroll while explicit Back navigation targets allow scrolling", async () => {
+  const focusCalls: { text: string | null; key: string | undefined; options: FocusOptions | undefined }[] = [];
+  const origFocus = window.HTMLElement.prototype.focus;
+  window.HTMLElement.prototype.focus = function (this: HTMLElement, options?: FocusOptions) {
+    focusCalls.push({ text: this.textContent, key: this.dataset.focusKey, options });
+    return origFocus.call(this, options);
+  };
+  try {
+    // In-place toggle in mail list uses preventScroll: true.
+    await show(f.mailFixture);
+    focusCalls.length = 0;
+    await activate("List");
+    const listRestore = focusCalls.at(-1);
+    assert.equal(listRestore?.key, "mail:mode:list");
+    assert.equal(listRestore?.options?.preventScroll, true);
+
+    // Cross-view Back from opened mail to list uses explicit target and allows scrolling.
+    answer = () => ({ structuredContent: f.readFixture });
+    await activate("A quick decision on Friday");
+    focusCalls.length = 0;
+    await activate("Back");
+    const backRestore = focusCalls.at(-1);
+    assert.equal(backRestore?.text, "A quick decision on Friday");
+    assert.notEqual(backRestore?.options?.preventScroll, true);
+
+    // Cross-view Back from linked mail to agenda uses explicit target and allows scrolling.
+    await show(f.reviewFixture);
+    const label = "Your appointment on Thursday · clinic@example.test";
+    answer = () => ({ structuredContent: f.readFixture });
+    await activate(label);
+    focusCalls.length = 0;
+    await activate("Back");
+    const agendaBackRestore = focusCalls.at(-1);
+    assert.equal(agendaBackRestore?.text, label);
+    assert.notEqual(agendaBackRestore?.options?.preventScroll, true);
+  } finally {
+    window.HTMLElement.prototype.focus = origFocus;
+  }
 });
 

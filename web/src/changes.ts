@@ -122,7 +122,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
     items(data.items).some((i: Data) => i.state === "saved");
   if (undoable)
     v.button(bar, t("Undo all"), () => runUndo({ action: "undo", set_id: data.set_id }));
-  v.button(bar, t("Refresh"), () => show(v, { set_id: data.set_id }));
+  v.button(bar, t("Refresh"), () => show(v, { set_id: data.set_id }), "", "changes:refresh");
   } finally {
     v.restoreFocus();
   }

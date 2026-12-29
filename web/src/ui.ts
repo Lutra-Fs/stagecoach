@@ -90,10 +90,12 @@ export class View {
   private busy = false;
   private readonly hadFocus: boolean;
   private readonly focusTarget?: string;
+  private readonly explicitFocus: boolean;
   private restored = false;
   constructor(public root: HTMLElement, public bridge: Bridge, public data: Data, focusTarget?: string) {
     const active = document.activeElement as HTMLElement | null;
     this.hadFocus = !!active && root.contains(active);
+    this.explicitFocus = focusTarget !== undefined;
     this.focusTarget = focusTarget ?? (this.hadFocus ? active?.dataset.focusKey : undefined);
     const host = bridge.getHostContext() ?? {};
     this.locale = host.locale ?? "en";
@@ -110,7 +112,7 @@ export class View {
   }
   /** Restore keyboard focus inside this view's root if focus was owned before the redraw. */
   restoreFocus(fallbackTarget?: string) {
-    if (this.restored || !this.hadFocus) return;
+    if (this.restored || !this.hadFocus || this.stale) return;
     this.restored = true;
     const wanted = this.focusTarget ?? fallbackTarget;
     const target =
@@ -118,7 +120,8 @@ export class View {
       (fallbackTarget && fallbackTarget !== wanted ? this.findFocus(fallbackTarget) : undefined) ||
       this.root.querySelector<HTMLElement>('h2[tabindex="-1"]') ||
       this.root.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled), textarea:not(:disabled)");
-    target?.focus({ preventScroll: true });
+    if (this.explicitFocus) target?.focus();
+    else target?.focus({ preventScroll: true });
   }
   private findFocus(key: string): HTMLElement | undefined {
     for (const node of this.root.querySelectorAll<HTMLElement>("[data-focus-key]")) {
