@@ -61,11 +61,30 @@ test("style.css enforces host styling, touch targets, focus visibility, and no f
     assert.equal(pattern.test(css), false, `style.css must not contain ${label}`);
   }
   assert.match(css, /@media\s*\(pointer:\s*coarse\)[\s\S]*--tap:\s*44px/, "44px touch targets on coarse pointers");
+  const linkRule = css.match(/\.link\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(linkRule, /display:\s*block/, ".link uses block display");
+  assert.match(linkRule, /min-height:\s*max\(24px,\s*var\(--tap\)\)/, ".link enforces >= 24px and --tap minimum height");
+  assert.match(linkRule, /min-width:\s*24px/, ".link enforces >= 24px minimum width");
+  assert.match(linkRule, /padding:\s*4px\s+0/, ".link uses compact 4px vertical padding");
+  assert.match(linkRule, /white-space:\s*normal/, ".link allows multiline wrapping");
+  assert.match(linkRule, /overflow-wrap:\s*anywhere/, ".link breaks long unbroken tokens");
+  assert.equal(/min-height:\s*0\b/.test(linkRule), false, ".link must not reset min-height to 0");
+  assert.equal(/margin\s*:\s*-/.test(linkRule), false, ".link must not use negative margin");
   assert.match(css, /:focus-visible\s*\{/, "visible keyboard focus style");
   assert.match(css, /--safe-top[\s\S]*--safe-right[\s\S]*--safe-bottom[\s\S]*--safe-left/, "root honors safeAreaInsets");
   assert.match(css, /--sticky-h:\s*0px/, "root defines --sticky-h default");
   assert.match(css, /scroll-padding-bottom:\s*calc\(var\(--sticky-h,\s*0px\)\s*\+\s*var\(--safe-bottom,\s*0px\)\s*\+\s*8px\)/, "html reserves bottom scroll padding for sticky bar");
   assert.match(css, /scroll-margin-bottom:\s*calc\(var\(--sticky-h,\s*0px\)\s*\+\s*var\(--safe-bottom,\s*0px\)\s*\+\s*8px\)/, "interactive rows reserve bottom scroll margin for sticky bar");
+  assert.match(css, /\.subject\s*\{[^}]*white-space:\s*normal[^}]*overflow-wrap:\s*anywhere/, ".subject wraps cleanly without single-line clipping");
+  assert.doesNotMatch(css, /\.subject\s*\{[^}]*(?:text-overflow:\s*ellipsis|white-space:\s*nowrap)/, ".subject must not clip with ellipsis or nowrap");
+  assert.match(css, /\.row\s*>\s*\.meta\s*\{[^}]*overflow-wrap:\s*anywhere/, ".row > .meta wraps cleanly");
+  assert.doesNotMatch(css, /\.row\s*>\s*\.meta\s*\{[^}]*(?:max-width:\s*40%|text-overflow:\s*ellipsis|white-space:\s*nowrap)/, ".row > .meta must not cap at 40% or clip");
+  assert.match(css, /\.link\s*\{[^}]*display:\s*block/, ".link uses block layout for target sizing");
+  assert.match(css, /\.link\s*\{[^}]*min-width:\s*24px/, ".link enforces 24px minimum target width");
+  assert.match(css, /\.link\s*\{[^}]*min-height:\s*max\(24px,\s*var\(--tap\)\)/, ".link enforces >= 24px minimum touch target height");
+  assert.match(css, /dl\s*\{[^}]*grid-template-columns:\s*fit-content\(45%\)\s+minmax\(0,\s*1fr\)/, "dl caps dt track at 45% with fit-content on wide viewports");
+  assert.match(css, /dt\s*\{[^}]*overflow-wrap:\s*anywhere/, "dt allows wrapping long labels");
+  assert.match(css, /@media\s*\(max-width:\s*420px\)[\s\S]*dl\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/, "dl stacks to a single column below 420px");
 });
 
 test("fallback light and dark palettes meet WCAG AA contrast (>= 4.5:1) and match test snapshots", () => {
