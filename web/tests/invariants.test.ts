@@ -83,6 +83,10 @@ test("fallback light and dark palettes meet WCAG AA contrast (>= 4.5:1) and matc
       const ratio = contrastRatio(palette[fg], palette.tint);
       assert.ok(ratio >= 4.5, `${mode} ${fg} (${palette[fg]}) on tint (${palette.tint}) contrast ${ratio.toFixed(2)} < 4.5`);
     }
+    for (const bg of ["surface", "tint"] as const) {
+      const ratio = contrastRatio(palette.edge, palette[bg]);
+      assert.ok(ratio >= 3, `${mode} edge (${palette.edge}) on ${bg} (${palette[bg]}) contrast ${ratio.toFixed(2)} < 3`);
+    }
   }
 });
 
