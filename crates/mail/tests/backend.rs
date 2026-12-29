@@ -290,14 +290,24 @@ fn rejects_unsafe_credentials() {
     use std::os::unix::fs::{symlink, PermissionsExt};
     let mut s = Imap::new();
     let file = s.config.secret_file.clone();
-    let link = s.path().join("link");
+    let dir = s.path().to_path_buf();
+    let link = dir.join("link");
     symlink(&file, &link).unwrap();
-    s.config.secret_file = link;
+    // A symlink into a group-writable directory is rejected regardless of host umask.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+    s.config.secret_file = link.clone();
     assert!(s.backend().folders().is_err());
+    assert!(s.state().calls.is_empty());
+    // A symlink into an owner-only-writable directory is accepted.
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(s.backend().folders().is_ok());
+    let calls_after_allowed = s.state().calls.len();
+    assert!(calls_after_allowed > 0);
+    // Any group/other permission on the secret file itself is rejected before connecting.
     s.config.secret_file = file.clone();
     std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(s.backend().folders().is_err());
-    assert!(s.state().calls.is_empty());
+    assert_eq!(s.state().calls.len(), calls_after_allowed);
 }
 
 #[test]
