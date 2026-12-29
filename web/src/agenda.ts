@@ -11,9 +11,10 @@ const HOUR = 3600000;
 /** The shortest free gap worth a line: the server already dropped anything shorter. */
 const FREE_GAP = 30 * 60_000;
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
-export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
-  const draw = () => {
-    const v = new View(root, bridge, data), t = v.t, zone = data.time_zone ?? "UTC";
+export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFocus?: string) {
+  const draw = (focusKey?: string) => {
+    const v = new View(root, bridge, data, focusKey), t = v.t, zone = data.time_zone ?? "UTC";
+    try {
     if (data.configured === false) return void v.heading(t("Calendar not configured"));
     if (data.message) v.add(root, "p", t("Some matter links need review. Ask to inspect the conflicting to-dos."), "warning");
     const allDay = (e: AgendaEvent) => typeof e.start === "string" && e.start.length <= 10;
@@ -73,7 +74,8 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
         const why = reviewLabel(r.reason, t);
         v.add(main, "p", [why, v.when(r.start)].filter(Boolean).join(" · "), "meta");
         const label = [r.subject, r.sender].filter(Boolean).join(" · ");
-        v.button(main, label, () => open(r.key, r.folder), "link");
+        const reviewMailKey = `agenda:review-mail:${r.key}`;
+        v.button(main, label, () => open(r.key, r.folder, reviewMailKey), "link", reviewMailKey);
         v.button(row, t("Review in conversation"), async () => {
           const said = reviewRequest(t, r.title, r.start, r.subject, r.sender);
           const x = await bridge.sendMessage({ role: "user", content: text(said) });
@@ -81,13 +83,13 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
           v.say(t("Asked in the conversation: review the event."));
         }, "apart");
       }
-      v.more(root, data.event_reviews, t("More"), "event_reviews", draw);
+      v.more(root, data.event_reviews, t("More"), "event_reviews", draw, "agenda:more:event_reviews");
     };
     /** Open a linked mail with this agenda as the way back; a mail that cannot be read is said, never a blank list. */
-    const open = async (key: string, folder: string) => {
+    const open = async (key: string, folder: string, returnKey?: string) => {
       const read = await v.call("read", { key, folder });
       if (!read?.untrusted_mail) throw Error("Missing mail");
-      mail(root, read, bridge, () => agenda(root, data, bridge));
+      mail(root, read, bridge, () => agenda(root, data, bridge, returnKey));
     };
     const todo = (d: Todo) => {
       const r = v.add(root, "article", "", "row"), main = v.add(r, "div", "", "grow");
@@ -102,12 +104,16 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
           const label = [m.subject, m.sender].filter(Boolean).join(" · ");
           if (!m.folder) v.add(main, "p", label + " · " + t("Mail location unknown"));
           // Back from the mail returns here; acting on it there keeps this agenda as the way back.
-          else v.button(main, label, () => open(m.key, m.folder!));
+          else {
+            const matterMailKey = `agenda:matter-mail:${m.key}`;
+            v.button(main, label, () => open(m.key, m.folder!, matterMailKey), "", matterMailKey);
+          }
         }
-        v.more(main, matter.mails, t("More"), undefined, draw);
+        v.more(main, matter.mails, t("More"), undefined, draw, `agenda:more:matter:${matter.uid}`);
         const q: MatterQuestion | null | undefined = matter.question;
         if (q) ask(v, main, d, q);
       }
+      const todoKey = `agenda:todo:${d.id}`;
       if (d.done) {
         v.state(r, "executed");
         return void v.button(r, t("Undo"), async () => {
@@ -117,8 +123,8 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
           d.done = d.revision = undefined;
           draw();
           v.failure(x);
-          agenda(root, await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), bridge);
-        });
+          agenda(root, await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), bridge, todoKey);
+        }, "", todoKey);
       }
       if (!v.full || d.completable === false || !d.revision) return;
       v.button(r, t("Done"), async () => {
@@ -133,7 +139,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
         d.done = c.set_id ?? x.set_id;
         draw();
         v.failure(x);
-      });
+      }, "", todoKey);
     };
     // To-dos the server could not read are counted, never hidden.
     const unreadable = () => {
@@ -144,7 +150,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       v.add(root, "h2", t("To-do list")).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(data.todos?.total ?? todos.length) }));
       todos.forEach(todo);
       unreadable();
-      v.more(root, data.todos, t("More"), "todos", draw);
+      v.more(root, data.todos, t("More"), "todos", draw, "agenda:more:todos");
     };
     if (!v.full) {
       v.heading(week ? t("Week") : title(data.date), String(events.length || ""));
@@ -165,7 +171,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       const bar = v.actions();
       bar.classList.add("segmented");
       for (const [label, view, on] of [[t("Day"), "day", !week], [t("Week"), "week", week]] as const)
-        v.button(bar, label, async () => agenda(root, await v.call("agenda", { date: data.date, view }), bridge), on ? "on" : "")
+        v.button(bar, label, async () => agenda(root, await v.call("agenda", { date: data.date, view }), bridge), on ? "on" : "", `agenda:view:${view}`)
           .setAttribute("aria-pressed", String(on));
     }
     if (!week) {
@@ -180,7 +186,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       for (const e of events) { if (!allDay(e)) free(stamp(e.start)); row(e); }
       free(Infinity);
       if (!events.length) v.add(root, "p", t("Nothing scheduled"), "meta");
-      v.more(root, data.events, t("More"), "events", draw);
+      v.more(root, data.events, t("More"), "events", draw, "agenda:more:events");
       todoList();
       reviews();
       return;
@@ -190,9 +196,12 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge) {
       v.add(root, "h2", title(d));
       list.forEach(row);
     }
-    v.more(root, data.events, t("More"), "events", draw);
+    v.more(root, data.events, t("More"), "events", draw, "agenda:more:events");
     todoList();
     reviews();
+    } finally {
+      v.restoreFocus();
+    }
   };
-  draw();
+  draw(initialFocus);
 }
