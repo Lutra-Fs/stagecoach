@@ -160,8 +160,21 @@ const zh = {
 } as const;
 export type Key = keyof typeof zh;
 export type T = (key: Key, ...args: (string | number)[]) => string;
+const supported = new Set(["en", "zh"]);
+export function resolvedLocale(locale?: string): string {
+  if (typeof locale !== "string") return "en";
+  const tag = locale.trim().replace(/_/g, "-");
+  if (!tag) return "en";
+  try {
+    const [canonical] = Intl.getCanonicalLocales(tag);
+    const primary = canonical?.split("-")[0].toLowerCase();
+    return canonical && supported.has(primary) ? canonical : "en";
+  } catch {
+    return "en";
+  }
+}
 export function translator(locale?: string): T {
-  const chinese = locale?.toLowerCase().startsWith("zh");
+  const chinese = resolvedLocale(locale).split("-")[0] === "zh";
   return (key, ...args) =>
     (chinese ? zh[key] ?? key : key).replace(/\{(\d)\}/g, (_, i) => String(args[+i] ?? ""));
 }

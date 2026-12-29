@@ -6,7 +6,7 @@ import { renderCard } from "../src/render";
 import { disableStaleControls, mount } from "../src/main";
 import type { App } from "../src/bridge";
 import { theme } from "../src/theme";
-import { translator, keys } from "../src/i18n";
+import { translator, resolvedLocale, keys } from "../src/i18n";
 import * as f from "../src/fixtures";
 import type { Bridge, Data } from "../src/ui";
 
@@ -389,6 +389,91 @@ test("superseded cards disable buttons, checkboxes, and textareas, keep text rea
     assertAllDisabled(root2);
     mounted2.close();
     peerChanges.close();
+    root2.remove();
+    notice2.remove();
+
+    // 3) Staleness must not steal focus when document.activeElement is outside root.
+    const root3 = document.createElement("main");
+    const outside = document.createElement("button");
+    outside.textContent = "Outside control";
+    document.body.append(outside, root3);
+    const app3 = fakeApp();
+    const mounted3 = mount(root3, app3);
+    app3.ontoolresult!({ structuredContent: { ...structuredClone(f.mailFixture), seq: 20 } });
+    await tick();
+    outside.focus();
+    assert.equal(document.activeElement, outside);
+    const peerOutside = new FakeBroadcastChannel("stagecoach-mail");
+    peerOutside.postMessage({ id: "newer-outside", seq: 21, hello: true });
+    assert.equal(root3.dataset.stale, "1");
+    const notice3 = root3.previousElementSibling as HTMLElement;
+    assert.equal(notice3.getAttribute("role"), "status");
+    assertAllDisabled(root3);
+    assert.equal(document.activeElement, outside, "staleness must not steal focus from an element outside root");
+    mounted3.close();
+    peerOutside.close();
+    outside.remove();
+    root3.remove();
+    notice3.remove();
+
+    // 4) An in-flight view-internal async redraw (More with a selected mail) completing after staleness
+    // must still render all buttons, checkboxes, and action-bar buttons disabled and non-tabbable.
+    const root4 = document.createElement("main");
+    document.body.append(root4);
+    let resolveMore!: (value: Data) => void;
+    const morePending = new Promise<Data>((resolve) => { resolveMore = resolve; });
+    const app4 = {
+      ...fakeApp(),
+      callServerTool: async (p: { name: string; arguments: Data }) => {
+        if (p.name === "status" && p.arguments._page === "fixture-unsure") return morePending;
+        return bridge.callServerTool(p);
+      },
+    } as unknown as App;
+    const mounted4 = mount(root4, app4);
+    app4.ontoolresult!({ structuredContent: { ...structuredClone(f.deckFixture), seq: 30 } });
+    await tick();
+    [...root4.querySelectorAll("button")].find((b) => b.textContent === "List")!.click();
+    await tick();
+    // Select one mail so actions() refresh() would enable Archive/Trash/Move/Reply/Add to to-dos if live.
+    const box4 = root4.querySelector<HTMLInputElement>("input[type=checkbox]")!;
+    box4.checked = true;
+    box4.dispatchEvent(new window.Event("change"));
+    await tick();
+    assert.equal([...root4.querySelectorAll("button")].find((b) => b.textContent === "Archive")!.disabled, false);
+    // Start in-flight More request, then mark card stale before it resolves.
+    const moreBtn = [...root4.querySelectorAll("button")].find((b) => b.textContent?.startsWith("More"))!;
+    moreBtn.click();
+    const peerInflight = new FakeBroadcastChannel("stagecoach-mail");
+    peerInflight.postMessage({ id: "newer-inflight", seq: 31, hello: true });
+    assert.equal(root4.dataset.stale, "1");
+    assertAllDisabled(root4);
+    // Resolve the in-flight request so mail.ts redraws via new View(...) directly.
+    resolveMore({
+      structuredContent: {
+        view: "rows",
+        values: [{
+          key: "<msg-99@example.test>", folder: "INBOX", subject: "Late arrival",
+          from_name: "Late Sender", from_addr: "late@example.test", date: "2026-11-15T10:00:00Z",
+        }],
+      },
+    });
+    await tick();
+    assert.match(root4.textContent!, /Late arrival/, "in-flight redraw completed");
+    assertAllDisabled(root4);
+    const lateBox = [...root4.querySelectorAll<HTMLInputElement>("input[type=checkbox]")].find((c) => c.getAttribute("aria-label") === "Late arrival")!;
+    assert.ok(lateBox, "expected newly rendered checkbox");
+    assert.equal(lateBox.disabled, true);
+    assert.equal(lateBox.getAttribute("aria-disabled"), "true");
+    assert.equal(lateBox.tabIndex, -1);
+    const archiveAfter = [...root4.querySelectorAll("button")].find((b) => b.textContent === "Archive")!;
+    assert.equal(archiveAfter.disabled, true);
+    assert.equal(archiveAfter.getAttribute("aria-disabled"), "true");
+    assert.equal(archiveAfter.tabIndex, -1);
+    const notice4 = root4.previousElementSibling as HTMLElement;
+    mounted4.close();
+    peerInflight.close();
+    root4.remove();
+    notice4?.remove();
   } finally {
     (globalThis as Data).BroadcastChannel = prevBC;
   }
@@ -412,6 +497,37 @@ test("host styling: variables, fallbacks and safe-area insets are applied", () =
   const css = readFileSync(new URL("../src/style.css", import.meta.url), "utf8");
   assert.equal(css.replace(/var\(--fallback-[a-z]+, #[0-9a-f]+\)/g, "").match(/#[0-9a-f]{3,8}\b/gi), null, "colours only as fallbacks");
   assert.ok(!/<select|overflow:\s*(auto|scroll)/.test(css));
+});
+
+test("html lang derives from supported i18n locales and resets when switching back to unsupported or missing locales", () => {
+  for (const [input, expected] of [
+    ["zh-CN", "zh-CN"],
+    ["zh", "zh"],
+    ["zh_CN", "zh-CN"],
+    ["zh-hans-cn", "zh-Hans-CN"],
+    ["en-US", "en-US"],
+    ["en_gb", "en-GB"],
+    ["en", "en"],
+    ["fr-FR", "en"],
+    ["de", "en"],
+    ["", "en"],
+    ["   ", "en"],
+    ["zh--CN", "en"],
+    [undefined, "en"],
+  ] as const) {
+    assert.equal(resolvedLocale(input), expected, `resolvedLocale(${String(input)})`);
+    theme(input === undefined ? {} : { locale: input });
+    assert.equal(document.documentElement.lang, expected, `theme({ locale: ${String(input)} })`);
+    assert.equal(translator(input)("Archive"), expected.startsWith("zh") ? "归档" : "Archive");
+  }
+  theme({ locale: "zh-CN" });
+  assert.equal(document.documentElement.lang, "zh-CN");
+  theme({ locale: "fr-FR" });
+  assert.equal(document.documentElement.lang, "en");
+  theme({ locale: "zh-CN" });
+  assert.equal(document.documentElement.lang, "zh-CN");
+  theme({});
+  assert.equal(document.documentElement.lang, "en");
 });
 
 // ---- integration review (2026-11-17): the card against the shapes the server really sends

@@ -1,4 +1,4 @@
-import { View, Notice, text, items, more, type Data, type Bridge } from "./ui";
+import { View, Notice, text, items, more, disableControl, type Data, type Bridge } from "./ui";
 import { changes } from "./changes";
 import type { Key, T } from "./i18n";
 
@@ -334,6 +334,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
         pick.type = "checkbox";
         pick.checked = selected.has(e.key);
         pick.setAttribute("aria-label", e.subject);
+        if (v.stale) disableControl(pick);
         const main = v.add(row, "div", "", "grow");
         v.button(main, e.subject, async () => {
           reading = await v.call("read", { key: e.key, folder: e.folder });
@@ -412,6 +413,11 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     const laterOne = data.todo_available ? v.button(bar, t("Add to to-dos"), async () => later(v, targets()[0]), "apart") : undefined;
     const why = (hint.node = v.add(root, "p", "", "meta hint"));
     const refresh = () => {
+      if (v.stale) {
+        [...movers, replyOne, ...(laterOne ? [laterOne] : [])].forEach(disableControl);
+        why.textContent = "";
+        return;
+      }
       // The opened mail may have just been filed: its row above says so, and nothing more is offered on it.
       const filed = !!reading && !!moved && !moved.back;
       const chosen = targets(), movable = !filed && chosen.length > 0 && new Set(chosen.map((e) => e.folder)).size === 1;

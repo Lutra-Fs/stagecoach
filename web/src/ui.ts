@@ -56,6 +56,11 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, text = "", cls
   if (cls) node.className = cls;
   return node;
 }
+export function disableControl(control: HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement) {
+  control.disabled = true;
+  control.setAttribute("aria-disabled", "true");
+  control.tabIndex = -1;
+}
 export const text = (s: string) => [{ type: "text" as const, text: s }];
 /** A tool result as the views use it: the typed outcome, the card-only tokens, and the server's own error text. */
 export function toolData(result: Data): Data {
@@ -133,6 +138,7 @@ export class View {
   button(parent: HTMLElement, label: string, work: () => Promise<void> | void, cls = "") {
     const button = this.add(parent, "button", label, cls);
     button.type = "button";
+    if (this.stale) disableControl(button);
     button.onclick = async () => {
       if (this.busy || this.stale || button.disabled) return;
       this.busy = true;

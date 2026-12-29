@@ -1,15 +1,12 @@
 import { App } from "./bridge";
 import { renderCard, kindOf } from "./render";
 import { theme } from "./theme";
-import { el, toolData, type Data } from "./ui";
+import { el, toolData, disableControl, type Data } from "./ui";
 import { translator } from "./i18n";
 export function disableStaleControls(root: HTMLElement) {
   if (root.dataset.stale !== "1") return;
-  for (const control of root.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>("button, input, textarea")) {
-    control.disabled = true;
-    control.setAttribute("aria-disabled", "true");
-    control.tabIndex = -1;
-  }
+  for (const control of root.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLTextAreaElement>("button, input, textarea"))
+    disableControl(control);
 }
 export function mount(
   root: HTMLElement,
@@ -51,10 +48,7 @@ export function mount(
         root.dataset.stale = "1";
         root.before(notice);
         disableStaleControls(root);
-        if (active && root.contains(active)) {
-          (active as HTMLElement).blur?.();
-          notice.focus();
-        }
+        if (active && root.contains(active)) notice.focus();
       } else if (peer.seq < seq && peer.hello) channel!.postMessage({ id, seq });
     };
     channel.postMessage({ id, seq, hello: true });
