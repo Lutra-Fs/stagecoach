@@ -185,14 +185,16 @@ export class View {
   restoreFocus(fallbackTarget?: string) {
     if (this.restored || !this.hadFocus || this.stale) return;
     this.restored = true;
-    const wanted = this.focusTarget ?? fallbackTarget;
+    const preserved = !this.explicitFocus && this.focusTarget ? this.findFocus(this.focusTarget) : undefined;
+    const explicit = this.explicitFocus && this.focusTarget ? this.findFocus(this.focusTarget) : undefined;
     const target =
-      (wanted && this.findFocus(wanted)) ||
-      (fallbackTarget && fallbackTarget !== wanted ? this.findFocus(fallbackTarget) : undefined) ||
+      preserved ||
+      explicit ||
+      (fallbackTarget && fallbackTarget !== this.focusTarget ? this.findFocus(fallbackTarget) : undefined) ||
       this.root.querySelector<HTMLElement>('h1[tabindex="-1"], h2[tabindex="-1"]') ||
       this.root.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled), textarea:not(:disabled)");
-    if (this.explicitFocus) target?.focus();
-    else target?.focus({ preventScroll: true });
+    if (preserved && target === preserved) target.focus({ preventScroll: true });
+    else target?.focus();
   }
   private findFocus(key: string): HTMLElement | undefined {
     for (const node of this.root.querySelectorAll<HTMLElement>("[data-focus-key]")) {
