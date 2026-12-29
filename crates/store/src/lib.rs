@@ -98,10 +98,15 @@ fn require_open_set(tx: &rusqlite::Transaction, set: Option<&str>) -> Result<()>
 /// which is the order an undo walk reverses (wall-clock seconds cannot order a set whose
 /// writes share a second, and row ids are not comparable across tables).
 fn next_seq(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+    next_seq_batch(tx, 1)
+}
+
+fn next_seq_batch(tx: &rusqlite::Transaction<'_>, count: usize) -> Result<i64> {
+    let count = i64::try_from(count).map_err(err)?;
     let next: i64 = tx
         .query_row("SELECT next FROM change_seq WHERE slot=0", [], |r| r.get(0))
         .map_err(err)?;
-    tx.execute("UPDATE change_seq SET next=next+1 WHERE slot=0", [])
+    tx.execute("UPDATE change_seq SET next=next+? WHERE slot=0", [count])
         .map_err(err)?;
     Ok(next)
 }
@@ -774,6 +779,106 @@ impl Store for SqliteStore {
                 params![key, message, body],
             )
             .map_err(err)?;
+        }
+        tx.commit().map_err(err)
+    }
+    fn publish_judgment_wave(&self, items: &[JudgmentWaveItem<'_>]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut encoded = Vec::with_capacity(items.len());
+        for item in items {
+            let body = encode(item.verdict)?;
+            let message = (!item.retry)
+                .then_some(item.input)
+                .flatten()
+                .filter(|_| matches!(item.verdict.body, VerdictBody::Judged { .. }))
+                .map(encode)
+                .transpose()?;
+            encoded.push((&item.verdict.key.0, body, message));
+        }
+        let mut db = self.db()?;
+        let tx = write_transaction(&mut db)?;
+        {
+            let mut select_verdict = tx
+                .prepare("SELECT body FROM verdicts WHERE key=? ORDER BY id DESC LIMIT 1")
+                .map_err(err)?;
+            let mut delete_deferred = tx
+                .prepare("DELETE FROM deferred_matter_mails WHERE key=?")
+                .map_err(err)?;
+            let mut insert_verdict = tx
+                .prepare("INSERT INTO verdicts(key,body) VALUES(?,?)")
+                .map_err(err)?;
+            let mut insert_deferred = tx
+                .prepare(
+                    "INSERT INTO deferred_matter_mails(key,message,verdict,set_id) VALUES(?,?,?,NULL)",
+                )
+                .map_err(err)?;
+
+            for (item, (key, body, message)) in items.iter().zip(&encoded) {
+                let current: Option<Verdict> = select_verdict
+                    .query_row([key.as_str()], |r| r.get::<_, String>(0))
+                    .optional()
+                    .map_err(err)?
+                    .map(decode)
+                    .transpose()?;
+                if current.as_ref() != item.expected_verdict {
+                    return Err(err(format!(
+                        "verdict changed while {} {}; result discarded; rerun sync",
+                        item.phase, key
+                    )));
+                }
+                if item.retry {
+                    insert_verdict
+                        .execute(params![key.as_str(), body.as_str()])
+                        .map_err(err)?;
+                } else {
+                    delete_deferred.execute([key.as_str()]).map_err(err)?;
+                    insert_verdict
+                        .execute(params![key.as_str(), body.as_str()])
+                        .map_err(err)?;
+                    if let Some(message) = message {
+                        insert_deferred
+                            .execute(params![key.as_str(), message.as_str(), body.as_str()])
+                            .map_err(err)?;
+                    }
+                }
+            }
+        }
+        let non_retry_keys: std::collections::HashSet<&MailKey> = items
+            .iter()
+            .filter(|item| !item.retry)
+            .map(|item| &item.verdict.key)
+            .collect();
+        if !non_retry_keys.is_empty() {
+            let mut reviews: Vec<EventReview> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key=?",
+                    [EVENT_REVIEWS],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(err)?
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+            let before = reviews.len();
+            reviews.retain(|r| !non_retry_keys.contains(&r.key));
+            let mut added = false;
+            for item in items.iter().filter(|item| !item.retry) {
+                if !item.reviews.is_empty() {
+                    added = true;
+                    reviews.extend(item.reviews.iter().cloned());
+                }
+            }
+            if reviews.len() != before || added {
+                reviews.sort_by_key(|r| (r.recorded_at, r.key.clone(), r.event_index));
+                tx.execute(
+                    "INSERT INTO settings(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    params![EVENT_REVIEWS, encode(&reviews)?],
+                )
+                .map_err(err)?;
+            }
         }
         tx.commit().map_err(err)
     }
@@ -1704,115 +1809,210 @@ impl Store for SqliteStore {
         intent: stagecoach_types::MoveIntent<'_>,
         reverses: Option<i64>,
     ) -> Result<i64> {
-        let stagecoach_types::MoveIntent {
-            key,
-            from,
-            to,
-            via,
-            at,
-            set_id,
-            label,
-        } = intent;
+        Ok(self.begin_moves(&[(intent, reverses)])?[0])
+    }
+    fn begin_moves(&self, intents: &[(MoveIntent<'_>, Option<i64>)]) -> Result<Vec<i64>> {
+        if intents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let intent_state = encode(&MoveState::Intent)?;
+        let executed_state = encode(&MoveState::Executed)?;
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
-        if reverses.is_none() {
-            require_open_set(&tx, set_id)?;
-        }
-        if let Some(original) = reverses {
-            let valid: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM moves WHERE id=? AND key=? AND source=? AND destination=?
-                 AND state=? AND undone_by IS NULL
-                 AND NOT EXISTS(SELECT 1 FROM moves reverse WHERE reverse.reverses=moves.id AND reverse.state=?))",
-                params![original, key.0, to, from, encode(&MoveState::Executed)?, encode(&MoveState::Intent)?],
-                |r| r.get(0)).map_err(err)?;
-            if !valid {
-                return Err(err(format!("cannot reverse move {original}; inspect its state, folders and pending reversals")));
+        let base_seq = next_seq_batch(&tx, intents.len())?;
+        let mut ids = Vec::with_capacity(intents.len());
+        {
+            let mut check_closed = tx
+                .prepare("SELECT EXISTS(SELECT 1 FROM closed_sets WHERE set_id=?)")
+                .map_err(err)?;
+            let mut check_reverse = tx
+                .prepare(
+                    "SELECT EXISTS(SELECT 1 FROM moves WHERE id=? AND key=? AND source=? AND destination=?
+                     AND state=? AND undone_by IS NULL
+                     AND NOT EXISTS(SELECT 1 FROM moves reverse WHERE reverse.reverses=moves.id AND reverse.state=?))",
+                )
+                .map_err(err)?;
+            let mut insert_move = tx
+                .prepare(
+                    "INSERT INTO moves(key,source,destination,via,state,at,reverses,verdict_id,set_id,label,seq)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,(SELECT MAX(id) FROM verdicts WHERE key=?1),COALESCE(?8,'move-' || lower(hex(randomblob(16)))),?9,?10)",
+                )
+                .map_err(err)?;
+            let mut insert_move_verdict = tx
+                .prepare(
+                    "INSERT INTO move_verdicts(move_id,body)
+                     SELECT m.id,v.body FROM moves m JOIN verdicts v ON v.id=m.verdict_id WHERE m.id=?",
+                )
+                .map_err(err)?;
+
+            for (idx, &(intent, reverses)) in intents.iter().enumerate() {
+                let stagecoach_types::MoveIntent {
+                    key,
+                    from,
+                    to,
+                    via,
+                    at,
+                    set_id,
+                    label,
+                } = intent;
+                if reverses.is_none() {
+                    let closed: bool = check_closed
+                        .query_row([set_id], |r| r.get(0))
+                        .map_err(err)?;
+                    if closed {
+                        return Err(err("this change set was closed for undo"));
+                    }
+                }
+                if let Some(original) = reverses {
+                    let valid: bool = check_reverse
+                        .query_row(
+                            params![original, key.0, to, from, &executed_state, &intent_state],
+                            |r| r.get(0),
+                        )
+                        .map_err(err)?;
+                    if !valid {
+                        return Err(err(format!(
+                            "cannot reverse move {original}; inspect its state, folders and pending reversals"
+                        )));
+                    }
+                }
+                // Unscoped callers still get a durable singleton set in the same insert.
+                // Capture publication order in the intent transaction; verdict timestamps may
+                // predate their publication (run-start times and score-only retries).
+                insert_move
+                    .execute(params![
+                        key.0,
+                        from,
+                        to,
+                        via,
+                        &intent_state,
+                        at,
+                        reverses,
+                        set_id,
+                        label,
+                        base_seq + idx as i64
+                    ])
+                    .map_err(err)?;
+                let id = tx.last_insert_rowid();
+                if matches!(via, "cli" | "mcp") {
+                    insert_move_verdict.execute([id]).map_err(err)?;
+                }
+                ids.push(id);
             }
         }
-        // Unscoped callers still get a durable singleton set in the same insert.
-        // Capture publication order in the intent transaction; verdict timestamps may
-        // predate their publication (run-start times and score-only retries).
-        tx.execute(
-            "INSERT INTO moves(key,source,destination,via,state,at,reverses,verdict_id,set_id,label,seq)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,(SELECT MAX(id) FROM verdicts WHERE key=?1),COALESCE(?8,'move-' || lower(hex(randomblob(16)))),?9,?)",
-            params![
-                key.0,
-                from,
-                to,
-                via,
-                encode(&MoveState::Intent)?,
-                at,
-                reverses, set_id, label, next_seq(&tx)?
-            ],
-        )
-        .map_err(err)?;
-        let id = tx.last_insert_rowid();
-        if matches!(via, "cli" | "mcp") {
-            tx.execute(
-                "INSERT INTO move_verdicts(move_id,body)
-                SELECT m.id,v.body FROM moves m JOIN verdicts v ON v.id=m.verdict_id WHERE m.id=?",
-                [id],
-            )
-            .map_err(err)?;
-        }
         tx.commit().map_err(err)?;
-        Ok(id)
+        Ok(ids)
     }
     fn record_rejected(&self, intent: stagecoach_types::MoveIntent<'_>) -> Result<i64> {
-        let stagecoach_types::MoveIntent {
-            key,
-            from,
-            to,
-            via,
-            at,
-            set_id,
-            label,
-        } = intent;
+        Ok(self.record_rejected_batch(&[intent])?[0])
+    }
+    fn record_rejected_batch(&self, intents: &[MoveIntent<'_>]) -> Result<Vec<i64>> {
+        if intents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rejected_state = encode(&MoveState::Rejected)?;
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
-        require_open_set(&tx, set_id)?;
-        tx.execute(
-            "INSERT INTO moves(key,source,destination,via,state,at,set_id,label,seq) VALUES (?,?,?,?,?,?,COALESCE(?,'move-' || lower(hex(randomblob(16)))),?,?)",
-            params![key.0, from, to, via, encode(&MoveState::Rejected)?, at, set_id, label, next_seq(&tx)?],
-        )
-        .map_err(err)?;
-        let id = tx.last_insert_rowid();
+        let base_seq = next_seq_batch(&tx, intents.len())?;
+        let mut ids = Vec::with_capacity(intents.len());
+        {
+            let mut check_closed = tx
+                .prepare("SELECT EXISTS(SELECT 1 FROM closed_sets WHERE set_id=?)")
+                .map_err(err)?;
+            let mut insert_rejected = tx
+                .prepare(
+                    "INSERT INTO moves(key,source,destination,via,state,at,set_id,label,seq) VALUES (?,?,?,?,?,?,COALESCE(?,'move-' || lower(hex(randomblob(16)))),?,?)",
+                )
+                .map_err(err)?;
+
+            for (idx, &intent) in intents.iter().enumerate() {
+                let stagecoach_types::MoveIntent {
+                    key,
+                    from,
+                    to,
+                    via,
+                    at,
+                    set_id,
+                    label,
+                } = intent;
+                let closed: bool = check_closed
+                    .query_row([set_id], |r| r.get(0))
+                    .map_err(err)?;
+                if closed {
+                    return Err(err("this change set was closed for undo"));
+                }
+                insert_rejected
+                    .execute(params![
+                        key.0,
+                        from,
+                        to,
+                        via,
+                        &rejected_state,
+                        at,
+                        set_id,
+                        label,
+                        base_seq + idx as i64
+                    ])
+                    .map_err(err)?;
+                ids.push(tx.last_insert_rowid());
+            }
+        }
         tx.commit().map_err(err)?;
-        Ok(id)
+        Ok(ids)
     }
     fn finish_move(&self, id: i64, state: MoveState) -> Result<()> {
-        if state == MoveState::Intent {
+        self.finish_moves(&[(id, state)])
+    }
+    fn finish_moves(&self, finishes: &[(i64, MoveState)]) -> Result<()> {
+        if finishes.is_empty() {
+            return Ok(());
+        }
+        if finishes
+            .iter()
+            .any(|&(_, state)| state == MoveState::Intent)
+        {
             return Err(err(
                 "cannot finish a move as Intent; choose a terminal state",
             ));
         }
+        let intent_state = encode(&MoveState::Intent)?;
+        let executed_state = encode(&MoveState::Executed)?;
         let mut db = self.db()?;
         let tx = write_transaction(&mut db)?;
-        let count = tx
-            .execute(
-                "UPDATE moves SET state=? WHERE id=? AND state=?",
-                params![encode(&state)?, id, encode(&MoveState::Intent)?],
-            )
-            .map_err(err)?;
-        if count != 1 {
-            return Err(err(format!(
-                "move {id} is missing or already finished; inspect the move log"
-            )));
-        }
-        let reverses: Option<i64> = tx
-            .query_row("SELECT reverses FROM moves WHERE id=?", [id], |r| r.get(0))
-            .map_err(err)?;
-        if let (MoveState::Executed, Some(original)) = (state, reverses) {
-            let count = tx
-                .execute(
+        {
+            let mut update_move = tx
+                .prepare("UPDATE moves SET state=? WHERE id=? AND state=?")
+                .map_err(err)?;
+            let mut select_reverses = tx
+                .prepare("SELECT reverses FROM moves WHERE id=?")
+                .map_err(err)?;
+            let mut update_undone = tx
+                .prepare(
                     "UPDATE moves SET undone_by=? WHERE id=? AND undone_by IS NULL AND state=?",
-                    params![id, original, encode(&MoveState::Executed)?],
                 )
                 .map_err(err)?;
-            if count != 1 {
-                return Err(err(format!(
-                    "cannot complete reversal {id}; inspect original move {original}"
-                )));
+
+            for &(id, state) in finishes {
+                let count = update_move
+                    .execute(params![encode(&state)?, id, &intent_state])
+                    .map_err(err)?;
+                if count != 1 {
+                    return Err(err(format!(
+                        "move {id} is missing or already finished; inspect the move log"
+                    )));
+                }
+                let reverses: Option<i64> =
+                    select_reverses.query_row([id], |r| r.get(0)).map_err(err)?;
+                if let (MoveState::Executed, Some(original)) = (state, reverses) {
+                    let count = update_undone
+                        .execute(params![id, original, &executed_state])
+                        .map_err(err)?;
+                    if count != 1 {
+                        return Err(err(format!(
+                            "cannot complete reversal {id}; inspect original move {original}"
+                        )));
+                    }
+                }
             }
         }
         tx.commit().map_err(err)?;
@@ -1826,6 +2026,28 @@ impl Store for SqliteStore {
     }
     fn matter_mail_location(&self, key: &MailKey) -> Result<Option<MoveRecord>> {
         Ok(self.moves("SELECT * FROM moves WHERE key=? AND json_extract(state,'$') != 'rejected' ORDER BY id DESC LIMIT 1",[&key.0])?.pop())
+    }
+    fn matter_mail_locations(
+        &self,
+        keys: &[MailKey],
+    ) -> Result<std::collections::HashMap<MailKey, MoveRecord>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let mut unique: Vec<&str> = keys.iter().map(|k| k.0.as_str()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = std::collections::HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let sql = format!(
+                "SELECT * FROM moves WHERE id IN (SELECT MAX(id) FROM moves WHERE key IN ({placeholders}) AND json_extract(state,'$') != 'rejected' GROUP BY key)"
+            );
+            for record in self.moves(&sql, rusqlite::params_from_iter(chunk.iter().copied()))? {
+                out.insert(record.key.clone(), record);
+            }
+        }
+        Ok(out)
     }
     fn last_move(&self, key: &MailKey) -> Result<Option<MoveRecord>> {
         Ok(self
@@ -1848,6 +2070,23 @@ impl Store for SqliteStore {
                 params![key.0, at],
             )
             .map_err(err)?;
+        Ok(())
+    }
+    fn set_hands_off_batch(&self, keys: &[&MailKey], at: i64) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db()?;
+        let tx = write_transaction(&mut db)?;
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO hands_off(key,at) VALUES (?,?) ON CONFLICT(key) DO NOTHING")
+                .map_err(err)?;
+            for key in keys {
+                stmt.execute(params![key.0, at]).map_err(err)?;
+            }
+        }
+        tx.commit().map_err(err)?;
         Ok(())
     }
     fn is_hands_off(&self, key: &MailKey) -> Result<bool> {

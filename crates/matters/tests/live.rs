@@ -3277,3 +3277,66 @@ fn observe_delta_follows_a_recovered_binding_without_a_census() {
     );
     assert_eq!(s.matter("step-9").unwrap().unwrap().todo_uid(), "other-1");
 }
+
+fn wal_commit_count(db_path: &std::path::Path) -> usize {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let Ok(bytes) = std::fs::read(wal_os) else {
+        return 0;
+    };
+    if bytes.len() < 32 {
+        return 0;
+    }
+    let page_size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if page_size == 0 {
+        return 0;
+    }
+    let header_salt = &bytes[16..24];
+    let frame_size = 24 + page_size;
+    let mut commits = 0;
+    let mut offset = 32;
+    while offset + frame_size <= bytes.len() {
+        if &bytes[offset + 8..offset + 16] != header_salt {
+            break;
+        }
+        let db_size = u32::from_be_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+        if db_size != 0 {
+            commits += 1;
+        }
+        offset += frame_size;
+    }
+    commits
+}
+
+#[test]
+fn reconcile_locations_commits_once_for_all_changed_present_matters() {
+    for m in [2usize, 20usize] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("reconcile_{m}.db"));
+        let b = calendar();
+        let s = SqliteStore::open(&path).unwrap();
+        let mut run = session(&b, &s, "seed", false);
+        for i in 0..m {
+            let msg = fixture(&format!("rec-{m}-{i}"), None);
+            assert!(intake(&mut run, &msg, Kind::UserAction));
+        }
+        drop(run);
+
+        let mut run = session(&b, &s, "reconcile", false);
+        let before = wal_commit_count(&path);
+        run.reconcile_mail_locations(|_| Ok(Some("Archive".into())))
+            .unwrap();
+        let commits = wal_commit_count(&path) - before;
+        drop(run);
+
+        assert_eq!(
+            commits, 1,
+            "expected 1 SQLite commit for M={m} changed matters"
+        );
+        let records = s.matters().unwrap();
+        assert_eq!(records.len(), m);
+        for record in records {
+            assert_eq!(record.cache.mails[0].folder.as_deref(), Some("Archive"));
+        }
+    }
+}

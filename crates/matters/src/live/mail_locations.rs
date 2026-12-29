@@ -31,6 +31,18 @@ impl Session<'_> {
             })
             .map(|r| r.matter.uid.clone())
             .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let linked_keys: Vec<MailKey> = candidates
+            .iter()
+            .flat_map(|uid| self.records[uid].matter.mails.iter().map(|m| m.key.clone()))
+            .collect();
+        let mail_locations = self
+            .store
+            .matter_mail_locations(&linked_keys)
+            .map_err(fail)?;
+        let mut changed_present = Vec::new();
         'matter: for uid in candidates {
             let mut record = self.records[&uid].clone();
             let mut present = false;
@@ -57,9 +69,7 @@ impl Session<'_> {
                         cached.folder = folder;
                         changed = true;
                     }
-                    if let Some(last) =
-                        self.store.matter_mail_location(&linked.key).map_err(fail)?
-                    {
+                    if let Some(last) = mail_locations.get(&linked.key) {
                         changed |= record
                             .cache
                             .observed_moves
@@ -73,12 +83,7 @@ impl Session<'_> {
                 record.cache.mail_absent = false;
                 if changed {
                     if !self.dry {
-                        self.store
-                            .publish_matter_census(
-                                std::slice::from_ref(&record),
-                                &self.roles.keys().cloned().collect(),
-                            )
-                            .map_err(fail)?;
+                        changed_present.push(record.clone());
                     }
                     self.store_record(record);
                     self.plan
@@ -102,6 +107,12 @@ impl Session<'_> {
             self.plan.push(format!(
                 "Cancel matter {uid}: all linked mail is absent from monitored folders"
             ));
+        }
+        if !changed_present.is_empty() {
+            let calendars: BTreeSet<String> = self.roles.keys().cloned().collect();
+            self.store
+                .publish_matter_census(&changed_present, &calendars)
+                .map_err(fail)?;
         }
         Ok(())
     }

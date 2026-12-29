@@ -95,19 +95,28 @@ impl Mover<'_> {
             return Err(BackendError::Other("duplicate move request".into()).into());
         }
         if !self.allowed.contains(from) || !self.allowed.contains(to) {
-            let outcomes = keys
+            let at = now();
+            let intents: Vec<_> = keys
                 .iter()
-                .map(|key| {
-                    self.reject(
-                        &guard,
-                        key,
-                        from,
-                        to,
-                        via,
-                        "folder is not allowed; configure it before moving mail",
-                    )
+                .map(|key| MoveIntent {
+                    key,
+                    from,
+                    to,
+                    via,
+                    at,
+                    set_id: self.set_id,
+                    label: self.label,
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect();
+            let ids = guard.record_rejected_batch(&intents)?;
+            let outcomes = ids
+                .into_iter()
+                .map(|id| MoveOutcome {
+                    move_id: Some(id),
+                    state: MoveState::Rejected,
+                    reason: Some("folder is not allowed; configure it before moving mail".into()),
+                })
+                .collect();
             return Ok(BatchOutcome {
                 outcomes,
                 source_keys: None,
@@ -115,19 +124,28 @@ impl Mover<'_> {
             });
         }
         if from == to {
-            let outcomes = keys
+            let at = now();
+            let intents: Vec<_> = keys
                 .iter()
-                .map(|key| {
-                    self.reject(
-                        &guard,
-                        key,
-                        from,
-                        to,
-                        via,
-                        "source and destination are the same",
-                    )
+                .map(|key| MoveIntent {
+                    key,
+                    from,
+                    to,
+                    via,
+                    at,
+                    set_id: self.set_id,
+                    label: self.label,
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect();
+            let ids = guard.record_rejected_batch(&intents)?;
+            let outcomes = ids
+                .into_iter()
+                .map(|id| MoveOutcome {
+                    move_id: Some(id),
+                    state: MoveState::Rejected,
+                    reason: Some("source and destination are the same".into()),
+                })
+                .collect();
             return Ok(BatchOutcome {
                 outcomes,
                 source_keys: None,
@@ -137,6 +155,7 @@ impl Mover<'_> {
         let source = snapshot(self.mail, from, &wanted)?;
         let destination = snapshot(self.mail, to, &wanted)?;
         let mut outcomes = HashMap::new();
+        let mut rejected = Vec::new();
         let mut ready = Vec::new();
         for key in keys {
             let item_label = source
@@ -171,49 +190,72 @@ impl Mover<'_> {
                     Err(error) => return Err(error),
                 },
             };
-            outcomes.insert(
-                key,
-                Self::reject_intent(
-                    &guard,
-                    MoveIntent {
-                        key,
-                        from,
-                        to,
-                        via,
-                        at: now(),
-                        set_id: self.set_id,
-                        label: item_label.as_deref().or(self.label),
-                    },
-                    &reason,
-                )?,
-            );
+            rejected.push((key, item_label, reason));
         }
-        let (source_keys, destination_keys) = if !ready.is_empty() {
-            let mut intents = Vec::new();
-            let mut ids = Vec::new();
-            for (key, id, item_label) in ready {
-                let intent = MoveIntent {
+        if !rejected.is_empty() {
+            let at = now();
+            let intents: Vec<_> = rejected
+                .iter()
+                .map(|(key, item_label, _)| MoveIntent {
                     key,
                     from,
                     to,
                     via,
-                    at: now(),
+                    at,
                     set_id: self.set_id,
                     label: item_label.as_deref().or(self.label),
-                };
-                intents.push((key, guard.begin_move(intent, None)?));
-                ids.push(id);
+                })
+                .collect();
+            let ids = guard.record_rejected_batch(&intents)?;
+            for ((key, _, reason), id) in rejected.into_iter().zip(ids) {
+                outcomes.insert(
+                    key,
+                    MoveOutcome {
+                        move_id: Some(id),
+                        state: MoveState::Rejected,
+                        reason: Some(reason),
+                    },
+                );
             }
+        }
+        let (source_keys, destination_keys) = if !ready.is_empty() {
+            let at = now();
+            let batch_intents: Vec<_> = ready
+                .iter()
+                .map(|(key, _, item_label)| {
+                    (
+                        MoveIntent {
+                            key,
+                            from,
+                            to,
+                            via,
+                            at,
+                            set_id: self.set_id,
+                            label: item_label.as_deref().or(self.label),
+                        },
+                        None,
+                    )
+                })
+                .collect();
+            let move_ids = guard.begin_moves(&batch_intents)?;
+            let intents: Vec<_> = ready
+                .iter()
+                .zip(move_ids)
+                .map(|((key, _, _), id)| (*key, id))
+                .collect();
+            let ids: Vec<_> = ready.into_iter().map(|(_, id, _)| id).collect();
             let reason = match self.mail.move_mails(from, &ids, to) {
                 Err(e @ BackendError::Service(_)) => return Err(e.into()),
                 result => result.err().map(|e| e.to_string()),
             };
             let post_source = snapshot(self.mail, from, &wanted)?;
             let post_dest = snapshot(self.mail, to, &wanted)?;
+            let mut finishes = Vec::with_capacity(intents.len());
+            let mut pending_outcomes = Vec::with_capacity(intents.len());
             for (key, id) in intents {
                 let state = classify_state(post_source.wanted.get(key), post_dest.wanted.get(key));
-                guard.finish_move(id, state)?;
-                outcomes.insert(
+                finishes.push((id, state));
+                pending_outcomes.push((
                     key,
                     MoveOutcome {
                         move_id: Some(id),
@@ -228,7 +270,11 @@ impl Mover<'_> {
                             _ => None,
                         }),
                     },
-                );
+                ));
+            }
+            guard.finish_moves(&finishes)?;
+            for (key, outcome) in pending_outcomes {
+                outcomes.insert(key, outcome);
             }
             (Some(post_source.present), Some(post_dest.present))
         } else {
@@ -364,28 +410,41 @@ impl Mover<'_> {
             // Persist the person's request before the reverse move, so a crash or backend
             // refusal cannot expose returned inbox mail to another automatic tidy-up.
             let hands_off_at = now();
-            for (original, _) in run {
-                if original.from.eq_ignore_ascii_case(INBOX) {
-                    guard.set_hands_off(&original.key, hands_off_at)?;
-                }
-            }
+            let hands_off_keys: Vec<&MailKey> = run
+                .iter()
+                .filter(|(original, _)| original.from.eq_ignore_ascii_case(INBOX))
+                .map(|(original, _)| &original.key)
+                .collect();
+            guard.set_hands_off_batch(&hands_off_keys, hands_off_at)?;
 
-            let mut intents = Vec::with_capacity(run.len());
-            let mut ids = Vec::with_capacity(run.len());
-            for (original, backend_id) in run {
-                let intent = MoveIntent {
-                    key: &original.key,
-                    from: rev_from,
-                    to: rev_to,
-                    via,
-                    at: now(),
-                    set_id: self.set_id,
-                    label: self.label,
-                };
-                let id = guard.begin_move(intent, Some(original.id))?;
-                ids.push(backend_id.clone());
-                intents.push((&original.key, id));
-            }
+            let intent_at = now();
+            let batch_intents: Vec<_> = run
+                .iter()
+                .map(|(original, _)| {
+                    (
+                        MoveIntent {
+                            key: &original.key,
+                            from: rev_from,
+                            to: rev_to,
+                            via,
+                            at: intent_at,
+                            set_id: self.set_id,
+                            label: self.label,
+                        },
+                        Some(original.id),
+                    )
+                })
+                .collect();
+            let move_ids = guard.begin_moves(&batch_intents)?;
+            let intents: Vec<_> = run
+                .iter()
+                .zip(move_ids)
+                .map(|((original, _), id)| (&original.key, id))
+                .collect();
+            let ids: Vec<_> = run
+                .iter()
+                .map(|(_, backend_id)| backend_id.clone())
+                .collect();
 
             let move_err = match self.mail.move_mails(rev_from, &ids, rev_to) {
                 Err(e @ BackendError::Service(_)) => return Err(e.into()),
@@ -396,10 +455,12 @@ impl Mover<'_> {
             let post_source = snapshot(self.mail, rev_from, &run_keys)?;
             let post_dest = snapshot(self.mail, rev_to, &run_keys)?;
 
+            let mut finishes = Vec::with_capacity(intents.len());
+            let mut run_outcomes = Vec::with_capacity(intents.len());
             let mut run_all_executed = true;
             for (key, id) in intents {
                 let state = classify_state(post_source.wanted.get(key), post_dest.wanted.get(key));
-                guard.finish_move(id, state)?;
+                finishes.push((id, state));
                 if state != MoveState::Executed {
                     run_all_executed = false;
                 }
@@ -413,12 +474,14 @@ impl Mover<'_> {
                     }),
                     MoveState::Intent => None,
                 };
-                outcomes.push(MoveOutcome {
+                run_outcomes.push(MoveOutcome {
                     move_id: Some(id),
                     state,
                     reason,
                 });
             }
+            guard.finish_moves(&finishes)?;
+            outcomes.extend(run_outcomes);
 
             if !run_all_executed {
                 break;
