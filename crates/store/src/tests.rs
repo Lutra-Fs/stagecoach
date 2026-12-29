@@ -4251,3 +4251,870 @@ fn targeted_lookups_benchmark() {
         })
     );
 }
+
+#[test]
+fn calendar_changes_partial_indexes_used_in_query_plans_and_upgrade_v2() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calendar-partial-indexes.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+
+    let assert_no_bare_table_scan = |label: &str, plan: &[String]| {
+        let joined = plan.join("\n");
+        for line in plan {
+            let is_bare_scan = line.contains("SCAN calendar_changes")
+                && !line.contains("USING INDEX")
+                && !line.contains("USING COVERING INDEX");
+            assert!(
+                !is_bare_scan,
+                "unexpected bare full table scan on calendar_changes in {label}:\n{joined}"
+            );
+        }
+    };
+
+    // 1. pending_calendar_changes
+    let pending_plan = query_plan(&store, super::PENDING_CALENDAR_CHANGES_SQL, []);
+    let pending_text = pending_plan.join("\n");
+    assert_no_bare_table_scan("pending_calendar_changes", &pending_plan);
+    assert!(
+        pending_text.contains("USING INDEX calendar_pending"),
+        "expected calendar_pending in plan:\n{pending_text}"
+    );
+    assert!(
+        !pending_text.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort in pending_calendar_changes:\n{pending_text}"
+    );
+
+    // 2. latest_calendar_create
+    let create_plan = query_plan(
+        &store,
+        super::LATEST_CALENDAR_CREATE_SQL,
+        rusqlite::params!["cal-events", "uid-1"],
+    );
+    let create_text = create_plan.join("\n");
+    assert_no_bare_table_scan("latest_calendar_create", &create_plan);
+    assert!(
+        create_text.contains("USING INDEX calendar_create_uid"),
+        "expected calendar_create_uid in plan:\n{create_text}"
+    );
+    assert!(
+        !create_text.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort in latest_calendar_create:\n{create_text}"
+    );
+
+    // 3. transfer_calendar_changes
+    let transfer_plan = query_plan(&store, super::TRANSFER_CALENDAR_CHANGES_SQL, []);
+    let transfer_text = transfer_plan.join("\n");
+    assert_no_bare_table_scan("transfer_calendar_changes", &transfer_plan);
+    assert!(
+        transfer_text.contains("USING INDEX calendar_transfer"),
+        "expected calendar_transfer in plan:\n{transfer_text}"
+    );
+    assert!(
+        !transfer_text.contains("USE TEMP B-TREE"),
+        "unexpected temp B-tree sort in transfer_calendar_changes:\n{transfer_text}"
+    );
+
+    // 4. applied_todo_updates
+    let applied_sql = super::applied_todo_updates_sql(2, 2);
+    let applied_plan = query_plan(
+        &store,
+        &applied_sql,
+        rusqlite::params!["todo-1", "todo-2", "rev-1", "rev-2"],
+    );
+    let applied_text = applied_plan.join("\n");
+    assert_no_bare_table_scan("applied_todo_updates", &applied_plan);
+    assert!(
+        applied_text.contains("USING INDEX calendar_applied_todo_update"),
+        "expected calendar_applied_todo_update in plan:\n{applied_text}"
+    );
+
+    // 5a. matter_history_calendar_changes (empty revisions)
+    let history_empty_plan = query_plan(&store, super::MATTER_HISTORY_EMPTY_SQL, []);
+    let history_empty_text = history_empty_plan.join("\n");
+    assert_no_bare_table_scan(
+        "matter_history_calendar_changes(empty)",
+        &history_empty_plan,
+    );
+    for idx in [
+        "calendar_pending",
+        "calendar_transfer",
+        "calendar_todo_create",
+        "INTEGER PRIMARY KEY",
+    ] {
+        assert!(
+            history_empty_text.contains(idx),
+            "expected {idx} in matter_history_empty plan:\n{history_empty_text}"
+        );
+    }
+
+    // 5b. matter_history_calendar_changes (with revisions)
+    let history_revs_sql = super::matter_history_with_revisions_sql(2, 2);
+    let history_revs_plan = query_plan(
+        &store,
+        &history_revs_sql,
+        rusqlite::params!["todo-1", "todo-2", "rev-1", "rev-2"],
+    );
+    let history_revs_text = history_revs_plan.join("\n");
+    assert_no_bare_table_scan("matter_history_calendar_changes(revs)", &history_revs_plan);
+    for idx in [
+        "calendar_pending",
+        "calendar_transfer",
+        "calendar_todo_create",
+        "calendar_applied_todo_update",
+        "INTEGER PRIMARY KEY",
+    ] {
+        assert!(
+            history_revs_text.contains(idx),
+            "expected {idx} in matter_history_revs plan:\n{history_revs_text}"
+        );
+    }
+
+    // 6. reverses check in begin_calendar
+    let reverses_plan = query_plan(
+        &store,
+        super::CALENDAR_REVERSES_EXISTS_SQL,
+        rusqlite::params![42_i64],
+    );
+    let reverses_text = reverses_plan.join("\n");
+    assert_no_bare_table_scan("begin_calendar reverses check", &reverses_plan);
+    assert!(
+        reverses_text.contains("calendar_reverses"),
+        "expected calendar_reverses in plan:\n{reverses_text}"
+    );
+
+    // Existing v2 database lacking the new partial indexes:
+    // open_read_only must succeed without writing DDL, and open() must add all 6 indexes
+    // while keeping user_version == 2.
+    let new_indexes = [
+        "calendar_pending",
+        "calendar_create_uid",
+        "calendar_transfer",
+        "calendar_todo_create",
+        "calendar_applied_todo_update",
+        "calendar_reverses",
+    ];
+    {
+        let db = store.db().unwrap();
+        for idx in new_indexes {
+            db.execute(&format!("DROP INDEX {idx}"), []).unwrap();
+        }
+    }
+    drop(store);
+
+    let has_index = |s: &SqliteStore, name: &str| -> bool {
+        s.db()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    let ro = SqliteStore::open_read_only(&path).unwrap();
+    for idx in new_indexes {
+        assert!(
+            !has_index(&ro, idx),
+            "open_read_only must not create index {idx}"
+        );
+    }
+    assert!(ro.pending_calendar_changes().unwrap().is_empty());
+    assert!(ro
+        .latest_calendar_create("cal-events", "uid-1")
+        .unwrap()
+        .is_none());
+    assert!(ro.transfer_calendar_changes().unwrap().is_empty());
+    assert!(ro.matter_history_calendar_changes(&[]).unwrap().is_empty());
+    drop(ro);
+
+    let rw = SqliteStore::open(&path).unwrap();
+    for idx in new_indexes {
+        assert!(
+            has_index(&rw, idx),
+            "open() must create index {idx} on existing v2 database"
+        );
+    }
+    let version: i64 = rw
+        .db()
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+}
+
+#[test]
+fn indexed_calendar_queries_match_unindexed_and_full_scan_on_seeded_history() {
+    use stagecoach_types::calendar::*;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seeded-equivalence.sqlite");
+    let store = SqliteStore::open(&path).unwrap();
+    let make_event = |uid: &str, id: &str, cal: &str, rev: &str, comp: Component| Event {
+        id: id.into(),
+        uid: uid.into(),
+        recurrence_id: None,
+        recurring: false,
+        component: comp,
+        timezone: Some("UTC".into()),
+        organizer: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        calendar: cal.into(),
+        title: format!("Item {uid}"),
+        start: (comp == Component::Event)
+            .then(|| EventTime::DateTime("2026-11-15T01:00:00Z".into())),
+        end: (comp == Component::Event).then(|| EventTime::DateTime("2026-11-15T02:00:00Z".into())),
+        due: None,
+        completed: None,
+        priority: None,
+        location: None,
+        description: Some("seeded".into()),
+        attendees: vec![],
+        recurrence: None,
+        revision: Some(rev.into()),
+        source: None,
+        busy: comp == Component::Event,
+    };
+
+    let mut active_revisions = Vec::new();
+    {
+        let mut db = store.db().unwrap();
+        let tx = super::write_transaction(&mut db).unwrap();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO calendar_changes(id, body, finished, reverses, set_id, at, seq)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .unwrap();
+        let mut next_id = 1_i64;
+        let mut insert = |change: &CalendarChange, finished: i64| {
+            stmt.execute(rusqlite::params![
+                change.id,
+                super::encode(change).unwrap(),
+                finished,
+                if change.rejected {
+                    None
+                } else {
+                    change.reverses
+                },
+                change.set_id,
+                change.at.unwrap_or(1_000),
+                change.id
+            ])
+            .unwrap();
+        };
+
+        // 220 applied VEVENT creates (including duplicate UID across revisions + a rejected create)
+        for i in 0..220_i64 {
+            let uid = if i == 219 {
+                "hist-ev-10".to_string()
+            } else {
+                format!("hist-ev-{i}")
+            };
+            let ev = make_event(
+                &uid,
+                &format!("obj-{i}"),
+                "cal-events",
+                &format!("r-{i}"),
+                Component::Event,
+            );
+            let change = CalendarChange {
+                matter_edit: false,
+                matter_origin: None,
+                transfer_matter: None,
+                restore_origin: None,
+                at: Some(1_000 + i),
+                set_id: Some(format!("s-{}", i / 10)),
+                id: next_id,
+                calendar: "cal-events".into(),
+                operation: "create".into(),
+                before: None,
+                proposed: Some(CalendarSnapshot {
+                    event: ev.clone(),
+                    source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                }),
+                mutation: Some(CalendarMutation::Applied {
+                    object_id: format!("obj-{i}"),
+                    event: Some(ev),
+                }),
+                undo: None,
+                reverses: None,
+                undone_by: None,
+                rejected: i == 218,
+            };
+            insert(&change, 1);
+            next_id += 1;
+        }
+
+        // Unfinished, unconfirmed, queued, and rejected-pending rows
+        for (finished, mutation, rejected) in [
+            (0_i64, None, false),
+            (
+                1,
+                Some(CalendarMutation::Unconfirmed {
+                    object_id: Some("unconf-obj".into()),
+                }),
+                false,
+            ),
+            (
+                1,
+                Some(CalendarMutation::Queued {
+                    object_id: "queued-obj".into(),
+                }),
+                false,
+            ),
+            (1, None, true),
+        ] {
+            let ev = make_event(
+                &format!("pend-{next_id}"),
+                &format!("pobj-{next_id}"),
+                "cal-events",
+                "pr-1",
+                Component::Event,
+            );
+            let change = CalendarChange {
+                matter_edit: false,
+                matter_origin: None,
+                transfer_matter: None,
+                restore_origin: None,
+                at: Some(2_000 + next_id),
+                set_id: Some("pending-set".into()),
+                id: next_id,
+                calendar: "cal-events".into(),
+                operation: "create".into(),
+                before: None,
+                proposed: Some(CalendarSnapshot {
+                    event: ev,
+                    source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                }),
+                mutation,
+                undo: None,
+                reverses: None,
+                undone_by: None,
+                rejected,
+            };
+            insert(&change, finished);
+            next_id += 1;
+        }
+
+        // Transfer + todo creates + todo updates (including undone, rejected, and >200 chunk overflow)
+        for m in 0..210_i64 {
+            let uid = format!("todo-{m}");
+            let obj_id = format!("t-obj-{m}");
+            let rev1 = format!("tr1-{m}");
+            let rev2 = format!("tr2-{m}");
+            let todo_v1 = make_event(&uid, &obj_id, "cal-todo", &rev1, Component::Todo);
+            let todo_v2 = make_event(&uid, &obj_id, "cal-todo", &rev2, Component::Todo);
+
+            let create = CalendarChange {
+                matter_edit: true,
+                matter_origin: None,
+                transfer_matter: (m == 0 || m == 5).then(|| format!("xfer-{m}")),
+                restore_origin: None,
+                at: Some(3_000 + m),
+                set_id: Some(format!("mset-{m}")),
+                id: next_id,
+                calendar: "cal-todo".into(),
+                operation: "create".into(),
+                before: None,
+                proposed: Some(CalendarSnapshot {
+                    event: todo_v1.clone(),
+                    source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                }),
+                mutation: Some(CalendarMutation::Applied {
+                    object_id: obj_id.clone(),
+                    event: Some(todo_v1.clone()),
+                }),
+                undo: None,
+                reverses: None,
+                undone_by: None,
+                rejected: m == 5, // rejected transfer must be excluded
+            };
+            insert(&create, 1);
+            next_id += 1;
+
+            let update = CalendarChange {
+                matter_edit: true,
+                matter_origin: None,
+                transfer_matter: None,
+                restore_origin: None,
+                at: Some(4_000 + m),
+                set_id: Some(format!("mset-{m}")),
+                id: next_id,
+                calendar: "cal-todo".into(),
+                operation: "update".into(),
+                before: Some(CalendarSnapshot {
+                    event: todo_v1,
+                    source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                }),
+                proposed: Some(CalendarSnapshot {
+                    event: todo_v2.clone(),
+                    source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                }),
+                mutation: Some(CalendarMutation::Applied {
+                    object_id: obj_id.clone(),
+                    event: Some(todo_v2),
+                }),
+                undo: None,
+                reverses: None,
+                undone_by: (m == 3).then_some(999_999),
+                rejected: m == 4,
+            };
+            insert(&update, 1);
+            next_id += 1;
+
+            active_revisions.push(TodoRevision {
+                uid,
+                calendar: "cal-todo".into(),
+                id: obj_id,
+                revision: rev2,
+            });
+        }
+        drop(stmt);
+        tx.execute("UPDATE change_seq SET next = ?1 WHERE slot = 0", [next_id])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+
+    let all = store.calendar_changes().unwrap();
+    let json_val = |v: &Vec<CalendarChange>| serde_json::to_value(v).unwrap();
+
+    let indexed_pending = store.pending_calendar_changes().unwrap();
+    let expected_pending: Vec<CalendarChange> = all
+        .iter()
+        .filter(|c| !c.rejected && !matches!(c.mutation, Some(CalendarMutation::Applied { .. })))
+        .cloned()
+        .collect();
+    assert_eq!(json_val(&indexed_pending), json_val(&expected_pending));
+
+    let indexed_create_hit = store
+        .latest_calendar_create("cal-events", "hist-ev-10")
+        .unwrap();
+    let expected_create_hit = all
+        .iter()
+        .rev()
+        .find(|c| {
+            !c.rejected
+                && c.operation == "create"
+                && c.calendar == "cal-events"
+                && c.proposed
+                    .as_ref()
+                    .is_some_and(|p| p.event.uid == "hist-ev-10")
+        })
+        .cloned();
+    assert_eq!(
+        serde_json::to_value(&indexed_create_hit).unwrap(),
+        serde_json::to_value(&expected_create_hit).unwrap()
+    );
+    assert!(store
+        .latest_calendar_create("cal-events", "hist-ev-218")
+        .unwrap()
+        .is_none());
+
+    let indexed_transfers = store.transfer_calendar_changes().unwrap();
+    let expected_transfers: Vec<CalendarChange> = all
+        .iter()
+        .filter(|c| !c.rejected && c.transfer_matter.is_some())
+        .cloned()
+        .collect();
+    assert_eq!(json_val(&indexed_transfers), json_val(&expected_transfers));
+
+    let filter_history = |revs: &[TodoRevision]| -> Vec<CalendarChange> {
+        let wanted: std::collections::HashSet<&TodoRevision> = revs.iter().collect();
+        all.iter()
+            .filter(|c| {
+                if c.rejected {
+                    return false;
+                }
+                let is_pending = !matches!(c.mutation, Some(CalendarMutation::Applied { .. }));
+                let is_transfer = c.transfer_matter.is_some();
+                let is_todo_create = c.operation == "create"
+                    && c.proposed
+                        .as_ref()
+                        .is_some_and(|p| p.event.component == Component::Todo);
+                let is_matching_update = c.undone_by.is_none()
+                    && c.operation == "update"
+                    && matches!(
+                        &c.mutation,
+                        Some(CalendarMutation::Applied {
+                            event: Some(after),
+                            ..
+                        }) if after.component == Component::Todo
+                            && after.revision.as_ref().is_some_and(|rev| {
+                                wanted.contains(&TodoRevision {
+                                    uid: after.uid.clone(),
+                                    calendar: after.calendar.clone(),
+                                    id: after.id.clone(),
+                                    revision: rev.clone(),
+                                })
+                            })
+                    );
+                is_pending || is_transfer || is_todo_create || is_matching_update
+            })
+            .cloned()
+            .collect()
+    };
+
+    let indexed_history_empty = store.matter_history_calendar_changes(&[]).unwrap();
+    assert_eq!(
+        json_val(&indexed_history_empty),
+        json_val(&filter_history(&[]))
+    );
+    let indexed_history_small = store
+        .matter_history_calendar_changes(&active_revisions[..15])
+        .unwrap();
+    assert_eq!(
+        json_val(&indexed_history_small),
+        json_val(&filter_history(&active_revisions[..15]))
+    );
+    let indexed_history_large = store
+        .matter_history_calendar_changes(&active_revisions)
+        .unwrap();
+    assert_eq!(
+        json_val(&indexed_history_large),
+        json_val(&filter_history(&active_revisions))
+    );
+
+    // Drop the partial indexes and verify read-only open returns identical results without them.
+    {
+        let db = store.db().unwrap();
+        for idx in [
+            "calendar_pending",
+            "calendar_create_uid",
+            "calendar_transfer",
+            "calendar_todo_create",
+            "calendar_applied_todo_update",
+            "calendar_reverses",
+        ] {
+            db.execute(&format!("DROP INDEX {idx}"), []).unwrap();
+        }
+    }
+    drop(store);
+
+    let ro = SqliteStore::open_read_only(&path).unwrap();
+    assert_eq!(
+        json_val(&ro.pending_calendar_changes().unwrap()),
+        json_val(&indexed_pending)
+    );
+    assert_eq!(
+        serde_json::to_value(
+            ro.latest_calendar_create("cal-events", "hist-ev-10")
+                .unwrap()
+        )
+        .unwrap(),
+        serde_json::to_value(&indexed_create_hit).unwrap()
+    );
+    assert_eq!(
+        json_val(&ro.transfer_calendar_changes().unwrap()),
+        json_val(&indexed_transfers)
+    );
+    assert_eq!(
+        json_val(&ro.matter_history_calendar_changes(&[]).unwrap()),
+        json_val(&indexed_history_empty)
+    );
+    assert_eq!(
+        json_val(
+            &ro.matter_history_calendar_changes(&active_revisions)
+                .unwrap()
+        ),
+        json_val(&indexed_history_large)
+    );
+}
+
+#[test]
+#[ignore = "manual calendar_changes scaling micro-benchmark"]
+fn benchmark_calendar_changes_scaling_2k_10k_50k() {
+    use stagecoach_types::calendar::*;
+    use std::time::Instant;
+
+    let median_us = |iters: usize, f: &mut dyn FnMut()| -> u128 {
+        let mut samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            f();
+            samples.push(t.elapsed().as_micros());
+        }
+        samples.sort_unstable();
+        samples[samples.len() / 2]
+    };
+
+    let pad = "X".repeat(512);
+    let make_event = |uid: &str, id: &str, cal: &str, rev: &str, comp: Component| Event {
+        id: id.into(),
+        uid: uid.into(),
+        recurrence_id: None,
+        recurring: false,
+        component: comp,
+        timezone: Some("UTC".into()),
+        organizer: None,
+        sequence: 0,
+        status: None,
+        transparency: None,
+        calendar: cal.into(),
+        title: format!("Item {uid}"),
+        start: (comp == Component::Event)
+            .then(|| EventTime::DateTime("2026-11-15T01:00:00Z".into())),
+        end: (comp == Component::Event).then(|| EventTime::DateTime("2026-11-15T02:00:00Z".into())),
+        due: None,
+        completed: None,
+        priority: None,
+        location: None,
+        description: Some(pad.clone()),
+        attendees: vec![],
+        recurrence: None,
+        revision: Some(rev.into()),
+        source: None,
+        busy: comp == Component::Event,
+    };
+
+    for total_rows in [2_000_i64, 10_000, 50_000] {
+        let store = SqliteStore::in_memory().unwrap();
+        let active_revisions: Vec<TodoRevision>;
+        {
+            let mut db = store.db().unwrap();
+            let tx = super::write_transaction(&mut db).unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO calendar_changes(id, body, finished, reverses, set_id, at, seq)
+                     VALUES(?1, ?2, ?3, NULL, ?4, ?5, ?6)",
+                )
+                .unwrap();
+            let mut seq = 1_i64;
+            let hist_count = total_rows - 42;
+            for i in 0..hist_count {
+                let uid = format!("hist-event-{i}");
+                let ev = make_event(
+                    &uid,
+                    &format!("obj-{i}"),
+                    "cal-events",
+                    &format!("r-{i}"),
+                    Component::Event,
+                );
+                let change = CalendarChange {
+                    matter_edit: false,
+                    matter_origin: None,
+                    transfer_matter: None,
+                    restore_origin: None,
+                    at: Some(1_000 + i),
+                    set_id: Some(format!("hist-set-{}", i / 5)),
+                    id: i + 1,
+                    calendar: "cal-events".into(),
+                    operation: "create".into(),
+                    before: None,
+                    proposed: Some(CalendarSnapshot {
+                        event: ev.clone(),
+                        source: format!(
+                            "BEGIN:VCALENDAR\r\nDESCRIPTION:{pad}\r\nEND:VCALENDAR\r\n"
+                        ),
+                    }),
+                    mutation: Some(CalendarMutation::Applied {
+                        object_id: format!("obj-{i}"),
+                        event: Some(ev),
+                    }),
+                    undo: None,
+                    reverses: None,
+                    undone_by: None,
+                    rejected: false,
+                };
+                stmt.execute(rusqlite::params![
+                    change.id,
+                    super::encode(&change).unwrap(),
+                    1_i64,
+                    change.set_id,
+                    1_000 + i,
+                    seq
+                ])
+                .unwrap();
+                seq += 1;
+            }
+            let mut next_id = hist_count + 1;
+            let mut revs = Vec::new();
+            for m in 0..20_i64 {
+                let uid = format!("stagecoach-matter-{m}");
+                let obj_id = format!("todo-obj-{m}");
+                let rev1 = format!("todo-r1-{m}");
+                let rev2 = format!("todo-r2-{m}");
+                let todo_v1 = make_event(&uid, &obj_id, "cal-todo", &rev1, Component::Todo);
+                let todo_v2 = make_event(&uid, &obj_id, "cal-todo", &rev2, Component::Todo);
+                let create = CalendarChange {
+                    matter_edit: true,
+                    matter_origin: None,
+                    transfer_matter: (m == 0).then(|| "transfer-uid-0".into()),
+                    restore_origin: None,
+                    at: Some(100_000 + m),
+                    set_id: Some(format!("matter-set-{m}")),
+                    id: next_id,
+                    calendar: "cal-todo".into(),
+                    operation: "create".into(),
+                    before: None,
+                    proposed: Some(CalendarSnapshot {
+                        event: todo_v1.clone(),
+                        source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                    }),
+                    mutation: Some(CalendarMutation::Applied {
+                        object_id: obj_id.clone(),
+                        event: Some(todo_v1.clone()),
+                    }),
+                    undo: None,
+                    reverses: None,
+                    undone_by: None,
+                    rejected: false,
+                };
+                stmt.execute(rusqlite::params![
+                    create.id,
+                    super::encode(&create).unwrap(),
+                    1_i64,
+                    create.set_id,
+                    100_000 + m,
+                    seq
+                ])
+                .unwrap();
+                next_id += 1;
+                seq += 1;
+
+                let update = CalendarChange {
+                    matter_edit: true,
+                    matter_origin: None,
+                    transfer_matter: None,
+                    restore_origin: None,
+                    at: Some(200_000 + m),
+                    set_id: Some(format!("matter-set-{m}")),
+                    id: next_id,
+                    calendar: "cal-todo".into(),
+                    operation: "update".into(),
+                    before: Some(CalendarSnapshot {
+                        event: todo_v1,
+                        source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                    }),
+                    proposed: Some(CalendarSnapshot {
+                        event: todo_v2.clone(),
+                        source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                    }),
+                    mutation: Some(CalendarMutation::Applied {
+                        object_id: obj_id.clone(),
+                        event: Some(todo_v2),
+                    }),
+                    undo: None,
+                    reverses: None,
+                    undone_by: None,
+                    rejected: false,
+                };
+                stmt.execute(rusqlite::params![
+                    update.id,
+                    super::encode(&update).unwrap(),
+                    1_i64,
+                    update.set_id,
+                    200_000 + m,
+                    seq
+                ])
+                .unwrap();
+                revs.push(TodoRevision {
+                    uid,
+                    calendar: "cal-todo".into(),
+                    id: obj_id,
+                    revision: rev2,
+                });
+                next_id += 1;
+                seq += 1;
+            }
+            // Add 2 pending rows
+            for p in 0..2_i64 {
+                let uid = format!("pending-event-{p}");
+                let ev = make_event(
+                    &uid,
+                    &format!("p-obj-{p}"),
+                    "cal-events",
+                    &format!("pr-{p}"),
+                    Component::Event,
+                );
+                let change = CalendarChange {
+                    matter_edit: false,
+                    matter_origin: None,
+                    transfer_matter: None,
+                    restore_origin: None,
+                    at: Some(300_000 + p),
+                    set_id: Some("pending-set".into()),
+                    id: next_id,
+                    calendar: "cal-events".into(),
+                    operation: "create".into(),
+                    before: None,
+                    proposed: Some(CalendarSnapshot {
+                        event: ev,
+                        source: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+                    }),
+                    mutation: None,
+                    undo: None,
+                    reverses: None,
+                    undone_by: None,
+                    rejected: false,
+                };
+                stmt.execute(rusqlite::params![
+                    change.id,
+                    super::encode(&change).unwrap(),
+                    0_i64,
+                    change.set_id,
+                    300_000 + p,
+                    seq
+                ])
+                .unwrap();
+                next_id += 1;
+                seq += 1;
+            }
+            drop(stmt);
+            tx.execute("UPDATE change_seq SET next = ?1 WHERE slot = 0", [seq])
+                .unwrap();
+            tx.commit().unwrap();
+            active_revisions = revs;
+        }
+
+        let target_uid = format!("hist-event-{}", total_rows - 43);
+        let iters = 7;
+        let pending_us = median_us(iters, &mut || {
+            assert_eq!(store.pending_calendar_changes().unwrap().len(), 2);
+        });
+        let create_hit_us = median_us(iters, &mut || {
+            assert!(store
+                .latest_calendar_create("cal-events", &target_uid)
+                .unwrap()
+                .is_some());
+        });
+        let create_miss_us = median_us(iters, &mut || {
+            assert!(store
+                .latest_calendar_create("cal-events", "hist-event-missing")
+                .unwrap()
+                .is_none());
+        });
+        let transfer_us = median_us(iters, &mut || {
+            assert_eq!(store.transfer_calendar_changes().unwrap().len(), 1);
+        });
+        let applied_us = median_us(iters, &mut || {
+            assert_eq!(
+                store.applied_todo_updates(&active_revisions).unwrap().len(),
+                20
+            );
+        });
+        let history_empty_us = median_us(iters, &mut || {
+            assert_eq!(
+                store.matter_history_calendar_changes(&[]).unwrap().len(),
+                22
+            );
+        });
+        let history_revs_us = median_us(iters, &mut || {
+            assert_eq!(
+                store
+                    .matter_history_calendar_changes(&active_revisions)
+                    .unwrap()
+                    .len(),
+                42
+            );
+        });
+        eprintln!(
+            "scaling ({total_rows} rows, median us): \
+             pending={pending_us}us, create_hit={create_hit_us}us, create_miss={create_miss_us}us, \
+             transfer={transfer_us}us, applied_todo_updates={applied_us}us, \
+             matter_history_empty={history_empty_us}us, matter_history_revs={history_revs_us}us"
+        );
+    }
+}

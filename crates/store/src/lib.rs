@@ -365,19 +365,7 @@ impl SqliteStore {
             let mut revs: Vec<&str> = chunk.iter().map(|r| r.revision.as_str()).collect();
             revs.sort_unstable();
             revs.dedup();
-            let sql = format!(
-                "SELECT body, at FROM calendar_changes \
-                 WHERE json_extract(body, '$.operation') = 'update' \
-                   AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
-                   AND json_extract(body, '$.undone_by') IS NULL \
-                   AND json_extract(body, '$.mutation.state') = 'applied' \
-                   AND json_extract(body, '$.mutation.event.component') = 'todo' \
-                   AND json_extract(body, '$.mutation.event.uid') IN ({}) \
-                   AND json_extract(body, '$.mutation.event.revision') IN ({}) \
-                 ORDER BY id",
-                placeholders(uids.len()),
-                placeholders(revs.len())
-            );
+            let sql = applied_todo_updates_sql(uids.len(), revs.len());
             let mut stmt = db.prepare(&sql).map_err(err)?;
             let params_iter = uids.into_iter().chain(revs);
             let rows = stmt
@@ -566,6 +554,76 @@ const TRANSFER_CALENDAR_CHANGES_SQL: &str = "SELECT body, at FROM calendar_chang
 WHERE json_extract(body, '$.transfer_matter') IS NOT NULL
   AND COALESCE(json_extract(body, '$.rejected'), 0) = 0
 ORDER BY id";
+
+const CALENDAR_REVERSES_EXISTS_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM calendar_changes WHERE reverses=?)";
+
+const MATTER_HISTORY_EMPTY_SQL: &str = "SELECT body, at
+FROM calendar_changes
+WHERE id IN (
+    SELECT id FROM calendar_changes
+    WHERE (finished = 0 OR json_extract(body, '$.mutation.state') IS NOT 'applied')
+      AND COALESCE(json_extract(body, '$.rejected'), 0) = 0
+    UNION
+    SELECT id FROM calendar_changes
+    WHERE json_extract(body, '$.transfer_matter') IS NOT NULL
+      AND COALESCE(json_extract(body, '$.rejected'), 0) = 0
+    UNION
+    SELECT id FROM calendar_changes
+    WHERE json_extract(body, '$.operation') = 'create'
+      AND json_extract(body, '$.proposed.event.component') = 'todo'
+      AND COALESCE(json_extract(body, '$.rejected'), 0) = 0
+)
+ORDER BY id";
+
+fn applied_todo_updates_sql(uid_count: usize, rev_count: usize) -> String {
+    format!(
+        "SELECT body, at FROM calendar_changes \
+         WHERE json_extract(body, '$.operation') = 'update' \
+           AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
+           AND json_extract(body, '$.undone_by') IS NULL \
+           AND json_extract(body, '$.mutation.state') = 'applied' \
+           AND json_extract(body, '$.mutation.event.component') = 'todo' \
+           AND json_extract(body, '$.mutation.event.uid') IN ({}) \
+           AND json_extract(body, '$.mutation.event.revision') IN ({}) \
+         ORDER BY id",
+        placeholders(uid_count),
+        placeholders(rev_count)
+    )
+}
+
+fn matter_history_with_revisions_sql(uid_count: usize, rev_count: usize) -> String {
+    format!(
+        "SELECT body, at \
+         FROM calendar_changes \
+         WHERE id IN ( \
+             SELECT id FROM calendar_changes \
+             WHERE (finished = 0 OR json_extract(body, '$.mutation.state') IS NOT 'applied') \
+               AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
+             UNION \
+             SELECT id FROM calendar_changes \
+             WHERE json_extract(body, '$.transfer_matter') IS NOT NULL \
+               AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
+             UNION \
+             SELECT id FROM calendar_changes \
+             WHERE json_extract(body, '$.operation') = 'create' \
+               AND json_extract(body, '$.proposed.event.component') = 'todo' \
+               AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
+             UNION \
+             SELECT id FROM calendar_changes \
+             WHERE json_extract(body, '$.operation') = 'update' \
+               AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
+               AND json_extract(body, '$.undone_by') IS NULL \
+               AND json_extract(body, '$.mutation.state') = 'applied' \
+               AND json_extract(body, '$.mutation.event.component') = 'todo' \
+               AND json_extract(body, '$.mutation.event.uid') IN ({}) \
+               AND json_extract(body, '$.mutation.event.revision') IN ({}) \
+         ) \
+         ORDER BY id",
+        placeholders(uid_count),
+        placeholders(rev_count)
+    )
+}
 
 fn decode_calendar_row(body: String, at: i64) -> Result<calendar::CalendarChange> {
     decode::<calendar::CalendarChange>(body).map(|mut c| {
@@ -1289,11 +1347,7 @@ impl Store for SqliteStore {
                 .map_err(err)?;
             let original: calendar::CalendarChange = decode(raw)?;
             let reserved: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM calendar_changes WHERE reverses=?)",
-                    [id],
-                    |r| r.get(0),
-                )
+                .query_row(CALENDAR_REVERSES_EXISTS_SQL, [id], |r| r.get(0))
                 .map_err(err)?;
             if reserved
                 || original.undo.is_none()
@@ -1517,15 +1571,7 @@ impl Store for SqliteStore {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
         if first_chunk.is_empty() {
-            let sql = "SELECT body, at FROM calendar_changes \
-                WHERE (finished = 0 \
-                       OR json_extract(body, '$.mutation.state') IS NOT 'applied' \
-                       OR json_extract(body, '$.transfer_matter') IS NOT NULL \
-                       OR (json_extract(body, '$.operation') = 'create' \
-                           AND json_extract(body, '$.proposed.event.component') = 'todo')) \
-                  AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
-                ORDER BY id";
-            let mut stmt = db.prepare(sql).map_err(err)?;
+            let mut stmt = db.prepare(MATTER_HISTORY_EMPTY_SQL).map_err(err)?;
             let rows = stmt
                 .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
                 .map_err(err)?;
@@ -1543,23 +1589,7 @@ impl Store for SqliteStore {
             let mut revs: Vec<&str> = first_chunk.iter().map(|r| r.revision.as_str()).collect();
             revs.sort_unstable();
             revs.dedup();
-            let sql = format!(
-                "SELECT body, at FROM calendar_changes \
-                 WHERE (finished = 0 \
-                        OR json_extract(body, '$.mutation.state') IS NOT 'applied' \
-                        OR json_extract(body, '$.transfer_matter') IS NOT NULL \
-                        OR (json_extract(body, '$.operation') = 'create' \
-                            AND json_extract(body, '$.proposed.event.component') = 'todo') \
-                        OR (json_extract(body, '$.operation') = 'update' \
-                            AND json_extract(body, '$.undone_by') IS NULL \
-                            AND json_extract(body, '$.mutation.event.component') = 'todo' \
-                            AND json_extract(body, '$.mutation.event.uid') IN ({}) \
-                            AND json_extract(body, '$.mutation.event.revision') IN ({}))) \
-                   AND COALESCE(json_extract(body, '$.rejected'), 0) = 0 \
-                 ORDER BY id",
-                placeholders(uids.len()),
-                placeholders(revs.len())
-            );
+            let sql = matter_history_with_revisions_sql(uids.len(), revs.len());
             let mut stmt = db.prepare(&sql).map_err(err)?;
             let params_iter = uids.into_iter().chain(revs);
             let rows = stmt
