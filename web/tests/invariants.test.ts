@@ -83,7 +83,33 @@ test("fallback light and dark palettes meet WCAG AA contrast (>= 4.5:1) and matc
       const ratio = contrastRatio(palette[fg], palette.tint);
       assert.ok(ratio >= 4.5, `${mode} ${fg} (${palette[fg]}) on tint (${palette.tint}) contrast ${ratio.toFixed(2)} < 4.5`);
     }
+    // Active segmented pill uses --strong (fallback --ink / palette.text) and --on-strong (fallback --surface / palette.surface).
+    const activeFillRatio = contrastRatio(palette.text, palette.surface);
+    assert.ok(activeFillRatio >= 3, `${mode} active segmented fill (${palette.text}) vs surface (${palette.surface}) contrast ${activeFillRatio.toFixed(2)} < 3.0`);
+    const activeTextRatio = contrastRatio(palette.surface, palette.text);
+    assert.ok(activeTextRatio >= 4.5, `${mode} active segmented text (${palette.surface}) on fill (${palette.text}) contrast ${activeTextRatio.toFixed(2)} < 4.5`);
   }
+});
+
+test("segmented active toggles use inverted high-contrast tokens, non-color cues, focus stacking, and forced-colors", () => {
+  const css = readSrc("style.css");
+  assert.match(css, /\.segmented\s+button\s*\{[^}]*display:\s*inline-flex[^}]*align-items:\s*center[^}]*gap:\s*6px/, "segmented buttons align icon and label with inline-flex");
+  assert.match(css, /\.segmented\s+button:focus-visible\s*\{[^}]*position:\s*relative[^}]*z-index:\s*1/, "focused segment elevates above adjacent borders");
+  assert.match(
+    css,
+    /\.segmented\s+\.on\s*,\s*\.segmented\s+button\[aria-pressed="true"\]\s*\{[^}]*background:\s*var\(--strong\)[^}]*color:\s*var\(--on-strong\)[^}]*border-color:\s*var\(--strong\)[^}]*font-weight:\s*var\(--bold\)/,
+    "active segmented toggle uses --strong, --on-strong, matching border, and --bold weight",
+  );
+  assert.match(
+    css,
+    /\.segmented\s+\.on::before\s*,\s*\.segmented\s+button\[aria-pressed="true"\]::before\s*\{[^}]*content:\s*""[^}]*border-right:[^}]*currentColor[^}]*border-bottom:[^}]*currentColor[^}]*rotate\(45deg\)/,
+    "active segmented toggle defines a pure CSS ::before geometric checkmark",
+  );
+  assert.match(
+    css,
+    /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*?\.segmented\s+\.on\s*,\s*\.segmented\s+button\[aria-pressed="true"\]\s*\{[^}]*background:\s*Highlight[^}]*color:\s*HighlightText/,
+    "forced-colors mode preserves active segmented toggle with Highlight and HighlightText",
+  );
 });
 
 test("main.ts declares both inline and fullscreen display modes and registers no app tools", () => {
