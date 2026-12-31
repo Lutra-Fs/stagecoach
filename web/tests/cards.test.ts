@@ -2351,3 +2351,138 @@ test("preview-card containers isolate sayInline() announcements without touching
   assert.equal(scopedLive.getAttribute("aria-atomic"), "true");
   assert.equal(scopedLive.textContent, "1 moved to Archive");
 });
+
+test("fullscreen Decisions deck/list and Agenda render top-level nav chrome with counts and focus keys", async () => {
+  await show(f.mailFixture);
+  let nav = root.querySelector<HTMLElement>('nav.nav[aria-label="Views"]')!;
+  assert.ok(nav, "fullscreen status deck renders top-level nav");
+  assert.equal(root.querySelector('[role="tablist"]'), null, "top-level nav uses buttons, not ARIA tablist");
+  let decisions = nav.querySelector<HTMLButtonElement>('[data-focus-key="nav:decisions"]')!;
+  let agendaBtn = nav.querySelector<HTMLButtonElement>('[data-focus-key="nav:agenda"]')!;
+  assert.equal(decisions.getAttribute("aria-current"), "page");
+  assert.ok(decisions.classList.contains("on"));
+  assert.equal(decisions.querySelector(".count")?.textContent, String(f.mailFixture.needs_you));
+  assert.equal(agendaBtn.getAttribute("aria-current"), null);
+  assert.equal(agendaBtn.querySelector(".count"), null);
+
+  await click("List");
+  nav = root.querySelector<HTMLElement>('nav.nav[aria-label="Views"]')!;
+  assert.ok(nav, "fullscreen status list also renders top-level nav");
+  decisions = nav.querySelector<HTMLButtonElement>('[data-focus-key="nav:decisions"]')!;
+  assert.equal(decisions.getAttribute("aria-current"), "page");
+  assert.equal(decisions.querySelector(".count")?.textContent, String(f.mailFixture.needs_you));
+
+  await show(f.agendaFixture);
+  nav = root.querySelector<HTMLElement>('nav.nav[aria-label="Views"]')!;
+  assert.ok(nav, "fullscreen agenda renders top-level nav");
+  decisions = nav.querySelector<HTMLButtonElement>('[data-focus-key="nav:decisions"]')!;
+  agendaBtn = nav.querySelector<HTMLButtonElement>('[data-focus-key="nav:agenda"]')!;
+  assert.equal(agendaBtn.getAttribute("aria-current"), "page");
+  assert.ok(agendaBtn.classList.contains("on"));
+  assert.equal(agendaBtn.textContent, "Agenda");
+  assert.equal(decisions.getAttribute("aria-current"), null);
+  assert.equal(decisions.querySelector(".count"), null, "Decisions has no count on Agenda (no pre-fetch)");
+});
+
+test("Decisions <-> Agenda switches clear stale mail context, announce via #live and focus target nav", async () => {
+  await show(f.mailFixture);
+  let loadingChecked = false;
+  answer = (p) => {
+    if (p.name === "agenda") {
+      assert.deepEqual(p.arguments, {});
+      assert.equal(liveEl().textContent, "Loading…", "Loading… announced via #live during fetch");
+      assert.equal(statusEl().textContent, "", "no #status announcement during fetch");
+      loadingChecked = true;
+      return { structuredContent: structuredClone(f.agendaFixture) };
+    }
+    assert.equal(p.name, "status");
+    assert.deepEqual(p.arguments, {});
+    return { structuredContent: structuredClone(f.mailFixture) };
+  };
+  const agendaBtn = root.querySelector<HTMLButtonElement>('[data-focus-key="nav:agenda"]')!;
+  agendaBtn.focus();
+  agendaBtn.click();
+  await tick();
+  await tick();
+  assert.ok(loadingChecked, "agenda tool called by switchTo");
+  assert.ok(calls.some((c) => c.context && JSON.stringify(c.context.selected_mail) === "[]"), "selected_mail cleared to []");
+  assert.equal(root.querySelector('[data-focus-key="nav:agenda"]')?.getAttribute("aria-current"), "page");
+  assert.equal((document.activeElement as HTMLElement)?.dataset.focusKey, "nav:agenda");
+  assert.equal(liveEl().textContent, "Agenda", "Agenda announced via #live");
+  assert.equal(statusEl().textContent, "", "#status stays empty on switch");
+  assert.equal(root.querySelector(".notice"), null, "no visible notice banner on switch");
+
+  const decisionsBtn = root.querySelector<HTMLButtonElement>('[data-focus-key="nav:decisions"]')!;
+  decisionsBtn.focus();
+  decisionsBtn.click();
+  await tick();
+  await tick();
+  assert.ok(calls.some((c) => c.name === "status" && JSON.stringify(c.arguments) === "{}"));
+  assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
+  assert.equal((document.activeElement as HTMLElement)?.dataset.focusKey, "nav:decisions");
+  assert.equal(liveEl().textContent, "Decisions");
+
+  // Clicking the already-active Decisions button is a no-op (no status call).
+  const statusCalls = calls.filter((c) => c.name === "status").length;
+  root.querySelector<HTMLButtonElement>('[data-focus-key="nav:decisions"]')!.click();
+  await tick();
+  assert.equal(calls.filter((c) => c.name === "status").length, statusCalls);
+});
+
+test("fullscreen Agenda with calendar not configured still renders nav and returns to Decisions", async () => {
+  await show({ ...structuredClone(f.agendaFixture), configured: false });
+  assert.ok(root.querySelector('nav.nav[aria-label="Views"]'), "unconfigured agenda keeps top-level nav");
+  assert.match(root.textContent!, /Calendar not configured/);
+  answer = (p) => ({ structuredContent: p.name === "status" ? structuredClone(f.mailFixture) : {} });
+  const decisionsBtn = root.querySelector<HTMLButtonElement>('[data-focus-key="nav:decisions"]')!;
+  decisionsBtn.focus();
+  decisionsBtn.click();
+  await tick();
+  await tick();
+  assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
+});
+
+test("empty fullscreen Decisions offers View agenda while inline empty, search, reading and changes omit nav", async () => {
+  const emptyGroups = { todos: f.page([]), event_reviews: f.page([]), unsure: f.page([]), unjudgeable: f.page([]) };
+  const emptyStatus = { view: "status", groups: emptyGroups, needs_you: 0, counts: {}, decisions: {} };
+  const questionOnly = { ...emptyStatus, needs_you: 1, decisions: { open_questions: 1 } };
+
+  for (const data of [emptyStatus, questionOnly]) {
+    await show(data);
+    assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
+    const viewAgenda = root.querySelector<HTMLButtonElement>('[data-focus-key="mail:view-agenda"]')!;
+    assert.ok(viewAgenda, "View agenda button rendered on empty fullscreen deck");
+    assert.equal(viewAgenda.textContent, "View agenda");
+    answer = (p) => ({ structuredContent: p.name === "agenda" ? structuredClone(f.agendaFixture) : {} });
+    viewAgenda.click();
+    await tick();
+    await tick();
+    assert.equal(root.querySelector('[data-focus-key="nav:agenda"]')?.getAttribute("aria-current"), "page");
+  }
+
+  inline();
+  for (const data of [emptyStatus, { ...emptyStatus, decisions: { open_questions: 1 } }]) {
+    await show(data);
+    assert.equal(buttons().length, 0, `inline empty status keeps 0 buttons: ${JSON.stringify(data.decisions)}`);
+    assert.equal(root.querySelector("nav"), null);
+  }
+
+  host.displayMode = "fullscreen";
+  await show({ view: "search", items: [f.envelope] });
+  assert.equal(root.querySelector("nav"), null, "search card renders no top-level nav");
+  await show(f.readFixture);
+  assert.equal(root.querySelector("nav"), null, "single-mail reading card renders no top-level nav");
+  await show(f.moveFixture);
+  assert.equal(root.querySelector("nav"), null, "changes card renders no top-level nav");
+  await show(f.recentFixture);
+  assert.equal(root.querySelector("nav"), null, "recent changes card renders no top-level nav");
+
+  host.locale = "zh-CN";
+  await show(f.mailFixture);
+  const zhNav = root.querySelector('nav.nav')!;
+  assert.equal(zhNav.getAttribute("aria-label"), "视图");
+  assert.match(zhNav.textContent!, /待处理/);
+  assert.match(zhNav.textContent!, /日程/);
+  await show(questionOnly);
+  assert.equal(root.querySelector('[data-focus-key="mail:view-agenda"]')?.textContent, "查看日程");
+});

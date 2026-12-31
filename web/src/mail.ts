@@ -1,5 +1,4 @@
-import { View, Notice, text, items, more, disableControl, type Data, type Bridge } from "./ui";
-import { changes, pendingContext } from "./changes";
+import { View, Notice, text, items, more, disableControl, reviewLabel, reviewRequest, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
 import type { Key, T } from "./i18n";
 
 interface Group {
@@ -26,17 +25,8 @@ const DECISIONS: [name: string, many: Key, one?: Key][] = [
   ["pending_confirmations", "{0} waiting for your confirmation"],
   ["open_questions", "{0} open questions"],
 ];
-/** Why an event candidate waits for review, in words; the code itself is never shown. */
-const REVIEWS: Record<string, Key> = {
-  unconfirmed: "Event not confirmed", attendees: "Event with attendees", reschedule: "Rescheduled event",
-  cancellation: "Cancelled event", invalid_time: "Event time missing or invalid",
-};
 interface Suggestion { action: "archive" | "trash" | "move" | "todo"; folder?: string | null; reason?: string | null }
 interface Review { title: string; start: string; end?: string | null; reason: string; more?: number }
-export const reviewLabel = (reason: string, t: T): string => t(Object.hasOwn(REVIEWS, reason) ? REVIEWS[reason] : "Event to review");
-/** The request that settles an event candidate in the conversation. */
-export const reviewRequest = (t: T, title: string, start: string, subject: string, sender: string): string =>
-  t("Review the event “{0}” at {1} from the mail “{2}” ({3}): create it, update the calendar, or tell me it is not ready.", title, start, subject, sender);
 /** A suggestion the card can act on: a to-do only where the server says mail can become one. */
 const actionable = (row: Data, data: Data): Suggestion | undefined =>
   row.suggestion && (row.suggestion.action !== "todo" || data.todo_available) ? row.suggestion : undefined;
@@ -74,7 +64,8 @@ function folderChips(
  * opened mail returns to (the agenda it was opened from); acting on it keeps that way back.
  * `asList` opens on the whole list instead of the deck, for whoever chose it.
  */
-export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () => void, asList = false, initialStatus?: string) {
+export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigator, opts?: NavOptions) {
+  const onBack = opts?.back, initialFocus = opts?.focusKey, initialStatus = opts?.status;
   const status = !!data.groups;
   const groups: Group[] = GROUPS.map(([field, label, decision]) => ({
     field, label, decision, rows: items(data.groups?.[field]),
@@ -93,7 +84,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
   let removed: { group: Group; rows: Data[] }[] = [];
   /** The deck's position. */
   let at = 0;
-  let mode: "deck" | "list" = asList ? "list" : "deck";
+  let mode: "deck" | "list" = opts?.asList ? "list" : "deck";
   /** The focused mail's body, once asked for. */
   let preview: Data | undefined;
   let context = Promise.resolve<unknown>(undefined);
@@ -142,6 +133,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     try {
       if (!v.full) return compact(v);
       const t = v.t;
+      if (status && !reading) nav.chrome(v, "decisions", typeof data.needs_you === "number" ? data.needs_you : undefined);
       // What just happened sits above everything, out of the way: an offer, never a gate.
       if (moved) {
         const bar = v.actions();
@@ -158,7 +150,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
             restore();
             return draw(mode === "deck" && !reading ? "mail:primary" : undefined, t("Moved back"));
           }
-          mail(root, await v.call("status", {}), bridge, onBack, mode === "list", t("Moved back"));
+          nav.show(await v.call("status", {}), { back: onBack, asList: mode === "list", status: t("Moved back") });
         }, "", "mail:undo");
       }
       if (reading) return open(v);
@@ -275,7 +267,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
       v.add(main, "span", t("Waiting for your confirmation"), "subject");
       const expiry = p.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((p.expires_at * 1000 - Date.now()) / 60000))) : "";
       if (expiry) v.add(main, "p", expiry, "meta");
-      v.button(row, t("Review"), async () => changes(root, await v.call("changes", { set_id: p.set_id, pending_id: p.pending_id }), bridge), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
+      v.button(row, t("Review"), async () => nav.show(await v.call("changes", { set_id: p.set_id, pending_id: p.pending_id })), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
     }
   };
 
@@ -294,6 +286,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     if (!item) {
       v.add(root, "p", t(at ? "Nothing left to review" : "Nothing needs you"), "meta");
       if (at) v.button(v.actions(), t("Start over"), () => { at = 0; draw("mail:primary"); }, "", "mail:start-over");
+      else v.button(v.actions(), t("View agenda"), () => nav.switchTo("agenda", v), "", "mail:view-agenda");
       return;
     }
     const group = deckGroups().find((g) => g.rows.includes(item))!;
@@ -459,5 +452,5 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, onBack?: () 
     controls.push(() => refresh(true));
     refresh(false);
   };
-  draw(undefined, initialStatus);
+  draw(initialFocus, initialStatus);
 }

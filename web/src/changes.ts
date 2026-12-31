@@ -1,6 +1,6 @@
-import { items, View, Notice, uncertain, type Data, type Bridge } from "./ui";
+import { items, View, Notice, uncertain, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
 import type { ChangeSetRef } from "./wire";
-import type { Key, T } from "./i18n";
+import type { Key } from "./i18n";
 /** Each confirmation names the action and requires the snapshots the action changes. */
 const PROPOSALS: Record<string, { label: Key; needs: ("before" | "proposed")[] }> = {
   create: { label: "Add this event", needs: ["proposed"] },
@@ -20,16 +20,12 @@ const kind = (id: string): Key =>
   id.startsWith("matters-") ? "Matter updated" : id.startsWith("events-") ? "Calendar change"
   : id.startsWith("local-") || id.startsWith("move-") ? "Mail moves" : "Change";
 let editIds = 0;
-export const pendingContext = (t: T, p: Data, index: number, total: number, expiry = "") => {
-  if (p.subject) return p.subject;
-  const base = t("Waiting for your confirmation");
-  const extra = [total > 1 ? t("{0} of {1}", index + 1, total) : "", expiry].filter(Boolean).join(" · ");
-  return extra ? `${base} · ${extra}` : base;
-};
 /** Recent change sets, one change set, or one item waiting for confirmation. */
-export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?: string, statusMsg?: string): void {
-  const show = async (v: View, args: Data, nextFocus?: string, nextStatus?: string): Promise<void> =>
-    changes(root, await v.call("changes", args), bridge, nextFocus, nextStatus);
+export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigator, opts?: NavOptions): void {
+  const draw = (focusKey?: string, statusMsg?: string): void => {
+  const show = async (v: View, args: Data, nextFocus?: string, nextStatus?: string): Promise<void> => {
+    nav.show(await v.call("changes", args), { focusKey: nextFocus, status: nextStatus });
+  };
   const v = new View(root, bridge, data, focusKey, statusMsg), t = v.t;
   const minutes = (epoch: number) => Math.max(0, Math.ceil((epoch * 1000 - Date.now()) / 60000));
   try {
@@ -55,10 +51,10 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
       if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }), "", undefined, t("{0}: {1}", t("Review"), reviewContext));
     }
     if (v.full) {
-      v.more(root, data.pending, t("More"), "pending", () => changes(root, data, bridge), "changes:more:pending");
-      v.more(root, data.sets, t("More"), "sets", () => changes(root, data, bridge), "changes:more:sets");
+      v.more(root, data.pending, t("More"), "pending", () => draw(), "changes:more:pending");
+      v.more(root, data.sets, t("More"), "sets", () => draw(), "changes:more:sets");
     }
-    if (!v.full && sets.length) v.expand(v.actions(), () => changes(root, data, bridge));
+    if (!v.full && sets.length) v.expand(v.actions(), () => draw());
     return;
   }
 
@@ -74,7 +70,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
     const single: Data = { ...only, card_tokens: only.card_tokens ?? data.card_tokens, inline_ok: only.inline_ok === true && !data.next };
     return item(v, single, (nextFocus, nextStatus) => show(v, { set_id: single.set_id ?? data.set_id }, nextFocus, nextStatus));
   }
-  const redraw = () => changes(root, data, bridge);
+  const redraw = () => draw();
 
   v.heading(t("Changes"));
   if (data.memory_pending) v.say(t("Answer saved. The next sync will record your decision."));
@@ -83,7 +79,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
     if (data.details && data.undo_note.endsWith("…")) {
       v.button(root, t("Show all"), async () => {
         const detail = await v.call(data.details.tool, data.details.args);
-        changes(root, { ...data, undo_note: detail.undo_note ?? detail.value, details: undefined }, bridge);
+        nav.show({ ...data, undo_note: detail.undo_note ?? detail.value, details: undefined });
       });
     }
   } else if (data.incomplete) v.say(t("Some of this did not finish. Check the changes before trying again."), true);
@@ -97,7 +93,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
   const runUndo = async (args: Data) => {
     const r = await v.call("act", args);
     if (r.undo_note || items(r.calendar).some(c => c.operation === "undo_matter"))
-      return changes(root, r, bridge);
+      return void nav.show(r);
     await show(v, { set_id: data.set_id }, undefined, r.incomplete || r.tool_error ? undefined : t("Undone."));
     if (r.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
     v.failure(r);
@@ -128,7 +124,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
   for (const it of rows.values()) {
     const section = v.add(root, "section");
     // A whole page: an item may be confirmed inline only when nothing of this response was left out.
-    changes(section, { ...it, card_tokens: it.card_tokens ?? data.card_tokens, inline_ok: it.inline_ok === true && !data.next }, bridge);
+    changes(section, { ...it, card_tokens: it.card_tokens ?? data.card_tokens, inline_ok: it.inline_ok === true && !data.next }, bridge, nav);
   }
   v.more(root, data.items, t("More"), "items", redraw, "changes:more:items");
   if (!data.set_id) return;
@@ -142,6 +138,8 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, focusKey?
   } finally {
     v.restoreFocus();
   }
+  };
+  draw(opts?.focusKey, opts?.status);
 }
 
 /** One draft, outgoing mail or calendar change: what it is, its state, and the confirmation when it waits for one. */

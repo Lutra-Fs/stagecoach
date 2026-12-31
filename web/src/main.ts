@@ -1,7 +1,7 @@
 import { App } from "./bridge";
 import { renderCard, cancelRender, kindOf } from "./render";
 import { theme } from "./theme";
-import { announce, clearHeldFocus, el, holdFocus, toolData, disableControl, type Data } from "./ui";
+import { announce, clearHeldFocus, el, holdFocus, toolData, disableControl, type Data, type NavOptions } from "./ui";
 import { translator } from "./i18n";
 export function disableStaleControls(root: HTMLElement) {
   if (root.dataset.stale !== "1") return;
@@ -20,6 +20,7 @@ export function mount(
   app: App = new App({ name: "Stagecoach", version: "2.0.0" }, { availableDisplayModes: ["inline", "fullscreen"] }),
 ) {
   let current: Data | undefined, renderedKey: string | undefined;
+  let currentRoute: Pick<NavOptions, "back" | "asList"> | undefined;
   const t = () => translator(app.getHostContext()?.locale);
   const say = (message: string, warn = true) => {
     clearHeldFocus(root);
@@ -34,11 +35,17 @@ export function mount(
     root.replaceChildren(...[0, 1, 2].map(() => el("div", "", "skeleton")));
     root.setAttribute("aria-busy", "true");
   };
-  const render = () => {
+  const onNavigate = (next: Data, navOpts?: NavOptions) => {
+    current = next;
+    currentRoute = navOpts ? { back: navOpts.back, asList: navOpts.asList } : undefined;
+    compete(current);
+    render(navOpts);
+  };
+  const render = (routeOpts?: NavOptions) => {
     if (!current) return;
     const data = current;
     renderedKey = hostKey(app.getHostContext());
-    renderCard(root, data, app).then(
+    renderCard(root, data, app, onNavigate, routeOpts).then(
       () => {
         if (current === data) {
           root.removeAttribute("aria-busy");
@@ -49,7 +56,7 @@ export function mount(
     );
   };
   const maybeRender = () => {
-    if (current && hostKey(app.getHostContext()) !== renderedKey) render();
+    if (current && hostKey(app.getHostContext()) !== renderedKey) render(currentRoute);
   };
   // An older card of the same kind is a record, not a control. The server stamps results with `seq`; cards that share
   // an origin compare it. Where they do not, every card stays live, which is safe: the server checks each write.
@@ -85,6 +92,7 @@ export function mount(
   }
   const reset = () => {
     current = undefined;
+    currentRoute = undefined;
     renderedKey = undefined;
     cancelRender(root);
   };
@@ -101,6 +109,7 @@ export function mount(
   app.ontoolresult = (result) => {
     try {
       current = toolData(result);
+      currentRoute = undefined;
       compete(current);
       render();
     } catch {

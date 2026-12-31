@@ -125,6 +125,13 @@ button:disabled, input:disabled, textarea:disabled, [data-stale] button, [data-s
     border-color: Highlight;
   }
 }
+.nav { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: var(--border-width-regular, 1px) solid var(--line); margin: 0 0 12px; }
+.nav button { border: 0; border-bottom: 2px solid transparent; border-radius: var(--radius) var(--radius) 0 0; min-height: var(--tap); padding: 4px 12px; color: var(--muted); }
+.nav button[aria-current="page"], .nav .on { color: var(--ink); font-weight: var(--bold); border-bottom-color: var(--accent); }
+.nav .count { margin-left: 6px; color: inherit; }
+@media (forced-colors: active) {
+  .nav button[aria-current="page"] { border-bottom-color: Highlight; }
+}
 .link { display: block; border: 0; padding: 4px 0; min-width: 24px; min-height: max(24px, var(--tap)); text-align: left; font-weight: var(--bold); white-space: normal; overflow-wrap: anywhere; }
 .more { margin-top: 8px; }
 :focus-visible { outline: 2px solid var(--color-ring-info, var(--accent)); outline-offset: 2px; }

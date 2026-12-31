@@ -574,3 +574,131 @@ test("skeleton does not steal external focus and View skips restore when focus l
     app.close();
   }
 });
+
+test("mount() host context changes stay on navigated views and keep BroadcastChannel bound to active kind", async () => {
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p><p id="live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p></div><main id="app"></main></body></html>');
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document });
+  const root = document.getElementById("app")!;
+  const sent: any[] = [];
+  dom.window.postMessage = (message: any) => { sent.push(message); };
+  const receive = (data: any) => dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data, source: dom.window }));
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  const channels: { name: string; closed: boolean }[] = [];
+  const origBroadcastChannel = globalThis.BroadcastChannel;
+  (globalThis as any).BroadcastChannel = class {
+    name: string;
+    closed = false;
+    onmessage: ((ev: MessageEvent) => void) | null = null;
+    constructor(name: string) { this.name = name; channels.push(this); }
+    postMessage() {}
+    close() { this.closed = true; }
+  };
+  const openChannels = () => channels.filter((c) => !c.closed).map((c) => c.name);
+
+  const app = mount(root);
+  const toolCalls: any[] = [];
+  app.callServerTool = async (p) => {
+    toolCalls.push(p);
+    if (p.name === "agenda") return { structuredContent: { ...(p.arguments.view === "week" ? structuredClone(f.weekFixture) : structuredClone(f.agendaFixture)), seq: 100 } };
+    if (p.name === "status") return { structuredContent: { ...structuredClone(f.mailFixture), seq: 101 } };
+    if (p.name === "changes") return { structuredContent: { ...structuredClone(f.moveFixture), seq: 102 } };
+    if (p.name === "read") return { structuredContent: { ...structuredClone(f.readFixture), seq: 103 } };
+    return { structuredContent: {} };
+  };
+  app.updateModelContext = async () => ({});
+
+  try {
+    receive({
+      jsonrpc: "2.0",
+      id: sent[0].id,
+      result: {
+        protocolVersion: "2026-01-26",
+        hostContext: { locale: "en", displayMode: "fullscreen", availableDisplayModes: ["inline", "fullscreen"] },
+        hostCapabilities: {},
+        hostInfo: { name: "test", version: "1" },
+      },
+    });
+    await tick();
+
+    // 1. Decisions -> Agenda, then locale change must stay on Agenda and keep the agenda channel.
+    receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ...structuredClone(f.deckFixture), seq: 10 } } });
+    await tick();
+    assert.ok(openChannels().includes("stagecoach-mail"));
+    const agendaNav = root.querySelector<HTMLButtonElement>('[data-focus-key="nav:agenda"]')!;
+    agendaNav.focus();
+    agendaNav.click();
+    await tick();
+    await tick();
+    assert.equal(root.querySelector('[data-focus-key="nav:agenda"]')?.getAttribute("aria-current"), "page");
+    assert.deepEqual(openChannels(), ["stagecoach-agenda"]);
+    const channelCount = channels.length;
+
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "zh-CN" } });
+    await tick();
+    assert.equal(root.querySelector('nav.nav')?.getAttribute("aria-label"), "视图");
+    assert.equal(root.querySelector('[data-focus-key="nav:agenda"]')?.getAttribute("aria-current"), "page");
+    assert.deepEqual(openChannels(), ["stagecoach-agenda"]);
+    assert.equal(channels.length, channelCount, "host context re-render does not rebind BroadcastChannel");
+
+    // 2. Day -> Week, then locale change must keep the week view, not bounce back to the day payload.
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "en" } });
+    await tick();
+    receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ...structuredClone(f.agendaFixture), seq: 20 } } });
+    await tick();
+    const weekBtn = root.querySelector<HTMLButtonElement>('[data-focus-key="agenda:view:week"]')!;
+    weekBtn.focus();
+    weekBtn.click();
+    await tick();
+    await tick();
+    assert.equal(root.querySelector("h1")?.textContent, "Week");
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "zh-CN" } });
+    await tick();
+    assert.equal(root.querySelector("h1")?.textContent, "本周", "stays on week after locale change");
+
+    // 3. mail -> Review (changes), then locale change must stay on changes (never bounce to mail).
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "en" } });
+    await tick();
+    receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ...structuredClone(f.mailFixture), seq: 30 } } });
+    await tick();
+    const reviewBtn = [...root.querySelectorAll("button")].find((b) => b.textContent === "Review")!;
+    reviewBtn.focus();
+    reviewBtn.click();
+    await tick();
+    await tick();
+    assert.equal(root.querySelector("h1")?.textContent, "Changes");
+    assert.deepEqual(openChannels(), ["stagecoach-changes"]);
+    assert.equal(root.querySelector("nav.nav"), null);
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "zh-CN" } });
+    await tick();
+    assert.equal(root.querySelector("h1")?.textContent, "变更", "stays on changes after locale change");
+    assert.deepEqual(openChannels(), ["stagecoach-changes"]);
+
+    // 4. agenda -> linked mail keeps reading on locale change and Back returns to agenda.
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "en" } });
+    await tick();
+    receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { ...structuredClone(f.reviewFixture), seq: 40 } } });
+    await tick();
+    const mailLink = root.querySelector<HTMLButtonElement>('[data-focus-key^="agenda:review-mail:"]')!;
+    mailLink.focus();
+    mailLink.click();
+    await tick();
+    await tick();
+    const subject = f.readFixture.untrusted_mail.headers.subject;
+    assert.equal(root.querySelector("h1")?.textContent, subject);
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "zh-CN" } });
+    await tick();
+    assert.equal(root.querySelector("h1")?.textContent, subject, "stays on linked mail after locale change");
+    const backBtn = [...root.querySelectorAll("button")].find((b) => b.textContent === "返回")!;
+    backBtn.focus();
+    backBtn.click();
+    await tick();
+    await tick();
+    assert.equal(root.querySelector('[data-focus-key="nav:agenda"]')?.getAttribute("aria-current"), "page");
+
+    assert.ok(toolCalls.some((c) => c.name === "agenda" && Object.keys(c.arguments).length === 0), "switchTo called agenda({})");
+  } finally {
+    app.close();
+    globalThis.BroadcastChannel = origBroadcastChannel;
+  }
+});

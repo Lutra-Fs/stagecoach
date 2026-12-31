@@ -6,13 +6,12 @@ use std::sync::Arc;
 
 pub const CARD_URI: &str = "ui://stagecoach/card.html";
 pub const APP_MIME: &str = "text/html;profile=mcp-app";
-/// The card's global entry points: openable without a request, so their inputs stay optional.
+/// The card's single global entry point: openable without a request, so its input stays optional.
 /// One place names the tool title and both hosts' metadata shapes: `_meta["openai/ui"]`
 /// beside the existing `_meta.ui.resourceUri`.
 fn entrypoint(name: &str) -> Option<&'static str> {
     match name {
-        "status" => Some("Stagecoach decisions"),
-        "agenda" => Some("Stagecoach agenda"),
+        "status" => Some("Stagecoach"),
         _ => None,
     }
 }

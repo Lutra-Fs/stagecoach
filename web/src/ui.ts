@@ -8,6 +8,20 @@ export interface Bridge {
   getHostContext(): any;
   requestDisplayMode(p: { mode: "inline" | "fullscreen" }): Promise<any>;
 }
+export interface NavOptions {
+  focusKey?: string;
+  status?: string;
+  back?: () => void;
+  asList?: boolean;
+}
+export interface Navigator {
+  /** Render a new payload through the central router (updating current + BroadcastChannel when mounted). */
+  show(data: Data, opts?: NavOptions): void;
+  /** Switch top-level fullscreen surface ("decisions" | "agenda"), fetching fresh data. */
+  switchTo(target: "decisions" | "agenda", from: View): Promise<void>;
+  /** Render the shared top-level <nav> inside a fullscreen top-level View. */
+  chrome(v: View, active: "decisions" | "agenda", decisionsCount?: number): void;
+}
 /** A list on the wire is a page `{items, next}`; `next` is a ready-to-use call `{tool, args}`. */
 export const items = <T = Data>(page: T[] | { items?: T[] } | null | undefined): T[] => [...(Array.isArray(page) ? page : page?.items ?? [])];
 /** Something the person should read as-is (already translated). Anything else thrown is a transport failure. */
@@ -83,6 +97,22 @@ const states = {
 const stateLabel = (state: string): StateLabel =>
   Object.hasOwn(states, state) ? states[state as keyof typeof states] : states.uncertain;
 export const uncertain = (state: string) => stateLabel(state)[1] === "warn";
+
+/** Why an event candidate waits for review, in words; the code itself is never shown. */
+const REVIEWS: Record<string, Key> = {
+  unconfirmed: "Event not confirmed", attendees: "Event with attendees", reschedule: "Rescheduled event",
+  cancellation: "Cancelled event", invalid_time: "Event time missing or invalid",
+};
+export const reviewLabel = (reason: string, t: T): string => t(Object.hasOwn(REVIEWS, reason) ? REVIEWS[reason] : "Event to review");
+/** The request that settles an event candidate in the conversation. */
+export const reviewRequest = (t: T, title: string, start: string, subject: string, sender: string): string =>
+  t("Review the event “{0}” at {1} from the mail “{2}” ({3}): create it, update the calendar, or tell me it is not ready.", title, start, subject, sender);
+export const pendingContext = (t: T, p: Data, index: number, total: number, expiry = "") => {
+  if (p.subject) return p.subject;
+  const base = t("Waiting for your confirmation");
+  const extra = [total > 1 ? t("{0} of {1}", index + 1, total) : "", expiry].filter(Boolean).join(" · ");
+  return extra ? `${base} · ${extra}` : base;
+};
 
 const stickyObservers = new WeakMap<HTMLElement, ResizeObserver>();
 const stickyBars = new WeakMap<HTMLElement, HTMLElement>();

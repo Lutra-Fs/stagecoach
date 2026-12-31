@@ -166,34 +166,30 @@ fn exact_tools_annotations_and_budgets() {
         assert!(properties["limit"]["type"].is_array());
         assert!(status.input_schema.get("required").is_none());
     }
-    // status and agenda carry global entry point metadata.
+    // Only status carries global entry point metadata.
     {
         let tools = registry::registry();
-        for (name, title) in [
-            ("status", "Stagecoach decisions"),
-            ("agenda", "Stagecoach agenda"),
-        ] {
-            let f = tools.iter().find(|f| f.name == name).unwrap();
-            let t = serde_json::to_value(f.tool()).unwrap();
-            assert_eq!(t["title"], title, "{name} carries its entry-point title");
-            assert_eq!(
-                t["_meta"]["ui"]["resourceUri"],
-                registry::CARD_URI,
-                "{name} keeps the card resource uri beside the entry point"
-            );
-            assert_eq!(
-                t["_meta"]["openai/ui"]["entrypoints"],
-                serde_json::json!([{"type": "global"}]),
-                "{name} declares one global entry point"
-            );
-            assert!(
-                title.len() <= 60 && !title.contains("Stagecoach MCP"),
-                "titles stay short and host-free"
-            );
-        }
+        let (name, title) = ("status", "Stagecoach");
+        let f = tools.iter().find(|f| f.name == name).unwrap();
+        let t = serde_json::to_value(f.tool()).unwrap();
+        assert_eq!(t["title"], title, "{name} carries its entry-point title");
+        assert_eq!(
+            t["_meta"]["ui"]["resourceUri"],
+            registry::CARD_URI,
+            "{name} keeps the card resource uri beside the entry point"
+        );
+        assert_eq!(
+            t["_meta"]["openai/ui"]["entrypoints"],
+            serde_json::json!([{"type": "global"}]),
+            "{name} declares one global entry point"
+        );
+        assert!(
+            title.len() <= 60 && !title.contains("Stagecoach MCP"),
+            "titles stay short and host-free"
+        );
         // The other card tools keep exactly their resource uri: no entry point, no extra fields.
         // `send` is one of them: one call opens the confirmation card on the exact message.
-        for name in ["changes", "send"] {
+        for name in ["agenda", "changes", "send"] {
             let f = tools.iter().find(|f| f.name == name).unwrap();
             let t = serde_json::to_value(f.tool()).unwrap();
             assert!(t.get("title").is_none(), "{name} is not an entry point");

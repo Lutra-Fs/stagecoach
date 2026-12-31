@@ -328,3 +328,43 @@ test("built card.html enforces strict CSP and < 128 KiB size budget", () => {
   assert.equal(live.getAttribute("aria-atomic"), "true");
   assert.equal(live.textContent, "", "#live starts empty");
 });
+
+test("leaf views obey the unidirectional render.ts -> views -> ui/i18n/wire boundary", () => {
+  const allowedLeafImports = new Set(["./ui", "./labels", "./i18n", "./wire"]);
+  for (const view of ["mail", "agenda", "changes"]) {
+    const code = stripComments(readSrc(`${view}.ts`));
+    const specifiers = [...code.matchAll(/from\s+["']([^"']+)["']/g)].map((m) => m[1]);
+    for (const spec of specifiers)
+      assert.ok(allowedLeafImports.has(spec), `${view}.ts must only import shared primitives/i18n/wire, not ${spec}`);
+  }
+  // render.ts is the sole module that imports the leaf views.
+  for (const name of tsFiles) {
+    if (name === "render.ts") continue;
+    const code = stripComments(readSrc(name));
+    assert.doesNotMatch(code, /from\s+["']\.\/(?:mail|agenda|changes)["']/, `${name} must not import a leaf view directly`);
+  }
+});
+
+test(".nav top-level tab bar uses underline chrome with focus-visible and forced-colors support", () => {
+  const css = readSrc("style.css");
+  const navRule = css.match(/\.nav\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(navRule, /display:\s*flex/);
+  assert.match(navRule, /flex-wrap:\s*wrap/);
+  assert.match(navRule, /border-bottom:\s*var\(--border-width-regular,\s*1px\)\s+solid\s+var\(--line\)/);
+  assert.doesNotMatch(navRule, /background:/, ".nav bar has no pill background fill");
+  const buttonRule = css.match(/\.nav\s+button\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(buttonRule, /border-bottom:\s*2px\s+solid\s+transparent/);
+  assert.match(buttonRule, /min-height:\s*var\(--tap\)/);
+  assert.match(buttonRule, /color:\s*var\(--muted\)/);
+  const activeRule = css.match(/\.nav\s+button\[aria-current="page"\][^{]*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(activeRule, /color:\s*var\(--ink\)/);
+  assert.match(activeRule, /font-weight:\s*var\(--bold\)/);
+  assert.match(activeRule, /border-bottom-color:\s*var\(--accent\)/);
+  assert.doesNotMatch(css, /\.nav\s+\.on::before/, ".nav active state has no segmented checkmark");
+  assert.match(
+    css,
+    /@media\s*\(forced-colors:\s*active\)\s*\{\s*\.nav\s+button\[aria-current="page"\]\s*\{[^}]*border-bottom-color:\s*Highlight/,
+    "forced-colors active nav button keeps a visible Highlight underline",
+  );
+  assert.match(css, /\.nav\s+button:focus-visible[^{]*\{|\.nav[^{]*:focus-visible|:focus-visible\s*\{[^}]*outline:/, "keyboard focus outline remains visible");
+});

@@ -1,6 +1,4 @@
-import { items, View, Notice, text, type Data, type Bridge } from "./ui";
-import { changes } from "./changes";
-import { mail, reviewLabel, reviewRequest } from "./mail";
+import { items, View, Notice, text, reviewLabel, reviewRequest, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
 import { questionText, type Key } from "./i18n";
 import type { MatterQuestion, AgendaEvent, AgendaTodo, EventReview, LinkedMail } from "./wire";
 const answerLabels = { wait:"Move to waiting", keep_open:"Keep open", cancel:"Not doing it", restore:"Restore to-do" } satisfies Record<MatterQuestion["answers"][number], Key>;
@@ -11,10 +9,11 @@ const HOUR = 3600000;
 /** The shortest free gap worth a line: the server already dropped anything shorter. */
 const FREE_GAP = 30 * 60_000;
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
-export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFocus?: string, initialStatus?: string) {
+export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigator, opts?: NavOptions) {
   const draw = (focusKey?: string, statusMsg?: string) => {
     const v = new View(root, bridge, data, focusKey, statusMsg), t = v.t, zone = data.time_zone ?? "UTC";
     try {
+    if (v.full) nav.chrome(v, "agenda");
     if (data.configured === false) return void v.heading(t("Calendar not configured"));
     if (data.message) v.add(root, "p", t("Some matter links need review. Ask to inspect the conflicting to-dos."), "warning");
     const allDay = (e: AgendaEvent) => typeof e.start === "string" && e.start.length <= 10;
@@ -54,10 +53,10 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
       for (const answer of offered(q)) {
         v.button(parent, t(answerLabels[answer]), async () => {
           const result = await v.call("act", { action:"answer_matter", uid:matter.uid, question_id:q.id, answer });
-          if (result.incomplete || result.memory_pending) return changes(root, result, bridge);
+          if (result.incomplete || result.memory_pending) return nav.show(result);
           v.failure(result);
           const fresh = await v.call("agenda", { date:data.date, view:week ? "week" : "day" });
-          agenda(root, fresh, bridge, undefined, t("Answer recorded."));
+          nav.show(fresh, { status: t("Answer recorded.") });
         });
       }
     };
@@ -87,7 +86,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
     const open = async (key: string, folder: string, returnKey?: string) => {
       const read = await v.call("read", { key, folder });
       if (!read?.untrusted_mail) throw Error("Missing mail");
-      mail(root, read, bridge, () => agenda(root, data, bridge, returnKey));
+      nav.show(read, { back: () => nav.show(data, { focusKey: returnKey }) });
     };
     const todo = (d: Todo) => {
       const r = v.add(root, "article", "", "row"), main = v.add(r, "div", "", "grow");
@@ -122,7 +121,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
           d.done = d.revision = undefined;
           draw();
           v.failure(x);
-          agenda(root, await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), bridge, todoKey, t("To-do restored."));
+          nav.show(await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), { focusKey: todoKey, status: t("To-do restored.") });
         }, "", todoKey, t("{0}: {1}", t("Undo"), todoLabel));
       }
       if (!v.full || d.completable === false || !d.revision) return;
@@ -132,7 +131,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
         // unverified outcome) is shown as the change set it is.
         const c = items(x.calendar)[0];
         if (x.incomplete || c?.state !== "executed") {
-          changes(root, x, bridge);
+          nav.show(x);
           return v.failure(x);
         }
         d.done = c.set_id ?? x.set_id;
@@ -170,7 +169,7 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
       const bar = v.actions();
       bar.classList.add("segmented");
       for (const [label, view, on] of [[t("Day"), "day", !week], [t("Week"), "week", week]] as const)
-        v.button(bar, label, async () => agenda(root, await v.call("agenda", { date: data.date, view }), bridge), on ? "on" : "", `agenda:view:${view}`)
+        v.button(bar, label, async () => nav.show(await v.call("agenda", { date: data.date, view })), on ? "on" : "", `agenda:view:${view}`)
           .setAttribute("aria-pressed", String(on));
     }
     if (!week) {
@@ -202,5 +201,5 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, initialFoc
       v.restoreFocus();
     }
   };
-  draw(initialFocus, initialStatus);
+  draw(opts?.focusKey, opts?.status);
 }
