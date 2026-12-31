@@ -11,6 +11,12 @@
   --ok: var(--color-text-success, var(--fallback-ok, #265b19));
   --strong: var(--color-background-inverse, var(--ink));
   --on-strong: var(--color-text-inverse, var(--surface));
+  /* M3 tonal surfaces and state layers, derived from the host's own colors: no gradients, no second palette. */
+  --surface-low: color-mix(in srgb, var(--ink) 3%, var(--surface));
+  --surface-container: color-mix(in srgb, var(--ink) 5%, var(--surface));
+  --surface-high: color-mix(in srgb, var(--ink) 8%, var(--surface));
+  --state-hover: color-mix(in srgb, currentColor 8%, transparent);
+  --state-active: color-mix(in srgb, currentColor 12%, transparent);
   --radius: var(--border-radius-md, 8px);
   --small: var(--font-text-xs-size, 12px);
   --body: var(--font-text-sm-size, 14px);
@@ -70,15 +76,28 @@ p { margin: 4px 0; overflow-wrap: anywhere; }
 .subject { display: block; font-weight: var(--bold); white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .row > .subject { flex: 1 1 120px; min-width: 0; }
 .row > .meta { flex: 0 1 auto; min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.card-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; }
+.card-head > .subject { flex: 1 1 140px; min-width: 0; }
+.date { flex-shrink: 0; font-size: var(--small); color: var(--muted); font-variant-numeric: tabular-nums; }
+.sub { color: var(--ink); font-size: var(--body); margin: 4px 0 0; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0 4px; }
+.tag { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--border-radius-full, 999px); background: var(--surface-container); color: var(--muted); font-size: var(--small); line-height: 18px; }
+.tag.warn { background: var(--color-background-warning, var(--tint)); color: var(--warning); }
 .pick { display: grid; place-items: center; min-width: var(--tap); min-height: var(--tap); margin: 0 0 0 -8px; }
 input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
 time { flex-shrink: 0; width: 92px; font-size: var(--small); color: var(--muted); font-variant-numeric: tabular-nums; }
-.free { padding: 8px 0 8px 102px; border-bottom: var(--border-width-regular, 1px) solid var(--line); }
+.free { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; padding: 8px 0; border-bottom: var(--border-width-regular, 1px) solid var(--line); }
 .state { flex-shrink: 0; font-size: var(--small); padding: 2px 8px; border-radius: var(--border-radius-full, 999px); border: var(--border-width-regular, 1px) solid var(--edge); color: var(--muted); font-weight: var(--font-weight-normal, 400); }
 h1 .state, h2 .state { margin-left: 8px; vertical-align: middle; }
 .state.ok { color: var(--ok); }
 .state.wait { color: var(--accent); }
 .state.warn { color: var(--warning); }
+/* M3 cards: the focused mail or a question on a tonal surface of its own; a callout keeps Stagecoach's words apart from the mail's. */
+.card { background: var(--surface-low); border: var(--border-width-regular, 1px) solid var(--line); border-radius: var(--border-radius-lg, 12px); padding: 16px; margin-top: 12px; }
+.card > .row { border-bottom: 0; padding: 0; }
+.callout { background: var(--tint); color: var(--ink); border-radius: var(--radius); padding: 10px 12px; margin: 10px 0 0; }
+.callout > :first-child { margin-top: 0; }
+.callout > :last-child { margin-bottom: 0; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
 .actions:first-child { margin: 0 0 12px; }
 .actions .apart { margin-left: auto; }
@@ -87,23 +106,30 @@ h1 .state, h2 .state { margin-left: 8px; vertical-align: middle; }
   scroll-margin-bottom: calc(var(--sticky-h, 0px) + var(--safe-bottom, 0px) + 8px);
 }
 .sticky :is(button, input, textarea, a, [tabindex]) { scroll-margin-bottom: 0; }
-button, textarea {
+button, textarea, input[type="text"] {
   font: inherit; color: inherit; background: transparent; max-width: 100%;
-  border: var(--border-width-regular, 1px) solid var(--edge); border-radius: var(--radius);
+  border: var(--border-width-regular, 1px) solid var(--edge);
 }
-button { min-height: var(--tap); padding: 4px 12px; cursor: pointer; font-weight: var(--font-weight-medium, 500); }
+textarea, input[type="text"] { border-radius: var(--radius); }
+button { --container: transparent; border-radius: var(--border-radius-full, 999px); min-height: var(--tap); padding: 4px 14px; cursor: pointer; font-weight: var(--font-weight-medium, 500); background: var(--container); }
 button:disabled, input:disabled, textarea:disabled, [data-stale] button, [data-stale] input, [data-stale] textarea, [aria-busy] button { opacity: 0.5; cursor: default; }
 [data-stale] button, [data-stale] input, [data-stale] textarea { pointer-events: none; }
-.primary { background: var(--strong); color: var(--on-strong); border-color: var(--strong); }
+/* M3 state layers: the control's own label color mixed into its container, for hover and press; never a gradient. */
+button:hover:not(:disabled) { background: color-mix(in srgb, currentColor 8%, var(--container)); }
+button:active:not(:disabled) { background: color-mix(in srgb, currentColor 12%, var(--container)); }
+/* M3 button hierarchy: filled, filled tonal, outlined (the default), text. */
+.primary { --container: var(--strong); color: var(--on-strong); border-color: var(--strong); font-weight: var(--bold); }
+.tonal { --container: var(--tint); color: var(--accent); border-color: transparent; }
+.text { border-color: transparent; padding: 4px 10px; }
 .chips { display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.chip { border-radius: var(--border-radius-full, 999px); }
+.chip { border-radius: var(--radius); padding: 2px 10px; }
 .segmented { gap: 0; }
 .segmented button { border-radius: 0; display: inline-flex; align-items: center; gap: 6px; }
 .segmented button:first-child { border-radius: var(--radius) 0 0 var(--radius); }
 .segmented button:last-child { border-radius: 0 var(--radius) var(--radius) 0; border-left: 0; }
 .segmented button:focus-visible { position: relative; z-index: 1; }
 .segmented .on, .segmented button[aria-pressed="true"] {
-  background: var(--strong);
+  --container: var(--strong);
   color: var(--on-strong);
   border-color: var(--strong);
   font-weight: var(--bold);
@@ -124,28 +150,48 @@ button:disabled, input:disabled, textarea:disabled, [data-stale] button, [data-s
     color: HighlightText;
     border-color: Highlight;
   }
+  .tonal, .card { border-color: ButtonText; }
+  .tag { border: var(--border-width-regular, 1px) solid CanvasText; }
 }
+/* M3 primary tabs: one bar, the active tab underlined by a rounded 3px indicator in the accent color. */
 .nav { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: var(--border-width-regular, 1px) solid var(--line); margin: 0 0 12px; }
-.nav button { border: 0; border-bottom: 2px solid transparent; border-radius: var(--radius) var(--radius) 0 0; min-height: var(--tap); padding: 4px 12px; color: var(--muted); }
-.nav button[aria-current="page"], .nav .on { color: var(--ink); font-weight: var(--bold); border-bottom-color: var(--accent); }
-.nav .count { margin-left: 6px; color: inherit; }
+.nav button { border: 0; border-radius: var(--radius) var(--radius) 0 0; min-height: var(--tap); padding: 4px 16px; color: var(--muted); }
+.nav button[aria-current="page"], .nav .on { color: var(--ink); font-weight: var(--bold); position: relative; }
+.nav button[aria-current="page"]::after, .nav .on::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent);
+}
+.nav .count { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: var(--border-radius-full, 999px); background: var(--surface-container); color: inherit; font-size: var(--small); line-height: 18px; }
+@media (pointer: coarse) {
+  .nav button { min-height: max(44px, var(--tap)); }
+}
 @media (forced-colors: active) {
-  .nav button[aria-current="page"] { border-bottom-color: Highlight; }
+  .nav button[aria-current="page"]::after, .nav .on::after { background: Highlight; }
+  .nav .count { border: var(--border-width-regular, 1px) solid CanvasText; }
 }
 .link { display: block; border: 0; padding: 4px 0; min-width: 24px; min-height: max(24px, var(--tap)); text-align: left; font-weight: var(--bold); white-space: normal; overflow-wrap: anywhere; }
+.link:hover:not(:disabled) { background: var(--state-hover); text-decoration: underline; }
 .more { margin-top: 8px; }
 :focus-visible { outline: 2px solid var(--color-ring-info, var(--accent)); outline-offset: 2px; }
 .body, .prose { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; margin: 12px 0; }
 .clamp { white-space: pre-wrap; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; line-clamp: 5; overflow: hidden; }
 .field-label { display: block; margin-top: 12px; font-weight: var(--font-weight-medium, 500); color: var(--ink); }
-textarea { display: block; width: 100%; min-height: 160px; padding: 8px 10px; margin-top: 12px; }
-.field-label + textarea { margin-top: 4px; }
+textarea, input[type="text"] { display: block; width: 100%; padding: 8px 10px; margin-top: 12px; }
+textarea { min-height: 160px; }
+input[type="text"] { min-height: var(--tap); }
+.field-label + textarea, .field-label + input { margin-top: 4px; }
 dl { display: grid; grid-template-columns: fit-content(45%) minmax(0, 1fr); gap: 2px 12px; margin: 6px 0; }
 dt { color: var(--muted); overflow-wrap: anywhere; min-width: 0; }
 dd { margin: 0; overflow-wrap: anywhere; }
 ul { margin: 4px 0; padding-left: 20px; }
 section { margin-top: 16px; padding-top: 12px; border-top: var(--border-width-regular, 1px) solid var(--line); }
-.skeleton { height: 14px; margin: 14px 0; border-radius: var(--border-radius-xs, 4px); background: var(--line); width: 70%; }
+.skeleton { height: 14px; margin: 14px 0; border-radius: var(--border-radius-xs, 4px); background: var(--surface-high); width: 70%; }
 .skeleton:first-child { width: 40%; height: 18px; }
 @media (max-width: 420px) {
   time { width: 76px; }

@@ -563,9 +563,7 @@ impl ServerHandler for McpServer {
         let mut result = ListResourcesResult {
             ttl_ms: Some(3600000),
             cache_scope: Some(CacheScope::Public),
-            resources: vec![
-                Resource::new(registry::CARD_URI, "Stagecoach card").with_mime_type(APP_MIME)
-            ],
+            resources: vec![card_resource()],
             ..Default::default()
         };
         result.resources.extend(skills::resources());
@@ -590,6 +588,20 @@ impl ServerHandler for McpServer {
                 .map_err(|_| ErrorData::internal_error("embedded resource is invalid", None))?;
         Ok(ReadResourceResult::new(vec![content]).into())
     }
+}
+
+/// The card as a resource (MCP Apps 2026-01-26): the HTML the host renders, and its `_meta.ui`:
+/// the card connects to and loads from no origin (every request goes through the host bridge,
+/// as its own CSP says) and asks for a border where the host draws one.
+fn card_resource() -> Resource {
+    let mut meta = MetaObject::new();
+    meta.0.insert(
+        "ui".into(),
+        json!({"csp": {"connectDomains": [], "resourceDomains": []}, "prefersBorder": true}),
+    );
+    Resource::new(registry::CARD_URI, "Stagecoach card")
+        .with_mime_type(APP_MIME)
+        .with_meta(meta)
 }
 
 #[derive(Clone)]

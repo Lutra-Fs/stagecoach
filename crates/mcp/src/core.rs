@@ -1457,6 +1457,8 @@ const GROUPS: [&str; 6] = [
 ];
 /// Rows of `pending` on the wire: enough to jump to what waits, never a second list to read.
 const PENDING_ROWS: usize = 5;
+/// Rows of `open_questions` on the wire: what fits on the card, by title; the count is exact.
+const QUESTION_ROWS: usize = 10;
 /// What a pending event review says, in words the person can act on.
 fn review_text(review: &core::mail_event::EventReview, more: usize) -> String {
     let what = match review.reason.as_str() {
@@ -1580,6 +1582,7 @@ fn status(
         pending_classification: vec![],
         event_reviews: vec![],
         pending: Vec::new(),
+        open_questions: Vec::new(),
         last_run: failed(store.get_setting(stagecoach_sync::health::LAST_RUN))?,
         open_intents: failed(store.open_intents())?,
     };
@@ -1592,12 +1595,34 @@ fn status(
         })
         .flat_map(|r| r.matter.mails.iter().map(|m| m.key.clone()))
         .collect();
-    let mut open_questions = 0;
-    for record in &records {
-        if record.matter.state == core::matter::State::Open && record.question.is_some() {
-            open_questions += 1;
-        }
-    }
+    // Every open matter with a question is a decision; the card sees enough of them to answer
+    // in place, in an order a person can follow (by title, then uid).
+    let mut open_questions: Vec<StatusQuestion> = records
+        .iter()
+        .filter(|r| r.matter.state == core::matter::State::Open)
+        .filter_map(|r| {
+            r.question.as_ref().map(|q| {
+                let d = r.details();
+                // The store rebuilds a matter's title from its to-do; a matter without one is
+                // named by the mail it is about.
+                let title = if r.matter.title.trim().is_empty() {
+                    d.mails.first().map(|m| m.subject.as_str()).unwrap_or("")
+                } else {
+                    r.matter.title.as_str()
+                };
+                StatusQuestion {
+                    uid: d.uid,
+                    title: title.to_owned(),
+                    next_step: d.next_step.filter(|s| !s.trim().is_empty()),
+                    question: q.prompt.clone(),
+                    mail: d.mails.into_iter().next(),
+                }
+            })
+        })
+        .collect();
+    open_questions.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.uid.cmp(&b.uid)));
+    let questions = open_questions.len();
+    open_questions.truncate(QUESTION_ROWS);
     let inbox_keys: Vec<core::MailKey> = inbox.iter().map(|e| e.key.clone()).collect();
     let verdicts = failed(store.verdicts(&inbox_keys))?;
     let hands_off = failed(store.hands_off_keys(&inbox_keys))?;
@@ -1711,10 +1736,9 @@ fn status(
         .insert("pending_confirmations".into(), pending.len());
     output.needs_you += pending.len();
     output.pending = pending.into_iter().take(PENDING_ROWS).collect();
-    output
-        .decisions
-        .insert("open_questions".into(), open_questions);
-    output.needs_you += open_questions;
+    output.decisions.insert("open_questions".into(), questions);
+    output.needs_you += questions;
+    output.open_questions = open_questions;
     output
         .counts
         .insert("open_intents".into(), output.open_intents.len());

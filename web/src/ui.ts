@@ -14,13 +14,15 @@ export interface NavOptions {
   back?: () => void;
   asList?: boolean;
 }
+/** The three fullscreen top-level surfaces, each one tool call away. */
+export type Tab = "decisions" | "agenda" | "activity";
 export interface Navigator {
   /** Render a new payload through the central router (updating current + BroadcastChannel when mounted). */
   show(data: Data, opts?: NavOptions): void;
-  /** Switch top-level fullscreen surface ("decisions" | "agenda"), fetching fresh data. */
-  switchTo(target: "decisions" | "agenda", from: View): Promise<void>;
+  /** Switch top-level fullscreen surface, fetching fresh data. */
+  switchTo(target: Tab, from: View): Promise<void>;
   /** Render the shared top-level <nav> inside a fullscreen top-level View. */
-  chrome(v: View, active: "decisions" | "agenda", decisionsCount?: number): void;
+  chrome(v: View, active: Tab, decisionsCount?: number): void;
 }
 /** A list on the wire is a page `{items, next}`; `next` is a ready-to-use call `{tool, args}`. */
 export const items = <T = Data>(page: T[] | { items?: T[] } | null | undefined): T[] => [...(Array.isArray(page) ? page : page?.items ?? [])];
@@ -376,7 +378,7 @@ export class View {
     }, "more", focusKey);
   }
   /** The inline card's way into the working view. */
-  expand(parent: HTMLElement, render: () => void) {
+  expand(parent: HTMLElement, render: () => void, cls = "primary") {
     const host = this.bridge.getHostContext() ?? {};
     return this.button(parent, this.t("Open"), async () => {
       if (host.availableDisplayModes?.includes("fullscreen")) {
@@ -385,7 +387,7 @@ export class View {
       }
       this.root.dataset.open = "1";
       render();
-    }, "primary");
+    }, cls);
   }
   when(value: string | number, withTime = true) {
     const d = new Date(typeof value === "number" ? value * 1000 : value);
@@ -397,4 +399,17 @@ export class View {
       month: "short", day: "numeric", ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
     });
   }
+}
+
+const reported = new WeakMap<HTMLElement, string>();
+/**
+ * What the person is looking at, for the model: sent once per change, never from a card that is
+ * a record now. `context` names views, identities and subjects only: a body, a token or anything
+ * the person has not opened is never the model's to read from here.
+ */
+export function tellModel(v: View, context: Data): Promise<void> {
+  const payload = JSON.stringify(context);
+  if (v.stale || reported.get(v.root) === payload) return Promise.resolve();
+  reported.set(v.root, payload);
+  return v.bridge.updateModelContext({ content: text(payload) }).catch(() => {});
 }

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { readFileSync } from "node:fs";
 import { renderCard } from "../src/render";
+import { shiftDate } from "../src/agenda";
 import { disableStaleControls, mount } from "../src/main";
 import type { App } from "../src/bridge";
 import { theme } from "../src/theme";
@@ -44,6 +45,10 @@ async function pick(...indexes: number[]) {
   await tick();
 }
 const inline = () => { host.displayMode = "inline"; };
+/** Requests to the server only: the model-context updates the views send are not tool calls. */
+const tools = () => calls.filter((c) => c.name);
+/** Every model-context update so far, decoded. */
+const contexts = () => calls.filter((c) => c.context).map((c) => c.context);
 const all = { mail: f.mailFixture, deck: f.deckFixture, read: f.readFixture, moves: f.moveFixture, recent: f.recentFixture, pending: f.pendingFixture, uncertain: f.uncertainFixture, agenda: f.agendaFixture, week: f.weekFixture, todos: f.todoFixture, review: f.reviewFixture, matter: f.matterFixture };
 /** The status card opens on the deck; the whole list is one tap away. */
 const list = async () => { await click("List"); };
@@ -62,7 +67,7 @@ test("the inline card is a summary: no inner scrolling, no menu, at most two act
   show(f.mailFixture);
   // What needs the person, never the size of the Inbox; one mail and what its verdict recommends.
   assert.match(root.textContent!, /Needs you7/);
-  assert.match(root.textContent!, /3 to-dos · 2 unsure mails · 1 unjudgeable mail · 1 waiting for your confirmation/);
+  assert.deepEqual([...root.querySelectorAll(".tags .tag")].map((t) => t.textContent), ["3 to-dos", "2 unsure mails", "1 unjudgeable mail", "1 waiting for your confirmation"]);
   assert.equal(root.querySelectorAll(".row").length, 1);
   assert.match(root.textContent!, /Your statement is ready[\s\S]*Suggested: Archive/);
   assert.deepEqual(buttons().map((b) => b.textContent), ["Archive", "Open"]);
@@ -206,8 +211,8 @@ test("a pending send shows the whole message and confirms with the card token; e
   assert.match(root.textContent!, /To: Alex Chen[\s\S]*Friday at 10:00 works[\s\S]*This cannot be undone\. Expires in 14 min/);
   answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "confirmed" } });
   await click("Send");
-  assert.deepEqual(calls[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
-  assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "draft-1" } });
+  assert.deepEqual(tools()[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
+  assert.deepEqual(tools()[1], { name: "changes", arguments: { set_id: "draft-1" } });
   assert.match(root.textContent!, /sent/);
   assert.equal(button("Send"), undefined);
   show(f.pendingFixture);
@@ -217,7 +222,7 @@ test("a pending send shows the whole message and confirms with the card token; e
   box.value = "Shorter.";
   calls = [];
   await click("Save");
-  assert.equal(calls[0].arguments.body, "Shorter.");
+  assert.deepEqual(tools()[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "edit", body: "Shorter." } });
   show({ ...f.pendingFixture, body_next: { tool: "changes", args: { pending_id: "pending-1", part: "6000" } } });
   assert.equal(button("Edit"), undefined);
   show({ ...f.pendingFixture, card_token: undefined });
@@ -231,7 +236,7 @@ test("a closed set allows only discard with the original token", async () => {
   assert.equal(button("Edit"), undefined);
   answer = () => ({ structuredContent: { ...f.pendingFixture, state: "discarded" } });
   await click("Discard");
-  assert.deepEqual(calls[0].arguments, { pending_id: "pending-1", card_token: "test-card-token", action: "discard" });
+  assert.deepEqual(tools()[0].arguments, { pending_id: "pending-1", card_token: "test-card-token", action: "discard" });
 });
 
 test("an uncertain outcome warns and offers nothing to repeat", () => {
@@ -258,22 +263,22 @@ test("recent changes and a change set read as what happened, with one undo for t
   answer = () => ({ structuredContent: f.moveFixture });
   await buttons().filter((b) => b.textContent === "Review")[1].click();
   await tick();
-  assert.deepEqual(calls[0], { name: "changes", arguments: { set_id: "local-01jd5q" } });
-  assert.match(root.textContent!, /INBOX → Archive[\s\S]*uncertain[\s\S]*created · Work/);
+  assert.deepEqual(tools()[0], { name: "changes", arguments: { set_id: "local-01jd5q" } });
+  assert.match(root.textContent!, /INBOX → Archive[\s\S]*uncertain[\s\S]*Work[\s\S]*created/);
   await click("Undo all");
-  assert.deepEqual(calls[1], { name: "act", arguments: { action: "undo", set_id: "moves:01JD5Q" } });
+  assert.deepEqual(tools()[1], { name: "act", arguments: { action: "undo", set_id: "moves:01JD5Q" } });
 });
 
 test("the week is grouped by day in the calendar's zone, with end times, all-day events and calendar names", async () => {
   show(f.agendaFixture);
   assert.match(root.textContent!, /Monday, November 16/);
   assert.match(root.textContent!, /All dayRates due/);
-  assert.match(root.textContent!, /10:00–11:00Project catch-upMeeting room 2 · Work/);
-  assert.match(root.textContent!, /11:00 · Free until 15:30/);
+  assert.match(root.textContent!, /10:00–11:00Project catch-upWorkMeeting room 2/);
+  assert.match(root.textContent!, /11:00Free until 15:30/);
   assert.equal(button("Day").getAttribute("aria-pressed"), "true");
   answer = () => ({ structuredContent: f.weekFixture });
   await click("Week");
-  assert.deepEqual(calls[0], { name: "agenda", arguments: { date: "2026-11-16", view: "week" } });
+  assert.deepEqual(tools()[0], { name: "agenda", arguments: { date: "2026-11-16", view: "week" } });
   assert.equal(root.querySelector("h1")!.textContent, "Week");
   assert.deepEqual([...root.querySelectorAll("h2")].map((h) => h.textContent), ["Monday, November 16", "Tuesday, November 17", "Thursday, November 19", "Friday, November 20"]);
   show({ configured: false });
@@ -553,10 +558,10 @@ test("a clipped pending send cannot be sent until the whole body is loaded", asy
   assert.equal(button("Send"), undefined);
   assert.match(root.textContent!, /Load all of it before confirming/);
   await click("Show all");
-  assert.equal(calls.length, 2);
+  assert.equal(tools().length, 2);
   assert.ok(root.textContent!.includes("The part that matters."));
   await click("Send");
-  assert.deepEqual(calls.at(-2), { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
+  assert.deepEqual(tools().at(-2), { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "confirm" } });
 });
 
 test("an event confirmation says what it will do and needs the snapshots that operation changes", async () => {
@@ -638,7 +643,7 @@ test("to-dos are their own list: overdue first, done and undone in place, recurr
   assert.equal(buttons().filter((b) => b.textContent === "Done").length, 2, "the recurring to-do has no Done");
   answer = () => ({ structuredContent: { set_id: "cal-9", incomplete: false, calendar: f.page([{ set_id: "cal-9", state: "executed", operation: "update" }]) } });
   await click("Done");
-  assert.deepEqual(calls[0], { name: "act", arguments: { action: "complete_todo", calendar: "todo", id: "todo-1.ics", expected_revision: '"r1"' } });
+  assert.deepEqual(tools()[0], { name: "act", arguments: { action: "complete_todo", calendar: "todo", id: "todo-1.ics", expected_revision: '"r1"' } });
   assert.match(root.textContent!, /Pay the invoice.*done/);
   // Undo writes a new revision: the next Done must use the one read after it.
   const fresh = structuredClone(f.todoFixture);
@@ -646,11 +651,11 @@ test("to-dos are their own list: overdue first, done and undone in place, recurr
   answer = (p) => ({ structuredContent: p.name === "agenda" ? fresh : { set_id: "cal-9", incomplete: false } });
   await click("Undo");
   await tick();
-  assert.deepEqual(calls[1], { name: "act", arguments: { action: "undo", set_id: "cal-9" } });
-  assert.deepEqual(calls[2], { name: "agenda", arguments: { date: "2026-11-16", view: "day" } });
+  assert.deepEqual(tools()[1], { name: "act", arguments: { action: "undo", set_id: "cal-9" } });
+  assert.deepEqual(tools()[2], { name: "agenda", arguments: { date: "2026-11-16", view: "day" } });
   assert.equal(buttons().filter((b) => b.textContent === "Done").length, 2);
   await click("Done");
-  assert.equal(calls[3].arguments.expected_revision, '"r9"');
+  assert.equal(tools()[3].arguments.expected_revision, '"r9"');
 });
 
 test("after an undo whose re-read fails, the to-do is not offered with its old revision", async () => {
@@ -695,7 +700,7 @@ test("a deadline is a day in the calendar's zone, whatever zone the browser is i
 test("the inline agenda counts to-dos and overdue ones without listing them", () => {
   inline();
   show(f.todoFixture);
-  assert.match(root.textContent!, /3 to-dos · 1 overdue/);
+  assert.deepEqual([...root.querySelectorAll(".tags .tag")].map((t) => t.textContent), ["3 to-dos", "1 overdue"]);
   show({ ...f.todoFixture, unreadable: 2 });
   assert.match(root.textContent!, /2 to-dos could not be read/);
   assert.equal(root.querySelectorAll(".row").length, 3);
@@ -739,10 +744,10 @@ test("a matter question offers each answer and opens its linked mail", async () 
   assert.ok(button("Keep open"));
   answer = p => ({ structuredContent: p.name === "agenda" ? f.todoFixture : p.name === "read" ? f.readFixture : { incomplete:false } });
   await click("Move to waiting");
-  assert.deepEqual(calls[0], { name:"act", arguments:{ action:"answer_matter", uid:"fixture", question_id:"q1", answer:"wait" } });
+  assert.deepEqual(tools()[0], { name:"act", arguments:{ action:"answer_matter", uid:"fixture", question_id:"q1", answer:"wait" } });
   show(fixture);
   await click("Bill · shop@example.test");
-  assert.deepEqual(calls.at(-1), { name:"read", arguments:{ key:"k1", folder:"Archive" } });
+  assert.deepEqual(tools().at(-1), { name:"read", arguments:{ key:"k1", folder:"Archive" } });
   assert.match(root.textContent!, /Could you confirm/, "the linked mail replaces the agenda");
   assert.doesNotMatch(root.textContent!, /Nothing needs you/, "no empty mail list in its place");
   await click("Back");
@@ -786,7 +791,7 @@ test("Undo all shows the corrected matter and the refusal from the same call", a
   } : f.moveFixture });
   await click("Undo all");
   assert.match(root.textContent!, /Invoice/);
-  assert.match(root.textContent!, /Matter restored · Waiting/);
+  assert.match(root.textContent!, /Waiting[\s\S]*Matter restored/);
   assert.match(alertEl().textContent!, /Permit: the to-do changed/);
 });
 
@@ -795,7 +800,7 @@ test("a clipped matter refusal opens the full reason beside its correction", asy
   show({ ...f.moveFixture, undo_note: "Permit…", details });
   answer = () => ({ structuredContent: { view: "fragment", value: "Permit was edited on the phone.", total: 31 } });
   await click("Show all");
-  assert.deepEqual(calls[0], { name: details.tool, arguments: details.args });
+  assert.deepEqual(tools()[0], { name: details.tool, arguments: details.args });
   assert.match(alertEl().textContent!, /Permit was edited on the phone/);
   assert.match(root.textContent!, /Review with Alex/);
 });
@@ -807,7 +812,7 @@ test("a successful matter undo shows the returned calendar correction", async ()
     calendar: f.page([{ subject: "Permit", operation: "undo_matter", calendar: "Action", state: "executed" }]),
   } : f.moveFixture });
   await click("Undo all");
-  assert.match(root.textContent!, /PermitMatter restored · Action/);
+  assert.match(root.textContent!, /PermitActionMatter restored/);
 });
 
 test("imported questions retain their exact wording in both locales", async () => {
@@ -863,7 +868,7 @@ test("the inline card says what needs the person and offers one recommended acti
   show(f.deckFixture);
   assert.match(root.textContent!, /Needs you9/);
   // A calm summary of what waits, never the size of the Inbox.
-  assert.match(root.textContent!, /3 to-dos · 1 event to review · 2 unsure mails · 1 unjudgeable mail · 1 waiting for your confirmation · 1 open questions/);
+  assert.deepEqual([...root.querySelectorAll(".tags .tag")].map((t) => t.textContent), ["3 to-dos", "1 event to review", "2 unsure mails", "1 unjudgeable mail", "1 waiting for your confirmation", "1 open questions"]);
   assert.ok(!root.textContent!.includes("30"));
   assert.equal(root.querySelectorAll(".row").length, 1);
   assert.deepEqual(buttons().map((b) => b.textContent), ["Add to to-dos", "Open"]);
@@ -893,14 +898,31 @@ test("the inline card says what needs the person and offers one recommended acti
 test("the deck takes one mail at a time, acts on it, moves on and offers undo without a running total", async () => {
   show(f.deckFixture);
   const text = root.textContent!;
-  assert.match(text, /Needs you3 to-dos · 1 event to review · 2 unsure mails · 1 unjudgeable mail · 1 waiting for your confirmation · 1 open questions/);
+  assert.deepEqual([...root.querySelectorAll(".tags .tag")].map((t) => t.textContent), ["3 to-dos", "1 event to review", "2 unsure mails", "1 unjudgeable mail", "1 waiting for your confirmation", "1 open questions"]);
   assert.doesNotMatch(text, /\d+ of \d+/, "no running total");
   assert.equal(root.querySelectorAll("input[type=checkbox]").length, 0, "nothing to select: one mail is in focus");
   assert.ok(text.includes("A quick decision on Friday") && !text.includes("Lease renewal"), "one mail in focus");
   assert.equal(button("One at a time").getAttribute("aria-pressed"), "true");
   assert.match(text, /Waiting for your confirmation[\s\S]*Expires in \d+ min/, "a prepared send stays in sight");
-  for (const label of ["Add to to-dos", "Archive", "Trash", "Work", "Receipts", "Travel", "Reply", "Show message", "Skip"]) assert.ok(button(label), label);
-  // The model is told which mail is in focus, once per mail.
+  // M3 deck: the mail on its card, Stagecoach's recommendation in a callout, the primary action filled and the rest tonal.
+  const card = [...root.querySelectorAll<HTMLElement>("article.card")].at(-1)!;
+  assert.ok(card, "the focused mail sits on an M3 card");
+  assert.equal(card.querySelector(".subject")!.textContent, "A quick decision on Friday");
+  assert.equal(card.querySelector(".callout")!.textContent, "Asks you to choose a date", "the reason is a callout apart from the mail");
+  assert.equal(card.querySelector(".tag")!.textContent, "to-do", "the category sits as a clean tag beside the sender");
+  assert.ok(button("Add to to-dos").classList.contains("primary"), "the recommended action is the one filled button");
+  for (const label of ["Archive", "Trash", "Move…", "Reply"]) assert.ok(button(label).classList.contains("tonal"), `${label} is tonal`);
+  assert.equal(button("Add to to-dos").dataset.focusKey, "mail:primary", "the to-do is the recommendation here, so it is the filled button, not a tonal twin");
+  assert.ok(button("Show message").classList.contains("text"));
+  assert.equal(button("Previous"), undefined, "nothing to step back to on the first mail");
+  for (const label of ["Add to to-dos", "Archive", "Trash", "Move…", "Reply", "Show message", "Skip"]) assert.ok(button(label), label);
+  // The open matter question is answered where it stands: its card, the mail it is about, and the answers it takes.
+  assert.match(root.textContent!, /Open questions1[\s\S]*Invoice for November[\s\S]*Check the amount before paying\./);
+  assert.match(root.textContent!, /You replied: is this step done\?/);
+  assert.ok(button("billing@example.test"), "the linked mail opens in place without duplicating the matter title");
+  assert.ok(button("Move to waiting") && button("Keep open"));
+  assert.equal(button("Previous"), undefined);
+  // The model is told which mail is in focus, once per mail, and on which surface and mode.
   await tick();
   const focus = calls.filter((c) => c.context);
   assert.equal(focus.length, 1);
@@ -928,7 +950,7 @@ test("the deck takes one mail at a time, acts on it, moves on and offers undo wi
   await click("Skip");
   await click("Skip");
   assert.match(root.textContent!, /Events to review/);
-  assert.match(root.textContent!, /Rescheduled event · Dentist/);
+  assert.match(root.textContent!, /Dentist[\s\S]*Rescheduled event/);
   assert.ok(!root.textContent!.includes("reschedule") && !root.textContent!.includes("<msg-9"));
   await click("Review in conversation");
   assert.deepEqual(calls.at(-1), { message: "Review the event “Dentist” at 2026-11-18T03:00:00Z from the mail “Your appointment on Thursday” (Clinic): create it, update the calendar, or tell me it is not ready." });
@@ -969,7 +991,7 @@ test("a mail opened from the agenda returns there with Back, and acting on it ke
   show(agenda);
   answer = () => ({ structuredContent: f.readFixture });
   await click(label);
-  assert.deepEqual(calls.at(-1), { name: "read", arguments: { key: "booking@example.test", folder: "Inbox" } });
+  assert.deepEqual(tools().at(-1), { name: "read", arguments: { key: "booking@example.test", folder: "Inbox" } });
   assert.match(root.textContent!, /Could you confirm/, "the linked mail replaces the agenda");
   assert.doesNotMatch(root.textContent!, /Nothing needs you/, "no empty mail list in its place");
   await click("Back");
@@ -1134,7 +1156,7 @@ test("the agenda lists event candidates to review and hands them to the conversa
   assert.match(root.textContent!, /DentistRescheduled event · Nov 18/);
   assert.ok(!root.textContent!.includes("reschedule") && !root.textContent!.includes("booking@example"));
   await click("Review in conversation");
-  assert.deepEqual(calls[0].message, "Review the event “Dentist” at 2026-11-18T03:00:00Z from the mail “Your appointment on Thursday” (clinic@example.test): create it, update the calendar, or tell me it is not ready.");
+  assert.deepEqual(calls.find((c) => c.message)!.message, "Review the event “Dentist” at 2026-11-18T03:00:00Z from the mail “Your appointment on Thursday” (clinic@example.test): create it, update the calendar, or tell me it is not ready.");
   assert.match(statusEl().textContent!, /Asked in the conversation: review the event/);
   assert.equal(alertEl().textContent, "");
 });
@@ -1183,13 +1205,13 @@ test("row-level Undo reverses one move or calendar change without undoing the wh
   answer = (p) => ({ structuredContent: p.name === "act" ? { incomplete: false, changes: f.page([]), calendar: f.page([]) } : mixed });
   buttons().filter((b) => b.textContent === "Undo")[0].click();
   await tick();
-  assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", move_id: 11 } });
-  assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
+  assert.deepEqual(tools()[0], { name: "act", arguments: { action: "undo_item", move_id: 11 } });
+  assert.deepEqual(tools()[1], { name: "changes", arguments: { set_id: "moves:mix" } });
   calls = [];
   buttons().filter((b) => b.textContent === "Undo")[1].click();
   await tick();
-  assert.deepEqual(calls[0], { name: "act", arguments: { action: "undo_item", change_id: 21 } });
-  assert.deepEqual(calls[1], { name: "changes", arguments: { set_id: "moves:mix" } });
+  assert.deepEqual(tools()[0], { name: "act", arguments: { action: "undo_item", change_id: 21 } });
+  assert.deepEqual(tools()[1], { name: "changes", arguments: { set_id: "moves:mix" } });
 });
 
 async function activate(label: string) {
@@ -1662,7 +1684,7 @@ test("renderCard caches assembled fragments across rerenders, evicts failures, a
 
   // First render fetches the 2 continuation fragments (F - 1 = 2).
   await renderCard(root, fragmented, bridge);
-  assert.equal(calls.length, 2);
+  assert.equal(tools().length, 2);
   assert.match(root.textContent!, /Cached dentist/);
 
   // Re-rendering the same payload on locale / displayMode changes reuses the cached assembly with 0 RPCs.
@@ -1670,7 +1692,9 @@ test("renderCard caches assembled fragments across rerenders, evicts failures, a
   await renderCard(root, fragmented, bridge);
   host.displayMode = "inline";
   await renderCard(root, fragmented, bridge);
-  assert.equal(calls.length, 2);
+  assert.equal(tools().length, 2);
+  // A redraw of the same view tells the model nothing new: one context update for the whole sequence.
+  assert.equal(contexts().length, 1);
   assert.match(root.textContent!, /Cached dentist/);
 
   // A failed assembly is evicted so a subsequent render retries and succeeds.
@@ -1688,7 +1712,8 @@ test("renderCard caches assembled fragments across rerenders, evicts failures, a
   await assert.rejects(() => renderCard(root, flaky, bridge));
   assert.equal(calls.length, 1);
   await renderCard(root, flaky, bridge);
-  assert.equal(calls.length, 3);
+  assert.equal(tools().length, 3);
+  assert.equal(contexts().length, 0, "the same view is not told to the model again");
   assert.match(root.textContent!, /Cached dentist/);
 
   // A newer render supersedes an in-flight fragmented render so the stale result cannot overwrite the DOM.
@@ -1757,19 +1782,49 @@ test("preview-card containers scope notices locally without colliding with sibli
   assert.equal(cardB.querySelector(".notice"), null, "healthy sibling card has no notice");
 });
 
-test("Edit mode associates a visible localized label with the textarea and keeps IDs unique", async () => {
+test("Edit mode binds visible labels to the To, Subject and Message controls, keeps IDs unique, and sends only what changed", async () => {
   show(f.pendingFixture);
+  assert.equal(root.querySelectorAll("input, textarea").length, 0, "nothing to type into before Edit");
   await click("Edit");
-  const label = root.querySelector<HTMLLabelElement>("label.field-label")!;
-  const box = root.querySelector<HTMLTextAreaElement>("textarea")!;
-  assert.ok(label, "expected visible label for edit textarea");
-  assert.equal(label.textContent, "Message");
-  assert.ok(box.id, "textarea must have an id");
-  assert.equal(label.htmlFor, box.id, "label for must match textarea id");
-  assert.equal(box.getAttribute("aria-label"), null, "textarea must not carry aria-label='Edit'");
-  assert.equal(label.nextElementSibling, box, "label sits directly before textarea");
+  const labels = [...root.querySelectorAll<HTMLLabelElement>("label.field-label")];
+  const controls = [...root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("label.field-label + input, label.field-label + textarea")];
+  assert.deepEqual(labels.map((l) => l.textContent), ["To", "Subject", "Message"]);
+  assert.deepEqual(controls.map((c) => c.id), labels.map((l) => l.htmlFor), "each control carries its label's id");
+  for (const [c, name] of [[controls[0], "to"], [controls[1], "subject"], [controls[2], "message"]] as const)
+    assert.match(c!.id, new RegExp(`^edit-${name}-\\d+$`), "ids are named after the field and unique per card");
+  assert.ok(controls[0].matches("input[type=text]") && controls[1].matches("input[type=text]") && controls[2].matches("textarea"), "To and Subject are one-line text inputs, the message a textarea");
+  assert.deepEqual(labels.map((l) => l.htmlFor), controls.map((c) => c.id), "every label is bound to its control");
+  assert.deepEqual(labels.map((l) => l.nextElementSibling), controls, "each label sits directly before its control");
+  assert.equal(controls[0].value, f.pendingFixture.to);
+  assert.equal(controls[1].value, f.pendingFixture.subject);
+  assert.equal(controls[2].value, f.pendingFixture.body, "the whole message, never a clipped preview");
+  assert.equal(controls[2].dataset.focusKey, "changes:edit-box");
+  assert.equal(document.activeElement, controls[2], "Edit still focuses the Message textarea");
+  for (const c of controls) assert.equal(c.getAttribute("aria-label"), null, "a bound label needs no aria-label");
 
-  // Multi-item change set with two editable pending replies produces unique textarea IDs.
+  // Only what changed is sent: the body alone, then a renamed subject and a new recipient.
+  controls[2].value = "Shorter.";
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "pending" } });
+  calls = [];
+  await click("Save");
+  assert.deepEqual(tools()[0], { name: "apply", arguments: { pending_id: "pending-1", card_token: "test-card-token", action: "edit", body: "Shorter." } });
+  await click("Edit");
+  const to = root.querySelector<HTMLInputElement>("input[type=text]")!, subject = root.querySelectorAll<HTMLInputElement>("input[type=text]")[1];
+  to.value = "someone-else@example.test";
+  subject.value = "Re: renamed";
+  root.querySelector("textarea")!.value = "Body";
+  calls = [];
+  await click("Save");
+  assert.deepEqual(tools()[0].arguments, { pending_id: "pending-1", card_token: "test-card-token", action: "edit", body: "Body", to: "someone-else@example.test", subject: "Re: renamed" });
+  // Cancel restores the controls without sending anything.
+  await click("Edit");
+  assert.equal(root.querySelectorAll("input, textarea").length, 3);
+  calls = [];
+  await click("Cancel");
+  assert.equal(root.querySelectorAll("input, textarea").length, 0);
+  assert.deepEqual(tools().map((c) => c.name), ["changes"]);
+
+  // Multi-item change set with two editable pending replies produces unique control IDs.
   show({
     view: "changes", set_id: "multi-edit", incomplete: false, changes: f.page([]), calendar: f.page([]),
     items: f.page([
@@ -1779,19 +1834,17 @@ test("Edit mode associates a visible localized label with the textarea and keeps
   });
   for (const editBtn of buttons().filter((b) => b.textContent === "Edit")) editBtn.click();
   await tick();
-  const labels = [...root.querySelectorAll<HTMLLabelElement>("label.field-label")];
-  const boxes = [...root.querySelectorAll<HTMLTextAreaElement>("textarea")];
-  assert.equal(labels.length, 2);
-  assert.equal(boxes.length, 2);
-  assert.notEqual(boxes[0].id, boxes[1].id, "textarea IDs must be unique across sections");
-  assert.equal(labels[0].htmlFor, boxes[0].id);
-  assert.equal(labels[1].htmlFor, boxes[1].id);
+  const ids = [...root.querySelectorAll<HTMLElement>("label.field-label")].map((l) => l.htmlFor);
+  assert.equal(ids.length, 6);
+  assert.equal(new Set(ids).size, 6, "control IDs must be unique across sections");
+  assert.equal(root.querySelectorAll("textarea").length, 2);
+  for (const l of root.querySelectorAll<HTMLLabelElement>("label.field-label")) assert.ok(document.getElementById(l.htmlFor), `${l.htmlFor} resolves`);
 
-  // Chinese locale uses the localized Message label.
+  // Chinese locale uses the localized labels.
   host.locale = "zh-CN";
   show(f.pendingFixture);
   await click("修改");
-  assert.equal(root.querySelector("label.field-label")!.textContent, "正文");
+  assert.deepEqual([...root.querySelectorAll("label.field-label")].map((l) => l.textContent), ["收件人", "主题", "正文"]);
   assert.equal(root.querySelector("textarea")!.getAttribute("aria-label"), null);
 });
 
@@ -1911,20 +1964,46 @@ test("repeated row buttons carry distinct aria-label values starting with their 
 test("folder chips expose localized move labels and labeled group semantics across deck, list, and reading views", async () => {
   const folders = ["Work", "Receipts", "Travel"];
 
-  // Deck view (en): aria-label="Move to" on group, bare textContent + "Move to {0}" aria-label on chips.
+  // Deck view (en): the folders wait behind one "Move…" toggle; opened, the group is labelled "Move to",
+  // bare textContent + "Move to {0}" aria-label on chips.
   show(f.mailFixture);
+  assert.equal(root.querySelector('.chips[role="group"]'), null, "deck keeps the folder chips behind Move… until asked for");
+  const toggle = root.querySelector<HTMLButtonElement>('[data-focus-key="mail:move-toggle"]')!;
+  assert.ok(toggle, "deck renders the Move… toggle");
+  assert.equal(toggle.textContent, "Move…");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.ok(toggle.classList.contains("tonal"));
+  toggle.focus();
+  toggle.click();
+  await tick();
+  assert.equal(document.activeElement, root.querySelector('[data-focus-key="mail:move-toggle"]'), "the toggle keeps focus across the redraw");
+  const deckToggle = root.querySelector<HTMLButtonElement>('[data-focus-key="mail:move-toggle"]')!;
+  assert.equal(deckToggle.getAttribute("aria-expanded"), "true");
   const deckGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
-  assert.ok(deckGroup, "deck renders folder chip group");
+  assert.ok(deckGroup, "deck reveals the folder chip group");
   assert.equal(deckGroup.getAttribute("aria-label"), "Move to");
   assert.equal(deckGroup.getAttribute("aria-labelledby"), null);
+  assert.equal(deckGroup.id, deckToggle.getAttribute("aria-controls"), "the toggle names the group it opens");
   const deckChips = [...deckGroup.querySelectorAll<HTMLButtonElement>("button.chip")];
   assert.deepEqual(deckChips.map((b) => b.textContent), folders);
   assert.deepEqual(deckChips.map((b) => b.getAttribute("aria-label")), folders.map((name) => `Move to ${name}`));
+  // Closing it again hides the chips; advancing to the next mail closes it as well.
+  deckToggle.click();
+  await tick();
+  assert.equal(root.querySelector('.chips[role="group"]'), null);
+  await click("Move…");
+  assert.ok(root.querySelector('.chips[role="group"]'));
+  await click("Skip");
+  assert.ok(root.querySelector('.chips[role="group"]') === null, "the drawer closes on the next mail");
+  assert.equal(root.querySelector('[data-focus-key="mail:move-toggle"]')!.getAttribute("aria-expanded"), "false");
+  await click("Previous");
+  assert.equal(root.querySelector('.chips[role="group"]'), null, "stepping back does not reopen it either");
 
   // List view (en): aria-labelledby resolves to the visible "Move to" span id; disabled state toggles all chips.
   await list();
   const listGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
-  assert.ok(listGroup, "list renders folder chip group");
+  assert.ok(listGroup, "list renders folder chip group directly");
+  assert.equal(root.querySelector('[data-focus-key="mail:move-toggle"]'), null, "the list needs no toggle");
   const listLabelId = listGroup.getAttribute("aria-labelledby");
   assert.ok(listLabelId, "list group uses aria-labelledby");
   assert.equal(listGroup.getAttribute("aria-label"), null);
@@ -1955,6 +2034,7 @@ test("folder chips expose localized move labels and labeled group semantics acro
   // zh-CN localization across deck, list, and reading views.
   host.locale = "zh-CN";
   show(f.mailFixture);
+  await click("移至…");
   const zhDeckGroup = root.querySelector<HTMLElement>('.chips[role="group"]')!;
   assert.equal(zhDeckGroup.getAttribute("aria-label"), "移到");
   assert.deepEqual([...zhDeckGroup.querySelectorAll("button.chip")].map((b) => b.textContent), folders);
@@ -1988,17 +2068,25 @@ test("folder chips expose localized move labels and labeled group semantics acro
   assert.equal(document.querySelectorAll(`#${idA}`).length, 1);
   assert.equal(document.querySelectorAll(`#${idB}`).length, 1);
 
-  // Edge cases: never render an empty role="group" when folders are empty or deck suggestion is already "move".
+  // Edge cases: no toggle and never an empty role="group" when there are no folders at all.
   show({ ...f.mailFixture, folders: [] });
+  assert.equal(root.querySelector('[data-focus-key="mail:move-toggle"]'), null, "deck omits Move… without folders");
   assert.equal(root.querySelector('.chips[role="group"]'), null, "deck omits empty folder group");
   await list();
   assert.equal(root.querySelector('.chips[role="group"]'), null, "list omits empty folder group");
   show(f.readFixture);
   assert.equal(root.querySelector('.chips[role="group"]'), null, "reading omits folder group when folders missing");
+  // A move suggestion keeps its folder on the primary button; the drawer offers only the other folders.
   const moveSuggested = structuredClone(f.mailFixture);
   moveSuggested.groups.todos.items[0].suggestion = { action: "move", folder: "Work", reason: "Project mail" };
   show(moveSuggested);
   assert.equal(root.querySelector('.chips[role="group"]'), null, "deck omits folder group when suggestion is move");
+  assert.equal(button("Move to Work").classList.contains("primary"), true);
+  await click("Move…");
+  assert.deepEqual([...root.querySelectorAll('.chips[role="group"] button.chip')].map((b) => b.textContent), ["Receipts", "Travel"], "the suggested folder is not offered twice");
+  // One folder left beside the suggestion is still reachable.
+  show({ ...moveSuggested, folders: ["Work"] });
+  assert.equal(root.querySelector('[data-focus-key="mail:move-toggle"]'), null, "nothing else to move to: no toggle");
 });
 
 test("mail deck, list, and compact card announce filing, to-do, and list undo outcomes in live regions", async () => {
@@ -2039,6 +2127,9 @@ test("mail deck, list, and compact card announce filing, to-do, and list undo ou
       changes: f.page(p.arguments.keys.map((key: string) => ({ key, from: "INBOX", to: p.arguments.to, state: "executed", set_id: "moves:12" }))),
     },
   });
+  // The folder is behind the Move… toggle; opening it announces nothing, moving does.
+  await click("Move…");
+  assert.equal(liveEl().textContent + statusEl().textContent + alertEl().textContent, "", "opening the drawer announces nothing");
   await click("Work");
   assert.equal(liveEl().textContent, "1 moved to Work");
   assert.equal(statusEl().textContent, "");
@@ -2442,7 +2533,7 @@ test("fullscreen Agenda with calendar not configured still renders nav and retur
   assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
 });
 
-test("empty fullscreen Decisions offers View agenda while inline empty, search, reading and changes omit nav", async () => {
+test("empty fullscreen Decisions offers View agenda and View activity while inline empty, search, reading and change sets omit nav", async () => {
   const emptyGroups = { todos: f.page([]), event_reviews: f.page([]), unsure: f.page([]), unjudgeable: f.page([]) };
   const emptyStatus = { view: "status", groups: emptyGroups, needs_you: 0, counts: {}, decisions: {} };
   const questionOnly = { ...emptyStatus, needs_you: 1, decisions: { open_questions: 1 } };
@@ -2451,10 +2542,25 @@ test("empty fullscreen Decisions offers View agenda while inline empty, search, 
     await show(data);
     assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
     const viewAgenda = root.querySelector<HTMLButtonElement>('[data-focus-key="mail:view-agenda"]')!;
-    assert.ok(viewAgenda, "View agenda button rendered on empty fullscreen deck");
+    const viewActivity = root.querySelector<HTMLButtonElement>('[data-focus-key="mail:view-activity"]')!;
+    assert.ok(viewAgenda && viewActivity, "empty fullscreen deck offers both ways on");
     assert.equal(viewAgenda.textContent, "View agenda");
+    assert.equal(viewActivity.textContent, "View activity");
+    assert.ok(viewAgenda.classList.contains("tonal") && viewActivity.classList.contains("tonal"));
+    answer = (p) => ({ structuredContent: p.name === "agenda" ? structuredClone(f.agendaFixture) : p.name === "changes" ? structuredClone(f.recentFixture) : {} });
+    viewActivity.click();
+    await tick();
+    await tick();
+    assert.deepEqual(tools().at(-1), { name: "changes", arguments: {} });
+    assert.equal(root.querySelector('[data-focus-key="nav:activity"]')?.getAttribute("aria-current"), "page");
+    // From the Activity tab, Decisions is one tap back.
+    answer = (p) => ({ structuredContent: p.name === "status" ? structuredClone(data) : {} });
+    root.querySelector<HTMLButtonElement>('[data-focus-key="nav:decisions"]')!.click();
+    await tick();
+    await tick();
+    assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
     answer = (p) => ({ structuredContent: p.name === "agenda" ? structuredClone(f.agendaFixture) : {} });
-    viewAgenda.click();
+    root.querySelector<HTMLButtonElement>('[data-focus-key="mail:view-agenda"]')!.click();
     await tick();
     await tick();
     assert.equal(root.querySelector('[data-focus-key="nav:agenda"]')?.getAttribute("aria-current"), "page");
@@ -2473,16 +2579,348 @@ test("empty fullscreen Decisions offers View agenda while inline empty, search, 
   await show(f.readFixture);
   assert.equal(root.querySelector("nav"), null, "single-mail reading card renders no top-level nav");
   await show(f.moveFixture);
-  assert.equal(root.querySelector("nav"), null, "changes card renders no top-level nav");
+  assert.equal(root.querySelector("nav"), null, "single change set renders no top-level nav");
+  await show(f.pendingFixture);
+  assert.equal(root.querySelector("nav"), null, "single pending confirmation renders no top-level nav");
+  // The recent sets list is the Activity tab itself.
   await show(f.recentFixture);
-  assert.equal(root.querySelector("nav"), null, "recent changes card renders no top-level nav");
+  assert.ok(root.querySelector('nav.nav[aria-label="Views"]'), "the Activity list is a top-level surface");
+  assert.equal(root.querySelector('[data-focus-key="nav:activity"]')?.getAttribute("aria-current"), "page");
+  assert.equal(root.querySelector('[data-focus-key="nav:activity"]')!.textContent, "Activity");
+  assert.equal(root.querySelector('[data-focus-key="nav:decisions"] .count'), null, "no count on Activity: Decisions is not pre-fetched");
+  inline();
+  await show(f.recentFixture);
+  assert.equal(root.querySelector("nav"), null, "inline Activity card renders no nav");
 
   host.locale = "zh-CN";
+  host.displayMode = "fullscreen";
   await show(f.mailFixture);
   const zhNav = root.querySelector('nav.nav')!;
   assert.equal(zhNav.getAttribute("aria-label"), "视图");
   assert.match(zhNav.textContent!, /待处理/);
   assert.match(zhNav.textContent!, /日程/);
+  assert.match(zhNav.textContent!, /动态/);
   await show(questionOnly);
   assert.equal(root.querySelector('[data-focus-key="mail:view-agenda"]')?.textContent, "查看日程");
+  assert.equal(root.querySelector('[data-focus-key="mail:view-activity"]')?.textContent, "查看动态");
+});
+
+
+// ---- MCP-native UX v2: three tabs, one way back, one model context, questions answered in place
+test("three tabs: Activity is a top-level surface beside Decisions and Agenda, reached with a fresh changes({}) call", async () => {
+  await show(f.mailFixture);
+  const nav = root.querySelector<HTMLElement>('nav.nav[aria-label="Views"]')!;
+  assert.ok(nav);
+  assert.deepEqual([...nav.querySelectorAll("button")].map((b) => b.textContent), ["Decisions7", "Agenda", "Activity"]);
+  assert.deepEqual([...nav.querySelectorAll("button")].map((b) => b.dataset.focusKey), ["nav:decisions", "nav:agenda", "nav:activity"]);
+  assert.equal(root.querySelector('[data-focus-key="nav:activity"]')!.classList.contains("tonal"), false, "tabs are not buttons of the hierarchy");
+  answer = (p) => ({ structuredContent: p.name === "changes" ? structuredClone(f.recentFixture) : structuredClone(f.mailFixture) });
+  const activity = root.querySelector<HTMLButtonElement>('[data-focus-key="nav:activity"]')!;
+  activity.focus();
+  activity.click();
+  await tick();
+  await tick();
+  assert.deepEqual(tools().at(-1), { name: "changes", arguments: {} });
+  assert.equal(root.querySelector('[data-focus-key="nav:activity"]')?.getAttribute("aria-current"), "page");
+  assert.equal(root.querySelector('[data-focus-key="nav:activity"]')?.classList.contains("on"), true);
+  assert.equal((document.activeElement as HTMLElement)?.dataset.focusKey, "nav:activity");
+  assert.equal(liveEl().textContent, "Activity");
+  assert.match(root.querySelector("h1")!.textContent!, /Recent changes/);
+  assert.equal(root.querySelector('[data-focus-key="changes:back"]'), null, "a top-level surface has no Back");
+  // Back to Decisions by tab, with a fresh status.
+  answer = (p) => ({ structuredContent: p.name === "status" ? structuredClone(f.mailFixture) : {} });
+  root.querySelector<HTMLButtonElement>('[data-focus-key="nav:decisions"]')!.click();
+  await tick();
+  await tick();
+  assert.deepEqual(tools().at(-1), { name: "status", arguments: {} });
+  assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
+});
+
+test("zero navigation dead-ends: Back from a confirmation or change set returns to a fresh Decisions, Activity or Agenda, and never shows inline", async () => {
+  // Decisions → a pending confirmation → Back reloads status: what was just confirmed is gone from it.
+  show(f.mailFixture);
+  answer = () => ({ structuredContent: f.pendingFixture });
+  await click("Review");
+  assert.deepEqual(tools().at(-1), { name: "changes", arguments: { set_id: "draft-1", pending_id: "pending-1" } });
+  assert.equal(root.querySelector("nav"), null, "the confirmation is not a top-level surface");
+  const back = root.querySelector<HTMLButtonElement>('[data-focus-key="changes:back"]')!;
+  assert.ok(back, "the confirmation reached from Decisions has a way back");
+  assert.equal(back.textContent, "Back");
+  assert.equal(back.parentElement!.nextElementSibling?.tagName, "H1", "Back sits above the heading, as on a reading view");
+  assert.equal(root.firstElementChild, back.parentElement, "Back is the first control of the view");
+  // Confirming, then refreshing the set, keeps the way back.
+  answer = (p) => ({ structuredContent: p.name === "apply" ? {} : { ...f.pendingFixture, state: "confirmed" } });
+  await click("Send");
+  assert.ok(root.querySelector('[data-focus-key="changes:back"]'), "the refreshed set keeps Back");
+  const confirmed = { ...structuredClone(f.mailFixture), pending: [] };
+  answer = (p) => ({ structuredContent: p.name === "status" ? confirmed : {} });
+  await click("Back");
+  assert.deepEqual(tools().at(-1), { name: "status", arguments: {} });
+  assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
+  assert.equal(root.querySelector('[data-focus-key="changes:back"]'), null);
+  assert.match(root.textContent!, /Nothing needs you|Needs you/);
+  assert.ok(!root.textContent!.includes("Waiting for your confirmation"), "the confirmed item is gone from the fresh status");
+
+  // Activity → a change set → Back returns to a fresh Activity list.
+  answer = (p) => ({ structuredContent: p.name === "changes" ? (p.arguments.set_id ? structuredClone(f.moveFixture) : structuredClone(f.recentFixture)) : {} });
+  await show(f.recentFixture);
+  const reviews = buttons().filter((b) => b.textContent === "Review");
+  assert.ok(reviews.length >= 2);
+  reviews[1].click(); // the first change set
+  await tick();
+  assert.deepEqual(tools().at(-1), { name: "changes", arguments: { set_id: "local-01jd5q" } });
+  assert.ok(root.querySelector('[data-focus-key="changes:back"]'), "a change set reached from Activity has a way back");
+  await click("Back");
+  assert.deepEqual(tools().at(-1), { name: "changes", arguments: {} });
+  assert.equal(root.querySelector('[data-focus-key="nav:activity"]')?.getAttribute("aria-current"), "page");
+  assert.equal(root.querySelector('[data-focus-key="changes:back"]'), null);
+  // Undo all refreshes the set in place and keeps the way back.
+  await click("Review");
+  await tick();
+  assert.ok(root.querySelector('[data-focus-key="changes:back"]'));
+  answer = (p) => ({ structuredContent: p.name === "act" ? { incomplete: false, changes: f.page([]) } : p.name === "changes" ? { ...structuredClone(f.moveFixture), changes: f.page([]) } : {} });
+  await click("Undo all");
+  assert.ok(root.querySelector('[data-focus-key="changes:back"]'), "a refreshed set keeps Back");
+  assert.match(statusEl().textContent!, /Undone\./);
+
+  // Agenda → a to-do completion that needs a confirmation → Back returns to the agenda it came from.
+  const receipt = { view: "changes", set_id: "cal:9", incomplete: true, changes: f.page([]), calendar: f.page([]), items: f.page([]) };
+  show(f.todoFixture);
+  answer = (p) => ({ structuredContent: p.name === "act" ? structuredClone(receipt) : p.name === "changes" ? { ...structuredClone(receipt), incomplete: false } : { ...structuredClone(f.agendaFixture), todos: structuredClone(f.todoFixture.todos) } });
+  await click("Done");
+  assert.deepEqual(tools().at(-1), { name: "act", arguments: { action: "complete_todo", calendar: "todo", id: "todo-1.ics", expected_revision: '"r1"' } });
+  assert.match(alertEl().textContent!, /did not finish/);
+  assert.ok(root.querySelector('[data-focus-key="changes:back"]'), "the receipt reached from the agenda has a way back");
+  button("Back").focus();
+  await click("Back");
+  assert.deepEqual(tools().at(-1), { name: "agenda", arguments: { date: "2026-11-16", view: "day" } });
+  assert.equal(root.querySelector('[data-focus-key="nav:agenda"]')?.getAttribute("aria-current"), "page");
+  assert.equal((document.activeElement as HTMLElement)?.dataset.focusKey, "agenda:todo:todo-1.ics", "focus returns to the to-do row");
+
+  // Inline cards never show Back, and a card opened without a way back has none either.
+  inline();
+  await renderCard(root, structuredClone(f.pendingFixture), bridge, undefined, { back: () => {} });
+  assert.equal(root.querySelector('[data-focus-key="changes:back"]'), null);
+  host.displayMode = "fullscreen";
+  await show(f.moveFixture);
+  assert.equal(root.querySelector('[data-focus-key="changes:back"]'), null, "a change set opened by the host has nothing to go back to");
+});
+
+test("answering an open question in Decisions records the answer and reloads status; a receipt opens with the way back", async () => {
+  show(f.deckFixture);
+  const q = f.question;
+  assert.match(root.textContent!, /Open questions1/);
+  const card = root.querySelector<HTMLElement>("article.card")!;
+  assert.ok(card.classList.contains("card"));
+  assert.equal(root.querySelectorAll("article.card").length, 2, "the question and the focused mail each have a card");
+  assert.ok(button(q.mail.sender), "the mail it is about is one tap away without duplicating the title");
+  assert.ok(button("Move to waiting").classList.contains("tonal") && button("Keep open").classList.contains("tonal"));
+  assert.equal(button("Not doing it"), undefined, "only the offered answers are shown");
+  // The linked mail opens in place, and Back returns to the deck with the question still there.
+  answer = () => ({ structuredContent: f.readFixture });
+  button(q.mail.sender).focus();
+  await click(q.mail.sender);
+  assert.deepEqual(tools().at(-1), { name: "read", arguments: { key: q.mail.key, folder: q.mail.folder } });
+  assert.match(root.textContent!, /Could you confirm/);
+  await click("Back");
+  assert.match(root.textContent!, /Open questions1/, "Back returns to the deck");
+  assert.equal((document.activeElement as HTMLElement)?.dataset.focusKey, `mail:question-mail:${q.uid}`);
+  assert.ok(!tools().some((c) => c.name === "status"), "without a server round trip");
+  // Answering: the act, then a fresh status without the question, said in the message line.
+  calls = [];
+  answer = (p) => {
+    if (p.name === "act") { assert.deepEqual(p.arguments, { action: "answer_matter", uid: q.uid, question_id: q.question.id, answer: "wait" }); return { structuredContent: { incomplete: false, changes: f.page([]) } }; }
+    const fresh = structuredClone(f.deckFixture);
+    fresh.open_questions = [];
+    fresh.decisions.open_questions = 0;
+    fresh.needs_you -= 1;
+    return { structuredContent: p.name === "status" ? fresh : {} };
+  };
+  await click("Move to waiting");
+  assert.deepEqual(tools().map((c) => c.name), ["act", "status"]);
+  assert.equal(statusEl().textContent, "Answer recorded.");
+  assert.equal(alertEl().textContent, "");
+  assert.equal(root.textContent!.includes("Open questions"), false);
+  assert.equal(root.textContent!.includes("Invoice for November"), false);
+  assert.match(root.textContent!, /Decisions8/, "one decision fewer in the tab's count");
+  assert.doesNotMatch(root.textContent!, /Decisions9/);
+  assert.equal(root.querySelector('[data-focus-key="nav:decisions"]')?.getAttribute("aria-current"), "page");
+  // A receipt that is a change set (a decision the next sync records) opens on its own, with the way back.
+  const receipt = { view: "changes", set_id: "matters:1", memory_pending: true, incomplete: false, changes: f.page([]), calendar: f.page([]), items: f.page([]) };
+  show(f.deckFixture);
+  answer = (p) => ({ structuredContent: p.name === "act" ? structuredClone(receipt) : p.name === "changes" ? structuredClone(receipt) : structuredClone(f.deckFixture) });
+  await click("Keep open");
+  assert.deepEqual(tools().at(-1), { name: "act", arguments: { action: "answer_matter", uid: q.uid, question_id: q.question.id, answer: "keep_open" } });
+  assert.match(statusEl().textContent!, /Answer saved\. The next sync will record your decision\./);
+  assert.equal(root.querySelector("h1")!.textContent, "Changes", "the receipt opened as its own change set");
+  assert.ok(root.querySelector('[data-focus-key="changes:back"]'));
+  await click("Back");
+  assert.deepEqual(tools().at(-1), { name: "status", arguments: {} });
+  assert.match(root.textContent!, /Open questions1/, "Back from the receipt reloads status");
+  // The list view answers in place too, and stays on the list.
+  show({ ...structuredClone(f.deckFixture), open_questions: [q] });
+  await list();
+  assert.match(root.textContent!, /Open questions1/);
+  assert.equal(root.querySelectorAll("article.card").length, 1, "the list has no focused-mail card, only the question's");
+  answer = (p) => ({ structuredContent: p.name === "act" ? { incomplete: false } : p.name === "status" ? { ...structuredClone(f.mailFixture) } : {} });
+  calls = [];
+  await click("Keep open");
+  assert.deepEqual(tools().map((c) => c.name), ["act", "status"]);
+  assert.equal(button("One at a time").getAttribute("aria-pressed"), "false");
+  assert.equal(button("List").getAttribute("aria-pressed"), "true", "the list stays a list");
+});
+
+test("the deck's Previous steps back to a skipped mail, and the drawer closes on the next mail", async () => {
+  show(f.deckFixture);
+  assert.equal(button("Previous"), undefined, "nothing to step back to at the start");
+  await click("Skip");
+  assert.ok(root.textContent!.includes("Lease renewal") && !root.textContent!.includes("A quick decision on Friday"));
+  assert.equal(button("Previous").dataset.focusKey, "mail:prev");
+  assert.ok(button("Previous").classList.contains("apart"), "Previous and Skip sit apart at the end");
+  assert.equal(button("Skip").classList.contains("apart"), false);
+  button("Previous").focus();
+  await click("Previous");
+  assert.ok(root.textContent!.includes("A quick decision on Friday"), "the skipped mail is back in focus");
+  assert.equal((document.activeElement as HTMLElement)?.dataset.focusKey, "mail:primary", "focus lands on the recommended action");
+  assert.deepEqual(contexts().at(-1).selected_mail.map((m: Data) => m.id), ["<msg-1@example.test>"], "the model hears the mail in focus again");
+  // Skipping to the end and starting over keeps the drawer closed.
+  await click("Move…");
+  assert.ok(root.querySelector('.chips[role="group"]'));
+  const g = f.deckFixture.groups;
+  const queue = ["todos", "event_reviews", "unsure", "unjudgeable"].reduce((n, name) => n + (g as Record<string, { items: unknown[] }>)[name].items.length, 0);
+  for (let i = 0; i < queue; i++) await click("Skip");
+  assert.match(root.textContent!, /Nothing left to review/);
+  assert.equal(root.querySelector('.chips[role="group"]'), null);
+  assert.equal(button("Previous"), undefined, "no Previous once the deck is empty: Start over is the way back");
+  await click("Start over");
+  assert.ok(root.textContent!.includes("A quick decision on Friday"));
+  assert.equal(root.querySelector('[data-focus-key="mail:move-toggle"]')!.getAttribute("aria-expanded"), "false");
+});
+
+test("the agenda's day stepper moves by the calendar's own dates in UTC, whatever the browser's zone", async () => {
+  assert.equal(shiftDate("2026-11-16", 1), "2026-11-17");
+  assert.equal(shiftDate("2026-11-16", -1), "2026-11-15");
+  assert.equal(shiftDate("2026-11-30", 1), "2026-12-01", "month end");
+  assert.equal(shiftDate("2026-12-31", 1), "2027-01-01", "year end");
+  assert.equal(shiftDate("2028-02-28", 1), "2028-02-29", "leap year");
+  assert.equal(shiftDate("2027-02-28", 1), "2027-03-01");
+  assert.equal(shiftDate("2026-03-01", -1), "2026-02-28");
+  assert.equal(shiftDate("2026-01-01", -365), "2025-01-01");
+  show(f.agendaFixture);
+  const prev = root.querySelector<HTMLButtonElement>('[data-focus-key="agenda:day:prev"]')!;
+  const today = root.querySelector<HTMLButtonElement>('[data-focus-key="agenda:day:today"]')!;
+  const next = root.querySelector<HTMLButtonElement>('[data-focus-key="agenda:day:next"]')!;
+  assert.ok(prev && today && next, "a day view has the stepper");
+  assert.equal(prev.textContent, "←");
+  assert.equal(prev.getAttribute("aria-label"), "Previous day");
+  assert.equal(next.textContent, "→");
+  assert.equal(next.getAttribute("aria-label"), "Next day");
+  assert.equal(today.textContent, "Today");
+  const group = prev.parentElement!;
+  assert.equal(group.getAttribute("role"), "group");
+  assert.equal(group.getAttribute("aria-label"), "Monday, November 16", "the stepper is named after the day it steps");
+  assert.ok(group.classList.contains("segmented") && group.classList.contains("apart"));
+  assert.equal(root.querySelector('[data-focus-key="agenda:view:day"]')!.parentElement, root.querySelector('[data-focus-key="agenda:view:week"]')!.parentElement, "Day/Week stays its own joined control");
+  answer = (p) => ({ structuredContent: { ...structuredClone(p.arguments.view === "week" ? f.weekFixture : f.agendaFixture), date: p.arguments.date ?? f.agendaFixture.date } });
+  const stepper = (k: "prev" | "today" | "next") => root.querySelector<HTMLButtonElement>(`[data-focus-key="agenda:day:${k}"]`)!;
+  stepper("next").click();
+  await tick();
+  assert.deepEqual(tools().at(-1), { name: "agenda", arguments: { date: "2026-11-17", view: "day" } });
+  assert.equal(stepper("next").parentElement!.getAttribute("aria-label"), "Tuesday, November 17");
+  stepper("prev").click();
+  await tick();
+  assert.deepEqual(tools().at(-1), { name: "agenda", arguments: { date: "2026-11-16", view: "day" } });
+  assert.equal(stepper("prev").parentElement!.getAttribute("aria-label"), "Monday, November 16");
+  stepper("today").click();
+  await tick();
+  assert.deepEqual(tools().at(-1), { name: "agenda", arguments: { view: "day" } }, "Today names no date: the server uses its own");
+  assert.equal(contexts().at(-1).date, "2026-11-16");
+  // A week has no stepper; the inline card has neither.
+  await click("Week");
+  assert.equal(root.querySelector('[data-focus-key="agenda:day:next"]'), null);
+  inline();
+  show(f.agendaFixture);
+  assert.equal(root.querySelector('[data-focus-key="agenda:day:next"]'), null);
+  assert.equal(root.querySelector('[data-focus-key="agenda:view:day"]'), null);
+  // Chinese chrome.
+  host.displayMode = "fullscreen";
+  host.locale = "zh-CN";
+  show(f.agendaFixture);
+  const zh = root.querySelector('[data-focus-key="agenda:day:prev"]')!;
+  assert.equal(zh.getAttribute("aria-label"), "前一天");
+  assert.equal(root.querySelector('[data-focus-key="agenda:day:next"]')!.getAttribute("aria-label"), "后一天");
+  assert.equal(root.querySelector('[data-focus-key="agenda:day:today"]')!.textContent, "今天");
+  // A day view without a date on the wire shows no stepper rather than inventing one.
+  host.locale = "en";
+  show({ ...structuredClone(f.agendaFixture), date: null });
+  assert.equal(root.querySelector('[data-focus-key="agenda:day:next"]'), null);
+});
+
+test("Agenda and Changes tell the model their surface and what it holds, once per change, never from a stale card", async () => {
+  show(f.todoFixture);
+  assert.deepEqual(contexts().at(-1), { view: "agenda", date: "2026-11-16", range: "day", overdue_count: 1, open_questions: [], selected_mail: [] });
+  // Marking a to-do done redraws the agenda: the context is unchanged, so nothing is sent.
+  answer = () => ({ structuredContent: { set_id: "cal-9", incomplete: false, calendar: f.page([{ set_id: "cal:9", state: "executed", operation: "update" }]) } });
+  const n = contexts().length;
+  await click("Done");
+  assert.equal(contexts().length, n, "a redraw of the same agenda is not news");
+  show(f.matterFixture);
+  assert.deepEqual(contexts().at(-1), { view: "agenda", date: "2026-11-16", range: "day", overdue_count: 0, open_questions: ["matter-1"], selected_mail: [] });
+  show(f.weekFixture);
+  assert.deepEqual(contexts().at(-1), { view: "agenda", date: "2026-11-16", range: "week", overdue_count: 0, open_questions: [], selected_mail: [] });
+  // Changes: the list, a set, an item.
+  show(f.recentFixture);
+  assert.deepEqual(contexts().at(-1), { view: "activity", selected_mail: [] });
+  show(f.moveFixture);
+  assert.deepEqual(contexts().at(-1), { view: "changes", set_id: "moves:01JD5Q", selected_mail: [] });
+  show(f.pendingFixture);
+  assert.deepEqual(contexts().at(-1), { view: "changes", set_id: "draft-1", pending_id: "pending-1", selected_mail: [] });
+  // A nested section of a multi-item set reports nothing on its own: the set already did.
+  calls = [];
+  show({
+    view: "changes", set_id: "multi-1", incomplete: false, changes: f.page([]), calendar: f.page([]),
+    items: f.page([{ ...f.pendingFixture, pending_id: "p1" }, { ...f.pendingFixture, pending_id: "p2" }]),
+  });
+  assert.deepEqual(contexts(), [{ view: "changes", set_id: "multi-1", selected_mail: [] }]);
+  // Stale cards stop telling the model.
+  show(f.recentFixture);
+  root.dataset.stale = "1";
+  calls = [];
+  show(f.todoFixture);
+  assert.deepEqual(contexts(), [], "a record tells the model nothing");
+  delete root.dataset.stale;
+  // Inline cards never speak to the model.
+  inline();
+  calls = [];
+  show(f.todoFixture);
+  show(f.recentFixture);
+  show(f.pendingFixture);
+  assert.deepEqual(contexts(), []);
+});
+
+test("the M3 deck's callout keeps Stagecoach's words apart from the mail's, and the suggested move stays the primary action", async () => {
+  const focusedCard = () => [...root.querySelectorAll<HTMLElement>("article.card")].at(-1)!;
+  show(f.deckFixture);
+  const card = focusedCard();
+  const callout = card.querySelector<HTMLElement>(".callout")!;
+  assert.equal(card.querySelector(".subject")!.textContent, "A quick decision on Friday");
+  assert.equal(card.querySelector(".meta")!.textContent, "Alex Chen");
+  assert.match(card.querySelector(".date")!.textContent!, /^Nov 15(, 2026)?$/);
+  assert.equal(card.querySelector(".tag")!.textContent, "to-do");
+  assert.equal(callout.textContent, "Asks you to choose a date");
+  // An event candidate: the review reason is Stagecoach's reading, the appointment is the mail's.
+  await click("Skip");
+  await click("Skip");
+  await click("Skip");
+  const review = focusedCard().querySelector<HTMLElement>(".callout")!;
+  assert.match(review.textContent!, /^DentistNov 18(, 2026)?Rescheduled event$/);
+  assert.ok(focusedCard().querySelector(".subject")!.textContent!.includes("Your appointment on Thursday"));
+  // A move suggestion: the folder is on the filled button; the drawer offers the rest.
+  const moveSuggested = structuredClone(f.mailFixture);
+  moveSuggested.groups.todos.items[0].suggestion = { action: "move", folder: "Work", reason: "Project mail" };
+  show(moveSuggested);
+  assert.equal(button("Move to Work").classList.contains("primary"), true);
+  assert.equal(root.querySelector("article.card .callout")!.textContent, "Asks you to choose a date");
+  await click("Move…");
+  assert.deepEqual([...root.querySelectorAll('.chips[role="group"] button.chip')].map((b) => b.textContent), ["Receipts", "Travel"]);
 });

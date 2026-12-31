@@ -216,6 +216,20 @@ pub enum SuggestedAction {
     Move,
     Todo,
 }
+/// An open matter question on `status`: the matter it belongs to, what it asks and the answers
+/// it takes, so the person answers it where they meet it instead of hunting through `agenda`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StatusQuestion {
+    /// The matter's uid, as `act({action:"answer_matter", uid, question_id, answer})` names it.
+    pub uid: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    pub question: stagecoach_types::matter::Question,
+    /// The first linked mail, for the context the question is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<stagecoach_types::matter::MailRef>,
+}
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct StatusOutput {
     /// Every mail in Inbox. Not a to-do list: most of it needs nothing.
@@ -248,6 +262,10 @@ pub struct StatusOutput {
     /// Prepared sends and event changes waiting for confirmation, oldest first (at most five).
     #[serde(default)]
     pub pending: Vec<PendingRef>,
+    /// Open matter questions for the card to answer in place (at most `QUESTION_ROWS`, by
+    /// title); `decisions["open_questions"]` counts every one.
+    #[serde(default)]
+    pub open_questions: Vec<StatusQuestion>,
     pub last_run: Option<String>,
     pub open_intents: Vec<MoveRecord>,
 }

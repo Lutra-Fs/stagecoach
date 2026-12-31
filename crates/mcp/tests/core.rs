@@ -2538,6 +2538,140 @@ fn read_only_run_and_status_report_pending_confirmations_via_targeted_queries() 
     assert!(ro_closed.pending.is_empty());
 }
 
+/// Every open matter question is a decision `status` counts exactly; the first ones come with
+/// what they ask, the answers they take and the mail they are about, so the card answers in place.
+#[test]
+fn status_counts_every_open_question_and_lists_the_first_ones_to_answer() {
+    let store = SqliteStore::in_memory().unwrap();
+    // The store rebuilds a matter's title from its cached to-do: each record carries one.
+    let record = |uid: &str, title: &str, state: &str, question: Option<serde_json::Value>| {
+        let mut r: matter::Record = serde_json::from_value(json!({
+            "matter": {"uid": uid, "title": title, "kind": "user_action", "state": state, "keys": [], "mails": []},
+            "calendar": "Tasks", "mem_pointer": null,
+            "cache": {"todo": null, "mails": [], "outcomes": []},
+            "question": question
+        }))
+        .unwrap();
+        let mut cached = todo(uid, None, None);
+        cached.title = title.into();
+        r.cache.todo = Some(cached);
+        store.save_matter(&r).unwrap();
+    };
+    let ask = |id: &str| json!({"kind":"turn_change","id":id,"text":"You replied: is this step done?","answers":["wait","keep_open"]});
+    // Twelve open questions titled backwards: the card lists them by title, and only the first ten.
+    for i in 0..12 {
+        record(
+            &format!("matter-{i}"),
+            &format!("{:02} Invoice", 99 - i),
+            "open",
+            Some(ask(&format!("q{i}"))),
+        );
+    }
+    // A closed matter's question and an open matter without one are not decisions.
+    record("closed", "00 Done", "done", Some(ask("q-done")));
+    record("quiet", "01 No question", "open", None);
+    // One with its next step and the mail it is about.
+    let mut mailed: matter::Record = serde_json::from_value(json!({
+        "matter": {"uid": "mailed", "title": "02 With mail", "kind": "user_action", "state": "open", "keys": [], "mails": []},
+        "calendar": "Tasks", "mem_pointer": null,
+        "cache": {"todo": null, "mails": [{"key":"7@fixture","folder":"Inbox","sender":"billing@example.test","subject":"Invoice for November"}], "outcomes": []},
+        "question": ask("q-mail")
+    }))
+    .unwrap();
+    let mut next = todo("pay", None, None);
+    next.title = "02 With mail".into();
+    next.description = Some("Check the amount before paying.".into());
+    mailed.cache.todo = Some(next);
+    store.save_matter(&mailed).unwrap();
+    // A matter without a to-do is named by the mail it is about.
+    let by_mail: matter::Record = serde_json::from_value(json!({
+        "matter": {"uid": "by-mail", "title": "", "kind": "user_action", "state": "open", "keys": [], "mails": []},
+        "calendar": "Tasks", "mem_pointer": null,
+        "cache": {"todo": null, "mails": [{"key":"8@fixture","folder":null,"sender":"someone@example.test","subject":"01 Named by its mail"}], "outcomes": []},
+        "question": ask("q-by-mail")
+    }))
+    .unwrap();
+    store.save_matter(&by_mail).unwrap();
+    let c = Core::new(FakeMail::default(), store, vec![]);
+    let status = c.status(StatusInput::default(), &ctx()).unwrap();
+    assert_eq!(status.decisions["open_questions"], 14);
+    assert_eq!(status.needs_you, 14);
+    assert_eq!(
+        status
+            .open_questions
+            .iter()
+            .map(|q| q.title.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "01 Named by its mail",
+            "02 With mail",
+            "88 Invoice",
+            "89 Invoice",
+            "90 Invoice",
+            "91 Invoice",
+            "92 Invoice",
+            "93 Invoice",
+            "94 Invoice",
+            "95 Invoice"
+        ]
+    );
+    let named = &status.open_questions[0];
+    assert_eq!(named.uid, "by-mail");
+    assert_eq!(named.next_step, None);
+    assert_eq!(
+        named.mail.as_ref().map(|m| m.folder.clone()),
+        Some(None),
+        "a mail whose location is unknown keeps its absent folder"
+    );
+    let first = &status.open_questions[1];
+    assert_eq!(first.uid, "mailed");
+    assert_eq!(
+        first.next_step.as_deref(),
+        Some("Check the amount before paying.")
+    );
+    assert_eq!(first.question.id, "q-mail");
+    assert_eq!(
+        first.mail,
+        Some(matter::MailRef {
+            key: "7@fixture".into(),
+            folder: Some("Inbox".into()),
+            sender: "billing@example.test".into(),
+            subject: "Invoice for November".into(),
+        })
+    );
+    assert_eq!(status.open_questions[2].uid, "matter-11");
+    // The card sees the same entities beside the exact count.
+    let v = status_page(&c);
+    assert_eq!(v["decisions"]["open_questions"], 14);
+    assert_eq!(v["open_questions"].as_array().unwrap().len(), 10);
+    assert_eq!(v["open_questions"][0]["title"], "01 Named by its mail");
+    assert_eq!(v["open_questions"][0]["question"]["id"], "q-by-mail");
+    assert_eq!(
+        v["open_questions"][0]["mail"],
+        json!({"key":"8@fixture","sender":"someone@example.test","subject":"01 Named by its mail"})
+    );
+    assert_eq!(v["open_questions"][1]["title"], "02 With mail");
+    assert_eq!(
+        v["open_questions"][1]["next_step"],
+        "Check the amount before paying."
+    );
+    assert_eq!(v["open_questions"][1]["question"]["id"], "q-mail");
+    assert_eq!(
+        v["open_questions"][1]["question"]["answers"],
+        json!(["wait", "keep_open"])
+    );
+    assert_eq!(
+        v["open_questions"][1]["mail"],
+        json!({"key":"7@fixture","folder":"Inbox","sender":"billing@example.test","subject":"Invoice for November"})
+    );
+    assert!(v["open_questions"][2].get("mail").is_none());
+    assert!(v["open_questions"][2].get("next_step").is_none());
+    let text = support::render("status", &json!({}), status)
+        .unwrap()
+        .content("status");
+    assert!(text.contains("14 need you"), "{text}");
+}
+
 #[test]
 fn recent_sets_summary_path_matches_fallback_across_label_edge_cases() {
     use stagecoach_types::calendar::*;

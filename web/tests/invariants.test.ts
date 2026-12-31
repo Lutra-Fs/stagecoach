@@ -125,8 +125,8 @@ test("segmented active toggles use inverted high-contrast tokens, non-color cues
   assert.match(css, /\.segmented\s+button:focus-visible\s*\{[^}]*position:\s*relative[^}]*z-index:\s*1/, "focused segment elevates above adjacent borders");
   assert.match(
     css,
-    /\.segmented\s+\.on\s*,\s*\.segmented\s+button\[aria-pressed="true"\]\s*\{[^}]*background:\s*var\(--strong\)[^}]*color:\s*var\(--on-strong\)[^}]*border-color:\s*var\(--strong\)[^}]*font-weight:\s*var\(--bold\)/,
-    "active segmented toggle uses --strong, --on-strong, matching border, and --bold weight",
+    /\.segmented\s+\.on\s*,\s*\.segmented\s+button\[aria-pressed="true"\]\s*\{[^}]*--container:\s*var\(--strong\)[^}]*color:\s*var\(--on-strong\)[^}]*border-color:\s*var\(--strong\)[^}]*font-weight:\s*var\(--bold\)/,
+    "active segmented toggle fills with --strong through its container, --on-strong, matching border, and --bold weight",
   );
   assert.match(
     css,
@@ -345,7 +345,7 @@ test("leaf views obey the unidirectional render.ts -> views -> ui/i18n/wire boun
   }
 });
 
-test(".nav top-level tab bar uses underline chrome with focus-visible and forced-colors support", () => {
+test(".nav top-level tab bar is M3 primary tabs: a rounded 3px accent indicator, tonal count badge, focus-visible and forced-colors support", () => {
   const css = readSrc("style.css");
   const navRule = css.match(/\.nav\s*\{[^}]*\}/)?.[0] ?? "";
   assert.match(navRule, /display:\s*flex/);
@@ -353,18 +353,90 @@ test(".nav top-level tab bar uses underline chrome with focus-visible and forced
   assert.match(navRule, /border-bottom:\s*var\(--border-width-regular,\s*1px\)\s+solid\s+var\(--line\)/);
   assert.doesNotMatch(navRule, /background:/, ".nav bar has no pill background fill");
   const buttonRule = css.match(/\.nav\s+button\s*\{[^}]*\}/)?.[0] ?? "";
-  assert.match(buttonRule, /border-bottom:\s*2px\s+solid\s+transparent/);
+  assert.match(buttonRule, /border:\s*0/, "tabs are text on the bar, not outlined buttons");
   assert.match(buttonRule, /min-height:\s*var\(--tap\)/);
   assert.match(buttonRule, /color:\s*var\(--muted\)/);
+  assert.match(css, /@media\s*\(pointer:\s*coarse\)\s*\{\s*\.nav\s+button\s*\{[^}]*min-height:\s*max\(44px,\s*var\(--tap\)\)/, "tabs grow to a 44px target on touch");
   const activeRule = css.match(/\.nav\s+button\[aria-current="page"\][^{]*\{[^}]*\}/)?.[0] ?? "";
   assert.match(activeRule, /color:\s*var\(--ink\)/);
   assert.match(activeRule, /font-weight:\s*var\(--bold\)/);
-  assert.match(activeRule, /border-bottom-color:\s*var\(--accent\)/);
+  assert.match(activeRule, /position:\s*relative/, "the active tab anchors its indicator");
+  const indicator = css.match(/\.nav\s+button\[aria-current="page"\]::after\s*,\s*\.nav\s+\.on::after\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(indicator, /position:\s*absolute/);
+  assert.match(indicator, /height:\s*3px/);
+  assert.match(indicator, /border-radius:\s*3px\s+3px\s+0\s+0/, "the indicator is rounded on top like M3's primary tab");
+  assert.match(indicator, /bottom:\s*0/);
+  assert.match(indicator, /background:\s*var\(--accent\)/);
   assert.doesNotMatch(css, /\.nav\s+\.on::before/, ".nav active state has no segmented checkmark");
+  const countRule = css.match(/\.nav\s+\.count\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(countRule, /border-radius:\s*var\(--border-radius-full,\s*999px\)/, "the count is a pill badge");
+  assert.match(countRule, /background:\s*var\(--surface-container\)/, "tonal, from the host's colors");
+  assert.match(countRule, /color:\s*inherit/);
   assert.match(
     css,
-    /@media\s*\(forced-colors:\s*active\)\s*\{\s*\.nav\s+button\[aria-current="page"\]\s*\{[^}]*border-bottom-color:\s*Highlight/,
-    "forced-colors active nav button keeps a visible Highlight underline",
+    /@media\s*\(forced-colors:\s*active\)\s*\{\s*\.nav\s+button\[aria-current="page"\]::after\s*,\s*\.nav\s+\.on::after\s*\{[^}]*background:\s*Highlight/,
+    "forced-colors active nav button keeps a visible Highlight indicator",
   );
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)\s*\{[^}]*\.nav\s+button[^}]*\}[^}]*\.nav\s+\.count\s*\{[^}]*border:[^}]*CanvasText/, "the count badge keeps an outline in forced colors");
   assert.match(css, /\.nav\s+button:focus-visible[^{]*\{|\.nav[^{]*:focus-visible|:focus-visible\s*\{[^}]*outline:/, "keyboard focus outline remains visible");
+});
+
+test("style.css is a Material Design 3 layer in pure CSS: tonal surfaces, state layers, cards, callouts and a four-tier button hierarchy", () => {
+  const css = readSrc("style.css");
+  const root = css.match(/:root\s*\{[^}]*\}/)?.[0] ?? "";
+  // Host colors stay primary: every M3 token is derived from them with color-mix, never a second palette or a gradient.
+  assert.match(root, /--surface-low:\s*color-mix\(in srgb,\s*var\(--ink\)\s*3%,\s*var\(--surface\)\)/);
+  assert.match(root, /--surface-container:\s*color-mix\(in srgb,\s*var\(--ink\)\s*5%,\s*var\(--surface\)\)/);
+  assert.match(root, /--surface-high:\s*color-mix\(in srgb,\s*var\(--ink\)\s*8%,\s*var\(--surface\)\)/);
+  assert.match(root, /--state-hover:\s*color-mix\(in srgb,\s*currentColor\s+8%,\s*transparent\)/);
+  assert.match(root, /--state-active:\s*color-mix\(in srgb,\s*currentColor\s+12%,\s*transparent\)/);
+  assert.match(root, /--color-background-primary/, "the host's background stays the surface");
+  assert.match(root, /--color-text-primary/, "the host's text color stays the ink");
+  assert.match(css, /--fallback-surface/, "the AA fallback palettes stay");
+  const card = css.match(/\.card\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(card, /background:\s*var\(--surface-low\)/);
+  assert.match(card, /border:\s*var\(--border-width-regular,\s*1px\)\s+solid\s+var\(--line\)/);
+  assert.match(card, /border-radius:\s*var\(--border-radius-lg,\s*12px\)/);
+  assert.match(card, /padding:\s*16px/);
+  assert.match(card, /margin-top:\s*12px/);
+  const callout = css.match(/\.callout\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(callout, /background:\s*var\(--tint\)/);
+  assert.match(callout, /color:\s*var\(--ink\)/);
+  assert.match(callout, /border-radius:\s*var\(--radius\)/);
+  assert.match(callout, /padding:\s*10px\s+12px/);
+  assert.match(callout, /margin:\s*10px\s+0/);
+  const button = css.match(/\nbutton\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(button, /border-radius:\s*var\(--border-radius-full,\s*999px\)/, "buttons are pills");
+  assert.match(button, /background:\s*var\(--container\)/, "a button fills with its container color");
+  assert.match(button, /min-height:\s*var\(--tap\)/);
+  assert.match(css, /button, textarea, input\[type="text"\]\s*\{[^}]*border:\s*var\(--border-width-regular,\s*1px\)\s+solid\s+var\(--edge\)/, "outlined buttons, textareas and text inputs share one crisp edge");
+  const hover = css.match(/button:hover:not\(:disabled\)\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(hover, /background:\s*color-mix\(in srgb,\s*currentColor\s+8%,\s*var\(--container\)\)/, "hover is a state layer mixed into the container, not a gradient");
+  const active = css.match(/button:active:not\(:disabled\)\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(active, /background:\s*color-mix\(in srgb,\s*currentColor\s+12%,\s*var\(--container\)\)/);
+  const primary = css.match(/\.primary\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(primary, /--container:\s*var\(--strong\)/);
+  assert.match(primary, /color:\s*var\(--on-strong\)/);
+  assert.match(primary, /border-color:\s*var\(--strong\)/);
+  assert.match(primary, /font-weight:\s*var\(--bold\)/);
+  const tonal = css.match(/\.tonal\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(tonal, /--container:\s*var\(--tint\)/);
+  assert.match(tonal, /color:\s*var\(--accent\)/);
+  assert.match(tonal, /border-color:\s*transparent/);
+  assert.match(css, /@media\s*\(forced-colors:\s*active\)\s*\{[^@]*?\.tonal[^}]*\{[^}]*border-color:\s*ButtonText/, "tonal buttons regain a border in forced colors");
+  const text = css.match(/\.text\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(text, /border-color:\s*transparent/);
+  assert.match(text, /padding:\s*4px\s+10px/, "text buttons keep minimal padding");
+  const chip = css.match(/\.chip\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(chip, /border-radius:\s*var\(--radius\)/, "chips are 8px, not pills");
+  assert.match(chip, /padding:\s*2px\s+10px/, "chips are compact");
+  assert.match(css, /\.segmented\s+button\s*\{[^}]*border-radius:\s*0/, "segmented buttons keep their joined shape");
+  assert.match(css, /\.nav\s+button\s*\{[^}]*border:\s*0/, "tabs keep their own shape");
+  assert.match(css, /\.link\s*\{[^}]*border:\s*0/, "links keep their own shape");
+  const input = css.match(/textarea, input\[type="text"\]\s*\{[^}]*\}/g) ?? [];
+  assert.ok(input.some((r) => /padding:\s*8px\s+10px/.test(r)), "text inputs share the textarea's padding");
+  assert.ok(input.some((r) => /width:\s*100%/.test(r)), "text inputs are full width");
+  assert.match(css, /input\[type="text"\]\s*\{[^}]*min-height:\s*var\(--tap\)/);
+  assert.match(css, /\.field-label\s+\+\s*textarea,\s*\.field-label\s+\+\s*input\s*\{[^}]*margin-top:\s*4px/);
+  assert.doesNotMatch(css, /--container:[^;]*gradient/, "containers are colors, never gradients");
 });

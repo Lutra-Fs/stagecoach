@@ -1622,3 +1622,113 @@ fn every_clipped_status_field_names_the_census_snapshot_as_its_recovery() {
     assert_eq!(census["todos"][0]["suggestion"]["reason"], long);
     assert_eq!(census["event_reviews"][0]["review"]["title"], long);
 }
+
+/// Open questions are entities of their own on `status`: clipped like the rows, recovered by
+/// the same census snapshot, and paid for out of the same row budget.
+#[test]
+fn open_questions_are_clipped_recovered_from_the_census_and_share_the_row_budget() {
+    let long = "q".repeat(500);
+    let question = json!({
+        "uid": "matter-1", "title": long, "next_step": long,
+        "question": {"id": "q1", "text": "You replied: is this step done?", "answers": ["wait", "keep_open"]},
+        "mail": {"key": "1@fixture", "folder": "Inbox", "sender": long, "subject": long}
+    });
+    let base = json!({
+        "inbox_total": 1, "needs_you": 1, "counts": {}, "decisions": {"open_questions": 1},
+        "folders": [], "todo_available": false,
+        "todos": [], "event_reviews": [], "unsure": [], "unjudgeable": [], "waiting": [], "pending_classification": [],
+        "pending": [], "last_run": null, "open_intents": []
+    });
+    let mut with_question = base.clone();
+    with_question["open_questions"] = json!([question.clone()]);
+    let out = wire("status", json!({}), with_question);
+    let v = serde_json::to_value(&out).unwrap();
+    assert_eq!(v["view"], "status", "{v}");
+    assert_eq!(v["decisions"]["open_questions"], 1);
+    assert_eq!(v["open_questions"].as_array().unwrap().len(), 1);
+    let q = &v["open_questions"][0];
+    assert_eq!(q["uid"], "matter-1");
+    for field in ["title", "next_step"] {
+        assert!(
+            q[field].as_str().is_some_and(|s| s.ends_with('…')),
+            "{field} must be clipped: {q}"
+        );
+    }
+    for field in ["subject", "sender"] {
+        assert!(
+            q["mail"][field].as_str().is_some_and(|s| s.ends_with('…')),
+            "mail.{field} must be clipped: {q}"
+        );
+    }
+    // The question itself is the stored prompt, whole: it is what the person answers.
+    assert_eq!(q["question"]["id"], "q1");
+    assert_eq!(q["question"]["text"], "You replied: is this step done?");
+    assert_eq!(q["question"]["answers"], json!(["wait", "keep_open"]));
+    // One shared census snapshot recovers every clipped field of the questions and the rows.
+    assert_eq!(q["next"]["tool"], "status", "{q}");
+    assert_eq!(v["truncated"], true, "{v}");
+    assert_eq!(q["next"]["args"], v["next"]["args"], "one shared snapshot");
+    let mut page = v["next"].as_object().unwrap().clone();
+    let mut text = String::new();
+    for _ in 0..10 {
+        let Some(output::Resolution::Output(p)) = output::resolve(
+            page["tool"].as_str().unwrap(),
+            &page["args"],
+            "wire-fixture",
+        )
+        .unwrap() else {
+            panic!("the snapshot must deliver output")
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["view"], "fragment");
+        text.push_str(v["value"].as_str().unwrap());
+        match v.get("next").and_then(Value::as_object) {
+            Some(n) => page = n.clone(),
+            None => break,
+        }
+    }
+    let census: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(census["open_questions"][0]["title"], long);
+    assert_eq!(census["open_questions"][0]["mail"]["subject"], long);
+    // Nothing is clipped, nothing is recovered: the row has no `next` and the page is whole.
+    let mut whole = base.clone();
+    whole["open_questions"] = json!([{ "uid": "matter-2", "title": "Invoice", "question": {"id": "q2", "text": "Done?", "answers": ["wait"]} }]);
+    let v = serde_json::to_value(wire("status", json!({}), whole)).unwrap();
+    assert_eq!(v["open_questions"][0]["title"], "Invoice");
+    assert!(v["open_questions"][0].get("next").is_none());
+    assert_eq!(v["truncated"], false, "{v}");
+    // The questions share the row budget: what they take, the mail rows leave, and the whole
+    // view still fits its status budget on one page.
+    let rows = |n: usize| {
+        json!((1..=n).map(|i| json!({
+        "envelope": {"key": format!("{i}@fixture"), "at": {"folder": "Inbox", "id": i.to_string()}, "from_name": "Sender", "from_addr": "sender@example.test", "subject": "s".repeat(400), "date": "", "seen": true, "flagged": false, "has_attachment": false},
+        "reason": "r".repeat(300)
+    })).collect::<Vec<_>>())
+    };
+    let mut asked = base.clone();
+    asked["counts"] = json!({"todos": 60});
+    asked["decisions"] = json!({"todos": 60, "open_questions": 10});
+    asked["todos"] = rows(60);
+    asked["open_questions"] = json!((0..10).map(|i| json!({
+        "uid": format!("matter-{i}"), "title": long, "question": {"id": format!("q{i}"), "text": "Done?", "answers": ["wait"]}
+    })).collect::<Vec<_>>());
+    let with = serde_json::to_value(wire("status", json!({}), asked.clone())).unwrap();
+    asked["open_questions"] = json!([]);
+    let without = serde_json::to_value(wire("status", json!({}), asked)).unwrap();
+    assert_eq!(with["view"], "status", "{}", with["view"]);
+    let shown_with = with["groups"]["todos"]["items"].as_array().unwrap().len();
+    let shown_without = without["groups"]["todos"]["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(
+        shown_with < shown_without,
+        "{shown_with} rows beside the questions vs {shown_without} without"
+    );
+    assert_eq!(with["open_questions"].as_array().unwrap().len(), 10);
+    assert_eq!(
+        with["groups"]["todos"]["total"], 60,
+        "what did not fit continues"
+    );
+    assert_eq!(with["groups"]["todos"]["next"]["tool"], "status");
+}

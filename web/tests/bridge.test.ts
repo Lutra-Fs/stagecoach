@@ -702,3 +702,126 @@ test("mount() host context changes stay on navigated views and keep BroadcastCha
     globalThis.BroadcastChannel = origBroadcastChannel;
   }
 });
+
+test("every fullscreen surface tells the model what is in view, once per change, and never a body or a token", async () => {
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div class="notices"><p id="status" class="notice" role="status" aria-live="polite" aria-atomic="true"></p><p id="alert" class="notice warning" role="alert" aria-live="assertive" aria-atomic="true"></p><p id="live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p></div><main id="app"></main></body></html>');
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document });
+  const root = document.getElementById("app")!;
+  const sent: any[] = [];
+  dom.window.postMessage = (message: any) => { sent.push(message); };
+  const receive = (data: any) => dom.window.dispatchEvent(new dom.window.MessageEvent("message", { data, source: dom.window }));
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+  const app = mount(root);
+  const contexts: any[] = [];
+  const toolCalls: any[] = [];
+  // Context updates go through the real bridge (so the wire shape is checked) and are answered at once.
+  const realUpdate = app.updateModelContext.bind(app);
+  app.updateModelContext = (p) => {
+    contexts.push(JSON.parse(p.content[0].text));
+    const request = realUpdate(p);
+    receive({ jsonrpc: "2.0", id: sent.at(-1).id, result: {} });
+    return request;
+  };
+  app.callServerTool = async (p) => {
+    toolCalls.push(p);
+    const a = p.arguments;
+    const data =
+      p.name === "status" ? f.deckFixture
+      : p.name === "agenda" ? { ...(a.view === "week" ? f.weekFixture : f.matterFixture), date: a.date ?? f.matterFixture.date }
+      : p.name === "changes" ? (a.pending_id ? { ...f.pendingFixture, card_token: "secret-token", body: "secret body" } : a.set_id ? { ...f.moveFixture, set_id: a.set_id } : f.recentFixture)
+      : p.name === "read" ? f.readFixture
+      : p.name === "act" ? { incomplete: false, changes: f.page([]) }
+      : {};
+    return { structuredContent: structuredClone(data), _meta: { card_tokens: { "pending-1": "secret-token" } } };
+  };
+  const key = (k: string) => root.querySelector<HTMLButtonElement>(`[data-focus-key="${k}"]`)!;
+  const click = async (k: string) => { const b = key(k); assert.ok(b, `no control ${k}: ${[...root.querySelectorAll("button")].map((x) => x.textContent).join(" | ")}`); b.click(); await tick(); await tick(); };
+  const last = () => contexts.at(-1);
+  try {
+    receive({
+      jsonrpc: "2.0",
+      id: sent[0].id,
+      result: {
+        protocolVersion: "2026-01-26",
+        hostContext: { locale: "en", displayMode: "fullscreen", availableDisplayModes: ["inline", "fullscreen"] },
+        hostCapabilities: {},
+        hostInfo: { name: "test", version: "1" },
+      },
+    });
+    await tick();
+
+    // Decisions, deck: the surface, its mode, and the mail in focus as id, folder and subject.
+    receive({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: structuredClone(f.deckFixture) } });
+    await tick();
+    assert.deepEqual(last(), { view: "decisions", mode: "deck", selected_mail: [{ id: "<msg-1@example.test>", folder: "INBOX", subject: "A quick decision on Friday" }] });
+    assert.equal(contexts.length, 1);
+    // A locale or theme redraw of the same view says nothing: the context did not change.
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "zh-CN" } });
+    await tick();
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { theme: "dark" } });
+    await tick();
+    assert.equal(contexts.length, 1, "a redraw of the same context is not news");
+    receive({ jsonrpc: "2.0", method: "ui/notifications/host-context-changed", params: { locale: "en" } });
+    await tick();
+    // Switching to the list changes the mode: said once.
+    await click("mail:mode:list");
+    assert.deepEqual(last(), { view: "decisions", mode: "list", selected_mail: [] });
+    assert.equal(contexts.length, 2);
+
+    // Agenda: the day or week in view, what on it is overdue or asks something (uids only), and no mail selected.
+    await click("nav:agenda");
+    assert.deepEqual(last(), { view: "agenda", date: "2026-11-16", range: "day", overdue_count: 0, open_questions: ["matter-1"], selected_mail: [] });
+    // The day stepper asks for the calendar's own next day, in UTC, and the model hears the new date.
+    await click("agenda:day:next");
+    assert.deepEqual(toolCalls.at(-1), { name: "agenda", arguments: { date: "2026-11-17", view: "day" } });
+    assert.deepEqual(last(), { view: "agenda", date: "2026-11-17", range: "day", overdue_count: 0, open_questions: ["matter-1"], selected_mail: [] });
+    await click("agenda:day:today");
+    assert.deepEqual(toolCalls.at(-1), { name: "agenda", arguments: { view: "day" } });
+    await click("agenda:view:week");
+    assert.deepEqual(last(), { view: "agenda", date: "2026-11-16", range: "week", overdue_count: 0, open_questions: [], selected_mail: [] }, "the week fixture has no to-dos: nothing on it asks anything");
+
+    // Activity: the recent sets, with nothing selected; a set or an item names its identity, never its token or body.
+    await click("nav:activity");
+    assert.deepEqual(toolCalls.at(-1), { name: "changes", arguments: {} });
+    assert.deepEqual(last(), { view: "activity", selected_mail: [] });
+    const reviewButtons = [...root.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === "Review");
+    assert.ok(reviewButtons.length >= 2);
+    reviewButtons[0].click(); // the pending confirmation
+    await tick(); await tick();
+    assert.deepEqual(toolCalls.at(-1), { name: "changes", arguments: { set_id: "draft-1", pending_id: "pending-1" } });
+    assert.deepEqual(last(), { view: "changes", set_id: "draft-1", pending_id: "pending-1", selected_mail: [] });
+    assert.ok(!JSON.stringify(last()).includes("secret"), "the card token and body stay on the card");
+    // Edit opens three text controls; typing into them is never reported to the model either.
+    const edit = [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Edit")!;
+    assert.ok(edit, "the pending item can be edited");
+    edit.click();
+    await tick();
+    assert.equal(root.querySelectorAll("input, textarea").length, 3);
+    assert.equal(contexts.filter((c) => c.view === "changes").length, 1, "editing changes nothing the model is told");
+    // Back from the item returns to a fresh Activity.
+    await click("changes:back");
+    assert.deepEqual(toolCalls.at(-1), { name: "changes", arguments: {} });
+    assert.deepEqual(last(), { view: "activity", selected_mail: [] });
+    const setReview = [...root.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent === "Review").at(-1)!;
+    setReview.click();
+    await tick(); await tick();
+    assert.deepEqual(toolCalls.at(-1), { name: "changes", arguments: { set_id: "matters-01jd3z" } });
+    assert.deepEqual(last(), { view: "changes", set_id: "matters-01jd3z", selected_mail: [] }, "an absent pending_id is left out");
+    await click("changes:back");
+    assert.deepEqual(last(), { view: "activity", selected_mail: [] });
+    // Decisions again: the deck's focus is news once more, since the context changed since.
+    await click("nav:decisions");
+    assert.deepEqual(last(), { view: "decisions", mode: "deck", selected_mail: [{ id: "<msg-1@example.test>", folder: "INBOX", subject: "A quick decision on Friday" }] });
+
+    for (const raw of contexts) {
+      assert.equal(/"(?:body|body_text|card_token|card_tokens|token)"/i.test(JSON.stringify(raw)), false, `leaked private field in context: ${JSON.stringify(raw)}`);
+      assert.equal(JSON.stringify(raw).includes("secret"), false, `a secret value reached the model: ${JSON.stringify(raw)}`);
+    }
+    // Every context update went through the standard Apps request shape.
+    const updates = sent.filter((m) => m.method === "ui/update-model-context");
+    assert.equal(updates.length, contexts.length);
+    for (const u of updates) McpUiUpdateModelContextRequestSchema.parse(u);
+  } finally {
+    app.close();
+  }
+});

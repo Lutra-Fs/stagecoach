@@ -1,13 +1,16 @@
-import { items, View, Notice, text, reviewLabel, reviewRequest, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
-import { questionText, type Key } from "./i18n";
+import { items, View, Notice, text, tellModel, reviewLabel, reviewRequest, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
+import { questionText, answerLabels, offered } from "./i18n";
 import type { MatterQuestion, AgendaEvent, AgendaTodo, EventReview, LinkedMail } from "./wire";
-const answerLabels = { wait:"Move to waiting", keep_open:"Keep open", cancel:"Not doing it", restore:"Restore to-do" } satisfies Record<MatterQuestion["answers"][number], Key>;
 type Todo = AgendaTodo & { done?: string };
 /** The answers a card can offer for a question. */
-const offered = (q: MatterQuestion) => q.answers.filter((a) => Object.hasOwn(answerLabels, a));
 const HOUR = 3600000;
 /** The shortest free gap worth a line: the server already dropped anything shorter. */
 const FREE_GAP = 30 * 60_000;
+/** `YYYY-MM-DD` moved by whole days, in UTC: the calendar's own date, whatever zone the browser is in. */
+export const shiftDate = (iso: string, days: number): string => {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+};
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
 export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigator, opts?: NavOptions) {
   const draw = (focusKey?: string, statusMsg?: string) => {
@@ -30,9 +33,10 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
       const r = v.add(root, "article", "", "row");
       v.add(r, "time", allDay(e) ? t("All day") : `${clock(e.start)}–${clock(e.end)}`);
       const main = v.add(r, "div", "", "grow");
-      v.add(main, "span", e.title, "subject");
-      const meta = [e.place, calendars ? e.calendar : ""].filter(Boolean).join(" · ");
-      if (meta) v.add(main, "p", meta, "meta");
+      const head = v.add(main, "div", "", "card-head");
+      v.add(head, "span", e.title, "subject");
+      if (calendars && e.calendar) v.add(head, "span", e.calendar, "tag");
+      if (e.place) v.add(main, "p", e.place, "meta");
     };
     // To-dos are their own list: never busy time, so never mixed into the day's events.
     // Later pages can hold earlier rows, so the order is made here: overdue, by deadline, then undated.
@@ -40,24 +44,34 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
     const todos = items<Todo>(data.todos).sort((a, b) =>
       Number(b.overdue) - Number(a.overdue) || (at(a) === at(b) ? 0 : at(a) - at(b)) || String(a.title).localeCompare(String(b.title)));
     const lists = new Set(todos.map((d) => d.calendar).filter(Boolean)).size > 1;
+    // The model knows which day or week is in view and what on it asks something: identities, never texts.
+    if (v.full)
+      void tellModel(v, {
+        view: "agenda", date: data.date, range: week ? "week" : "day",
+        overdue_count: todos.filter((d) => d.overdue).length,
+        open_questions: todos.flatMap((d) => (d.matter?.question ? [d.matter.uid] : [])),
+        selected_mail: [],
+      });
     // Deadlines are the calendar zone's, like the events. A date-only one arrives as that zone's midnight.
     const deadline = (s: string) => {
       const date = new Date(`${day(s)}T12:00:00Z`).toLocaleDateString(v.locale, { month: "short", day: "numeric", timeZone: "UTC" });
       const time = s.length <= 10 ? "" : new Date(s).toLocaleTimeString(v.locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: zone });
       return time && time !== "00:00" ? `${date} ${time}` : date;
     };
+    /** The agenda as it stands now: the way back from a receipt or confirmation reached from here. */
+    const again = (focusKey?: string) => async () => nav.show(await v.call("agenda", { date: data.date, view: week ? "week" : "day" }), { focusKey });
     /** A question with its answers as buttons; answering refreshes the agenda it belongs to. */
     const ask = (v: View, parent: HTMLElement, d: Todo, q: MatterQuestion) => {
       const matter = d.matter!;
       v.add(parent, "p", questionText(q.text, t));
       for (const answer of offered(q)) {
+        const key = `agenda:answer:${matter.uid}:${answer}`;
         v.button(parent, t(answerLabels[answer]), async () => {
           const result = await v.call("act", { action:"answer_matter", uid:matter.uid, question_id:q.id, answer });
-          if (result.incomplete || result.memory_pending) return nav.show(result);
+          if (result.incomplete || result.memory_pending) return nav.show(result, { back: again(key) });
           v.failure(result);
-          const fresh = await v.call("agenda", { date:data.date, view:week ? "week" : "day" });
-          nav.show(fresh, { status: t("Answer recorded.") });
-        });
+          nav.show(await v.call("agenda", { date:data.date, view:week ? "week" : "day" }), { status: t("Answer recorded.") });
+        }, "", key);
       }
     };
     // Event candidates from mail wait here: open the mail, or settle it in the conversation.
@@ -90,10 +104,14 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
     };
     const todo = (d: Todo) => {
       const r = v.add(root, "article", "", "row"), main = v.add(r, "div", "", "grow");
-      v.add(main, "span", d.title, "subject");
+      const head = v.add(main, "div", "", "card-head");
+      v.add(head, "span", d.title, "subject");
+      if (lists && d.calendar) v.add(head, "span", d.calendar, "tag");
       const due = d.due ? t(d.overdue ? "Overdue since {0}" : "Due {0}", deadline(d.due)) : "";
-      const meta = [due, lists ? d.calendar : ""].filter(Boolean).join(" · ");
-      if (meta) v.add(main, "p", meta, d.overdue ? "meta warning" : "meta");
+      if (due) {
+        const tags = v.add(main, "div", "", "tags");
+        v.add(tags, "span", due, d.overdue ? "tag warn" : "tag");
+      }
       if (d.matter && v.full && !d.done) {
         const matter = d.matter;
         if (matter.next_step) v.add(main, "p", matter.next_step);
@@ -128,10 +146,10 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
       v.button(r, t("Done"), async () => {
         const x = await v.call("act", { action: "complete_todo", calendar: d.calendar, id: d.id, expected_revision: d.revision });
         // Done only when the server says this change was executed; anything else (a confirmation to give, an
-        // unverified outcome) is shown as the change set it is.
+        // unverified outcome) is shown as the change set it is, with the way back to this agenda.
         const c = items(x.calendar)[0];
         if (x.incomplete || c?.state !== "executed") {
-          nav.show(x);
+          nav.show(x, { back: again(todoKey) });
           return v.failure(x);
         }
         d.done = c.set_id ?? x.set_id;
@@ -156,21 +174,38 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
       events.slice(0, 4).forEach(row);
       if (events.length > 4) v.add(root, "p", t("{0} more", events.length - 4), "meta");
       const late = todos.filter((d) => d.overdue).length;
-      if (todos.length)
-        v.add(root, "p", [t("{0} to-dos", data.todos?.total ?? todos.length), late ? t("{0} overdue", late) : ""].filter(Boolean).join(" · "), late ? "meta warning" : "meta");
+      if (todos.length) {
+        const tags = v.add(root, "div", "", "tags");
+        v.add(tags, "span", t("{0} to-dos", data.todos?.total ?? todos.length), "tag");
+        if (late) v.add(tags, "span", t("{0} overdue", late), "tag warn");
+      }
       unreadable();
       // A question with one or two answers is answered where it stands; anything else opens.
       const top = todos.find((d) => !d.done && d.matter?.question && offered(d.matter.question).length > 0 && offered(d.matter.question).length <= 2);
       if (!top) return void v.expand(v.actions(), draw);
-      v.add(root, "p", [top.title, top.matter!.next_step].filter(Boolean).join(" · "), "meta");
+      v.add(root, "p", top.title, "subject");
+      if (top.matter!.next_step) v.add(root, "p", top.matter!.next_step, "meta");
       return ask(v, root, top, top.matter!.question!);
     }
-    if (data.week_available) {
+    // Day or week, and in a day the step to the day before, today or the day after: the calendar's own dates.
+    const date = data.date;
+    const step = !week && typeof date === "string";
+    if (data.week_available || step) {
       const bar = v.actions();
-      bar.classList.add("segmented");
-      for (const [label, view, on] of [[t("Day"), "day", !week], [t("Week"), "week", week]] as const)
-        v.button(bar, label, async () => nav.show(await v.call("agenda", { date: data.date, view })), on ? "on" : "", `agenda:view:${view}`)
-          .setAttribute("aria-pressed", String(on));
+      if (data.week_available) {
+        const modes = v.add(bar, "div", "", "segmented");
+        for (const [label, view, on] of [[t("Day"), "day", !week], [t("Week"), "week", week]] as const)
+          v.button(modes, label, async () => nav.show(await v.call("agenda", { date: data.date, view })), on ? "on" : "", `agenda:view:${view}`)
+            .setAttribute("aria-pressed", String(on));
+      }
+      if (step) {
+        const stepper = v.add(bar, "div", "", "segmented apart");
+        stepper.setAttribute("role", "group");
+        stepper.setAttribute("aria-label", title(date));
+        v.button(stepper, "←", async () => nav.show(await v.call("agenda", { date: shiftDate(date, -1), view: "day" })), "", "agenda:day:prev", t("Previous day"));
+        v.button(stepper, t("Today"), async () => nav.show(await v.call("agenda", { view: "day" })), "", "agenda:day:today");
+        v.button(stepper, "→", async () => nav.show(await v.call("agenda", { date: shiftDate(date, 1), view: "day" })), "", "agenda:day:next", t("Next day"));
+      }
     }
     if (!week) {
       v.heading(title(data.date));
@@ -178,7 +213,11 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
       const free = (until: number) => {
         while (gaps.length && stamp(gaps[0].start) <= until) {
           const g = gaps.shift()!;
-          if (stamp(g.end) - stamp(g.start) >= FREE_GAP) v.add(root, "p", `${clock(g.start)} · ${t("Free until {0}", clock(g.end))}`, "free meta");
+          if (stamp(g.end) - stamp(g.start) >= FREE_GAP) {
+            const gap = v.add(root, "div", "", "free");
+            v.add(gap, "time", clock(g.start));
+            v.add(gap, "span", t("Free until {0}", clock(g.end)), "meta");
+          }
         }
       };
       for (const e of events) { if (!allDay(e)) free(stamp(e.start)); row(e); }

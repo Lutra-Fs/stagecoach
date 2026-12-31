@@ -116,11 +116,18 @@ async fn modern_discovery_cache_headers_stateless_and_errors_are_tool_results() 
     assert_eq!(a["result"]["cacheScope"], "public");
     assert_eq!(a["result"]["ttlMs"], 3600000);
     let r = modern(&url, "resources/list", json!({}), json!({}), "owner").await;
-    assert!(r["result"]["resources"]
-        .as_array()
-        .unwrap()
+    let resources = r["result"]["resources"].as_array().unwrap();
+    let card = resources
         .iter()
-        .any(|entry| entry["uri"] == stagecoach_mcp::registry::CARD_URI));
+        .find(|entry| entry["uri"] == stagecoach_mcp::registry::CARD_URI)
+        .unwrap();
+    // MCP Apps 2026-01-26 resource metadata: no origin to connect to or load from (the card's
+    // own CSP says the same), and a border wherever the host draws one.
+    assert_eq!(card["mimeType"], stagecoach_mcp::registry::APP_MIME);
+    assert_eq!(
+        card["_meta"]["ui"],
+        json!({"csp": {"connectDomains": [], "resourceDomains": []}, "prefersBorder": true})
+    );
     let r = modern(
         &url,
         "tools/call",

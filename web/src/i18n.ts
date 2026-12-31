@@ -1,5 +1,6 @@
 // Every string a person can read. Keys are the English text; `{0}` is a placeholder.
 // `Key` makes an untranslated string a compile error.
+import type { MatterQuestion } from "./wire";
 const questions = {
   "The to-do was deleted: not doing it, or deleted by mistake?": "这条待办已删除。是不再处理，还是误删了？",
   "You replied: is this step done?": "你已回复邮件。这一步完成了吗？",
@@ -117,7 +118,16 @@ const zh = {
   Views: "视图",
   Decisions: "待处理",
   Agenda: "日程",
+  Activity: "动态",
   "View agenda": "查看日程",
+  "View activity": "查看动态",
+  "Open questions": "待回复问题",
+  "Move…": "移至…",
+  Previous: "上一封",
+  "Previous day": "前一天",
+  Today: "今天",
+  "Next day": "后一天",
+  Subject: "主题",
   "All day": "全天",
   "Free until {0}": "空闲至 {0}",
   "Nothing scheduled": "没有安排",
@@ -198,3 +208,13 @@ export const keys = Object.keys(zh) as Key[];
 export function questionText(text: string, t: T): string {
   return Object.hasOwn(questions, text) ? t(text as keyof typeof questions) : text;
 }
+/** The answers a card can offer for a matter question, each in the person's words. */
+export const answerLabels = {
+  wait: "Move to waiting",
+  keep_open: "Keep open",
+  cancel: "Not doing it",
+  restore: "Restore to-do",
+} satisfies Record<MatterQuestion["answers"][number], Key>;
+/** Of the answers a question takes, the ones the card has words for. */
+export const offered = (q: MatterQuestion): MatterQuestion["answers"][number][] =>
+  q.answers.filter((a) => Object.hasOwn(answerLabels, a));

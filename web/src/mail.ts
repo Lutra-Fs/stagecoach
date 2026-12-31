@@ -1,5 +1,5 @@
-import { View, Notice, text, items, more, disableControl, reviewLabel, reviewRequest, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
-import type { Key, T } from "./i18n";
+import { View, Notice, text, items, more, tellModel, disableControl, reviewLabel, reviewRequest, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
+import { questionText, answerLabels, offered, type Key, type T } from "./i18n";
 
 interface Group {
   field: string;
@@ -49,9 +49,11 @@ function folderChips(
   folders: readonly string[],
   onMove: (folder: string) => Promise<void> | void,
   labelledBy?: string,
+  id?: string,
 ): HTMLButtonElement[] {
   const group = v.add(parent, "div", "", "chips");
   group.setAttribute("role", "group");
+  if (id) group.id = id;
   if (labelledBy) group.setAttribute("aria-labelledby", labelledBy);
   else group.setAttribute("aria-label", v.t("Move to"));
   return folders.map((f) => v.button(group, f, () => onMove(f), "chip", undefined, v.t("Move to {0}", f)));
@@ -59,10 +61,11 @@ function folderChips(
 
 /**
  * Mail that needs the person (status), a search result, or one opened mail (read).
- * Full screen, a status is a triage deck: one mail at a time, what its verdict recommends as
- * the way forward, and a list for whoever wants the whole picture. `onBack` is where an
- * opened mail returns to (the agenda it was opened from); acting on it keeps that way back.
- * `asList` opens on the whole list instead of the deck, for whoever chose it.
+ * Full screen, a status is a triage deck: one mail at a time on its own card, what its verdict
+ * recommends as the way forward, and a list for whoever wants the whole picture; the open
+ * matter questions are answered where they stand. `onBack` is where an opened mail returns to
+ * (the agenda it was opened from); acting on it keeps that way back. `asList` opens on the whole
+ * list instead of the deck, for whoever chose it.
  */
 export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigator, opts?: NavOptions) {
   const onBack = opts?.back, initialFocus = opts?.focusKey, initialStatus = opts?.status;
@@ -87,30 +90,35 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
   let mode: "deck" | "list" = opts?.asList ? "list" : "deck";
   /** The focused mail's body, once asked for. */
   let preview: Data | undefined;
+  /** The folder drawer of the focused mail: open on request, closed again on the next mail. */
+  let moveOpen = false, drawerFor: string | undefined;
   let context = Promise.resolve<unknown>(undefined);
   const rows = () => groups.flatMap((g) => g.rows);
   const focused = (): Data | undefined => (mode === "deck" ? queue()[at] : undefined);
   const targets = (): Data[] =>
     reading ? [reading.untrusted_mail.headers] : focused() ? [focused()!] : rows().filter((r) => selected.has(r.key));
+  /** The mail in front of the person: the one open, the one in focus, or the rows selected in the list. */
+  const inView = (): Data[] =>
+    reading ? [reading.untrusted_mail.headers]
+    : status && mode === "deck" ? (focused() ? [focused()!] : [])
+    : rows().filter((r) => selected.has(r.key));
   const tell = (v: View) => {
-    if (v.stale) return;
-    const chosen = targets().map((e) => ({ id: e.key, folder: e.folder, subject: e.subject }));
-    context = context.catch(() => {}).then(() => bridge.updateModelContext({ content: text(JSON.stringify({ selected_mail: chosen })) }));
+    // One request at a time, in order: a reply is asked for only once the model knows what it is about.
+    const payload = {
+      view: reading ? "reading" : status ? "decisions" : "search",
+      ...(status && !reading ? { mode } : {}),
+      selected_mail: inView().map((e) => ({ id: e.key, folder: e.folder, subject: e.subject })),
+    };
+    context = context.catch(() => {}).then(() => tellModel(v, payload));
     context.catch(() => {});
   };
-  /** The deck tells the model which mail is in focus, once per mail: a redraw is not a new focus. */
-  let told: string | undefined;
-  const tellFocus = (v: View) => {
-    const key = focused()?.key;
-    if (key === told) return;
-    told = key;
-    tell(v);
-  };
-  /** The decisions in one calm line: what waits, never how much is left of a pile. */
-  const summary = (v: View): string | undefined => {
+  /** What waits for the person as breathable M3 tags, never a wall of middle dots. */
+  const renderSummary = (v: View) => {
     const parts = DECISIONS.filter(([name]) => (data.decisions?.[name] ?? 0) > 0)
       .map(([name, many, one]) => v.t(data.decisions[name] === 1 && one ? one : many, data.decisions[name]));
-    return parts.length ? parts.join(" · ") : undefined;
+    if (!parts.length) return;
+    const bar = v.add(root, "div", "", "tags");
+    for (const label of parts) v.add(bar, "span", label, "tag");
   };
   /** Take acted-on mail out of its group; the deck keeps it for the undo of that one action. */
   const drop = (gone: Set<string>) => {
@@ -127,6 +135,8 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
     for (const { group, rows: back } of removed) group.rows = back;
     removed = [];
   };
+  /** Back from a confirmation or a receipt reached from here: a fresh status, so what was just confirmed is gone. */
+  const backToDecisions = (v: View) => async () => nav.show(await v.call("status", {}), { asList: mode === "list" });
 
   const draw = (focusKey?: string, statusMsg?: string) => {
     const v = new View(root, bridge, data, focusKey, statusMsg);
@@ -177,7 +187,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       : undefined;
     preview = undefined;
     draw(mode === "deck" && !reading ? (queue()[at] ? "mail:primary" : "mail:start-over") : moved ? "mail:undo" : undefined);
-    if (mode === "list") tell(v); // the deck reports its new focus as it redraws
+    // the deck and the list report what is in front of the person as they redraw
     if (r.incomplete || (!done.length && skipped))
       throw new Notice(r.incomplete ? unfinished(t) : t("{0} skipped", skipped));
     v.failure(r);
@@ -223,20 +233,29 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
     if (!preview?.untrusted_mail) throw Error("Missing mail");
     draw();
   };
+  /** A matter question is answered where it stands; the status reloads so the question is gone, and a receipt opens on its own with the way back. */
+  const answer = async (v: View, q: Data, choice: string) => {
+    const t = v.t;
+    const result = await v.call("act", { action: "answer_matter", uid: q.uid, question_id: q.question.id, answer: choice });
+    if (result.incomplete || result.memory_pending) return nav.show(result, { back: backToDecisions(v) });
+    v.failure(result);
+    nav.show(await v.call("status", {}), { asList: mode === "list", status: t("Answer recorded.") });
+  };
 
   const compact = (v: View) => {
     const t = v.t;
     if (reading) {
       const m = reading.untrusted_mail;
       v.heading(m.headers.subject);
-      v.add(root, "p", `${m.headers.from_name || m.headers.from_addr} · ${v.when(m.headers.date)}`, "meta");
+      const head = v.add(root, "div", "", "card-head");
+      v.add(head, "span", m.headers.from_name || m.headers.from_addr, "meta");
+      v.add(head, "span", v.when(m.headers.date), "date");
       v.add(root, "p", m.body_text, "clamp");
     } else {
       const all = queue(), need = typeof data.needs_you === "number" ? data.needs_you : all.length;
       // What needs the person, never the size of the Inbox.
       v.heading(need ? t("Needs you") : t("Nothing needs you"), need ? String(need) : "");
-      const line = summary(v);
-      if (line) v.add(root, "p", line, "meta");
+      renderSummary(v);
       if (moved) v.add(root, "p", moved.text, "meta"); // its undo is one Open away
       // One mail and what its verdict recommends: the whole decision in two buttons.
       const top = status ? all.find((r) => actionable(r, data)) : undefined;
@@ -246,7 +265,9 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
         v.add(main, "p", top.from_name || top.from_addr, "meta");
         const plan = suggested(top.suggestion, t);
         v.add(root, "p", t("Suggested: {0}", plan.label), "meta");
-        v.button(v.actions(), plan.label, () => accept(v, top, plan.args(top)), "primary");
+        const bar = v.actions();
+        v.button(bar, plan.label, () => accept(v, top, plan.args(top)), "primary");
+        return void v.expand(bar, draw, "tonal");
       } else {
         for (const r of all.slice(0, 4)) {
           const row = v.add(root, "article", "", "row");
@@ -260,6 +281,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
     v.expand(v.actions(), draw);
   };
 
+  /** Prepared sends and event changes wait here; reviewing one opens it with the way back to a fresh status. */
   const renderPending = (v: View) => {
     const t = v.t, waiting = items(data.pending);
     for (const [i, p] of waiting.entries()) {
@@ -267,75 +289,134 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       v.add(main, "span", t("Waiting for your confirmation"), "subject");
       const expiry = p.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((p.expires_at * 1000 - Date.now()) / 60000))) : "";
       if (expiry) v.add(main, "p", expiry, "meta");
-      v.button(row, t("Review"), async () => nav.show(await v.call("changes", { set_id: p.set_id, pending_id: p.pending_id })), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
+      v.button(row, t("Review"), async () => nav.show(await v.call("changes", { set_id: p.set_id, pending_id: p.pending_id }), { back: backToDecisions(v) }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
+    }
+  };
+  /** Open matter questions, each on its own card with the mail it is about and the answers it takes. */
+  const renderQuestions = (v: View) => {
+    const t = v.t, open = items<Data>(data.open_questions);
+    if (!open.length) return;
+    v.add(root, "h2", t("Open questions")).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(data.decisions?.open_questions ?? open.length) }));
+    for (const q of open) {
+      const card = v.add(root, "article", "", "card");
+      const head = v.add(card, "div", "", "card-head");
+      if (q.title) v.add(head, "span", q.title, "subject");
+      const m = q.mail;
+      // Avoid repeating the matter title when the linked mail shares it: show sender alone, or subject when distinct.
+      const linkLabel = m ? (m.subject && m.subject !== q.title ? m.subject : m.sender || m.subject || "") : "";
+      if (m?.folder && linkLabel) {
+        const openKey = `mail:question-mail:${q.uid}`;
+        v.button(head, linkLabel, async () => {
+          lastOpenedKey = openKey;
+          reading = await v.call("read", { key: m.key, folder: m.folder });
+          if (!reading?.untrusted_mail) { reading = undefined; throw Error("Missing mail"); }
+          draw();
+        }, "text", openKey);
+      } else if (linkLabel) v.add(head, "span", linkLabel, "meta");
+      if (q.next_step) v.add(card, "p", q.next_step, "sub");
+      v.add(card, "p", questionText(q.question.text, t), "callout");
+      const bar = v.actions(card);
+      for (const choice of offered(q.question))
+        v.button(bar, t(answerLabels[choice]), () => answer(v, q, choice), "tonal", `mail:answer:${q.uid}:${choice}`);
     }
   };
 
-  /** The triage deck: one mail at a time. No running total: the summary says what waits, the rest is this mail. */
+  /** The triage deck: one mail at a time on its card. No running total: the summary says what waits, the rest is this mail. */
   const deck = (v: View) => {
     const t = v.t, all = queue(), item = all[at];
+    if (item?.key !== drawerFor) { moveOpen = false; drawerFor = item?.key; }
     v.heading(t("Needs you"));
-    const line = summary(v);
-    if (line) v.add(root, "p", line, "meta");
+    renderSummary(v);
     const bar = v.actions();
     bar.classList.add("segmented");
     for (const [label, value, on] of [[t("One at a time"), "deck", mode === "deck"], [t("List"), "list", mode === "list"]] as const)
       v.button(bar, label, () => { mode = value; draw(); }, on ? "on" : "", `mail:mode:${value}`).setAttribute("aria-pressed", String(on));
-    // A prepared send or event change is brief: its way in stays in sight.
+    // A prepared send or an event change is brief: its way in stays in sight; a question is answered here.
     renderPending(v);
+    renderQuestions(v);
     if (!item) {
       v.add(root, "p", t(at ? "Nothing left to review" : "Nothing needs you"), "meta");
       if (at) v.button(v.actions(), t("Start over"), () => { at = 0; draw("mail:primary"); }, "", "mail:start-over");
-      else v.button(v.actions(), t("View agenda"), () => nav.switchTo("agenda", v), "", "mail:view-agenda");
-      return;
+      else {
+        const away = v.actions();
+        v.button(away, t("View agenda"), () => nav.switchTo("agenda", v), "tonal", "mail:view-agenda");
+        v.button(away, t("View activity"), () => nav.switchTo("activity", v), "tonal", "mail:view-activity");
+      }
+      return tell(v);
     }
     const group = deckGroups().find((g) => g.rows.includes(item))!;
-    const section = v.add(root, "section");
-    if (group.label) v.add(section, "p", t(group.label), "meta");
-    const row = v.add(section, "article", "", "row"), main = v.add(row, "div", "", "grow");
-    v.add(main, "span", item.subject, "subject");
-    v.add(main, "p", [item.from_name || item.from_addr, v.when(item.date)].filter(Boolean).join(" · "), "meta");
     const review = item.review as Review | undefined;
-    if (review)
-      v.add(section, "p", [reviewLabel(review.reason, t), review.title, v.when(review.start), review.more ? t("{0} more", review.more) : ""].filter(Boolean).join(" · "), "meta");
-    else if (item.reason) v.add(section, "p", item.reason, "prose");
+    const s = actionable(item, data);
+    const plan = s ? suggested(s, t) : undefined;
+    // What the mail is, on a card of its own: title + date on top, sender + category tag below, zero middle-dot chains.
+    const card = v.add(root, "article", "", "card");
+    const head = v.add(card, "div", "", "card-head");
+    v.add(head, "span", item.subject, "subject");
+    v.add(head, "span", v.when(item.date), "date");
+    const byline = v.add(card, "div", "", "card-head");
+    v.add(byline, "span", item.from_name || item.from_addr, "meta");
+    if (group.label) v.add(byline, "span", t(group.label), "tag");
+    // Stagecoach's own words sit in a clean tonal callout without repeating the bottom primary button.
+    if (review) {
+      const callout = v.add(card, "div", "", "callout");
+      const rh = v.add(callout, "div", "", "card-head");
+      v.add(rh, "span", review.title, "subject");
+      v.add(rh, "span", v.when(review.start), "date");
+      const tags = v.add(callout, "div", "", "tags");
+      v.add(tags, "span", reviewLabel(review.reason, t), "tag");
+      if (review.more) v.add(tags, "span", t("{0} more", review.more), "tag");
+    } else if (item.reason) {
+      v.add(card, "p", item.reason, "callout");
+    }
     // The body opens in place when wanted; never a wall of text by default.
     const body = preview && preview.untrusted_mail?.headers?.key === item.key ? preview.untrusted_mail : undefined;
     if (body) {
-      v.add(section, "pre", body.body_text, "body");
+      v.add(card, "pre", body.body_text, "body");
       const next = preview?.next;
       if (next)
-        v.button(section, t("Next part"), async () => {
+        v.button(card, t("Next part"), async () => {
           const r = await v.call(next.tool, next.args);
           preview = r.untrusted_mail ? r : { ...(preview ?? {}), untrusted_mail: { ...body, body_text: body.body_text + (r.value ?? "") }, next: r.next };
           draw();
         }, "more", "mail:next-part");
     }
-    const s = actionable(item, data);
-    const plan = s ? suggested(s, t) : undefined;
+    // Filing and the to-do are tonal: at hand, never competing with the recommendation.
+    const chips = v.actions();
+    if (s?.action !== "archive") v.button(chips, t("Archive"), () => file(v, [item], "archive"), "tonal");
+    if (s?.action !== "trash") v.button(chips, t("Trash"), () => file(v, [item], "trash"), "tonal");
+    // Business folders wait behind one toggle: the drawer opens on request and closes again on the next mail.
+    const folders = (data.folders as string[] | undefined) ?? [];
+    const others = s?.action === "move" ? folders.filter((f) => f !== s.folder) : folders;
+    if (others.length) {
+      const toggle = v.button(chips, t("Move…"), () => { moveOpen = !moveOpen; draw("mail:move-toggle"); }, "tonal", "mail:move-toggle");
+      toggle.setAttribute("aria-expanded", String(moveOpen));
+      if (moveOpen) {
+        const id = `mail-folders-${++chipGroupId}`;
+        folderChips(v, chips, others, (f) => file(v, [item], "move", f), undefined, id);
+        toggle.setAttribute("aria-controls", id);
+      }
+    }
+    const side = v.actions();
+    if (data.todo_available && s?.action !== "todo") v.button(side, t("Add to to-dos"), () => later(v, item), "tonal");
+    v.button(side, t("Reply"), () => reply(v, item), "tonal");
+    if (plan || review) v.button(side, t("Show message"), () => show(v, item), "text", "mail:show-message");
+    // The recommended action is the one filled button, pinned cleanly at the very bottom beside step controls.
     const actions = v.stickyActions();
     if (plan) v.button(actions, plan.label, () => accept(v, item, plan.args(item)), "primary", "mail:primary");
     else if (review) v.button(actions, t("Review in conversation"), () => converse(v, item, review), "primary", "mail:primary");
     else v.button(actions, t("Show message"), () => show(v, item), "primary", "mail:primary");
-    const chips = v.actions();
-    if (s?.action !== "archive") v.button(chips, t("Archive"), () => file(v, [item], "archive"));
-    if (s?.action !== "trash") v.button(chips, t("Trash"), () => file(v, [item], "trash"));
-    const folders = (data.folders as string[] | undefined) ?? [];
-    if (s?.action !== "move" && folders.length) folderChips(v, chips, folders, (f) => file(v, [item], "move", f));
-    const side = v.actions();
-    if (data.todo_available && s?.action !== "todo") v.button(side, t("Add to to-dos"), () => later(v, item));
-    v.button(side, t("Reply"), () => reply(v, item));
-    if (plan || review) v.button(side, t("Show message"), () => show(v, item), "", "mail:show-message");
-    v.button(side, t("Skip"), () => { at++; preview = undefined; draw(queue()[at] ? "mail:primary" : "mail:start-over"); }, "apart", "mail:skip");
-    tellFocus(v);
+    // Skipping is reversible: the previous mail is one step back.
+    if (at > 0) v.button(actions, t("Previous"), () => { at--; preview = undefined; draw("mail:primary"); }, "apart", "mail:prev");
+    v.button(actions, t("Skip"), () => { at++; preview = undefined; draw(queue()[at] ? "mail:primary" : "mail:start-over"); }, at > 0 ? "" : "apart", "mail:skip");
+    tell(v);
   };
 
   const list = (v: View) => {
     const t = v.t, all = rows();
     v.heading(all.length ? t("Needs you") : t("Nothing needs you"));
-    const line = summary(v);
-    if (line) v.add(root, "p", line, "meta");
+    renderSummary(v);
     renderPending(v);
+    renderQuestions(v);
     const bar = v.actions();
     bar.classList.add("segmented");
     for (const [label, value, on] of [[t("One at a time"), "deck", false], [t("List"), "list", true]] as const)
@@ -353,14 +434,16 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
         if (v.stale) disableControl(pick);
         const main = v.add(row, "div", "", "grow");
         const openKey = `mail:open:${e.key}`;
-        v.button(main, e.subject, async () => {
+        const rh = v.add(main, "div", "", "card-head");
+        v.button(rh, e.subject, async () => {
           lastOpenedKey = openKey;
           reading = await v.call("read", { key: e.key, folder: e.folder });
           if (!reading?.untrusted_mail) { reading = undefined; throw Error("Missing mail"); }
           draw();
-          tell(v);
         }, "link subject", openKey);
-        v.add(main, "p", [e.from_name || e.from_addr, v.when(e.date), e.reason].filter(Boolean).join(" · "), "meta");
+        v.add(rh, "span", v.when(e.date), "date");
+        v.add(main, "p", e.from_name || e.from_addr, "meta");
+        if (e.reason) v.add(main, "p", e.reason, "sub");
         pick.onchange = () => {
           if (v.stale || pick.disabled) return;
           pick.checked ? selected.add(e.key) : selected.delete(e.key);
@@ -384,14 +467,17 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
     }
     if (all.length) actions(v, controls, hint);
     else v.button(v.actions(), t("One at a time"), () => { mode = "deck"; draw("mail:mode:deck"); });
+    tell(v);
   };
 
   const open = (v: View) => {
     const t = v.t, m = reading!.untrusted_mail, e = m.headers;
     // Back returns where this mail was opened from: the list, or the agenda it is linked from.
-    v.button(v.actions(), t("Back"), onBack ?? (() => { reading = undefined; draw(lastOpenedKey); tell(v); }), "", "mail:back");
+    v.button(v.actions(), t("Back"), onBack ?? (() => { reading = undefined; draw(lastOpenedKey); }), "", "mail:back");
     v.heading(e.subject);
-    v.add(root, "p", `${e.from_name} <${e.from_addr}> · ${v.when(e.date)}`, "meta");
+    const meta = v.add(root, "div", "", "card-head");
+    v.add(meta, "span", e.from_name ? `${e.from_name} <${e.from_addr}>` : e.from_addr, "meta");
+    v.add(meta, "span", v.when(e.date), "date");
     v.add(root, "pre", m.body_text, "body");
     const next = reading!.next;
     if (next)
@@ -406,6 +492,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       for (const name of m.attachment_names) v.add(ul, "li", name);
     }
     actions(v, [], {});
+    tell(v);
   };
 
   /** Archive, Trash, Move to, Reply and Add to to-dos for whatever is selected or open. A choice that cannot work is disabled and says why. */

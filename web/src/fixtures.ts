@@ -29,11 +29,17 @@ export const mailFixture = {
   unjudgeable: page([{ ...env(8, "November statement", "Alex Chen", "2025-11-09T19:00:00Z"), reason: "The attachment could not be read" }]),
   },
 };
-/** A status with an event candidate to review: the deck's second stop. */
+/** A status with an event candidate to review: the deck's second stop, and an open matter question answered where it stands. */
+export const question = {
+  uid: "matter-1", title: "Invoice for November", next_step: "Check the amount before paying.",
+  question: { id: "q1", text: "You replied: is this step done?", answers: ["wait", "keep_open"] },
+  mail: { key: "invoice@example.test", folder: "Inbox", subject: "Invoice for November", sender: "billing@example.test" },
+};
 export const deckFixture = {
   ...mailFixture, inbox_total: 30, needs_you: 9, todo_available: true,
   counts: { todos: 3, event_reviews: 1, waiting: 2, unsure: 8, unjudgeable: 1, pending_classification: 5 },
   decisions: { todos: 3, event_reviews: 1, unsure: 2, unjudgeable: 1, pending_confirmations: 1, open_questions: 1 },
+  open_questions: [question],
   groups: {
     ...mailFixture.groups,
     todos: page([
@@ -132,7 +138,6 @@ export const todoFixture = {
     todo(3, "Water the plants", { completable: false }),
   ]),
 };
-
 export const matterFixture = {
   ...agendaFixture,
   todos: page([{ ...todo(1, "Pay the invoice", {}), matter: {

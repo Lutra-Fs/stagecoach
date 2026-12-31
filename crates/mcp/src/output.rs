@@ -12,6 +12,7 @@ pub use changes::SetRow;
 use changes::{ChangesData, MoveRow};
 use continuation::Deferred;
 pub use continuation::{resolve, Resolution};
+pub use mail::StatusQuestionRow;
 use mail::{MailContent, MailRow, StatusData};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

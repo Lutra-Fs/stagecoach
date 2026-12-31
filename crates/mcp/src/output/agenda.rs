@@ -140,6 +140,15 @@ impl Recover for LinkedRow {
         })
     }
 }
+/// A linked mail as a row: identities plain, display text clipped.
+pub(super) fn linked_row(m: stagecoach_types::matter::MailRef) -> LinkedRow {
+    LinkedRow {
+        subject: Clipped::short(m.subject),
+        sender: Clipped::short(m.sender),
+        key: m.key,
+        folder: m.folder,
+    }
+}
 impl Recover for TodoRow {
     fn recovery(&self) -> Option<Next> {
         self.next.clone()
@@ -250,16 +259,7 @@ fn todo_row(t: crate::calendar::AgendaTodo, scope: &str) -> Result<TodoRow, Func
     let matter = t
         .matter
         .map(|d| -> Result<_, FunctionError> {
-            let rows = d
-                .mails
-                .into_iter()
-                .map(|m| LinkedRow {
-                    subject: Clipped::short(m.subject),
-                    sender: Clipped::short(m.sender),
-                    key: m.key,
-                    folder: m.folder,
-                })
-                .collect();
+            let rows = d.mails.into_iter().map(linked_row).collect();
             Ok(MatterRow {
                 uid: d.uid,
                 next_step: d.next_step.map(Clipped::short),

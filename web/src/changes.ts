@@ -1,4 +1,4 @@
-import { items, View, Notice, uncertain, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
+import { items, View, Notice, uncertain, tellModel, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
 import type { ChangeSetRef } from "./wire";
 import type { Key } from "./i18n";
 /** Each confirmation names the action and requires the snapshots the action changes. */
@@ -20,25 +20,36 @@ const kind = (id: string): Key =>
   id.startsWith("matters-") ? "Matter updated" : id.startsWith("events-") ? "Calendar change"
   : id.startsWith("local-") || id.startsWith("move-") ? "Mail moves" : "Change";
 let editIds = 0;
-/** Recent change sets, one change set, or one item waiting for confirmation. */
+/**
+ * Recent change sets (the Activity tab), one change set, or one item waiting for confirmation.
+ * A view reached from elsewhere carries `opts.back`, shown as its way back; every refresh of
+ * that view keeps the way back, so nothing opened from the tabs is a dead end.
+ */
 export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigator, opts?: NavOptions): void {
   const draw = (focusKey?: string, statusMsg?: string): void => {
-  const show = async (v: View, args: Data, nextFocus?: string, nextStatus?: string): Promise<void> => {
-    nav.show(await v.call("changes", args), { focusKey: nextFocus, status: nextStatus });
+  const show = async (v: View, args: Data, nextFocus?: string, nextStatus?: string, back?: () => void): Promise<void> => {
+    nav.show(await v.call("changes", args), { focusKey: nextFocus, status: nextStatus, back: back ?? opts?.back });
   };
   const v = new View(root, bridge, data, focusKey, statusMsg), t = v.t;
   const minutes = (epoch: number) => Math.max(0, Math.ceil((epoch * 1000 - Date.now()) / 60000));
   try {
+  // A card (never a section nested in one) tells the model which surface is in view: the activity, one change set, or one item.
+  const card = v.root.tagName !== "SECTION";
+  if (v.full && card)
+    void tellModel(v, { view: data.sets ? "activity" : "changes", set_id: data.set_id ?? undefined, pending_id: data.pending_id ?? undefined, selected_mail: [] });
   if (data.sets) {
+    if (v.full) nav.chrome(v, "activity");
     const waiting = items(data.pending), sets = items<ChangeSetRef>(data.sets);
     v.heading(sets.length || waiting.length ? t("Recent changes") : t("No recent changes"));
+    // Reviewing opens the item with the way back to a fresh Activity: what was just confirmed is gone from it.
+    const backToActivity = (v: View) => async () => nav.show(await v.call("changes", {}));
     for (const [i, p] of waiting.entries()) {
       const row = v.add(root, "article", "", "row");
       const main = v.add(row, "div", "", "grow");
       v.add(main, "span", t("Waiting for your confirmation"), "subject");
       const expiry = p.expires_at ? t("Expires in {0} min", minutes(p.expires_at)) : "";
       if (expiry) v.add(main, "p", expiry, "meta");
-      v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
+      v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }, undefined, undefined, backToActivity(v)), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
     }
     for (const set of v.full ? sets : sets.slice(0, 4)) {
       const id = set.set_id, row = v.add(root, "article", "", "row");
@@ -48,7 +59,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
       const when = set.at ? v.when(set.at) : "";
       if (when) v.add(main, "p", when, "meta");
       const reviewContext = !set.label && when ? `${subject} · ${when}` : subject;
-      if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }), "", undefined, t("{0}: {1}", t("Review"), reviewContext));
+      if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }, undefined, undefined, backToActivity(v)), "", undefined, t("{0}: {1}", t("Review"), reviewContext));
     }
     if (v.full) {
       v.more(root, data.pending, t("More"), "pending", () => draw(), "changes:more:pending");
@@ -57,6 +68,8 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
     if (!v.full && sets.length) v.expand(v.actions(), () => draw());
     return;
   }
+  // The way back sits where the reading view keeps it: above everything, first of the controls.
+  if (v.full && card && opts?.back) v.button(v.actions(), t("Back"), opts.back, "", "changes:back");
 
   if (data.state) return item(v, data, (nextFocus, nextStatus) => show(v, { set_id: data.set_id }, nextFocus, nextStatus));
   // A single-item set (as `send` returns directly on the wire) renders that item without an
@@ -79,7 +92,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
     if (data.details && data.undo_note.endsWith("…")) {
       v.button(root, t("Show all"), async () => {
         const detail = await v.call(data.details.tool, data.details.args);
-        nav.show({ ...data, undo_note: detail.undo_note ?? detail.value, details: undefined });
+        nav.show({ ...data, undo_note: detail.undo_note ?? detail.value, details: undefined }, { back: opts?.back });
       });
     }
   } else if (data.incomplete) v.say(t("Some of this did not finish. Check the changes before trying again."), true);
@@ -93,7 +106,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
   const runUndo = async (args: Data) => {
     const r = await v.call("act", args);
     if (r.undo_note || items(r.calendar).some(c => c.operation === "undo_matter"))
-      return void nav.show(r);
+      return void nav.show(r, { back: opts?.back });
     await show(v, { set_id: data.set_id }, undefined, r.incomplete || r.tool_error ? undefined : t("Undone."));
     if (r.incomplete) throw new Notice(t("Some of this did not finish. Check the changes before trying again."));
     v.failure(r);
@@ -111,8 +124,10 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
   for (const c of items(data.calendar)) {
     const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
     const subject = c.subject || t("Calendar change");
-    v.add(main, "span", subject, "subject");
-    v.add(main, "p", [t(OPERATIONS[c.operation] ?? "updated"), c.calendar].filter(Boolean).join(" · "), "meta");
+    const head = v.add(main, "div", "", "card-head");
+    v.add(head, "span", subject, "subject");
+    if (c.calendar) v.add(head, "span", c.calendar, "tag");
+    v.add(main, "p", t(OPERATIONS[c.operation] ?? "updated"), "meta");
     v.state(row, c.undone_by ? "undone" : c.state);
     if (v.full && c.change_id && c.undo_available)
       v.button(row, t("Undo"), () => runUndo({ action: "undo_item", change_id: c.change_id }), "", undefined, t("{0}: {1}", t("Undo"), subject));
@@ -214,8 +229,8 @@ function item(v: View, data: Data, refresh: (focusKey?: string, statusMsg?: stri
     return;
   }
   const token = data.card_token ?? data.card_tokens?.[data.pending_id];
-  const apply = async (action: string, body?: string, nextFocus?: string, nextStatus?: string) => {
-    const r = await v.call("apply", { pending_id: data.pending_id, card_token: token, action, ...(body === undefined ? {} : { body }) });
+  const apply = async (action: string, body?: string, nextFocus?: string, nextStatus?: string, fields: Data = {}) => {
+    const r = await v.call("apply", { pending_id: data.pending_id, card_token: token, action, ...(body === undefined ? {} : { body }), ...fields });
     await refresh(nextFocus, r.tool_error ? undefined : nextStatus);
     v.failure(r);
   };
@@ -255,22 +270,35 @@ function item(v: View, data: Data, refresh: (focusKey?: string, statusMsg?: stri
   const bar = v.actions();
   v.button(bar, t(data.kind === "event" ? "Confirm" : "Send"), () => apply("confirm", undefined, undefined, t(event ? "Confirmed." : "Sent.")), "primary", "changes:confirm");
   v.button(bar, t("Discard"), () => apply("discard", undefined, undefined, t("Discarded.")), "", "changes:discard");
-  // A quick correction only, and only of the whole text: a clipped preview must never be saved as the message.
+  // A quick correction of the whole To, Subject and message, each only when it changes: a clipped preview is never saved.
   if (v.full && data.editable !== false && data.kind !== "event" && !data.truncated && !data.body_next)
     v.button(bar, t("Edit"), () => {
       bar.replaceChildren();
-      const id = `edit-message-${++editIds}`;
-      const label = document.createElement("label");
-      label.className = "field-label";
-      label.htmlFor = id;
-      label.textContent = t("Message");
-      const box = document.createElement("textarea");
-      box.id = id;
-      box.value = data.body ?? "";
+      const n = ++editIds;
+      // A visible label bound to its control, both unique across the cards on screen.
+      const field = (name: string, text: string, tag: "input" | "textarea", value: string) => {
+        const label = document.createElement("label");
+        label.className = "field-label";
+        label.htmlFor = `edit-${name}-${n}`;
+        label.textContent = text;
+        const control = document.createElement(tag);
+        if (tag === "input") control.setAttribute("type", "text");
+        control.id = label.htmlFor;
+        control.value = value;
+        bar.before(label, control);
+        return control;
+      };
+      const to = field("to", t("To"), "input", data.to ?? "");
+      const subject = field("subject", t("Subject"), "input", data.subject ?? "");
+      const box = field("message", t("Message"), "textarea", data.body ?? "");
       v.focusKey(box, "changes:edit-box");
-      bar.before(label, box);
       box.focus();
-      v.button(bar, t("Save"), () => apply("edit", box.value, "changes:edit", t("Draft saved.")), "primary", "changes:save");
+      v.button(bar, t("Save"), () => {
+        const changed: Data = {};
+        if (to.value !== (data.to ?? "")) changed.to = to.value;
+        if (subject.value !== (data.subject ?? "")) changed.subject = subject.value;
+        apply("edit", box.value, "changes:edit", t("Draft saved."), changed);
+      }, "primary", "changes:save");
       v.button(bar, t("Cancel"), () => refresh("changes:edit"), "", "changes:cancel");
     }, "apart", "changes:edit");
   } finally {

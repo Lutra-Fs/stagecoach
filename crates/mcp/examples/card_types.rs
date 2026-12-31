@@ -29,6 +29,10 @@ fn main() {
             "EventReview",
             schema_for!(stagecoach_mcp::output::ReviewRow).to_value(),
         ),
+        (
+            "StatusQuestion",
+            schema_for!(stagecoach_mcp::output::StatusQuestionRow).to_value(),
+        ),
     ] {
         println!("export type {name} = {};", typescript_type(&schema));
     }

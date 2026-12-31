@@ -92,6 +92,32 @@ pub struct MailHeaders {
     pub flagged: bool,
     pub has_attachment: bool,
 }
+/// One open matter question on `status`, answered where the person meets it with
+/// `act({action:"answer_matter", uid, question_id, answer})`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct StatusQuestionRow {
+    pub uid: String,
+    pub title: Clipped,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<Clipped>,
+    pub question: stagecoach_types::matter::Question,
+    /// The first linked mail, for the context the question is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<LinkedRow>,
+    /// Present when a display field was clipped; the status census has it whole.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Next>,
+}
+impl StatusQuestionRow {
+    fn clipped(&self) -> bool {
+        self.title.was_cut()
+            || self.next_step.as_ref().is_some_and(Clipped::was_cut)
+            || self
+                .mail
+                .as_ref()
+                .is_some_and(|m| m.subject.was_cut() || m.sender.was_cut())
+    }
+}
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct StatusData {
     /// Every mail in Inbox; most of it needs nothing.
@@ -112,6 +138,10 @@ pub struct StatusData {
     /// Prepared sends and event changes waiting for confirmation: each one opens on its review.
     #[serde(default)]
     pub pending: Vec<crate::registry::PendingRef>,
+    /// Open matter questions for the card to answer in place; `decisions["open_questions"]`
+    /// counts every one, these are the first few by title.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<StatusQuestionRow>,
     pub open_intents: Page<MoveRow>,
     pub groups: std::collections::BTreeMap<String, Page<MailRow>>,
 }
@@ -179,6 +209,17 @@ fn status_row(i: &StatusItem) -> MailRow {
     });
     row
 }
+/// An open matter question with its display text clipped like the rows beside it.
+fn question_row(q: &crate::registry::StatusQuestion) -> StatusQuestionRow {
+    StatusQuestionRow {
+        uid: q.uid.clone(),
+        title: Clipped::short(&q.title),
+        next_step: q.next_step.as_deref().map(Clipped::short),
+        question: q.question.clone(),
+        mail: q.mail.clone().map(super::agenda::linked_row),
+        next: None,
+    }
+}
 pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionError> {
     let mut groups = std::collections::BTreeMap::new();
     // The census is authoritative: one snapshot recovers every clipped row of every group,
@@ -193,6 +234,19 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
         saved = Some(next.clone());
         Ok(next)
     };
+    let mut meta = PageInfo::new(0, Some(0), None);
+    // The open questions are part of the same budget: a clipped one names the census like a row.
+    let mut open_questions: Vec<StatusQuestionRow> =
+        d.open_questions.iter().map(question_row).collect();
+    for row in &mut open_questions {
+        if row.clipped() {
+            row.next = Some(snapshot()?);
+            meta.recovery(row.next.clone());
+        }
+    }
+    let asked = serde_json::to_vec(&open_questions)
+        .map_err(|_| FunctionError::OperationFailed)?
+        .len();
     // The rows share one budget across the groups that have rows, so an empty group costs the
     // others nothing; a reserve keeps room for the counts, the waiting confirmations and the
     // text beside the data. A single group takes the whole share.
@@ -201,8 +255,7 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
         .filter(|(_, items)| !items(&d).is_empty())
         .count()
         .max(1);
-    let share = (STATUS_ITEM - 1_200) / live;
-    let mut meta = PageInfo::new(0, Some(0), None);
+    let share = (STATUS_ITEM - 1_200).saturating_sub(asked) / live;
     for (name, items) in GROUPS {
         let items = items(&d);
         let total = d.counts.get(name).copied().unwrap_or(items.len());
@@ -265,6 +318,7 @@ pub(super) fn status(d: StatusOutput, scope: &str) -> Result<Outcome, FunctionEr
         todo_available: d.todo_available,
         last_run,
         pending: d.pending,
+        open_questions,
         open_intents,
         groups,
     };

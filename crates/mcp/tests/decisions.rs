@@ -231,7 +231,10 @@ fn status_lists_event_reviews_and_counts_what_else_waits() {
     let record: matter::Record = serde_json::from_value(json!({
         "matter": {"uid":"invoice-7","title":"Invoice","kind":"user_action","state":"open","keys":[],"mails":[]},
         "calendar": "Tasks", "mem_pointer": null,
-        "cache": {"todo": null, "mails": [], "outcomes": []},
+        // The store rebuilds the title from the cached to-do, and the next step from its description.
+        "cache": {"todo": {"id":"invoice-7.ics","uid":"invoice-7","recurring":false,"component":"todo","sequence":0,"calendar":"Tasks",
+                           "title":"Invoice","attendees":[],"busy":false,"description":"Pay it"},
+                  "mails": [], "outcomes": []},
         "question": {"kind":"turn_change","id":"q1","text":"You replied: is this step done?","answers":["wait","keep_open"]}
     }))
     .unwrap();
@@ -275,6 +278,24 @@ fn status_lists_event_reviews_and_counts_what_else_waits() {
     assert_eq!(out.decisions["event_reviews"], 2);
     assert_eq!(out.decisions["open_questions"], 1);
     assert_eq!(out.needs_you, 3);
+    // The question itself is on `status`, with what answers it and the mail it is about.
+    assert_eq!(
+        out.open_questions,
+        vec![registry::StatusQuestion {
+            uid: "invoice-7".into(),
+            title: "Invoice".into(),
+            next_step: Some("Pay it".into()),
+            question: stagecoach_types::matter::Question {
+                id: "q1".into(),
+                text: "You replied: is this step done?".into(),
+                answers: vec![
+                    stagecoach_types::matter::Answer::Wait,
+                    stagecoach_types::matter::Answer::KeepOpen,
+                ],
+            },
+            mail: None,
+        }]
+    );
     // A prepared send waits for this person; another subject's is not their decision.
     let pending = c.send(draft(), &owner).unwrap();
     let id = pending["pending_id"].as_str().unwrap();
@@ -300,6 +321,17 @@ fn status_lists_event_reviews_and_counts_what_else_waits() {
         v["groups"]["event_reviews"]["items"][1]["suggestion"]["action"],
         "todo"
     );
+    // The card carries the question as its own entity, beside the exact count.
+    assert_eq!(v["decisions"]["open_questions"], 1);
+    assert_eq!(v["open_questions"][0]["uid"], "invoice-7");
+    assert_eq!(v["open_questions"][0]["title"], "Invoice");
+    assert_eq!(v["open_questions"][0]["question"]["id"], "q1");
+    assert_eq!(
+        v["open_questions"][0]["question"]["answers"],
+        json!(["wait", "keep_open"])
+    );
+    assert!(v["open_questions"][0].get("mail").is_none());
+    assert_eq!(v["open_questions"][0]["next_step"], "Pay it");
     let text = shown.content("status");
     assert!(text.contains("4 need you"), "{text}");
     assert!(
