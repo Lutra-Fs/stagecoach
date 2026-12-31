@@ -361,6 +361,14 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
     const review = item.review as Review | undefined;
     const s = actionable(item, data);
     const plan = s ? suggested(s, t) : undefined;
+    // The recommended action is the one filled button, pinned cleanly to the top beside step controls so a host's bottom composer never covers it.
+    const actions = v.stickyActions();
+    if (plan) v.button(actions, plan.label, () => accept(v, item, plan.args(item)), "primary", "mail:primary");
+    else if (review) v.button(actions, t("Review in conversation"), () => converse(v, item, review), "primary", "mail:primary");
+    else v.button(actions, t("Show message"), () => show(v, item), "primary", "mail:primary");
+    // Skipping is reversible: the previous mail is one step back.
+    if (at > 0) v.button(actions, t("Previous"), () => { at--; preview = undefined; draw("mail:primary"); }, "apart", "mail:prev");
+    v.button(actions, t("Skip"), () => { at++; preview = undefined; draw(queue()[at] ? "mail:primary" : "mail:start-over"); }, at > 0 ? "" : "apart", "mail:skip");
     // What the mail is, on a card of its own: title + date on top, sender + category tag below, zero middle-dot chains.
     const card = v.add(root, "article", "", "card");
     card.onclick = (event) => {
@@ -417,14 +425,6 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
     if (data.todo_available && s?.action !== "todo") v.button(side, t("Add to to-dos"), () => later(v, item), "tonal");
     v.button(side, t("Reply"), () => reply(v, item), "tonal");
     if (plan || review) v.button(side, t("Show message"), () => show(v, item), "text", "mail:show-message");
-    // The recommended action is the one filled button, pinned cleanly at the very bottom beside step controls.
-    const actions = v.stickyActions();
-    if (plan) v.button(actions, plan.label, () => accept(v, item, plan.args(item)), "primary", "mail:primary");
-    else if (review) v.button(actions, t("Review in conversation"), () => converse(v, item, review), "primary", "mail:primary");
-    else v.button(actions, t("Show message"), () => show(v, item), "primary", "mail:primary");
-    // Skipping is reversible: the previous mail is one step back.
-    if (at > 0) v.button(actions, t("Previous"), () => { at--; preview = undefined; draw("mail:primary"); }, "apart", "mail:prev");
-    v.button(actions, t("Skip"), () => { at++; preview = undefined; draw(queue()[at] ? "mail:primary" : "mail:start-over"); }, at > 0 ? "" : "apart", "mail:skip");
     tell(v);
   };
 
@@ -440,6 +440,8 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       v.button(bar, label, () => { mode = value; draw(); }, on ? "on" : "", `mail:mode:${value}`).setAttribute("aria-pressed", String(on));
     const hint = { node: undefined as HTMLElement | undefined };
     const controls: (() => void)[] = [];
+    // Batch toolbar sits above the list and docks to the top on scroll, staying clear of any floating bottom composer.
+    if (all.length) actions(v, controls, hint);
     for (const g of groups) {
       if (g.label) v.add(root, "h2", t(g.label)).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(g.count ?? g.rows.length) }));
       for (const r of g.rows) {
@@ -492,8 +494,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
           draw(!page.next && page.rows[0]?.key ? `mail:open:${page.rows[0].key}` : undefined);
         }, "more", `mail:more:${g.field || "items"}`);
     }
-    if (all.length) actions(v, controls, hint);
-    else v.button(v.actions(), t("One at a time"), () => { mode = "deck"; draw("mail:mode:deck"); });
+    if (!all.length) v.button(v.actions(), t("One at a time"), () => { mode = "deck"; draw("mail:mode:deck"); });
     tell(v);
   };
 
@@ -505,6 +506,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
     const meta = v.add(root, "div", "", "card-head");
     v.add(meta, "span", e.from_name ? `${e.from_name} <${e.from_addr}>` : e.from_addr, "meta");
     v.add(meta, "span", v.when(e.date), "date");
+    actions(v, [], {});
     v.add(root, "pre", m.body_text, "body");
     const next = reading!.next;
     if (next)
@@ -518,7 +520,6 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       const ul = v.add(root, "ul");
       for (const name of m.attachment_names) v.add(ul, "li", name);
     }
-    actions(v, [], {});
     tell(v);
   };
 

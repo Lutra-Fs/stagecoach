@@ -24,13 +24,16 @@
   --bold: var(--font-weight-semibold, 600);
   --tap: 32px;
   --sticky-h: 0px;
+  /* Fullscreen hosts (like ChatGPT's global app) float a composer over the lower viewport without reporting it in safeAreaInsets. */
+  --composer-clearance: 152px;
 }
 @media (pointer: coarse) {
   :root { --tap: 44px; }
 }
 * { box-sizing: border-box; }
 html {
-  scroll-padding-bottom: calc(var(--sticky-h, 0px) + var(--safe-bottom, 0px) + 8px);
+  scroll-padding-top: calc(var(--sticky-h, 0px) + var(--safe-top, 0px) + 8px);
+  scroll-padding-bottom: calc(max(var(--safe-bottom, 0px), var(--composer-clearance)) + 8px);
 }
 body {
   margin: 0;
@@ -42,6 +45,9 @@ main {
   padding: calc(12px + var(--safe-top, 0px)) calc(16px + var(--safe-right, 0px)) calc(12px + var(--safe-bottom, 0px)) calc(16px + var(--safe-left, 0px));
   max-width: 760px;
   margin: 0 auto;
+}
+main.full {
+  padding-bottom: calc(max(var(--safe-bottom, 0px), var(--composer-clearance)) + 12px);
 }
 .notices {
   padding: 0 calc(16px + var(--safe-right, 0px)) 0 calc(16px + var(--safe-left, 0px));
@@ -111,11 +117,12 @@ h1 .state, h2 .state { margin-left: 8px; vertical-align: middle; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
 .actions:first-child { margin: 0 0 12px; }
 .actions .apart { margin-left: auto; }
-.sticky { position: sticky; bottom: var(--safe-bottom, 0px); background: var(--surface); padding: 8px 0; }
+.sticky { position: sticky; top: var(--safe-top, 0px); z-index: 2; background: var(--surface); padding: 8px 0; border-bottom: var(--border-width-regular, 1px) solid var(--line); }
 .row, main button, main input, main textarea, main a, main [tabindex] {
-  scroll-margin-bottom: calc(var(--sticky-h, 0px) + var(--safe-bottom, 0px) + 8px);
+  scroll-margin-top: calc(var(--sticky-h, 0px) + var(--safe-top, 0px) + 8px);
+  scroll-margin-bottom: calc(max(var(--safe-bottom, 0px), var(--composer-clearance)) + 8px);
 }
-.sticky :is(button, input, textarea, a, [tabindex]) { scroll-margin-bottom: 0; }
+.sticky :is(button, input, textarea, a, [tabindex]) { scroll-margin-top: 0; }
 button, textarea, input[type="text"] {
   font: inherit; color: inherit; background: transparent; max-width: 100%;
   border: var(--border-width-regular, 1px) solid var(--edge);

@@ -324,7 +324,7 @@ export class View {
   actions(parent: HTMLElement = this.root) {
     return this.add(parent, "div", "", "actions");
   }
-  /** An action bar pinned to the viewport bottom whose rendered height is synced to `--sticky-h`. */
+  /** An action bar pinned to the viewport top whose rendered height is synced to `--sticky-h`. */
   stickyActions(parent: HTMLElement = this.root) {
     const bar = this.add(parent, "div", "", "actions sticky");
     observeSticky(this.root, bar);

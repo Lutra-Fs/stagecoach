@@ -73,8 +73,13 @@ test("style.css enforces host styling, touch targets, focus visibility, and no f
   assert.match(css, /:focus-visible\s*\{/, "visible keyboard focus style");
   assert.match(css, /--safe-top[\s\S]*--safe-right[\s\S]*--safe-bottom[\s\S]*--safe-left/, "root honors safeAreaInsets");
   assert.match(css, /--sticky-h:\s*0px/, "root defines --sticky-h default");
-  assert.match(css, /scroll-padding-bottom:\s*calc\(var\(--sticky-h,\s*0px\)\s*\+\s*var\(--safe-bottom,\s*0px\)\s*\+\s*8px\)/, "html reserves bottom scroll padding for sticky bar");
-  assert.match(css, /scroll-margin-bottom:\s*calc\(var\(--sticky-h,\s*0px\)\s*\+\s*var\(--safe-bottom,\s*0px\)\s*\+\s*8px\)/, "interactive rows reserve bottom scroll margin for sticky bar");
+  assert.match(css, /--composer-clearance:\s*152px/, "root defines fullscreen bottom composer clearance");
+  const stickyRule = css.match(/\.sticky\s*\{[^}]*\}/)?.[0] ?? "";
+  assert.match(stickyRule, /top:\s*var\(--safe-top,\s*0px\)/, ".sticky pins to top safe area, never the bottom composer");
+  assert.doesNotMatch(stickyRule, /(?:^|[;{\s])bottom:/, ".sticky must not pin to bottom where host composers float");
+  assert.match(css, /main\.full\s*\{[^}]*padding-bottom:\s*calc\(max\(var\(--safe-bottom,\s*0px\),\s*var\(--composer-clearance\)\)\s*\+\s*12px\)/, "fullscreen main reserves bottom clearance above floating host composers");
+  assert.match(css, /scroll-padding-top:\s*calc\(var\(--sticky-h,\s*0px\)\s*\+\s*var\(--safe-top,\s*0px\)\s*\+\s*8px\)/, "html reserves top scroll padding for sticky bar");
+  assert.match(css, /scroll-margin-top:\s*calc\(var\(--sticky-h,\s*0px\)\s*\+\s*var\(--safe-top,\s*0px\)\s*\+\s*8px\)/, "interactive rows reserve top scroll margin for sticky bar");
   const srOnlyRule = css.match(/\.sr-only\s*\{[^}]*\}/)?.[0] ?? "";
   assert.match(srOnlyRule, /position:\s*absolute/, ".sr-only positions off-flow without fixed positioning");
   assert.match(srOnlyRule, /overflow:\s*hidden/, ".sr-only hides overflow");

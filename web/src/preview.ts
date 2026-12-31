@@ -44,5 +44,5 @@ for (const [name, data, open, asList] of [
   renderCard(card, structuredClone(data), bridge, undefined, asList ? { asList: true } : undefined);
 }
 root.append(el("p", "Last bridge call", "preview-label"), log);
-const style = el("style", ".preview-label{margin:28px 0 6px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}.preview-card{border:1px solid var(--line);border-radius:12px;padding:12px 16px}.preview-card .sticky{position:static}body{background:var(--surface)}");
+const style = el("style", ".preview-label{margin:28px 0 6px;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}.preview-card{border:1px solid var(--line);border-radius:12px;padding:12px 16px}.preview-card.full{padding-bottom:12px}.preview-card .sticky{position:static}body{background:var(--surface)}");
 document.head.append(style);
