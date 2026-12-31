@@ -1,4 +1,4 @@
-import { View, Notice, text, items, more, tellModel, disableControl, reviewLabel, reviewRequest, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
+import { View, Notice, Focus, text, items, more, tellModel, disableControl, reviewLabel, reviewRequest, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
 import { questionText, answerLabels, offered, type Key, type T } from "./i18n";
 
 interface Group {
@@ -93,6 +93,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
   /** The folder drawer of the focused mail: open on request, closed again on the next mail. */
   let moveOpen = false, drawerFor: string | undefined;
   let context = Promise.resolve<unknown>(undefined);
+  const focus = new Focus((v) => tell(v));
   const rows = () => groups.flatMap((g) => g.rows);
   const focused = (): Data | undefined => (mode === "deck" ? queue()[at] : undefined);
   const targets = (): Data[] =>
@@ -108,6 +109,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       view: reading ? "reading" : status ? "decisions" : "search",
       ...(status && !reading ? { mode } : {}),
       selected_mail: inView().map((e) => ({ id: e.key, folder: e.folder, subject: e.subject })),
+      ...(focus.current ? { focused: focus.current } : {}),
     };
     context = context.catch(() => {}).then(() => tellModel(v, payload));
     context.catch(() => {});
@@ -139,6 +141,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
   const backToDecisions = (v: View) => async () => nav.show(await v.call("status", {}), { asList: mode === "list" });
 
   const draw = (focusKey?: string, statusMsg?: string) => {
+    focus.begin();
     const v = new View(root, bridge, data, focusKey, statusMsg);
     try {
       if (!v.full) return compact(v);
@@ -263,6 +266,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
         const row = v.add(root, "article", "", "row"), main = v.add(row, "div", "", "grow");
         v.add(main, "span", top.subject, "subject");
         v.add(main, "p", top.from_name || top.from_addr, "meta");
+        focus.bind(v, row, `mail:${top.key}`, { kind: "mail", id: top.key, folder: top.folder, subject: top.subject });
         const plan = suggested(top.suggestion, t);
         v.add(root, "p", t("Suggested: {0}", plan.label), "meta");
         const bar = v.actions();
@@ -273,6 +277,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
           const row = v.add(root, "article", "", "row");
           v.add(row, "span", r.subject, "subject");
           v.add(row, "span", r.from_name || r.from_addr, "meta");
+          focus.bind(v, row, `mail:${r.key}`, { kind: "mail", id: r.key, folder: r.folder, subject: r.subject });
         }
         if (need > 4) v.add(root, "p", t("{0} more", need - Math.min(4, all.length)), "meta");
         if (!all.length && !need) return;
@@ -290,6 +295,7 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       const expiry = p.expires_at ? t("Expires in {0} min", Math.max(0, Math.ceil((p.expires_at * 1000 - Date.now()) / 60000))) : "";
       if (expiry) v.add(main, "p", expiry, "meta");
       v.button(row, t("Review"), async () => nav.show(await v.call("changes", { set_id: p.set_id, pending_id: p.pending_id }), { back: backToDecisions(v) }), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
+      focus.bind(v, row, `pending:${p.pending_id}`, { kind: "pending", id: p.pending_id, set_id: p.set_id, ...(p.subject ? { subject: p.subject } : {}) });
     }
   };
   /** Open matter questions, each on its own card with the mail it is about and the answers it takes. */
@@ -318,6 +324,13 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       const bar = v.actions(card);
       for (const choice of offered(q.question))
         v.button(bar, t(answerLabels[choice]), () => answer(v, q, choice), "tonal", `mail:answer:${q.uid}:${choice}`);
+      focus.bind(v, card, `question:${q.uid}`, {
+        kind: "question",
+        id: q.uid,
+        title: q.title,
+        question_id: q.question.id,
+        ...(m?.key ? { mail_id: m.key, mail_folder: m.folder } : {}),
+      });
     }
   };
 
@@ -350,6 +363,10 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
     const plan = s ? suggested(s, t) : undefined;
     // What the mail is, on a card of its own: title + date on top, sender + category tag below, zero middle-dot chains.
     const card = v.add(root, "article", "", "card");
+    card.onclick = (event) => {
+      if (v.stale || (event.target as HTMLElement | null)?.closest("button,input,label,a,textarea")) return;
+      focus.clear(v);
+    };
     const head = v.add(card, "div", "", "card-head");
     v.add(head, "span", item.subject, "subject");
     v.add(head, "span", v.when(item.date), "date");
@@ -427,6 +444,14 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
       if (g.label) v.add(root, "h2", t(g.label)).append(Object.assign(document.createElement("span"), { className: "count", textContent: String(g.count ?? g.rows.length) }));
       for (const r of g.rows) {
         const e = r, row = v.add(root, "article", "", "row");
+        if (!v.stale) row.classList.add("selectable");
+        const syncSelected = () => {
+          const on = selected.has(e.key);
+          row.classList.toggle("selected", on);
+          if (on) row.setAttribute("aria-current", "true");
+          else row.removeAttribute("aria-current");
+        };
+        syncSelected();
         const pick = v.add(v.add(row, "label", "", "pick"), "input");
         pick.type = "checkbox";
         pick.checked = selected.has(e.key);
@@ -447,11 +472,13 @@ export function mail(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigat
         pick.onchange = () => {
           if (v.stale || pick.disabled) return;
           pick.checked ? selected.add(e.key) : selected.delete(e.key);
+          syncSelected();
           controls.forEach((f) => f());
           tell(v);
         };
         row.onclick = (event) => {
           if (v.stale || pick.disabled || (event.target as HTMLElement).closest("button,input,label")) return;
+          if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
           pick.checked = !pick.checked;
           pick.onchange!(event);
         };

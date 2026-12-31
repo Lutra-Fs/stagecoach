@@ -1,4 +1,4 @@
-import { items, View, Notice, uncertain, tellModel, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
+import { items, View, Notice, Focus, uncertain, tellModel, pendingContext, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
 import type { ChangeSetRef } from "./wire";
 import type { Key } from "./i18n";
 /** Each confirmation names the action and requires the snapshots the action changes. */
@@ -26,7 +26,11 @@ let editIds = 0;
  * that view keeps the way back, so nothing opened from the tabs is a dead end.
  */
 export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigator, opts?: NavOptions): void {
+  const baseContext = () => ({ view: data.sets ? "activity" : "changes", set_id: data.set_id ?? undefined, pending_id: data.pending_id ?? undefined, selected_mail: [] });
+  const report = (v: View) => tellModel(v, { ...baseContext(), ...(focus.current ? { focused: focus.current } : {}) });
+  const focus = new Focus((v) => { if (v.root.tagName !== "SECTION") void report(v); });
   const draw = (focusKey?: string, statusMsg?: string): void => {
+  focus.begin();
   const show = async (v: View, args: Data, nextFocus?: string, nextStatus?: string, back?: () => void): Promise<void> => {
     nav.show(await v.call("changes", args), { focusKey: nextFocus, status: nextStatus, back: back ?? opts?.back });
   };
@@ -35,8 +39,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
   try {
   // A card (never a section nested in one) tells the model which surface is in view: the activity, one change set, or one item.
   const card = v.root.tagName !== "SECTION";
-  if (v.full && card)
-    void tellModel(v, { view: data.sets ? "activity" : "changes", set_id: data.set_id ?? undefined, pending_id: data.pending_id ?? undefined, selected_mail: [] });
+  if (v.full && card) void report(v);
   if (data.sets) {
     if (v.full) nav.chrome(v, "activity");
     const waiting = items(data.pending), sets = items<ChangeSetRef>(data.sets);
@@ -50,6 +53,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
       const expiry = p.expires_at ? t("Expires in {0} min", minutes(p.expires_at)) : "";
       if (expiry) v.add(main, "p", expiry, "meta");
       v.button(row, t("Review"), () => show(v, { set_id: p.set_id, pending_id: p.pending_id }, undefined, undefined, backToActivity(v)), "primary", undefined, t("{0}: {1}", t("Review"), pendingContext(t, p, i, waiting.length, expiry)));
+      if (card) focus.bind(v, row, `pending:${p.pending_id}`, { kind: "pending", id: p.pending_id, set_id: p.set_id, ...(p.subject ? { subject: p.subject } : {}) });
     }
     for (const set of v.full ? sets : sets.slice(0, 4)) {
       const id = set.set_id, row = v.add(root, "article", "", "row");
@@ -60,6 +64,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
       if (when) v.add(main, "p", when, "meta");
       const reviewContext = !set.label && when ? `${subject} · ${when}` : subject;
       if (v.full) v.button(row, t("Review"), () => show(v, { set_id: id }, undefined, undefined, backToActivity(v)), "", undefined, t("{0}: {1}", t("Review"), reviewContext));
+      if (card) focus.bind(v, row, `set:${id}`, { kind: "change_set", id, label: subject });
     }
     if (v.full) {
       v.more(root, data.pending, t("More"), "pending", () => draw(), "changes:more:pending");
@@ -119,6 +124,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
     v.state(row, m.undone_by ? "undone" : m.state);
     if (v.full && m.id && m.state === "executed" && !m.undone_by && !m.reverses)
       v.button(row, t("Undo"), () => runUndo({ action: "undo_item", move_id: m.id }), "", undefined, t("{0}: {1}", t("Undo"), subject));
+    if (card && m.id) focus.bind(v, row, `move:${m.id}`, { kind: "mail_move", id: m.id, subject, from: m.from, to: m.to, state: m.undone_by ? "undone" : m.state });
   }
   v.more(root, data.changes, t("More"), "changes", redraw, "changes:more:changes");
   for (const c of items(data.calendar)) {
@@ -131,6 +137,7 @@ export function changes(root: HTMLElement, data: Data, bridge: Bridge, nav: Navi
     v.state(row, c.undone_by ? "undone" : c.state);
     if (v.full && c.change_id && c.undo_available)
       v.button(row, t("Undo"), () => runUndo({ action: "undo_item", change_id: c.change_id }), "", undefined, t("{0}: {1}", t("Undo"), subject));
+    if (card && c.change_id) focus.bind(v, row, `cal:${c.change_id}`, { kind: "calendar_change", id: c.change_id, subject, operation: c.operation, state: c.undone_by ? "undone" : c.state });
   }
   v.more(root, data.calendar, t("More"), "calendar", redraw, "changes:more:calendar");
   // A proposal too large for its page arrives as a shell first and whole later; the whole row replaces the shell.

@@ -98,6 +98,16 @@ h1 .state, h2 .state { margin-left: 8px; vertical-align: middle; }
 .callout { background: var(--tint); color: var(--ink); border-radius: var(--radius); padding: 10px 12px; margin: 10px 0 0; }
 .callout > :first-child { margin-top: 0; }
 .callout > :last-child { margin-bottom: 0; }
+/* Click-to-highlight: the M3 selected container and accent edge carry the meaning with no extra banner. */
+.selectable { cursor: pointer; border-radius: var(--radius); }
+.row.selectable { padding: 10px 8px; }
+.selectable:hover { background: var(--surface-low); }
+.card.selectable:hover { background: var(--surface-container); }
+.selected, .selected:hover { background: var(--tint); border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.row.selected { border-bottom-color: var(--accent); }
+.card.selected .callout { background: var(--surface); }
+[data-stale] .selectable { cursor: default; }
+[data-stale] .selectable:hover { background: transparent; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
 .actions:first-child { margin: 0 0 12px; }
 .actions .apart { margin-left: auto; }
@@ -152,6 +162,7 @@ button:active:not(:disabled) { background: color-mix(in srgb, currentColor 12%, 
   }
   .tonal, .card { border-color: ButtonText; }
   .tag { border: var(--border-width-regular, 1px) solid CanvasText; }
+  .selected { border-color: Highlight; box-shadow: inset 3px 0 0 Highlight; }
 }
 /* M3 primary tabs: one bar, the active tab underlined by a rounded 3px indicator in the accent color. */
 .nav { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: var(--border-width-regular, 1px) solid var(--line); margin: 0 0 12px; }

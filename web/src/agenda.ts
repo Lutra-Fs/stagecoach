@@ -1,4 +1,4 @@
-import { items, View, Notice, text, tellModel, reviewLabel, reviewRequest, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
+import { items, View, Notice, Focus, text, tellModel, reviewLabel, reviewRequest, type Data, type Bridge, type Navigator, type NavOptions } from "./ui";
 import { questionText, answerLabels, offered } from "./i18n";
 import type { MatterQuestion, AgendaEvent, AgendaTodo, EventReview, LinkedMail } from "./wire";
 type Todo = AgendaTodo & { done?: string };
@@ -13,7 +13,11 @@ export const shiftDate = (iso: string, days: number): string => {
 };
 /** A day or a week of events. Times are shown in the calendar's own zone; days are that zone's days. */
 export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navigator, opts?: NavOptions) {
+  let baseContext: Data = { view: "agenda", date: data.date, selected_mail: [] };
+  const report = (v: View) => tellModel(v, { ...baseContext, ...(focus.current ? { focused: focus.current } : {}) });
+  const focus = new Focus((v) => { void report(v); });
   const draw = (focusKey?: string, statusMsg?: string) => {
+    focus.begin();
     const v = new View(root, bridge, data, focusKey, statusMsg), t = v.t, zone = data.time_zone ?? "UTC";
     try {
     if (v.full) nav.chrome(v, "agenda");
@@ -37,6 +41,14 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
       v.add(head, "span", e.title, "subject");
       if (calendars && e.calendar) v.add(head, "span", e.calendar, "tag");
       if (e.place) v.add(main, "p", e.place, "meta");
+      focus.bind(v, r, `event:${e.id ?? `${e.start}:${e.title}`}`, {
+        kind: "event",
+        ...(e.id ? { id: e.id } : {}),
+        title: e.title,
+        start: e.start,
+        end: e.end,
+        ...(e.calendar ? { calendar: e.calendar } : {}),
+      });
     };
     // To-dos are their own list: never busy time, so never mixed into the day's events.
     // Later pages can hold earlier rows, so the order is made here: overdue, by deadline, then undated.
@@ -45,13 +57,13 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
       Number(b.overdue) - Number(a.overdue) || (at(a) === at(b) ? 0 : at(a) - at(b)) || String(a.title).localeCompare(String(b.title)));
     const lists = new Set(todos.map((d) => d.calendar).filter(Boolean)).size > 1;
     // The model knows which day or week is in view and what on it asks something: identities, never texts.
-    if (v.full)
-      void tellModel(v, {
-        view: "agenda", date: data.date, range: week ? "week" : "day",
-        overdue_count: todos.filter((d) => d.overdue).length,
-        open_questions: todos.flatMap((d) => (d.matter?.question ? [d.matter.uid] : [])),
-        selected_mail: [],
-      });
+    baseContext = {
+      view: "agenda", date: data.date, range: week ? "week" : "day",
+      overdue_count: todos.filter((d) => d.overdue).length,
+      open_questions: todos.flatMap((d) => (d.matter?.question ? [d.matter.uid] : [])),
+      selected_mail: [],
+    };
+    if (v.full) void report(v);
     // Deadlines are the calendar zone's, like the events. A date-only one arrives as that zone's midnight.
     const deadline = (s: string) => {
       const date = new Date(`${day(s)}T12:00:00Z`).toLocaleDateString(v.locale, { month: "short", day: "numeric", timeZone: "UTC" });
@@ -93,6 +105,14 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
           if (x?.isError) throw new Notice(t("The request was not accepted. Ask in the conversation instead."));
           v.say(t("Asked in the conversation: review the event."));
         }, "apart", undefined, t("{0}: {1}", t("Review in conversation"), r.title || t("Event to review")));
+        focus.bind(v, row, `review:${r.key}`, {
+          kind: "event_review",
+          id: r.key,
+          folder: r.folder,
+          title: r.title,
+          start: r.start,
+          reason: r.reason,
+        });
       }
       v.more(root, data.event_reviews, t("More"), "event_reviews", draw, "agenda:more:event_reviews");
     };
@@ -104,6 +124,15 @@ export function agenda(root: HTMLElement, data: Data, bridge: Bridge, nav: Navig
     };
     const todo = (d: Todo) => {
       const r = v.add(root, "article", "", "row"), main = v.add(r, "div", "", "grow");
+      focus.bind(v, r, `todo:${d.id}`, {
+        kind: "todo",
+        id: d.id,
+        title: d.title,
+        ...(d.due ? { due: d.due } : {}),
+        ...(d.overdue ? { overdue: true } : {}),
+        ...(d.calendar ? { calendar: d.calendar } : {}),
+        ...(d.matter?.uid ? { matter_uid: d.matter.uid } : {}),
+      });
       const head = v.add(main, "div", "", "card-head");
       v.add(head, "span", d.title, "subject");
       if (lists && d.calendar) v.add(head, "span", d.calendar, "tag");

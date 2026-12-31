@@ -413,3 +413,54 @@ export function tellModel(v: View, context: Data): Promise<void> {
   reported.set(v.root, payload);
   return v.bridge.updateModelContext({ content: text(payload) }).catch(() => {});
 }
+
+/**
+ * Click-to-highlight for one item at a time inside a view: the highlight itself is the cue, with
+ * no extra banner or button. Tapping an item marks it as the conversation's focus and calls
+ * `onChange`; tapping it again clears focus. Taps on controls or text selections pass through.
+ */
+export class Focus {
+  private id?: string;
+  private value?: Data;
+  private nodes = new Map<string, HTMLElement>();
+  constructor(private onChange: (v: View, focused: Data | undefined) => void) {}
+  get current(): Data | undefined { return this.value; }
+  /** Reset the DOM map on each redraw while keeping the active highlight if it is still rendered. */
+  begin() { this.nodes.clear(); }
+  clear(v: View) {
+    if (!this.id) return;
+    this.apply(undefined, undefined);
+    this.onChange(v, undefined);
+  }
+  bind(v: View, node: HTMLElement, id: string, value: Data) {
+    if (v.stale) return;
+    this.nodes.set(id, node);
+    node.classList.add("selectable");
+    const on = this.id === id;
+    node.classList.toggle("selected", on);
+    if (on) node.setAttribute("aria-current", "true");
+    else node.removeAttribute("aria-current");
+    node.onclick = (event) => {
+      if (v.stale) return;
+      if ((event.target as HTMLElement | null)?.closest("button,input,label,a,textarea")) return;
+      if (typeof window !== "undefined" && window.getSelection?.()?.toString()) return;
+      if (this.id === id) this.apply(undefined, undefined);
+      else this.apply(id, value);
+      this.onChange(v, this.value);
+    };
+  }
+  private apply(id: string | undefined, value: Data | undefined) {
+    if (this.id) {
+      const prev = this.nodes.get(this.id);
+      prev?.classList.remove("selected");
+      prev?.removeAttribute("aria-current");
+    }
+    this.id = id;
+    this.value = value;
+    if (id) {
+      const next = this.nodes.get(id);
+      next?.classList.add("selected");
+      next?.setAttribute("aria-current", "true");
+    }
+  }
+}

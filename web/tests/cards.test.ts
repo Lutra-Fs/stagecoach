@@ -2924,3 +2924,88 @@ test("the M3 deck's callout keeps Stagecoach's words apart from the mail's, and 
   await click("Move…");
   assert.deepEqual([...root.querySelectorAll('.chips[role="group"] button.chip')].map((b) => b.textContent), ["Receipts", "Travel"]);
 });
+
+test("clicking an item highlights it and sends focused context without adding banners, and clicking again clears it", async () => {
+  // Decisions: clicking an Open question card highlights it and updates model context; clicking its button does not toggle focus.
+  show(f.deckFixture);
+  const questionCard = root.querySelectorAll<HTMLElement>("article.card")[0];
+  const mailCard = root.querySelectorAll<HTMLElement>("article.card")[1];
+  assert.ok(questionCard.classList.contains("selectable"));
+  assert.equal(questionCard.classList.contains("selected"), false);
+  questionCard.click();
+  await tick();
+  assert.equal(questionCard.classList.contains("selected"), true);
+  assert.equal(questionCard.getAttribute("aria-current"), "true");
+  assert.equal(contexts().at(-1).focused?.kind, "question");
+  assert.equal(contexts().at(-1).focused?.id, f.deckFixture.open_questions[0].uid);
+  // Clicking the deck mail card clears the question highlight.
+  mailCard.click();
+  await tick();
+  assert.equal(questionCard.classList.contains("selected"), false);
+  assert.equal(questionCard.getAttribute("aria-current"), null);
+  assert.equal(contexts().at(-1).focused, undefined);
+
+  // List mode: checking/clicking a mail row highlights it too.
+  await list();
+  const mailRow = [...root.querySelectorAll<HTMLElement>("article.row")].find((r) => r.querySelector('input[type="checkbox"]'))!;
+  assert.ok(mailRow.classList.contains("selectable"));
+  mailRow.click();
+  await tick();
+  assert.equal(mailRow.classList.contains("selected"), true);
+  assert.equal(mailRow.getAttribute("aria-current"), "true");
+  mailRow.click();
+  await tick();
+  assert.equal(mailRow.classList.contains("selected"), false);
+
+  // Agenda (fullscreen): clicking event and to-do rows moves the highlight cleanly and updates focused context.
+  show(f.todoFixture);
+  const rows = [...root.querySelectorAll<HTMLElement>("article.row")];
+  assert.ok(rows.length >= 2);
+  rows[0].click();
+  await tick();
+  assert.equal(rows[0].classList.contains("selected"), true);
+  assert.equal(contexts().at(-1).focused?.kind, "event");
+  const todoRow = rows.find((r) => r.textContent!.includes("Pay the invoice"))!;
+  todoRow.click();
+  await tick();
+  assert.equal(rows[0].classList.contains("selected"), false);
+  assert.equal(todoRow.classList.contains("selected"), true);
+  assert.equal(contexts().at(-1).focused?.kind, "todo");
+  // Clicking again clears highlight and removes focused.
+  todoRow.click();
+  await tick();
+  assert.equal(todoRow.classList.contains("selected"), false);
+  assert.equal(contexts().at(-1).focused, undefined);
+
+  // Activity: clicking a recent change set highlights it and sends focused context.
+  show(f.recentFixture);
+  const setRow = [...root.querySelectorAll<HTMLElement>("article.row")].find((r) => r.textContent!.includes("3 mails archived"))!;
+  setRow.click();
+  await tick();
+  assert.equal(setRow.classList.contains("selected"), true);
+  assert.equal(contexts().at(-1).focused?.kind, "change_set");
+
+  // Inline card: clicking an item also highlights and sends focused context (initial render still sends nothing).
+  inline();
+  calls = [];
+  show(f.agendaFixture);
+  assert.deepEqual(contexts(), []);
+  const inlineRow = root.querySelector<HTMLElement>("article.row")!;
+  inlineRow.click();
+  await tick();
+  assert.equal(inlineRow.classList.contains("selected"), true);
+  assert.equal(contexts().at(-1).focused?.kind, "event");
+
+  // Stale card: items are not selectable and clicks do nothing.
+  host.displayMode = "fullscreen";
+  root.dataset.stale = "1";
+  calls = [];
+  show(f.agendaFixture);
+  const staleRow = root.querySelector<HTMLElement>("article.row")!;
+  assert.equal(staleRow.classList.contains("selectable"), false);
+  staleRow.click();
+  await tick();
+  assert.equal(staleRow.classList.contains("selected"), false);
+  assert.deepEqual(contexts(), []);
+  delete root.dataset.stale;
+});
